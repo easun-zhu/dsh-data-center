@@ -1,0 +1,150 @@
+/**
+ * Storage domain `dsh_data_center` v1 (design §11): connections (no secrets, with revision) · policy (AI
+ * switches, confirmation rules) · preferences (layout) · ai_sessions (conversation → connection). Run ids,
+ * results, transactions and live credentials are runtime objects and never land here. Adding a table
+ * needs no version bump: under `per-record` a missing table is simply empty, and no record schema changed.
+ *
+ * The zod schemas are the runtime validation DSH's storage-domain enforces at its durable boundary.
+ * `DataCenterDomain` below is the handle as this package uses it; it is spelled out by hand because the
+ * facility's inferred types are too deep for tsc to instantiate through a spec of this size.
+ */
+import { defineDomain, domainTable, type DomainSpec } from '@deepseek-ai/dsh-storage-domain'
+import z, { type ZodType } from 'zod'
+import type { AiPolicy, SessionBinding } from '../../shared/index.ts'
+import type { ConnectionRecord } from '../domain/index.ts'
+
+const engine = z.enum(['mysql', 'postgres', 'sqlite', 'oracle'])
+const flavor = z.enum(['native', 'oceanbase'])
+const tls = z.enum(['disabled', 'unverified', 'verified'])
+
+export const connectionRecord = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  engine,
+  flavor,
+  host: z.string().min(1),
+  port: z.number().int().min(1).max(65535),
+  user: z.string().min(1),
+  database: z.string(),
+  auth: z.union([
+    z.object({ kind: z.literal('none') }),
+    z.object({ kind: z.literal('env'), passwordRef: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/) }),
+  ]),
+  tls,
+  readOnly: z.boolean(),
+  revision: z.number().int().nonnegative(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+})
+
+export const aiPolicyRecord = z.object({
+  allowInsert: z.boolean(),
+  allowUpdate: z.boolean(),
+  allowDelete: z.boolean(),
+  allowCreate: z.boolean(),
+  allowAlter: z.boolean(),
+  allowDrop: z.boolean(),
+  allowGrant: z.boolean(),
+  allowCall: z.boolean(),
+  allowMaintain: z.boolean(),
+  allowOther: z.boolean(),
+  confirmBeforeRun: z.boolean(),
+  confirmNoWhere: z.boolean(),
+  revision: z.number().int().nonnegative(),
+})
+
+/** Splitter positions (design §4) as CSS length strings; keyed by splitter name. */
+export interface Preferences {
+  readonly layout: Readonly<Record<string, string>>
+}
+
+/**
+ * Workbench conversation → connection binding (design §5.2, D15 / D21): one row per conversation and
+ * connection, keyed `<sessionId>::<connectionId>` (rows written before D21 were keyed by the session
+ * alone and carry no `role`: they read as the primary). A conversation whose connection was deleted
+ * keeps its row as history; the tools then fail with connection-not-found.
+ */
+export const sessionBindingRecord = z.object({
+  sessionId: z.string().min(1),
+  connectionId: z.string().min(1),
+  boundAt: z.number(),
+  // Added in M3 round 1; records written before it have no field and read as "the connection's default".
+  database: z.string().nullable().optional(),
+  // Added with D21; records written before it read as the primary connection.
+  role: z.enum(['primary', 'comparison']).optional(),
+})
+
+/**
+ * One diagnostics record (M2 finding 22): what the Host did around `/db` and the tools entry, in order.
+ * A ring of the last 60 records; read from `storages/dsh_data_center/diagnostics/*.json` when a trial
+ * on the user's machine needs explaining and the Host log is not at hand. Never a secret.
+ */
+export const diagnosticRecord = z.object({
+  at: z.number(),
+  kind: z.string().min(1),
+  detail: z.string(),
+})
+
+/** Explicit value types: inferring them through zod v4 object types is what trips TS2589. */
+function table<V>(schema: ZodType<V>): ReturnType<typeof domainTable<string, V>> {
+  return domainTable<string, V>(schema)
+}
+
+const rawSpec = {
+  name: 'dsh_data_center',
+  version: 1,
+  layout: 'per-record',
+  tables: {
+    connections: table<ConnectionRecord>(connectionRecord as unknown as ZodType<ConnectionRecord>),
+    policy: table<AiPolicy>(aiPolicyRecord as unknown as ZodType<AiPolicy>),
+    preferences: table<Preferences>(z.object({ layout: z.record(z.string(), z.string()) }) as unknown as ZodType<Preferences>),
+    // Table names must match /^[a-z][a-z0-9_]*$/ (storage-domain spec rule).
+    ai_sessions: table<SessionBinding>(sessionBindingRecord as unknown as ZodType<SessionBinding>),
+    diagnostics: table<DiagnosticRecord>(diagnosticRecord as unknown as ZodType<DiagnosticRecord>),
+  },
+  global: {
+    schema: z.object({ lastConnectionId: z.string().nullable() }) as unknown as ZodType<{ lastConnectionId: string | null }>,
+    initial: { lastConnectionId: null as string | null },
+  },
+}
+
+/**
+ * Cast to the facility's base type: checking the literal against `S extends DomainSpec` makes tsc
+ * instantiate zod's object types through the generic and give up (TS2589); the handle type below is
+ * hand-written anyway, so no inference is needed from this value.
+ */
+export const dataCenterSpec = defineDomain(rawSpec as unknown as DomainSpec)
+
+/** The slice of a KvTable this package relies on. */
+export interface KvTableLike<V> {
+  get(key: string): V | undefined
+  entries(): IterableIterator<[string, V]>
+  keys(): IterableIterator<string>
+  readonly size: number
+  put(key: string, value: V): Promise<void>
+  delete(key: string): Promise<boolean>
+  update(key: string, fn: (current: V) => V): Promise<V>
+}
+
+export interface DataCenterDomain {
+  readonly name: string
+  table(name: 'connections'): KvTableLike<ConnectionRecord>
+  table(name: 'policy'): KvTableLike<AiPolicy>
+  table(name: 'preferences'): KvTableLike<Preferences>
+  table(name: 'ai_sessions'): KvTableLike<SessionBinding>
+  table(name: 'diagnostics'): KvTableLike<DiagnosticRecord>
+  readonly global: { get(): { lastConnectionId: string | null }; set(value: { lastConnectionId: string | null }): Promise<void> }
+  close(): Promise<void>
+}
+
+/** One row of the `diagnostics` table. */
+export interface DiagnosticRecord {
+  readonly at: number
+  readonly kind: string
+  readonly detail: string
+}
+
+/** Opens the domain through `ctx.storageDomain`, presenting the hand-written handle type. */
+export async function openDataCenterDomain(storageDomain: { open(spec: unknown): Promise<unknown> }): Promise<DataCenterDomain> {
+  return (await storageDomain.open(dataCenterSpec)) as unknown as DataCenterDomain
+}

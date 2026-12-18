@@ -1,0 +1,178 @@
+/**
+ * Results mirror (design §12): fed by the run event stream, paged from the Host's bounded result store.
+ * Empty after a refresh; an expired result surfaces as `database/result-expired` on the next page read.
+ */
+import type {
+  ErrorInfo, ResultColumn, ResultRow, RunEvent, RunRequest, RunState, RunStatus, StatementReport, TruncationReason,
+} from '../../shared/index.ts'
+import { unwrap, type DatabaseApi } from '../remote/index.ts'
+import { toErrorInfo } from './connections.ts'
+import { createStore, type Store } from './snapshot.ts'
+
+export interface ResultTab {
+  readonly key: string
+  readonly runId: string
+  readonly resultId: string
+  readonly statementIndex: number
+  readonly title: string
+  readonly columns: readonly ResultColumn[]
+  readonly rows: readonly ResultRow[]
+  readonly nextCursor: string | null
+  readonly bufferedRows: number
+  readonly truncated: boolean
+  readonly truncationReason?: TruncationReason
+  readonly loadingMore: boolean
+  readonly error: ErrorInfo | null
+}
+
+export interface RunView {
+  readonly runId: string
+  readonly connectionId: string
+  readonly state: RunState | 'starting'
+  readonly statements: readonly StatementReport[]
+  readonly status: RunStatus | null
+  readonly error: ErrorInfo | null
+}
+
+export interface ResultsState {
+  readonly runs: Readonly<Record<string, RunView>>
+  readonly tabs: readonly ResultTab[]
+  readonly activeKey: string | null
+  readonly running: boolean
+  readonly error: ErrorInfo | null
+}
+
+export interface ResultsStore extends Store<ResultsState> {
+  startRun(req: RunRequest): Promise<void>
+  /** Shows a failure that happened before a run could start (e.g. the connection could not be opened). */
+  reportError(error: ErrorInfo): void
+  cancel(): Promise<void>
+  closeTab(key: string): void
+  setActive(key: string): void
+  loadMore(key: string): Promise<void>
+  clear(): void
+  apply(event: RunEvent): void
+}
+
+const PAGE = 500
+
+export function createResultsStore(api: DatabaseApi): ResultsStore {
+  const store = createStore<ResultsState>({ runs: {}, tabs: [], activeKey: null, running: false, error: null })
+  let active: { controller: AbortController; runId: string | null } | null = null
+  let tabCounter = 0
+
+  const withRun = (runId: string, fn: (run: RunView) => RunView): void => {
+    store.update((s) => {
+      const run = s.runs[runId]
+      if (run === undefined) return s
+      return { ...s, runs: { ...s.runs, [runId]: fn(run) } }
+    })
+  }
+  const withTab = (key: string, fn: (tab: ResultTab) => ResultTab): void => {
+    store.update((s) => ({ ...s, tabs: s.tabs.map((tab) => tab.key === key ? fn(tab) : tab) }))
+  }
+
+  return {
+    ...store,
+    reportError(error) { store.update((s) => ({ ...s, error })) },
+    apply(event) {
+      switch (event.type) {
+        case 'run/started':
+          store.update((s) => ({
+            ...s, running: true,
+            runs: { ...s.runs, [event.runId]: { runId: event.runId, connectionId: event.connectionId, state: 'running', statements: [], status: null, error: null } },
+          }))
+          return
+        case 'statement/started':
+          withRun(event.runId, (run) => ({ ...run, statements: upsert(run.statements, { index: event.index, rawSql: '', categories: [], status: 'running' }) }))
+          return
+        case 'result/created': {
+          tabCounter += 1
+          const tab: ResultTab = {
+            key: `${event.runId}:${event.resultId}`, runId: event.runId, resultId: event.resultId, statementIndex: event.statementIndex,
+            title: `结果 ${tabCounter}`, columns: event.columns, rows: [], nextCursor: null, bufferedRows: 0, truncated: false, loadingMore: false, error: null,
+          }
+          store.update((s) => ({ ...s, tabs: [...s.tabs.filter((t) => t.key !== tab.key), tab], activeKey: tab.key }))
+          return
+        }
+        case 'statement/completed':
+          withRun(event.runId, (run) => ({ ...run, statements: upsert(run.statements, { index: event.index, rawSql: '', categories: [], status: 'done', affectedRows: event.affectedRows, durationMs: event.durationMs, resultId: event.resultId, rows: event.rows, truncated: event.truncated }) }))
+          return
+        case 'statement/failed':
+          withRun(event.runId, (run) => ({ ...run, statements: upsert(run.statements, { index: event.index, rawSql: '', categories: [], status: 'error', error: event.error }), error: event.error }))
+          return
+        case 'run/completed':
+        case 'run/cancelled':
+        case 'run/failed': {
+          const status = event.status
+          store.update((s) => ({
+            ...s, running: false,
+            runs: { ...s.runs, [event.runId]: { runId: event.runId, connectionId: status.connectionId, state: status.state, statements: status.statements, status, error: status.error ?? null } },
+          }))
+          // Pull the first page of every result the run produced (bounded, already buffered on the Host).
+          for (const tab of store.getSnapshot().tabs.filter((t) => t.runId === event.runId && t.rows.length === 0)) {
+            void this.loadMore(tab.key)
+          }
+        }
+      }
+    },
+
+    async startRun(req) {
+      if (active !== null) return
+      const controller = new AbortController()
+      active = { controller, runId: null }
+      store.update((s) => ({ ...s, running: true, error: null }))
+      try {
+        for await (const event of api.run(req, controller.signal)) {
+          if (event.type === 'run/started' && active !== null) active.runId = event.runId
+          this.apply(event)
+        }
+      } catch (error) {
+        store.update((s) => ({ ...s, running: false, error: toErrorInfo(error) }))
+      } finally {
+        active = null
+        store.update((s) => ({ ...s, running: false }))
+      }
+    },
+
+    async cancel() {
+      if (active?.runId === undefined || active.runId === null) return
+      await api.cancel(active.runId).catch(() => undefined)
+    },
+
+    closeTab(key) {
+      store.update((s) => {
+        const tabs = s.tabs.filter((tab) => tab.key !== key)
+        const activeKey = s.activeKey === key ? tabs[tabs.length - 1]?.key ?? null : s.activeKey
+        return { ...s, tabs, activeKey }
+      })
+    },
+
+    setActive(key) {
+      store.update((s) => ({ ...s, activeKey: key }))
+    },
+
+    async loadMore(key) {
+      const tab = store.getSnapshot().tabs.find((t) => t.key === key)
+      if (tab === undefined || tab.loadingMore) return
+      withTab(key, (t) => ({ ...t, loadingMore: true, error: null }))
+      try {
+        const page = await unwrap(api.resultPage(tab.runId, tab.resultId, tab.nextCursor, PAGE))
+        withTab(key, (t) => ({ ...t, rows: page.nextCursor === null && t.rows.length === 0 ? page.rows : [...t.rows, ...page.rows], nextCursor: page.nextCursor, bufferedRows: page.bufferedRows, truncated: page.truncated, loadingMore: false }))
+      } catch (error) {
+        withTab(key, (t) => ({ ...t, loadingMore: false, error: toErrorInfo(error) }))
+      }
+    },
+
+    clear() {
+      store.set({ runs: {}, tabs: [], activeKey: null, running: false, error: null })
+    },
+  }
+}
+
+function upsert(reports: readonly StatementReport[], patch: Partial<StatementReport> & { index: number }): readonly StatementReport[] {
+  const next = [...reports]
+  const current = next.find((report) => report.index === patch.index)
+  next[patch.index] = { rawSql: '', categories: [], status: 'pending', ...(current ?? {}), ...patch }
+  return next
+}

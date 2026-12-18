@@ -1,0 +1,2 @@
+# 仓库内统一 LF；工具（编辑器 / write / esbuild）写出的都是 LF，避免 core.autocrlf 来回改写
+* text=auto eol=lf

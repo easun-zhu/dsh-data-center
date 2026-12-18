@@ -1,0 +1,19 @@
+{
+  "name": "dsh-data-center-s0",
+  "version": "0.0.0-s0",
+  "private": true,
+  "type": "module",
+  "description": "S0 integration spikes for dsh-data-center: driver smoke tests against real servers, Typert/unary+stream, embedded session, preset/tool entry, settings.section",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "test:smoke": "node --no-warnings --test --experimental-strip-types --test-timeout=40000 --test-force-exit smoke/*.test.ts",
+    "test:smoke:electron": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/electron-node.ps1 --no-warnings --test --experimental-strip-types --test-timeout=40000 --test-force-exit smoke/s5-mysql.test.ts smoke/s5-postgres.test.ts smoke/s5-sqlite.test.ts smoke/s5-oceanbase.test.ts smoke/s5-oracle.test.ts"
+  },
+  "dependencies": {
+    "mysql2": "^3.27.0",
+    "oracledb": "^26.1.0",
+    "pg": "^8.23.1"
+  }
+}

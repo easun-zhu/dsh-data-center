@@ -1,0 +1,140 @@
+/**
+ * `ctx.remote.database`: a hand-written Remote contribution for the Host controller (S1: SRC mode —
+ * the Gateway reads parameter names and JSON values; no generated typert artifact). The descriptors
+ * mirror `host/remote/controller.ts` method for method.
+ */
+import type {
+  AiPolicy, AiPolicySettings, BrowseState, ConnectionInput, ConnectionView, DatabaseObject, DbSessionInfo, ResultPage,
+  RunEvent, RunRequest, RunStatus, ServerInfo, SessionBinding, TableDescription, TableEditPreview, TableEditRequest, TableEditResult,
+  TableObject, TableRef, TableRowPage,
+} from '../../shared/index.ts'
+
+export interface RemoteResult<T> {
+  readonly ok: boolean
+  readonly value?: T
+  readonly error?: { code: string; message: string; details?: unknown }
+}
+
+export interface StreamHandle<T> extends AsyncIterable<T> {
+  dispose?(): void
+}
+
+export interface DatabaseApi {
+  listConnections(): Promise<RemoteResult<readonly ConnectionView[]>>
+  saveConnection(input: ConnectionInput, password?: string): Promise<RemoteResult<ConnectionView>>
+  deleteConnection(id: string): Promise<RemoteResult<void>>
+  testConnection(input: ConnectionInput, password?: string): Promise<RemoteResult<ServerInfo>>
+  connect(id: string): Promise<RemoteResult<BrowseState>>
+  disconnect(id: string): Promise<RemoteResult<void>>
+  connectionStates(): Promise<RemoteResult<Readonly<Record<string, BrowseState>>>>
+  listDatabases(id: string): Promise<RemoteResult<readonly DatabaseObject[]>>
+  listTables(id: string, database: string): Promise<RemoteResult<readonly TableObject[]>>
+  describeTable(id: string, ref: TableRef): Promise<RemoteResult<TableDescription>>
+  getDdl(id: string, ref: TableRef): Promise<RemoteResult<string>>
+  listDbSessions(id: string): Promise<RemoteResult<readonly DbSessionInfo[]>>
+  run(req: RunRequest, signal?: AbortSignal): StreamHandle<RunEvent>
+  cancel(runId: string): Promise<RemoteResult<boolean>>
+  runStatus(runId: string): Promise<RemoteResult<RunStatus>>
+  resultPage(runId: string, resultId: string, cursor?: string | null, limit?: number): Promise<RemoteResult<ResultPage>>
+  /** The first rows of one table for the editing grid (M3), as column → value objects. */
+  readTableRows(connectionId: string, ref: TableRef, limit?: number): Promise<RemoteResult<TableRowPage>>
+  /** The parameterized statements an edit set would run (D17); nothing is executed. */
+  previewTableEdit(req: TableEditRequest): Promise<RemoteResult<TableEditPreview>>
+  /** Runs exactly the previewed edit set (`req.previewDigest`) in one transaction. */
+  applyTableEdit(req: TableEditRequest): Promise<RemoteResult<TableEditResult>>
+  aiPolicy(): Promise<RemoteResult<AiPolicy>>
+  updateAiPolicy(patch: Partial<AiPolicySettings>): Promise<RemoteResult<AiPolicy>>
+  /** Binds a workbench conversation's primary connection, once (D15), optionally narrowed to one database; called right after the session is created. */
+  bindSession(sessionId: string, connectionId: string, database?: string | null): Promise<RemoteResult<SessionBinding>>
+  /** Puts a connection into the conversation's target set (D21): the primary when none, else a read-only comparison connection. */
+  addSessionConnection(sessionId: string, connectionId: string, database?: string | null): Promise<RemoteResult<SessionBinding>>
+  /** Drops a comparison connection of a conversation (D21); the primary stays. */
+  removeSessionConnection(sessionId: string, connectionId: string): Promise<RemoteResult<void>>
+  /** Narrows or widens one bound connection to a database (M3 round 1); `connectionId` null = the primary. */
+  setSessionDatabase(sessionId: string, database: string | null, connectionId?: string | null): Promise<RemoteResult<SessionBinding>>
+  /** The Host's conversation → connection bindings (design §12 store `ai`). */
+  sessionBindings(): Promise<RemoteResult<readonly SessionBinding[]>>
+  /** Diagnostics from the browser half (finding 26): one record in the Host's `diagnostics` table. */
+  clientTrace(kind: string, detail: string): Promise<RemoteResult<void>>
+}
+
+export interface RemoteLike {
+  $mount(contribution: unknown): Promise<() => Promise<void>>
+  database: DatabaseApi
+}
+
+const PACKAGE = 'dsh-data-center'
+
+function jsonParam(name: string): object {
+  return {
+    name,
+    wire: name,
+    source: 'json',
+    codec: { mode: 'strict', typeSymbol: `dsh-data-center/${name}`, create: () => ({ parse: (value: unknown) => value }) },
+  }
+}
+
+function descriptor(method: string, parameters: readonly string[], stream = false): object {
+  return {
+    id: `dsh-data-center/database.${method}`,
+    service: 'database',
+    namespace: 'database',
+    method,
+    ...(stream ? { mode: 'stream' } : {}),
+    invocation: { kind: 'direct' },
+    parameters: parameters.map(jsonParam),
+    ...(stream ? { cancellation: { parameter: 'signal' } } : {}),
+    result: { mode: 'src-json' },
+  }
+}
+
+export const databaseContribution = {
+  package: PACKAGE,
+  descriptors: [
+    descriptor('listConnections', []),
+    descriptor('saveConnection', ['input', 'password']),
+    descriptor('deleteConnection', ['id']),
+    descriptor('testConnection', ['input', 'password']),
+    descriptor('connect', ['id']),
+    descriptor('disconnect', ['id']),
+    descriptor('connectionStates', []),
+    descriptor('listDatabases', ['id']),
+    descriptor('listTables', ['id', 'database']),
+    descriptor('describeTable', ['id', 'ref']),
+    descriptor('getDdl', ['id', 'ref']),
+    descriptor('listDbSessions', ['id']),
+    descriptor('run', ['req'], true),
+    descriptor('cancel', ['runId']),
+    descriptor('runStatus', ['runId']),
+    descriptor('resultPage', ['runId', 'resultId', 'cursor', 'limit']),
+    descriptor('readTableRows', ['connectionId', 'ref', 'limit']),
+    descriptor('previewTableEdit', ['req']),
+    descriptor('applyTableEdit', ['req']),
+    descriptor('aiPolicy', []),
+    descriptor('updateAiPolicy', ['patch']),
+    descriptor('bindSession', ['sessionId', 'connectionId', 'database']),
+    descriptor('addSessionConnection', ['sessionId', 'connectionId', 'database']),
+    descriptor('removeSessionConnection', ['sessionId', 'connectionId']),
+    descriptor('setSessionDatabase', ['sessionId', 'database', 'connectionId']),
+    descriptor('sessionBindings', []),
+    descriptor('clientTrace', ['kind', 'detail']),
+  ],
+}
+
+/** Unwrap a RemoteResult, turning the error envelope into an ErrorInfo the stores can hold. */
+export class RemoteFailure extends Error {
+  readonly code: string
+  readonly details: Readonly<Record<string, unknown>>
+  constructor(code: string, message: string, details: Readonly<Record<string, unknown>> = {}) {
+    super(message)
+    this.name = 'RemoteFailure'
+    this.code = code
+    this.details = details
+  }
+}
+
+export async function unwrap<T>(call: Promise<RemoteResult<T>>): Promise<T> {
+  const result = await call
+  if (result.ok) return result.value as T
+  throw new RemoteFailure(result.error?.code ?? 'remote/unknown', result.error?.message ?? 'Remote call failed.', result.error?.details as Readonly<Record<string, unknown>> ?? {})
+}

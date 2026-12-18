@@ -1,0 +1,104 @@
+/**
+ * ConnectionRegistry: records carry no secret, the typed password lands under the reference only,
+ * deferred products fail closed, a missing credential is an auth failure, and a resolved connection
+ * hands the adapter exactly what it needs (product included).
+ */
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import type { ResolvedConnection } from '../../src/host/ports/index.ts'
+import { ConnectionRegistry, validateConnectionInput } from '../../src/host/domain/index.ts'
+import { FakeAdapter, FakeCredentials, InMemoryConnectionStore, TEST_INPUT } from '../helpers/fakes.ts'
+
+async function codeOf(promise: Promise<unknown>): Promise<string> {
+  try { await promise; return 'resolved' } catch (error) { return (error as { code?: string }).code ?? String(error) }
+}
+
+function registry(options: { credentials?: FakeCredentials; adapter?: FakeAdapter } = {}) {
+  const store = new InMemoryConnectionStore()
+  const credentials = options.credentials ?? new FakeCredentials()
+  const adapter = options.adapter ?? new FakeAdapter()
+  let issued = 0
+  const reg = new ConnectionRegistry({ store, credentials, adapters: { resolve: () => adapter }, newId: () => `c-${(issued += 1)}` })
+  return { store, credentials, adapter, reg }
+}
+
+test('connections: validation refuses malformed input with the offending field', () => {
+  assert.equal(validateConnectionInput(TEST_INPUT).name, 'test')
+  const bad = { ...TEST_INPUT, port: 70000 }
+  assert.throws(() => validateConnectionInput(bad), (error: { code?: string; details?: { field?: string } }) => error.code === 'database/invalid-request' && error.details?.field === 'port')
+  assert.throws(() => validateConnectionInput({ ...TEST_INPUT, auth: { kind: 'env', passwordRef: 'has-dash' } }), /environment-variable name/)
+  assert.throws(() => validateConnectionInput({ ...TEST_INPUT, engine: 'mongo' } as never), /Unsupported engine/)
+})
+
+test('connections: validation is the shared rule set; a typed password without a reference is refused before anything is stored', async () => {
+  const { reg, store, credentials } = registry()
+  const noRef = { ...TEST_INPUT, auth: { kind: 'none' as const } }
+  assert.equal(validateConnectionInput(noRef).auth.kind, 'none')
+  assert.throws(() => validateConnectionInput({ ...TEST_INPUT, port: Number.NaN }), /A port is required/)
+  assert.throws(
+    () => validateConnectionInput(noRef, 'pw'),
+    (error: { code?: string; details?: { field?: string } }) => error.code === 'database/invalid-request' && error.details?.field === 'auth.passwordRef',
+  )
+  assert.equal(await codeOf(reg.save(noRef, 'pw')), 'database/invalid-request')
+  assert.equal((await store.list()).length, 0)
+  assert.equal(credentials.stored.length, 0)
+})
+
+test('connections: save writes the password to the credential store under the reference, never into the record', async () => {
+  const { reg, store, credentials } = registry()
+  const view = await reg.save(TEST_INPUT, 's3cret')
+  assert.equal(view.id, 'c-1')
+  assert.equal(view.credentialConfigured, true)
+  assert.deepEqual(credentials.stored, [['DC_DB_TEST_PASSWORD', 's3cret']])
+  const stored = await store.get('c-1')
+  assert.equal(JSON.stringify(stored).includes('s3cret'), false)
+  assert.equal(stored?.auth.kind, 'env')
+  assert.equal(stored?.revision, 1)
+  const updated = await reg.save({ ...TEST_INPUT, id: 'c-1', name: 'renamed' })
+  assert.equal(updated.revision, 2)
+  assert.equal((await store.get('c-1'))?.name, 'renamed')
+})
+
+test('connections: a deferred product fails closed and nothing is saved', async () => {
+  const { reg, store } = registry()
+  const code = await codeOf(reg.save({ ...TEST_INPUT, engine: 'oracle', flavor: 'oceanbase' }))
+  assert.equal(code, 'database/unsupported')
+  assert.equal((await store.list()).length, 0)
+})
+
+test('connections: opening a connection whose credential is missing fails with auth-failed', async () => {
+  const { reg } = registry()
+  await reg.save(TEST_INPUT)
+  const record = await reg.get('c-1')
+  assert.equal(await codeOf(reg.open(record)), 'database/auth-failed')
+  // The form shows this under its password input: the reference and the field travel in details.
+  const details = await reg.open(record).catch((error: { details?: Record<string, unknown> }) => error.details)
+  assert.deepEqual(details, { passwordRef: 'DC_DB_TEST_PASSWORD', field: 'password' })
+  // A typed password is used as-is by "test" even while nothing is stored under the reference.
+  assert.equal((await reg.test(TEST_INPUT, 'typed-once')).product, 'MySQL')
+})
+
+test('connections: open resolves the credential and hands the adapter the product and resolved fields', async () => {
+  const credentials = new FakeCredentials({ DC_DB_TEST_PASSWORD: 'env-secret' })
+  const { reg, adapter } = registry({ credentials })
+  await reg.save(TEST_INPUT)
+  const record = await reg.get('c-1')
+  await reg.open(record)
+  assert.equal(adapter.connections.length, 1)
+  const resolved: ResolvedConnection | undefined = adapter.lastResolved
+  assert.ok(resolved !== undefined)
+  assert.equal(resolved.password, 'env-secret')
+  assert.equal(resolved.product.key, 'mysql+native')
+  assert.equal(resolved.product.minimumVersion, '8.0')
+  assert.equal(resolved.tls, 'unverified')
+})
+
+test('connections: delete reports a missing connection and list mirrors the store', async () => {
+  const { reg } = registry()
+  await reg.save(TEST_INPUT)
+  await reg.save({ ...TEST_INPUT, name: 'second' })
+  assert.equal((await reg.list()).length, 2)
+  await reg.delete('c-1')
+  assert.equal(await codeOf(reg.delete('c-1')), 'database/connection-not-found')
+  assert.equal((await reg.list()).length, 1)
+})

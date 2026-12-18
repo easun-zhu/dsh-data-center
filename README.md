@@ -1,0 +1,73 @@
+# dsh-data-center
+
+DeepSeek Harness（DSH）的数据库工作台插件：管理连接、在 SQL 编辑器里执行 SQL 并查看有界结果，右侧嵌入 DBA 会话，让 AI 在同一连接上查结构、看执行计划、经审批后执行写操作。当前支持 MySQL / OceanBase-MySQL 与 PostgreSQL。
+
+- 包版本 `0.2.0-m2`；要求 DSH `>=0.3.0-rc.3`、Node `>=24`
+- 状态：**M3 进行中**（首发版以 M3 完成为准）。代码完成，`npm run typecheck` 与 214 条测试全绿；M2 / M3 的运行时行为正在逐轮重启 DSH 实测，见下面的验证记录
+
+## 功能
+
+- **连接管理**：MySQL / PostgreSQL 表单；密码存 DSH 凭据存储，连接记录不含密钥；右键连接 / 断开 / 编辑 / 删除（删除要确认并顺带清凭据）；JSON 导入 / 导出（不含密码）。
+- **SQL 编辑器**：CodeMirror，高亮、表 / 列名补全、多标签，`Ctrl+Enter` 运行（Web 运行时 `Alt+Enter`）；语句切分 / 分类 → 逐条执行 → 有界结果仓（1000 行 / 8 MB）→ 虚拟滚动表格；取消、超时、结果过期。
+- **对象浏览**：连接详情 tab 的库 → 表 → 列 / 索引 / 外键 / DDL（可复制），PostgreSQL 按 `schema.表`；会话列表。
+- **表数据编辑**（M3）：表详情的「数据」分区是可编辑网格——双击改格子、标记删除、插入行，「预览更改」列出将要执行的参数化语句，「应用」只跑预览过的那些并在一个事务里提交；行按主键（或 owner 确认过的唯一键）定位，UPDATE / DELETE 带原行全部列做乐观匹配，有冲突整批回滚；无键表只读。
+- **库作用域**（M3）：工具栏与 AI 面板都有库下拉；每个 SQL 标签的运行目标 = 当前连接 + 标签自己的库。
+- **AI 面板**（M2）：右侧嵌入完整 DSH 会话，`database-dba` 预设提供 `db_inspect / db_read / db_explain / db_execute` 四个工具；写操作走 Prepare → 一行摘要的原生审批卡 → 复核清单摘要后执行；`db_read / db_execute / db_explain` 有表格工具卡；```sql 代码块可「在工作台打开」。
+- **主连接 + 只读对比连接**（M3）：在任何对话的输入框键入 `@` 选连接（Tab 进入该连接的库）。会话还没有连接时它成为主连接，否则成为对比连接——驱动层强制只读，AI 用工具的 `target` 参数指向它（例如 `@uat` 对比 `@sit`：同一张表为什么一边快一边慢）。
+- **安全边界**：手动执行与 AI 执行共用唯一的执行路径（回归测试守护）；AI 危险操作开关在设置页；会话审批策略为 `never` 时需要确认的运行直接拒绝，不会被误读成用户拒绝。
+
+## 当前进度
+
+| 里程碑 | 范围 | 状态 |
+|---|---|---|
+| S0 | 集成风险尖刺：嵌入完整会话 / 预设 / 驱动冒烟 | ✅ |
+| M0 | 垂直切片：MySQL 一条读路径、单包骨架与边界检查、唯一执行路径、P0 回归 | ✅ |
+| M1 | 只读工作台：连接管理、PostgreSQL、CodeMirror 编辑器、对象树与 DDL | ✅ |
+| M2 | AI 闭环：四个工具、审批门禁、AI 面板、工具卡 | ✅ 代码完成 · 🟡 实测中 |
+| M3 | 管理与编辑：表数据编辑、库作用域、`@` 对比连接已落地；Oracle / OceanBase-MySQL 完整支持、存储过程 / 导出 / 计划树未开始 | 🟡 三轮落地，待实测 |
+| M4 | 打磨：主题 / 中英文 / 快捷键 / 性能 / 可访问性 | ⏳ |
+
+## 开发
+
+```powershell
+npm install          # 依赖树含 @deepseek-ai/dsh-client-test-runtime（带来全部 DSH 类型）；zod 与 DSH 包钉同一版本
+npm run verify       # typecheck + test + build + check
+```
+
+| 命令 | 作用 |
+|---|---|
+| `npm run typecheck` | `tsc --noEmit`（8 GB 堆；DSH 类型树大） |
+| `npm test` | `node --test --experimental-strip-types test/**/*.test.ts`；MySQL / PostgreSQL 集成测试在 `DC_MYSQL_URL`（默认 `127.0.0.1:3308`）/ `DC_POSTGRES_URL` 不可达时 skip |
+| `npm run build` | esbuild：Host（`lib/index.js`、`lib/tools.js`，`@deepseek-ai/*`/`zod` 外置，`mysql2` 打包）+ 浏览器半（`lib/client.js`，模块加载器契约） |
+| `npm run check` | `scripts/check-boundaries.mjs`（设计 §2.1 依赖规则）+ `scripts/check-manifest.mjs` |
+| `npm run stage` | 构建并按 `files` 白名单复制到 `stage/dsh-data-center/`，这是交给 DSH 安装器的目录 |
+
+源码用 `.ts` 扩展名导入，Node 24 `--experimental-strip-types`（测试）与 esbuild（构建）读同一份文件。
+
+## 安装到 DSH
+
+1. `npm run stage`
+2. `plugin_manager install_bundle` 指向 `stage/dsh-data-center`（安装器用 `pnpm link`，junction）
+3. Host 半的改动：`plugin_manager set_plugin include:database enabled true`，然后**重启 DSH**；`client.js` 走 Client HMR
+
+卸载：`plugin_manager remove_bundle dsh-data-center`。
+
+## 目录
+
+```
+src/shared/    两边共用：错误码表、语句类别、版本、能力、线上契约（JSON-safe）
+src/host/      index.ts · tools.ts · config.ts · agent-tools.ts · remote/ · domain/ · ports/ · adapters/{mysql,postgres}/ · storage/
+src/client/    index.ts · remote/ · stores/ · views/ · page/ · editor/ · grid/
+test/          domain/ · host/ · adapters/ · client/ · shared/ · regressions/（P0）
+docs/          总体设计、架构评审、S0 / M0–M3 验证记录、DETAIL.md（插件页说明）
+prototype/     隔离区：preflight（领域底稿）、s0（尖刺包与驱动冒烟），不参与构建
+scripts/       esbuild 构建、边界 / 清单检查、stage
+```
+
+依赖方向（`check-boundaries` 强制）：`shared` 只依赖 zod；Host `remote → domain → ports ← adapters`，`storage` 只实现 Domain 的仓储接口；Client `page → views/stores → remote → shared`；跨模块只经 `index.ts`；Client 不碰 Host，`mysql2` 只出现在 `adapters/mysql`。
+
+## 文档
+
+- [总体设计](docs/数据库管理插件-总体设计.md)——决策记录与分期（§14）
+- 验证记录：[S0](docs/数据库管理插件-S0验证记录.md) · [M0](docs/数据库管理插件-M0验证记录.md) · [M1](docs/数据库管理插件-M1验证记录.md) · [M2](docs/数据库管理插件-M2验证记录.md) · [M3](docs/数据库管理插件-M3验证记录.md)——每轮的诉求 → 落点、证据与发现
+- [架构评审 v0.3](docs/数据库管理插件-架构评审-v0.3.md) · [v0.3 复核](docs/数据库管理插件-v0.3复核.md) · [开工前修正验收](docs/数据库管理插件-开工前修正验收.md) · [问题分析](docs/数据库管理插件-问题分析.md)

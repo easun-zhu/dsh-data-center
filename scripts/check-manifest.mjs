@@ -1,0 +1,55 @@
+/**
+ * Manifest checks run after `npm run build`: every file the manifest promises exists, the patch names this
+ * package, both locale files carry the same keys, and the client bundle honours the loader contract.
+ * Usage: node scripts/check-manifest.mjs
+ */
+import { existsSync, readFileSync } from 'node:fs'
+
+const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
+const problems = []
+
+for (const entry of pkg.files ?? []) {
+  if (!existsSync(entry)) problems.push(`package.json "files" names a missing path: ${entry}`)
+}
+for (const [subpath, target] of Object.entries(pkg.exports ?? {})) {
+  if (subpath === './package.json') continue
+  if (subpath.includes('*')) continue
+  if (typeof target === 'string' && !existsSync(target)) problems.push(`exports "${subpath}" → missing ${target}`)
+}
+
+const patch = pkg.dsh?.bundle?.patch
+if (typeof patch !== 'string' || !existsSync(patch)) problems.push('dsh.bundle.patch must name an existing file')
+else {
+  const text = readFileSync(patch, 'utf8')
+  if (!text.includes(`name: ${pkg.name}\n`) && !text.includes(`name: ${pkg.name}\r`)) problems.push(`cordis.patch.yml inserts no row named ${pkg.name}`)
+  if (!text.includes(`${pkg.name}/tools`)) problems.push('cordis.patch.yml: the preset row does not mount the ./tools entry')
+}
+if (!Array.isArray(pkg.dsh?.client?.inject) || pkg.dsh.client.inject.length === 0) problems.push('dsh.client.inject must list the client packages the browser half injects')
+if (pkg.dsh?.client?.platform !== 'web') problems.push('dsh.client.platform must be "web"')
+if (typeof pkg.engines?.dsh !== 'string') problems.push('engines.dsh must declare the minimum DSH version')
+
+const locales = ['zh', 'en'].map((id) => [`locale/${id}.json`, JSON.parse(readFileSync(`locale/${id}.json`, 'utf8'))])
+const keySets = locales.map(([, dict]) => new Set(Object.keys(dict).sort()))
+if (keySets[0].size === 0) problems.push('locale/zh.json is empty')
+for (const key of keySets[0]) if (!keySets[1].has(key)) problems.push(`locale/en.json lacks key "${key}"`)
+for (const key of keySets[1]) if (!keySets[0].has(key)) problems.push(`locale/zh.json lacks key "${key}"`)
+
+for (const entry of ['lib/index.js', 'lib/tools.js']) {
+  if (!existsSync(entry)) { problems.push(`missing build output ${entry}`); continue }
+  const head = readFileSync(entry, 'utf8').slice(0, 200)
+  if (!/^(\/\/#|import|export|\/\*)/m.test(head) && head.includes('window.__ModuleLoader__')) problems.push(`${entry} looks like a browser bundle`)
+}
+if (existsSync('lib/client.js')) {
+  const text = readFileSync('lib/client.js', 'utf8')
+  if (!text.startsWith(`window.__ModuleLoader__.load({ id: ${JSON.stringify(pkg.name)}, factory: (require) => {`)) problems.push('lib/client.js: loader banner mismatch')
+  if (!text.trimEnd().endsWith('return module.exports; } });')) problems.push('lib/client.js: loader footer mismatch')
+  if (/require\("mysql2"\)|require\("@deepseek-ai\/dsh-(typert|storage)/.test(text)) problems.push('lib/client.js references Host-only packages')
+}
+for (const doc of ['icon.svg', 'docs/DETAIL.md']) if (!existsSync(doc)) problems.push(`missing ${doc}`)
+
+if (problems.length > 0) {
+  console.error(`check-manifest: ${problems.length} problem(s)`)
+  for (const problem of problems) console.error(`  ${problem}`)
+  process.exit(1)
+}
+console.log(`check-manifest: OK (${pkg.name}@${pkg.version})`)

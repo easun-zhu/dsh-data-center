@@ -1,0 +1,40 @@
+<mxfile host="app.diagrams.net">
+  <diagram name="第 1 页" id="WcN5fWMaX91IrgMKoHqb">
+    <mxGraphModel dx="2369" dy="910" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="827" pageHeight="1169" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="3zGI2PC-3zs6orrr1k1H-1" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="" vertex="1">
+          <mxGeometry height="670" width="1000" x="110" y="230" as="geometry" />
+        </mxCell>
+        <mxCell id="3zGI2PC-3zs6orrr1k1H-2" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="dsh客户端侧边栏" vertex="1">
+          <mxGeometry height="670" width="210" x="-100" y="230" as="geometry" />
+        </mxCell>
+        <mxCell id="3zGI2PC-3zs6orrr1k1H-3" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="数据库连接管理" vertex="1">
+          <mxGeometry height="670" width="210" x="110" y="230" as="geometry" />
+        </mxCell>
+        <mxCell id="3zGI2PC-3zs6orrr1k1H-4" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="功能菜单栏" vertex="1">
+          <mxGeometry height="60" width="600" x="320" y="230" as="geometry" />
+        </mxCell>
+        <mxCell id="3zGI2PC-3zs6orrr1k1H-5" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="复用dsh客户端的AI交互功能" vertex="1">
+          <mxGeometry height="670" width="190" x="920" y="230" as="geometry" />
+        </mxCell>
+        <mxCell id="3zGI2PC-3zs6orrr1k1H-6" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="输入框" vertex="1">
+          <mxGeometry height="60" width="120" x="955" y="760" as="geometry" />
+        </mxCell>
+        <mxCell id="3zGI2PC-3zs6orrr1k1H-7" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="sql编辑区域，可以有多tab页" vertex="1">
+          <mxGeometry height="340" width="600" x="320" y="290" as="geometry" />
+        </mxCell>
+        <mxCell id="3zGI2PC-3zs6orrr1k1H-8" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="结果显示页，可以关闭，不展示本区域，执行sql了才会展示。可以有多tab页" vertex="1">
+          <mxGeometry height="270" width="600" x="320" y="630" as="geometry" />
+        </mxCell>
+        <mxCell id="3zGI2PC-3zs6orrr1k1H-9" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="" vertex="1">
+          <mxGeometry height="20" width="190" x="920" y="880" as="geometry" />
+        </mxCell>
+        <mxCell id="3zGI2PC-3zs6orrr1k1H-10" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="菜单" vertex="1">
+          <mxGeometry height="30" width="210" x="110" y="230" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

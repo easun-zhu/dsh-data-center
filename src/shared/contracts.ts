@@ -1,0 +1,493 @@
+/**
+ * Wire contracts between the Host controller and the browser half. JSON-safe only: the Remote runs
+ * in SRC mode (the Gateway reads parameter names and carries JSON values), so no functions, no
+ * class instances, no Buffers. Driver values are normalised by adapters into ResultCell.
+ */
+import type { StringEscapes } from './categories.ts'
+
+export type ConnectionId = string
+export type RunId = string
+export type ResultId = string
+export type Engine = 'mysql' | 'postgres' | 'sqlite' | 'oracle'
+export type Flavor = 'native' | 'oceanbase'
+
+export type TlsMode = 'disabled' | 'unverified' | 'verified'
+
+/**
+ * Credentials are never part of a connection record (design §11). The record names a credential
+ * reference — an environment-variable name — whose value lives in DSH's credential store or the
+ * launch environment; a password typed in the form is written to that store and never persisted here.
+ */
+export type ConnectionAuth =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'env'; readonly passwordRef: string }
+
+export interface ConnectionInput {
+  readonly id?: ConnectionId
+  readonly name: string
+  readonly engine: Engine
+  readonly flavor: Flavor
+  readonly host: string
+  readonly port: number
+  readonly user: string
+  readonly database?: string
+  readonly auth: ConnectionAuth
+  readonly tls: TlsMode
+  readonly readOnly?: boolean
+}
+
+/** A connection as the UI sees it: no secret, plus whether the referenced credential is configured. */
+export interface ConnectionView {
+  readonly id: ConnectionId
+  readonly name: string
+  readonly engine: Engine
+  readonly flavor: Flavor
+  readonly host: string
+  readonly port: number
+  readonly user: string
+  readonly database: string
+  readonly auth: ConnectionAuth
+  readonly credentialConfigured: boolean
+  readonly tls: TlsMode
+  readonly readOnly: boolean
+  readonly revision: number
+}
+
+export interface ServerInfo {
+  readonly product: string
+  readonly version: string
+  readonly flavor: Flavor
+  readonly supported: boolean
+  readonly minimumVersion: string
+  readonly versionComment?: string
+  readonly stringEscapes: StringEscapes
+}
+
+/* ---------- browsing: object lists and sessions (design §6 listObjects / listDbSessions) ---------- */
+
+/** A database (schema) as the account is allowed to see it. */
+export interface DatabaseObject {
+  readonly name: string
+  readonly defaultCharacterSet: string
+}
+
+export type TableKind = 'table' | 'view'
+
+export interface TableObject {
+  /** Schema the table lives in (PostgreSQL); absent where the engine has no schema level inside a database (MySQL). */
+  readonly schema?: string
+  readonly name: string
+  readonly kind: TableKind
+  /** Storage engine of a base table (InnoDB…); absent for views. */
+  readonly engine?: string
+  /** The server's own estimate (information_schema), never a COUNT. */
+  readonly rowsEstimate?: number
+  readonly dataBytes?: number
+  readonly indexBytes?: number
+  readonly collation?: string
+  readonly comment?: string
+}
+
+/** Identifies one table or view for describeTable / getDdl (design §6 `TableRef`); `schema` where the engine has one. */
+export interface TableRef {
+  readonly database: string
+  readonly schema?: string
+  readonly table: string
+}
+
+export interface ColumnObject {
+  readonly name: string
+  /** 1-based position in the CREATE TABLE column list. */
+  readonly ordinal: number
+  /** The type as the server prints it: `varchar(255)`, `int unsigned`, `decimal(10,2)`, `enum('a','b')`. */
+  readonly type: string
+  readonly nullable: boolean
+  /** Text of the DEFAULT clause; null when the column has none. */
+  readonly defaultValue: string | null
+  /** Server extras verbatim (`auto_increment`, `on update CURRENT_TIMESTAMP`, `VIRTUAL GENERATED`…); empty when none. */
+  readonly extra: string
+  readonly comment: string
+  /** 1-based position inside the PRIMARY KEY; absent when the column is not part of it. */
+  readonly primaryKeyPosition?: number
+}
+
+export type IndexKind = 'primary' | 'unique' | 'nonUnique' | 'fulltext' | 'spatial'
+
+export interface IndexObject {
+  readonly name: string
+  readonly kind: IndexKind
+  /** Access method as the server reports it (BTREE, HASH, FULLTEXT, RTREE…). */
+  readonly method: string
+  /** Indexed columns in key order; a functional key part is its expression. */
+  readonly columns: readonly string[]
+  readonly comment: string
+  /** true for a prefix (MySQL `col(10)`) or partial (PostgreSQL `WHERE …`) index: unique, but no row identity. */
+  readonly partial?: boolean
+}
+
+export interface ForeignKeyObject {
+  readonly name: string
+  readonly columns: readonly string[]
+  readonly referencesDatabase: string
+  readonly referencesTable: string
+  readonly referencedColumns: readonly string[]
+}
+
+/** What an adapter reads about one table or view (design §6 describeTable); the Domain adds `rowIdentity`. */
+export interface TableFacts {
+  readonly database: string
+  readonly schema?: string
+  readonly table: string
+  readonly kind: TableKind
+  readonly engine?: string
+  readonly collation?: string
+  readonly comment: string
+  readonly rowsEstimate?: number
+  readonly columns: readonly ColumnObject[]
+  readonly indexes: readonly IndexObject[]
+  readonly foreignKeys: readonly ForeignKeyObject[]
+}
+
+/**
+ * Whether a row of this table can be located stably — the M3 table-editing reserve (design §14):
+ * a primary key, or an enforced unique key all of whose columns are NOT NULL (MySQL lets a nullable
+ * unique key repeat NULL, so it is no identity). Views and key-less tables are 'none'.
+ */
+export type RowIdentity = 'primary-key' | 'unique-key' | 'none'
+
+export interface TableDescription extends TableFacts {
+  readonly rowIdentity: RowIdentity
+}
+
+/* ---------- table data editing (design D17, M3): the owner's edit set, its preview and the apply ---------- */
+
+export type EditValue = string | number | boolean | null
+/** One row as column → value: the result cells exactly as the grid received them (binary as a `hex:` string). */
+export type EditRow = Readonly<Record<string, EditValue>>
+
+export type EditOperation =
+  | { readonly kind: 'update'; readonly original: EditRow; readonly changes: EditRow }
+  | { readonly kind: 'delete'; readonly original: EditRow }
+  | { readonly kind: 'insert'; readonly values: EditRow }
+
+/** One statement of a preview. Cell values are only ever bound parameters, never printed into the SQL. */
+export interface EditStatement {
+  readonly operation: EditOperation['kind']
+  readonly sql: string
+  readonly params: readonly EditValue[]
+  readonly expectedRows: 1
+  /** UPDATE / DELETE carry the whole old row in WHERE; INSERT has no prior row. */
+  readonly optimisticConcurrency: boolean
+}
+
+/** How a row of the edited table is located: the primary key, or a unique key the owner confirmed (D17). */
+export interface StableKey {
+  readonly kind: 'primary-key' | 'confirmed-unique'
+  readonly columns: readonly string[]
+}
+
+/** What the Host will run for one edit set; `digest` is what `applyTableEdit` must be given back. */
+export interface TableEditPreview {
+  readonly connectionId: ConnectionId
+  readonly engine: Engine
+  readonly table: { readonly schema?: string; readonly table: string }
+  readonly key: StableKey
+  readonly statements: readonly EditStatement[]
+  readonly digest: string
+}
+
+export interface TableEditRequest {
+  readonly connectionId: ConnectionId
+  readonly ref: TableRef
+  readonly operations: readonly EditOperation[]
+  /** The unique key the owner confirmed for a table without a primary key (D17). */
+  readonly confirmedKey?: readonly string[]
+  /** `applyTableEdit` only runs what was previewed: the digest of that preview. */
+  readonly previewDigest?: string
+}
+
+export interface TableEditResult {
+  /** Per statement, in preview order; always 1 when the call succeeded. */
+  readonly affectedRows: readonly number[]
+}
+
+/** The first rows of one table for the editing grid (`SELECT * … LIMIT n` over the only road), as column → value objects. */
+export interface TableRowPage {
+  readonly columns: readonly ResultColumn[]
+  readonly rows: readonly EditRow[]
+  readonly truncated: boolean
+  readonly durationMs: number
+}
+
+/** One server session as the account is allowed to see it (only its own without the PROCESS privilege). */
+export interface DbSessionInfo {
+  readonly id: number
+  readonly user: string
+  readonly host: string
+  readonly database: string | null
+  readonly command: string
+  /** Seconds in the current command (running or idle). */
+  readonly timeSeconds: number
+  readonly state: string | null
+  /** The statement being run, as the server truncates it; null when idle. */
+  readonly statement: string | null
+}
+
+export type BrowseStateKind = 'disconnected' | 'connecting' | 'connected' | 'error'
+
+/**
+ * State of the connection the Host holds open for browsing one saved connection (库 / 表 / 会话).
+ * Runs never use it: a run still opens its own dedicated connection (design §6).
+ */
+export interface BrowseState {
+  readonly state: BrowseStateKind
+  readonly info?: ServerInfo
+  readonly error?: ErrorInfo
+}
+
+export interface ResultColumn {
+  readonly name: string
+  readonly type: string
+}
+
+/** Drivers normalise BIGINT/DECIMAL to strings and binary to a tagged string; NULL stays null. */
+export type ResultCell = string | number | boolean | null
+export type ResultRow = readonly ResultCell[]
+
+export interface ResultPage {
+  readonly rows: readonly ResultRow[]
+  readonly nextCursor: string | null
+  readonly bufferedRows: number
+  readonly truncated: boolean
+}
+
+export type TruncationReason = 'rows' | 'result-bytes' | 'total-bytes'
+
+export interface ResultDescription {
+  readonly resultId: ResultId
+  readonly columns: readonly ResultColumn[]
+  readonly bufferedRows: number
+  readonly bufferedBytes: number
+  readonly truncated: boolean
+  readonly truncationReason?: TruncationReason
+}
+
+export type StatementStatus = 'pending' | 'running' | 'done' | 'error' | 'skipped'
+
+export interface StatementReport {
+  readonly index: number
+  readonly rawSql: string
+  readonly categories: readonly string[]
+  readonly status: StatementStatus
+  readonly affectedRows?: number
+  readonly durationMs?: number
+  readonly resultId?: ResultId
+  readonly rows?: number
+  readonly truncated?: boolean
+  readonly error?: ErrorInfo
+}
+
+export interface ErrorInfo {
+  readonly code: string
+  readonly message: string
+  readonly details: Readonly<Record<string, unknown>>
+}
+
+/** Owner manual run. No origin, no session id, no transaction id: the Host derives all of them. */
+export interface RunRequest {
+  readonly connectionId: ConnectionId
+  readonly sql: string
+  readonly maxRows?: number
+  readonly stopOnError?: boolean
+  /**
+   * The database the run executes in (design §6, M3 round 1): the SQL tab's chosen database. Absent =
+   * the connection's configured default database; the adapter connects with it, so unqualified names
+   * resolve there. Never a `USE` in the script — a run's dedicated connection dies with the run.
+   */
+  readonly database?: string
+  /** Identifies the editor tab that started the run, for transaction ownership; never a transaction id. */
+  readonly tabId?: string
+}
+
+export type RunState = 'running' | 'completed' | 'cancelled' | 'failed'
+
+export interface RunStatus {
+  readonly runId: RunId
+  readonly connectionId: ConnectionId
+  readonly state: RunState
+  readonly startedAt: number
+  readonly durationMs?: number
+  readonly statements: readonly StatementReport[]
+  readonly error?: ErrorInfo
+  /** What happened to the connection when the run ended (only reported when it was not simply released). */
+  readonly release?: 'released' | 'rolled-back' | 'destroyed'
+}
+
+export type RunEvent =
+  | { readonly type: 'run/started'; readonly runId: RunId; readonly connectionId: ConnectionId; readonly statementCount: number }
+  | { readonly type: 'statement/started'; readonly runId: RunId; readonly index: number }
+  | { readonly type: 'result/created'; readonly runId: RunId; readonly resultId: ResultId; readonly statementIndex: number; readonly columns: readonly ResultColumn[] }
+  | {
+    readonly type: 'statement/completed'
+    readonly runId: RunId
+    readonly index: number
+    readonly affectedRows?: number
+    readonly durationMs: number
+    readonly resultId?: ResultId
+    readonly rows?: number
+    readonly truncated?: boolean
+  }
+  | { readonly type: 'statement/failed'; readonly runId: RunId; readonly index: number; readonly error: ErrorInfo }
+  | { readonly type: 'run/completed'; readonly runId: RunId; readonly durationMs: number; readonly release?: 'released' | 'rolled-back' | 'destroyed'; readonly status: RunStatus }
+  | { readonly type: 'run/cancelled'; readonly runId: RunId; readonly status: RunStatus }
+  | { readonly type: 'run/failed'; readonly runId: RunId; readonly error: ErrorInfo; readonly status: RunStatus }
+
+export interface AiPolicySettings {
+  readonly allowInsert: boolean
+  readonly allowUpdate: boolean
+  readonly allowDelete: boolean
+  readonly allowCreate: boolean
+  readonly allowAlter: boolean
+  readonly allowDrop: boolean
+  readonly allowGrant: boolean
+  readonly allowCall: boolean
+  readonly allowMaintain: boolean
+  readonly allowOther: boolean
+  readonly confirmBeforeRun: boolean
+  readonly confirmNoWhere: boolean
+}
+
+export interface AiPolicy extends AiPolicySettings {
+  readonly revision: number
+}
+
+export interface ExecutionLimits {
+  readonly maxRows: number
+  readonly maxCellBytes: number
+  readonly queryTimeoutMs: number
+  readonly txIdleMs: number
+}
+
+/* ---------- workbench conversation ↔ connection binding (design §5.2, D15) ---------- */
+
+/**
+ * How a bound connection serves the conversation (D21): `primary` is the one target writes and
+ * approvals refer to — exactly one per conversation; `comparison` connections are mentioned with `@`
+ * for cross-environment analysis and are read-only by construction.
+ */
+export type BindingRole = 'primary' | 'comparison'
+
+/**
+ * One conversation bound to one connection for its whole lifetime (D15), optionally narrowed to one
+ * database of that connection (M3 round 1: changeable, unlike the connection). Since D21 a
+ * conversation has one `primary` binding and any number of `comparison` bindings; `database: null` =
+ * the connection's configured default database. Stored in the `ai_sessions` table, one row per
+ * conversation and connection.
+ */
+export interface SessionBinding {
+  readonly sessionId: string
+  readonly connectionId: ConnectionId
+  readonly boundAt: number
+  readonly database: string | null
+  readonly role: BindingRole
+}
+
+/* ---------- Agent tool results (design §10): JSON-safe canonical values the four db_* tools return ---------- */
+
+export type InspectAction = 'serverInfo' | 'objects' | 'describe' | 'ddl' | 'sessions'
+
+/** The bound connection as the Agent may see it: coordinates only, never a credential reference. */
+export interface AgentConnectionView {
+  readonly id: ConnectionId
+  readonly name: string
+  readonly engine: Engine
+  readonly flavor: Flavor
+  readonly host: string
+  readonly port: number
+  readonly user: string
+  readonly database: string
+  readonly readOnly: boolean
+  /** primary or a read-only comparison connection (D21). */
+  readonly role: BindingRole
+}
+
+export interface InspectResult {
+  readonly action: InspectAction
+  readonly connection: AgentConnectionView
+  readonly server?: ServerInfo
+  /** The live AI policy, so the model reads the switches that are on right now. */
+  readonly policy?: AiPolicy
+  readonly databases?: readonly DatabaseObject[]
+  readonly tables?: readonly TableObject[]
+  readonly description?: TableDescription
+  readonly ddl?: string
+  readonly sessions?: readonly DbSessionInfo[]
+}
+
+/** Rows of one statement as handed to the model: bounded by the tool's maxRows, cells already normalised. */
+export interface AgentResultRows {
+  readonly columns: readonly ResultColumn[]
+  readonly rows: readonly ResultRow[]
+  readonly rowCount: number
+  readonly truncated: boolean
+}
+
+export interface AgentStatementReport {
+  readonly index: number
+  readonly sql: string
+  readonly categories: readonly string[]
+  readonly status: StatementStatus
+  readonly affectedRows?: number
+  readonly rows?: number
+  readonly durationMs?: number
+  /** Position of this statement's row set in the run's `results`. */
+  readonly resultId?: ResultId
+  readonly truncated?: boolean
+  readonly error?: ErrorInfo
+}
+
+export interface AgentRunResult {
+  readonly runId: RunId
+  readonly connection: AgentConnectionView
+  /** `ask`: a confirmation was granted for exactly this run before it executed. */
+  readonly decision: 'allow' | 'ask'
+  readonly state: RunState
+  readonly statements: readonly AgentStatementReport[]
+  /** Row sets in statement order (only statements that produced rows). */
+  readonly results: readonly AgentResultRows[]
+  readonly durationMs?: number
+  readonly release?: 'released' | 'rolled-back' | 'destroyed'
+}
+
+/** One node of the compact plan tree the model reads; `operation` is the server's own words. */
+export interface PlanNode {
+  readonly depth: number
+  readonly operation: string
+  readonly table?: string
+  readonly index?: string
+  readonly rows?: number
+  readonly cost?: number
+}
+
+export interface PlanTable {
+  readonly name: string
+  readonly rows?: number
+  /** The access path the server chose (index name or scan type). */
+  readonly index?: string
+}
+
+export interface PlanSummary {
+  readonly nodes: readonly PlanNode[]
+  readonly tables: readonly PlanTable[]
+}
+
+export interface ExplainResult {
+  readonly connection: AgentConnectionView
+  readonly sql: string
+  readonly analyze: boolean
+  readonly format: 'json' | 'text'
+  /** The server's plan text verbatim (JSON document when `format` is json). */
+  readonly plan: string
+  readonly summary?: PlanSummary
+  readonly durationMs?: number
+}
