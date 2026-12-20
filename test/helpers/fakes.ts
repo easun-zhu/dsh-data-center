@@ -4,13 +4,13 @@
  */
 import {
   DomainError,
-  type ConnectionInput, type DatabaseObject, type DbSessionInfo, type EffectiveCapabilities, type ResultColumn, type ResultRow,
+  type ConnectionInput, type DatabaseObject, type DbSessionInfo, type EffectiveCapabilities, type ObjectHit, type ResultColumn, type ResultRow,
   type RoutineObject, type RoutineSource,
   type ServerInfo, type SessionBinding, type TableFacts, type TableObject,
 } from '../../src/shared/index.ts'
 import type { Adapter, Connection, ExecuteOptions, ExecuteOutcome, MetadataReader, Planner, PlanOutcome, ResolvedConnection, SessionAdmin, TxControl } from '../../src/host/ports/index.ts'
 import {
-  bindingKey, ConnectionRegistry, DEFAULT_AI_POLICY, DatabaseService, DEFAULT_LIMITS, PolicyService, ResultStore,
+  bindingKey, ConnectionRegistry, DEFAULT_AI_POLICY, DatabaseService, DEFAULT_LIMITS, ExecutionHistory, PolicyService, ResultStore,
   type ConnectionRecord, type ConnectionStore, type CredentialResolver, type PolicyRepository, type SessionBindingStore,
 } from '../../src/host/domain/index.ts'
 import { assertPathSafeKey } from './fake-domain.ts'
@@ -52,6 +52,8 @@ export interface FakeBrowse {
   /** Routines per database name and source per `<database>.<name>` key (M3). */
   readonly routines?: Readonly<Record<string, readonly RoutineObject[] | Error>>
   readonly routineSources?: Readonly<Record<string, RoutineSource | Error>>
+  /** Object search hits per trimmed text (M4 round 6); a text without an entry answers nothing. */
+  readonly search?: Readonly<Record<string, readonly ObjectHit[] | Error>>
 }
 
 export const FAKE_ORDERS: TableFacts = {
@@ -76,6 +78,13 @@ export const FAKE_BROWSE: FakeBrowse = {
   ddls: { 'app.orders': 'CREATE TABLE `orders` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB' },
   routines: { app: [{ name: 'total_orders', kind: 'procedure', comment: 'Sums orders' }, { name: 'order_total', kind: 'function', returns: 'int' }] },
   routineSources: { 'app.total_orders': { source: 'CREATE DEFINER=`root`@`%` PROCEDURE `total_orders`()\nBEGIN\n  SELECT COUNT(*) FROM orders;\nEND', language: 'SQL' } },
+  search: {
+    ord: [
+      { database: 'app', name: 'orders', kind: 'table' },
+      { database: 'app', name: 'total_orders', kind: 'procedure' },
+      { database: 'mysql', name: 'orders_audit', kind: 'view' },
+    ],
+  },
 }
 
 export class FakeConnection implements Connection {
@@ -88,6 +97,8 @@ export class FakeConnection implements Connection {
   readonly planner?: Planner
   /** What planner.explain answered, in order (sql → outcome). */
   readonly explainCalls: { sql: string; analyze: boolean }[] = []
+  /** The object searches the fake was asked (M4 round 6), as the Domain handed them over: trimmed text and clamped limit. */
+  readonly searchCalls: { text: string; limit: number }[] = []
   closed = false
   cancelCalls = 0
   rollbacks = 0
@@ -127,6 +138,12 @@ export class FakeConnection implements Connection {
         listProcedures: async (database) => answer(browse.routines?.[database] ?? []),
         getRoutineSource: async (ref) => answer(browse.routineSources?.[`${ref.database}.${ref.name}`]
           ?? new DomainError('database/object-not-found', `No fake routine source for ${ref.database}.${ref.name}`, { database: ref.database, routine: ref.name })),
+        searchObjects: async (text, { limit }) => {
+          this.searchCalls.push({ text, limit })
+          const hits = browse.search?.[text]
+          if (hits instanceof Error) throw hits
+          return (hits ?? []).slice(0, limit)
+        },
       }
       this.sessions = {
         list: async () => answer(browse.sessions),
@@ -271,6 +288,8 @@ export interface HarnessOptions {
   readonly plans?: (PlanOutcome | Error)[]
   /** An in-memory binding store, so conversation bindings survive like the real storage domain. */
   readonly bindings?: boolean
+  /** The execution history (M4 round 6, D29); absent, as in every older test, nothing is recorded. */
+  readonly history?: ExecutionHistory
 }
 
 export class InMemoryBindingStore implements SessionBindingStore {
@@ -300,7 +319,7 @@ export async function makeHarness(options: HarnessOptions = {}) {
   const bindingStore = options.bindings ? new InMemoryBindingStore() : undefined
   const service = new DatabaseService({
     connections: registry, policy, limits: { ...DEFAULT_LIMITS, ...options.limits }, results, newId: () => 'run-1', now: options.now,
-    bindingStore,
+    bindingStore, history: options.history,
   })
   return { service, store, credentials, adapter, results, policy, bindingStore }
 }

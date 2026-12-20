@@ -2,7 +2,7 @@
  * `ctx.database` (design §6): the Domain facade. Two kinds of entry that never interchange:
  *   - owner (workbench Remote): listConnections / saveConnection / deleteConnection / testConnection /
  *     connect / disconnect / connectionStates / listDatabases / listTables / describeTable / getDdl / listDbSessions /
- *     runManual / cancel / runStatus / resultPage / updateAiPolicy / bindSession — every one starts with requireOwner;
+ *     searchObjects / runManual / cancel / runStatus / resultPage / updateAiPolicy / bindSession — every one starts with requireOwner;
  *   - agent (tools, M2): `service.agent` (AgentGateway: prepare / execute / explain / inspect) with a caller the
  *     Host issues from the ToolRunContext through callerFromInvocation; the target connection comes from
  *     SessionBindings, never from an argument.
@@ -13,16 +13,17 @@ import { randomUUID } from 'node:crypto'
 import {
   DomainError,
   type AiPolicy, type AiPolicySettings, type BrowseState, type ConnectionInput, type ConnectionView, type DatabaseObject,
-  type DbSessionInfo, type ErrorInfo, type ExecutionLimits, type WorkbenchExplainRequest, type WorkbenchExplainResult, type ResultPage, type RoutineObject, type RoutineRef, type RoutineSource,
+  type DbSessionInfo, type ErrorInfo, type ExecutionLimits, type ObjectHit, type ObjectSearchRequest, type WorkbenchExplainRequest, type WorkbenchExplainResult, type ResultPage, type RoutineObject, type RoutineRef, type RoutineSource,
   type RunEvent, type RunId, type RunRequest, type RunStatus, type ServerInfo, type SessionBinding, type TableDescription,
   type TableEditPreview, type TableEditRequest, type TableEditResult, type TableObject, type TableRef, type TableRowPage, type TxEvent, type TxView,
 } from '../../shared/index.ts'
 import type { Connection } from '../ports/index.ts'
 import { callerFromToolInvocation, requireOwner, SessionBindings, type AgentCaller, type Caller, type OwnerCaller, type SessionBindingStore, type ToolInvocationIdentity } from './authorization.ts'
 import { AgentGateway } from './agent.ts'
-import { assertTableRef, BrowseConnections } from './browse.ts'
+import { assertTableRef, BrowseConnections, searchRequestOf } from './browse.ts'
 import { ConnectionRegistry, type ConnectionRecord } from './connections.ts'
 import { RunEvents } from './events.ts'
+import { ExecutionHistory, type HistoryOutcome, type HistoryRun } from './history.ts'
 import { decideManual } from './policy.ts'
 import type { PolicyRepository, PolicyService } from './policy.ts'
 import { summarizePlan } from './plan-summary.ts'
@@ -45,6 +46,8 @@ export interface DatabaseServiceDeps {
   readonly events?: RunEvents
   readonly bindings?: SessionBindings
   readonly bindingStore?: SessionBindingStore
+  /** Execution history (M4 round 6, D29); absent in tests that construct the service without it — nothing is recorded then. */
+  readonly history?: ExecutionHistory
   readonly now?: () => number
   readonly newId?: () => string
 }
@@ -61,6 +64,15 @@ export const TABLE_ROWS_PAGE = 200
 
 function isFinal(event: RunEvent): event is Extract<RunEvent, { type: 'run/completed' | 'run/cancelled' | 'run/failed' }> {
   return event.type === 'run/completed' || event.type === 'run/cancelled' || event.type === 'run/failed'
+}
+
+/** How a run's final event settles its history row (D29): the state, plus the error code of a failure (a timeout is a failure). */
+function historyOutcomeOf(event: Extract<RunEvent, { type: 'run/completed' | 'run/cancelled' | 'run/failed' }>): HistoryOutcome {
+  switch (event.type) {
+    case 'run/completed': return { state: 'completed' }
+    case 'run/cancelled': return { state: 'cancelled' }
+    case 'run/failed': return { state: 'failed', errorCode: event.error.code }
+  }
 }
 
 function validateRunRequest(req: RunRequest): void {
@@ -117,6 +129,8 @@ export class DatabaseService {
   readonly #browse: BrowseConnections
   readonly #bindings: SessionBindings
   readonly #bindingStore: SessionBindingStore | undefined
+  /** Execution history (D29); undefined = nothing is recorded. */
+  readonly #history: ExecutionHistory | undefined
   readonly #newId: () => string
   readonly #now: () => number
   readonly #sweep: NodeJS.Timeout
@@ -132,6 +146,7 @@ export class DatabaseService {
     this.#events = deps.events ?? new RunEvents()
     this.#newId = deps.newId ?? randomUUID
     this.#now = deps.now ?? Date.now
+    this.#history = deps.history
     this.#runner = new RunRunner({ results: this.#results, now: this.#now })
     this.#provider = new PerRunConnectionProvider(deps.connections)
     this.#tx = new TxManager(this.#provider, { idleMs: this.#limits.txIdleMs, now: this.#now })
@@ -315,6 +330,13 @@ export class DatabaseService {
     return this.#browse.getRoutineSource(id, ref)
   }
 
+  /** Owner (workbench Remote): tables, views and routines whose name contains the text, over the connection's databases (M4 round 6, D28). */
+  async searchObjects(caller: Caller, id: string, req: ObjectSearchRequest): Promise<readonly ObjectHit[]> {
+    requireOwner(caller)
+    const { text, limit } = searchRequestOf(req)
+    return this.#browse.searchObjects(id, text, { limit })
+  }
+
   async listDbSessions(caller: Caller, id: string): Promise<readonly DbSessionInfo[]> {
     requireOwner(caller)
     return this.#browse.listSessions(id)
@@ -396,19 +418,33 @@ export class DatabaseService {
   /* ---------- owner: manual run (the only road to a driver) ---------- */
 
   async *runManual(caller: Caller, req: RunRequest, signal: AbortSignal): AsyncIterable<RunEvent> {
+    yield* this.#run(caller, req, signal, true)
+  }
+
+  /**
+   * The manual road (design §6). `inHistory` decides whether the run lands in the execution history (D29):
+   * the editor's runs do; the grid's own SELECT (readTableRows) does not — it is the plugin's statement,
+   * not the user's. The row is written as `running` once the request passed its checks and the connection
+   * exists, and settled on the final event or on the refusal, so a refused script is history as well.
+   */
+  async *#run(caller: Caller, req: RunRequest, signal: AbortSignal, inHistory: boolean): AsyncIterable<RunEvent> {
     const owner: OwnerCaller = requireOwner(caller)
     validateRunRequest(req)
     const runId = this.#newId()
     const record = await this.#connections.get(req.connectionId)
+    const history: HistoryRun | undefined = !inHistory || this.#history === undefined
+      ? undefined
+      : await this.#history.begin({ connectionId: record.id, database: req.database ?? record.database, sql: req.sql })
     // A run on a tab that holds a transaction (M3) stays on the pinned connection: the lease decides
     // the connection and the database, and nothing is released until the user commits or rolls back.
     const txOwner: TxOwner | undefined = req.tabId === undefined ? undefined : { kind: 'editor-tab', tabId: req.tabId }
     const held = txOwner === undefined ? undefined : this.#tx.txOf(txOwner)
-    if (held !== undefined) this.#assertRunOnLease(held, record, req.database)
     let handedToRunner = false
     let fresh: LeasedDbConnection | undefined
     let forward: (() => void) | undefined
     try {
+      // Inside the try so the refusal reaches the history row like every other one; the catch rethrows it as is.
+      if (held !== undefined) this.#assertRunOnLease(held, record, req.database)
       if (held === undefined) fresh = await this.#provider.acquire(record.id, req.database)
       // A fresh run reads its capabilities from its own connection; a lease run from the pinned connection
       // it is about to use — neither opens a second dial for a probe.
@@ -452,11 +488,16 @@ export class DatabaseService {
          ? this.#runner.run(runInput(fresh, (completion) => releaseAfterRun(this.#provider, fresh!, completion)))
          : this.#runOnLease(pinned, txOwner!, runInput)
       for await (const event of run) {
-        if (isFinal(event)) this.#runs.finish(runId, event.status)
+        if (isFinal(event)) {
+          this.#runs.finish(runId, event.status)
+          await history?.finish(historyOutcomeOf(event))
+        }
         this.#events.emit(event)
         yield event
       }
     } catch (error) {
+      // A refusal before the runner (policy, shape, lease) or a bug after it: the history row says failed, with the code.
+      await history?.finish({ state: 'failed', errorCode: toErrorInfo(error).code })
       if (!handedToRunner) {
         if (fresh !== undefined) await releaseAfterRun(this.#provider, fresh, 'unknown').catch(() => 'destroyed' as const)
         throw error
@@ -623,7 +664,8 @@ export class DatabaseService {
     const limit = Math.min(options.limit ?? TABLE_ROWS_PAGE, this.#limits.maxRows)
     const sql = tableRowsSql(record.engine, ref, limit)
     const events: RunEvent[] = []
-    for await (const event of this.runManual(caller, { connectionId: record.id, sql, maxRows: limit, database: ref.database }, signal)) events.push(event)
+    // The grid's read is the plugin's statement, not the user's: it takes the same road without a history row (D29).
+    for await (const event of this.#run(caller, { connectionId: record.id, sql, maxRows: limit, database: ref.database }, signal, false)) events.push(event)
     const final = events.find(isFinal)
     if (final === undefined) throw new DomainError('database/internal', 'The table read ended without a final status.', {})
     if (final.type !== 'run/completed') {

@@ -6,6 +6,7 @@ import type {
   ErrorInfo, ResultColumn, ResultRow, RunEvent, RunRequest, RunState, RunStatus, StatementReport, TruncationReason, WorkbenchExplainRequest, WorkbenchExplainResult,
 } from '../../shared/index.ts'
 import { unwrap, type DatabaseApi } from '../remote/index.ts'
+import { EMPTY_VIEW, type GridView } from '../grid/index.ts'
 import { toErrorInfo } from './connections.ts'
 import { createStore, type Store } from './snapshot.ts'
 
@@ -17,6 +18,8 @@ export interface ResultTab {
   readonly resultId: string
   readonly statementIndex: number
   readonly title: string
+  /** 1-based position among the data tabs (the UI words 「结果 n」 itself, review P1-17). */
+  readonly ordinal: number
   readonly columns: readonly ResultColumn[]
   readonly rows: readonly ResultRow[]
   readonly nextCursor: string | null
@@ -27,6 +30,8 @@ export interface ResultTab {
   readonly error: ErrorInfo | null
   /** The plan for a `plan` tab; absent for `data`. */
   readonly plan?: WorkbenchExplainResult
+  /** Sort / filters / hidden columns / widths of the data grid (M4 round 3, D25): memory only, gone with the tab. */
+  readonly view: GridView
 }
 
 export interface RunView {
@@ -44,6 +49,8 @@ export interface ResultsState {
   readonly activeKey: string | null
   readonly running: boolean
   readonly error: ErrorInfo | null
+  /** An informational line over the results (M4 round 10: a stopped SQLite :memory: run lost its data); cleared by the next run or 清除. */
+  readonly notice: string | null
 }
 
 export interface ResultsStore extends Store<ResultsState> {
@@ -52,8 +59,11 @@ export interface ResultsStore extends Store<ResultsState> {
   startExplain(req: WorkbenchExplainRequest): Promise<void>
   /** Loads every page the Host still holds for a tab (an export wants the whole bounded result). */
   fetchAll(key: string): Promise<ResultTab>
+  /** Changes a data tab's grid view (sort, filters, hidden columns, widths); a no-op for a missing tab. */
+  setView(key: string, update: (view: GridView) => GridView): void
   /** Shows a failure that happened before a run could start (e.g. the connection could not be opened). */
   reportError(error: ErrorInfo): void
+  reportNotice(text: string): void
   cancel(): Promise<void>
   closeTab(key: string): void
   setActive(key: string): void
@@ -65,7 +75,7 @@ export interface ResultsStore extends Store<ResultsState> {
 const PAGE = 500
 
 export function createResultsStore(api: DatabaseApi): ResultsStore {
-  const store = createStore<ResultsState>({ runs: {}, tabs: [], activeKey: null, running: false, error: null })
+  const store = createStore<ResultsState>({ runs: {}, tabs: [], activeKey: null, running: false, error: null, notice: null })
   let active: { controller: AbortController; runId: string | null } | null = null
   let tabCounter = 0
   let planCounter = 0
@@ -84,6 +94,7 @@ export function createResultsStore(api: DatabaseApi): ResultsStore {
   return {
     ...store,
     reportError(error) { store.update((s) => ({ ...s, error })) },
+    reportNotice(text) { store.update((s) => ({ ...s, notice: text })) },
     apply(event) {
       switch (event.type) {
         case 'run/started':
@@ -99,7 +110,7 @@ export function createResultsStore(api: DatabaseApi): ResultsStore {
           tabCounter += 1
           const tab: ResultTab = {
             key: `${event.runId}:${event.resultId}`, kind: 'data', runId: event.runId, resultId: event.resultId, statementIndex: event.statementIndex,
-            title: `结果 ${tabCounter}`, columns: event.columns, rows: [], nextCursor: null, bufferedRows: 0, truncated: false, loadingMore: false, error: null,
+            title: `结果 ${tabCounter}`, ordinal: tabCounter, columns: event.columns, rows: [], nextCursor: null, bufferedRows: 0, truncated: false, loadingMore: false, error: null, view: EMPTY_VIEW,
           }
           store.update((s) => ({ ...s, tabs: [...s.tabs.filter((t) => t.key !== tab.key), tab], activeKey: tab.key }))
           return
@@ -130,7 +141,7 @@ export function createResultsStore(api: DatabaseApi): ResultsStore {
       if (active !== null) return
       const controller = new AbortController()
       active = { controller, runId: null }
-      store.update((s) => ({ ...s, running: true, error: null }))
+      store.update((s) => ({ ...s, running: true, error: null, notice: null }))
       try {
         for await (const event of api.run(req, controller.signal)) {
           if (event.type === 'run/started' && active !== null) active.runId = event.runId
@@ -148,8 +159,8 @@ export function createResultsStore(api: DatabaseApi): ResultsStore {
       planCounter += 1
       const key = `plan:${planCounter}`
       const draft: ResultTab = {
-        key, kind: 'plan', runId: '', resultId: '', statementIndex: 0, title: `EXPLAIN ${planCounter}`, columns: [], rows: [], nextCursor: null,
-        bufferedRows: 0, truncated: false, loadingMore: true, error: null,
+        key, kind: 'plan', runId: '', resultId: '', statementIndex: 0, title: `EXPLAIN ${planCounter}`, ordinal: planCounter, columns: [], rows: [], nextCursor: null,
+        bufferedRows: 0, truncated: false, loadingMore: true, error: null, view: EMPTY_VIEW,
       }
       store.update((s) => ({ ...s, tabs: [...s.tabs, draft], activeKey: key, error: null }))
       try {
@@ -167,6 +178,10 @@ export function createResultsStore(api: DatabaseApi): ResultsStore {
         tab = store.getSnapshot().tabs.find((t) => t.key === key)
       }
       return tab!
+    },
+
+    setView(key, update) {
+      withTab(key, (tab) => ({ ...tab, view: update(tab.view) }))
     },
 
     async cancel() {
@@ -199,7 +214,7 @@ export function createResultsStore(api: DatabaseApi): ResultsStore {
     },
 
     clear() {
-      store.set({ runs: {}, tabs: [], activeKey: null, running: false, error: null })
+      store.set({ runs: {}, tabs: [], activeKey: null, running: false, error: null, notice: null })
     },
   }
 }

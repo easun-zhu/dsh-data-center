@@ -18,6 +18,8 @@ export interface PreparedConnection {
   readonly supported: boolean
   /** Shown on the approval card; never a secret. */
   readonly displayName?: string
+  /** The user's environment label (`prod`, `uat`…; D27): leads the card's one line so a production target reads first. */
+  readonly environment?: string
 }
 
 export interface PreparedStatement extends PreparedStatementInput {
@@ -168,9 +170,12 @@ export function buildDisplayReason(input: {
     ? { zh: '', en: '' }
     : { zh: ` · 首条写：${preview(firstWrite.rawSql)}`, en: ` · first write: ${preview(firstWrite.rawSql)}` }
   const tagText = tags.length === 0 ? '' : ` [${tags.join(',')}]`
+  // D27: the environment label leads the line (`prod · orders · 1 条写语句`) — the one thing on the
+  // approval card that tells a production target from a test one before anything else is read.
+  const environmentText = input.connection.environment === undefined || input.connection.environment === '' ? '' : `${input.connection.environment} · `
   return suffix(
-    `${target}${input.connection.readOnly ? '（只读）' : ''} · ${statements.length} 条语句 · ${writes.length === 0 ? '只读' : `${writes.length} 条写`}${tagText}${first.zh}`,
-    `${target}${input.connection.readOnly ? ' (read-only)' : ''} · ${statements.length} statement(s) · ${writes.length === 0 ? 'read-only' : `${writes.length} write(s)`}${tagText}${first.en}`,
+    `${environmentText}${target}${input.connection.readOnly ? '（只读）' : ''} · ${statements.length} 条语句 · ${writes.length === 0 ? '只读' : `${writes.length} 条写`}${tagText}${first.zh}`,
+    `${environmentText}${target}${input.connection.readOnly ? ' (read-only)' : ''} · ${statements.length} statement(s) · ${writes.length === 0 ? 'read-only' : `${writes.length} write(s)`}${tagText}${first.en}`,
   )
 }
 

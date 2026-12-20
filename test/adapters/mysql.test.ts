@@ -283,6 +283,41 @@ test('mysql: routines list procedures and functions of a database with comments 
   })
 })
 
+test('mysql: searchObjects finds tables, views and routines of every database by substring, sorted by name; _ and % are literal; limit caps the hits', { skip: available ? false : skip('MySQL not reachable') }, async () => {
+  await withProbeDatabase(async () => {
+    const tag = Math.random().toString(36).slice(2, 8)
+    const setup = await mysql.createConnection({ host: parsed.hostname, port: Number(parsed.port || 3306), user: decodeURIComponent(parsed.username), password: decodeURIComponent(parsed.password), ssl: { rejectUnauthorized: false } })
+    try {
+      await setup.query(`CREATE TABLE ${DB}.dc_m4_${tag}_a_b (id INT PRIMARY KEY)`)
+      await setup.query(`CREATE TABLE ${DB}.dc_m4_${tag}_axb (id INT PRIMARY KEY)`)
+      await setup.query(`CREATE VIEW ${DB}.dc_m4_${tag}_v AS SELECT 1 AS n`)
+      await setup.query(`CREATE PROCEDURE ${DB}.dc_m4_${tag}_p() BEGIN SELECT 1; END`)
+    } finally {
+      await setup.end()
+    }
+    const connection = await adapter.connect(resolved())
+    try {
+      const search = connection.metadata!.searchObjects!
+      const ours = async (text: string, limit = 200) => (await search(text, { limit })).filter((hit) => hit.name.includes(tag))
+      const hits = await ours(`${tag}_`)
+      assert.deepEqual(hits.map((hit) => `${hit.database}:${hit.kind}:${hit.name}`), [
+        `${DB}:table:dc_m4_${tag}_a_b`, `${DB}:table:dc_m4_${tag}_axb`, `${DB}:procedure:dc_m4_${tag}_p`, `${DB}:view:dc_m4_${tag}_v`,
+      ], 'tables, routines and views across databases, in name order, with the database and no schema level')
+      assert.ok(hits.every((hit) => Object.isFrozen(hit) && hit.schema === undefined))
+      assert.deepEqual((await ours(`${tag}_a_b`)).map((hit) => hit.name), [`dc_m4_${tag}_a_b`], 'the underscore is literal: axb does not match a_b')
+      assert.deepEqual(await ours(`${tag}_%`), [], 'the percent sign is literal: nothing is named with one')
+      assert.deepEqual(await ours(`${tag}_a!b`), [], 'the escape character is literal too')
+      assert.equal((await ours(`${tag}_`, 2)).length, 2, 'capped by the limit')
+      assert.deepEqual(await ours('dc_m4_no_such_object_anywhere'), [], 'no hit is an empty list')
+      // System databases stay out: nothing of information_schema / mysql / performance_schema / sys is ever a hit.
+      const everything = await search('a', { limit: 200 })
+      assert.equal(everything.some((hit) => ['information_schema', 'mysql', 'performance_schema', 'sys'].includes(hit.database)), false)
+    } finally {
+      await connection.close()
+    }
+  })
+})
+
 test('mysql: a limited account sees only its own databases and its own session (PROCESSLIST fallback)', { skip: available ? false : skip('MySQL not reachable') }, async () => {
   const LIMITED = { user: 'dc_limited', password: 'limited-pw' }
   const admin = () => mysql.createConnection({ host: parsed.hostname, port: Number(parsed.port || 3306), user: decodeURIComponent(parsed.username), password: decodeURIComponent(parsed.password), ssl: { rejectUnauthorized: false } })

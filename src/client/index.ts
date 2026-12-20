@@ -12,9 +12,12 @@ import {
   DatabasePage, DbExplainToolCard, DbRunToolCard, EmbeddedConversationEntry, PanelIcon, SettingsSectionEntry, SqlFenceLayer,
   type ConnectionMenuAction, type ConnectionMenuValue, type ContextMenusLike, type OpenContextMenu,
 } from './page/index.ts'
+import { COLUMN_COPY_FORMATS, gridMenuActionsFor, ROW_COPY_FORMATS } from './grid/index.ts'
 import { databaseContribution, type RemoteLike } from './remote/index.ts'
-import { registerBuiltinViews } from './views/index.ts'
+import { markPerf, PERF, registerBuiltinViews } from './views/index.ts'
 import { dictionaries } from './locales.ts'
+import { installStylesheet } from './stylesheet.ts'
+import stylesheet from './styles.css'
 
 export const NS = 'database'
 export const inject = ['slots', 'locale', 'remote', 'remoteAccess']
@@ -78,12 +81,15 @@ function sessionServicesOf(ctx: Context): AiSessionServices | undefined {
 }
 
 export async function apply(ctx: Context): Promise<void> {
+  markPerf(PERF.applyStart)
   const locale = ctx.get('locale') as LocaleLike
   const slots = ctx.get('slots') as SlotsLike
   const remote = ctx.get('remote') as unknown as RemoteLike
   const remoteAccess = ctx.get('remoteAccess') as { whenAccess(action: string, install: () => Iterator<Disposable>): Disposable }
   const t = locale.bind(NS)
 
+  // The workbench's look (colours, font roles, hover, elevation) is one plugin-owned stylesheet (D24).
+  ctx.effect(() => installStylesheet(document, stylesheet), 'database: styles')
   for (const [id, dict] of Object.entries(dictionaries)) ctx.effect(() => locale.register(NS, id, dict), `database: ${id} dictionary`)
   const unmountRemote = await remote.$mount(databaseContribution)
   ctx.effect(() => unmountRemote, 'database: remote mount')
@@ -122,6 +128,47 @@ export async function apply(ctx: Context): Promise<void> {
       ]
     }
     child.effect(() => menus.register({ id: 'dsh-data-center.connection', target: 'dcConnection', order: 10, resolve: actions }), 'database: connection context menu')
+    // The data grid's menus (M4 round 3, D25): the grid that can act is the one mounted for the tab the
+    // target names (grid/menu-bridge); no grid, no actions.
+    const mark = (on: boolean): string => (on ? '✓ ' : '')
+    child.effect(() => menus.register({
+      id: 'dsh-data-center.gridColumn', target: 'dcGridColumn', order: 10,
+      resolve: (target) => {
+        const grid = gridMenuActionsFor(target.tabKey)
+        if (grid === undefined) return []
+        const direction = grid.sortDirection(target.column)
+        return [
+          { id: 'sort-asc', label: `${mark(direction === 'asc')}${t('grid.menu.sortAsc')}`, run: () => { grid.sort(target.column, 'asc') } },
+          { id: 'sort-desc', label: `${mark(direction === 'desc')}${t('grid.menu.sortDesc')}`, run: () => { grid.sort(target.column, 'desc') } },
+          ...(direction === null ? [] : [{ id: 'sort-none', label: t('grid.menu.sortNone'), run: () => { grid.sort(target.column, null) } }]),
+          { id: 'filter', label: t('grid.menu.filterBy'), separatorBefore: true, run: () => { grid.filter(target.column) } },
+          { id: 'autofit', label: t('grid.menu.autofit'), run: () => { grid.autofit(target.column) } },
+          { id: 'hide', label: t('grid.menu.hide'), run: () => { grid.hide(target.column) } },
+          { id: 'columns', label: t('grid.menu.columns'), run: () => { grid.openColumnList() } },
+          ...COLUMN_COPY_FORMATS.map((format, index) => ({
+            id: `copy-${format}`, label: t(`grid.menu.copy.${format}`), ...(index === 0 ? { separatorBefore: true } : {}),
+            run: () => { void grid.copyColumn(target.column, format) },
+          })),
+        ] satisfies ConnectionMenuAction[]
+      },
+    }), 'database: grid column context menu')
+    child.effect(() => menus.register({
+      id: 'dsh-data-center.gridRow', target: 'dcGridRow', order: 10,
+      resolve: (target) => {
+        const grid = gridMenuActionsFor(target.tabKey)
+        if (grid === undefined) return []
+        return ROW_COPY_FORMATS.map((format) => ({ id: `copy-${format}`, label: t(`grid.menu.copy.${format}`), run: () => { void grid.copyRow(target.rowIndex, format) } })) satisfies ConnectionMenuAction[]
+      },
+    }), 'database: grid row context menu')
+    // One cell (M4 round 7, D26): 查看值 opens the value viewer on that cell.
+    child.effect(() => menus.register({
+      id: 'dsh-data-center.gridCell', target: 'dcGridCell', order: 10,
+      resolve: (target) => {
+        const grid = gridMenuActionsFor(target.tabKey)
+        if (grid === undefined) return []
+        return [{ id: 'view', label: t('grid.menu.viewValue'), run: () => { grid.viewCell(target.rowIndex, target.column) } }] satisfies ConnectionMenuAction[]
+      },
+    }), 'database: grid cell context menu')
   })
 
   ctx.inject(['remote.database'], (scope: Context) => {
@@ -180,4 +227,6 @@ export async function apply(ctx: Context): Promise<void> {
     }) as unknown as Iterator<Disposable>, 'database: slots')
     return () => workbench?.dispose()
   })
+  // The entry's own cost (D33): read by perfSummary() once the page has mounted and written to diagnostics.
+  markPerf(PERF.applyEnd)
 }

@@ -13,11 +13,11 @@
 import pg, { type Client, type QueryArrayConfig, type QueryArrayResult } from 'pg'
 import {
   DomainError, atTarget, compareVersions, parseVersion, quoteIdentifier,
-  type DatabaseObject, type DbSessionInfo, type EffectiveCapabilities, type ForeignKeyObject, type IndexKind, type IndexObject,
+  type DatabaseObject, type DbSessionInfo, type EffectiveCapabilities, type ForeignKeyObject, type IndexKind, type IndexObject, type ObjectHit, type ObjectHitKind,
   type ResultCell, type ResultColumn, type ResultRow, type RoutineObject, type RoutineRef, type RoutineSource,
   type ServerInfo, type TableFacts, type TableObject, type TableRef, type TlsMode,
 } from '../../../shared/index.ts'
-import type { Connection, ExecuteOptions, ExecuteOutcome, MetadataReader, Planner, ResolvedConnection, SessionAdmin, TxControl } from '../../ports/index.ts'
+import { likePattern, type Connection, type ExecuteOptions, type ExecuteOutcome, type MetadataReader, type Planner, type ResolvedConnection, type SessionAdmin, type TxControl } from '../../ports/index.ts'
 import { buildTableDdl, buildViewDdl } from './ddl.ts'
 import { ABORTED, mapDriverError } from './errors.ts'
 
@@ -139,6 +139,16 @@ function relkind(code: string): Relkind {
   }
 }
 
+/** The kind column of the object search (M4 round 6) as the four contract kinds; anything else reads as a table. */
+function hitKind(value: unknown): ObjectHitKind {
+  switch (String(value)) {
+    case 'view': return 'view'
+    case 'procedure': return 'procedure'
+    case 'function': return 'function'
+    default: return 'table'
+  }
+}
+
 export class PostgresConnection implements Connection {
   readonly id: string
   readonly tx: TxControl
@@ -223,6 +233,24 @@ export class PostgresConnection implements Connection {
         ...(text(row[3]) === undefined ? {} : { returns: text(row[3]) }),
         comment: text(row[4]) ?? '',
       }) satisfies RoutineObject),
+      // The current database only (M4 round 6): the catalogs are per database, and a side connection to
+      // every database for a search-as-you-type is not worth it — the UI says so. The relations and the
+      // routines follow listTables / listProcedures (same namespace filter, prokind p = procedure); LIKE's
+      // default escape is the backslash and the pattern is bound, so no literal parsing is involved.
+      searchObjects: async (text, { limit }) => {
+        const pattern = likePattern(text, '\\')
+        const visible = 'n.nspname NOT IN (\'pg_catalog\', \'information_schema\') AND n.nspname NOT LIKE \'pg_toast%\''
+        return (await this.#query(
+          'SELECT current_database(), n.nspname, c.relname, CASE c.relkind WHEN \'v\' THEN \'view\' WHEN \'m\' THEN \'view\' ELSE \'table\' END '
+          + `FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE ${visible} AND c.relkind IN ('r', 'v', 'm', 'p') AND c.relname ILIKE $1 `
+          + 'UNION ALL SELECT current_database(), n.nspname, p.proname, CASE p.prokind WHEN \'p\' THEN \'procedure\' ELSE \'function\' END '
+          + `FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE ${visible} AND p.prokind IN ('p', 'f') AND p.proname ILIKE $1 `
+          + 'ORDER BY 3, 2 LIMIT $2',
+          [pattern, limit],
+        )).rows.map((row) => Object.freeze({
+          database: String(row[0]), schema: String(row[1]), name: String(row[2]), kind: hitKind(row[3]),
+        }) satisfies ObjectHit)
+      },
       getRoutineSource: async (ref) => {
         // pg_get_functiondef prints CREATE [OR REPLACE] {PROCEDURE|FUNCTION} with the body for both kinds.
         const kind = ref.kind === 'procedure' ? 'p' : 'f'

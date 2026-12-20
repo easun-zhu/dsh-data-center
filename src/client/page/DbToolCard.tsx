@@ -5,8 +5,9 @@
  * Reads only the owner props DSH hands every tool view plus the durable `meta` the Host attached.
  */
 import type { ReactNode } from 'react'
-import { VirtualTable } from '../grid/index.ts'
-import { ui, type Translate } from '../views/index.ts'
+import { DEFAULT_GRID_FONT_SIZE, rowHeightOf } from '../grid/index.ts'
+import type { ConnectionColor } from '../../shared/index.ts'
+import { VirtualTable, ui, EnvTag, type Translate } from '../views/index.ts'
 import { dbExplainCardModel, dbRunCardModel, type ToolViewBlockLike } from './dbToolModel.ts'
 
 export interface ToolViewOwnerProps {
@@ -20,7 +21,6 @@ export interface ToolViewOwnerProps {
   readonly useDisclosure?: () => { readonly expanded: boolean; readonly setExpanded: (open: boolean) => void; readonly toggle: () => void }
 }
 
-const pill = { fontSize: 11, padding: '0 6px', borderRadius: 8, border: '1px solid var(--dsw-alias-border-l3)', color: 'var(--dsw-alias-label-secondary)', whiteSpace: 'nowrap' } as const
 
 function cellText(value: unknown): string {
   if (value === null) return 'NULL'
@@ -44,39 +44,40 @@ export function DbRunToolCard(props: ToolViewOwnerProps): ReactNode {
   const model = dbRunCardModel(toolName === 'db_execute' ? 'db_execute' : 'db_read', props)
   const open = disclosure === undefined ? model.state !== 'ok' || model.statements.length > 0 : disclosure.expanded
   return (
-    <div data-dc-tool-card={toolName} style={{ ...ui.panel, fontSize: 12, border: '1px solid var(--dsw-alias-border-l3)', borderRadius: 6, margin: '6px 0', overflow: 'hidden' }}>
+    <div data-dc-tool-card={toolName} className="dc-panel dc-card">
       <div
         role="button" tabIndex={0} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 8px', cursor: disclosure === undefined ? 'default' : 'pointer', background: 'var(--dsw-alias-bg-base)' }}
         onClick={() => disclosure?.toggle()} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') disclosure?.toggle() }}
         data-dc-tool-card-head=""
       >
-        <span style={{ fontWeight: 600, ...ui.monospace }}>{toolName}</span>
-        <span style={{ ...(model.state === 'error' ? ui.error : ui.muted), overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} data-dc-tool-card-summary="">{model.summary}</span>
-        {model.decision === 'ask' && <span style={pill}>{t('ai.card.confirmed')}</span>}
-        <span style={{ ...ui.muted, marginLeft: 'auto' }}>{open ? '▾' : '▸'}</span>
+        <span className="dc-mono" style={{ fontWeight: 600 }}>{toolName}</span>
+        {model.environment !== undefined && <EnvTag environment={model.environment} color={colorOf(model.environmentColor)} />}
+        <span className={model.state === 'error' ? 'dc-error' : 'dc-muted'} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} data-dc-tool-card-summary="">{model.summary}</span>
+        {model.decision === 'ask' && <span className="dc-pill">{t('ai.card.confirmed')}</span>}
+        <span className="dc-muted" style={{ marginLeft: 'auto' }}>{open ? '▾' : '▸'}</span>
       </div>
       {open && (
-        <div style={{ padding: '4px 8px 6px', display: 'flex', flexDirection: 'column', gap: 4, borderTop: '1px solid var(--dsw-alias-border-l1)' }} data-dc-tool-card-body="">
+        <div style={{ padding: '4px 8px 6px', display: 'flex', flexDirection: 'column', gap: 4, borderTop: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1)' }} data-dc-tool-card-body="">
           {model.statements.map((statement) => (
             <div key={statement.index} style={{ display: 'flex', alignItems: 'baseline', gap: 6 }}>
-              <span style={ui.muted}>{statement.index + 1}.</span>
-              <code style={{ ...ui.monospace, whiteSpace: 'pre-wrap', flex: 1, minWidth: 0 }}>{statement.sql}</code>
-              {statement.categories.map((category) => <span key={category} style={pill}>{category}</span>)}
+              <span className="dc-muted">{statement.index + 1}.</span>
+              <code className="dc-mono" style={{ whiteSpace: 'pre-wrap', flex: 1, minWidth: 0 }}>{statement.sql}</code>
+              {statement.categories.map((category) => <span key={category} className="dc-pill">{category}</span>)}
               {(statement.status !== undefined || statement.affectedRows !== undefined) && (
-                <span style={{ ...(statement.status === 'error' ? ui.error : ui.muted), whiteSpace: 'nowrap' }}>
+                <span className={statement.status === 'error' ? 'dc-error' : 'dc-muted'} style={{ whiteSpace: 'nowrap' }}>
                   {statement.affectedRows !== undefined ? t('results.affected', { n: statement.affectedRows }) : statusText(t, statement.status)}
                   {statement.durationMs !== undefined ? ` · ${t('results.duration', { ms: statement.durationMs })}` : ''}
                 </span>
               )}
             </div>
           ))}
-          {model.error !== undefined && <div style={{ ...ui.error, whiteSpace: 'pre-wrap' }} data-dc-tool-card-error="">{model.error}</div>}
+          {model.error !== undefined && <div className="dc-error" style={{ whiteSpace: 'pre-wrap' }} data-dc-tool-card-error="">{model.error}</div>}
           {model.results.map((result, index) => (
-            <div key={index} style={{ display: 'flex', flexDirection: 'column', height: Math.min(320, 48 + result.rows.length * 24), border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 4 }}>
-              <VirtualTable columns={result.columns} rows={result.rows} header="#" cellText={cellText} />
-              <div style={{ ...ui.muted, padding: '2px 8px', borderTop: '1px solid var(--dsw-alias-border-l1)', display: 'flex', gap: 8 }}>
+            <div key={index} className="dc-box" style={{ display: 'flex', flexDirection: 'column', height: Math.min(320, 48 + result.rows.length * rowHeightOf(DEFAULT_GRID_FONT_SIZE)) }}>
+              <VirtualTable columns={result.columns} rows={result.rows} header="#" cellText={cellText} label={`${toolName} · ${t('results.rowsShort', { n: result.rowCount })}`} />
+              <div className="dc-muted" style={{ padding: '2px 8px', borderTop: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1)', display: 'flex', gap: 8 }}>
                 <span>{t('results.rowsShort', { n: result.rowCount })}</span>
-                {result.truncated && <span style={ui.error}>{t('ai.card.truncated')}</span>}
+                {result.truncated && <span className="dc-error">{t('ai.card.truncated')}</span>}
               </div>
             </div>
           ))}
@@ -92,21 +93,22 @@ export function DbExplainToolCard(props: ToolViewOwnerProps): ReactNode {
   const model = dbExplainCardModel(props)
   const open = disclosure === undefined ? model.state !== 'pending' : disclosure.expanded
   return (
-    <div data-dc-tool-card="db_explain" style={{ ...ui.panel, fontSize: 12, border: '1px solid var(--dsw-alias-border-l3)', borderRadius: 6, margin: '6px 0', overflow: 'hidden' }}>
+    <div data-dc-tool-card="db_explain" className="dc-panel dc-card">
       <div
         role="button" tabIndex={0} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 8px', cursor: disclosure === undefined ? 'default' : 'pointer', background: 'var(--dsw-alias-bg-base)' }}
         onClick={() => disclosure?.toggle()} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') disclosure?.toggle() }}
       >
-        <span style={{ fontWeight: 600, ...ui.monospace }}>db_explain</span>
-        <span style={{ ...(model.state === 'error' ? ui.error : ui.muted), overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{model.summary}</span>
-        <span style={{ ...ui.muted, marginLeft: 'auto' }}>{open ? '▾' : '▸'}</span>
+        <span className="dc-mono" style={{ fontWeight: 600 }}>db_explain</span>
+        {model.environment !== undefined && <EnvTag environment={model.environment} color={colorOf(model.environmentColor)} />}
+        <span className={model.state === 'error' ? 'dc-error' : 'dc-muted'} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{model.summary}</span>
+        <span className="dc-muted" style={{ marginLeft: 'auto' }}>{open ? '▾' : '▸'}</span>
       </div>
       {open && (
-        <div style={{ padding: '4px 8px 6px', display: 'flex', flexDirection: 'column', gap: 4, borderTop: '1px solid var(--dsw-alias-border-l1)' }}>
-          <code style={{ ...ui.monospace, whiteSpace: 'pre-wrap' }}>{model.sql}</code>
-          {model.error !== undefined && <div style={{ ...ui.error, whiteSpace: 'pre-wrap' }}>{model.error}</div>}
+        <div style={{ padding: '4px 8px 6px', display: 'flex', flexDirection: 'column', gap: 4, borderTop: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1)' }}>
+          <code className="dc-mono" style={{ whiteSpace: 'pre-wrap' }}>{model.sql}</code>
+          {model.error !== undefined && <div className="dc-error" style={{ whiteSpace: 'pre-wrap' }}>{model.error}</div>}
           {model.meta?.summary !== undefined && (
-            <div style={{ ...ui.muted }}>
+            <div className="dc-muted">
               {model.meta.summary.nodes.slice(0, 40).map((node, index) => (
                 <div key={index} style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={node.operation}>
                   {'·'.repeat(Math.min(node.depth, 8))}{node.depth === 0 ? '' : ' '}{node.operation}{node.table === undefined ? '' : ` · ${node.table}`}{node.index === undefined ? '' : ` · ${node.index}`}{node.rows === undefined ? '' : ` · ≈${node.rows}`}{node.cost === undefined ? '' : ` · ${node.cost}`}
@@ -118,4 +120,9 @@ export function DbExplainToolCard(props: ToolViewOwnerProps): ReactNode {
       )}
     </div>
   )
+}
+
+/** The durable payload carries the tint as a string; anything unknown reads as the un-tinted label. */
+function colorOf(value: string | undefined): ConnectionColor {
+  return value === 'business' || value === 'success' || value === 'warn' || value === 'error' ? value : 'neutral'
 }

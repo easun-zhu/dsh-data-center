@@ -6,6 +6,7 @@
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, sep } from 'node:path'
+import { a11yProblems, styleProblems } from './lib/style-rules.ts'
 
 const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
 const problems = []
@@ -49,6 +50,23 @@ if (existsSync('lib/client.js')) {
 }
 for (const doc of ['icon.svg', 'docs/DETAIL.md']) if (!existsSync(doc)) problems.push(`missing ${doc}`)
 
+// Bundle budgets (M4 round 10, D33): the browser bundle is what every page load pays for, the Host bundles
+// what the DSH process carries. A budget is a number in the design, so exceeding it is a decision to record.
+const BUDGETS = [
+  // [file, hard limit in bytes, warning threshold in bytes]
+  ['lib/client.js', 900 * 1024, 850 * 1024],
+  ['lib/index.js', 3_200 * 1024, 3_000 * 1024],
+  ['lib/tools.js', 40 * 1024, 32 * 1024],
+  ['lib/sqlite-runner.js', 4 * 1024, 3 * 1024],
+]
+for (const [file, limit, warn] of BUDGETS) {
+  if (!existsSync(file)) continue
+  const size = statSync(file).size
+  if (size > limit) problems.push(`${file} is ${size} bytes, over the budget of ${limit} (M4 design §3.12)`)
+  else if (size > warn) console.warn(`check-manifest: ${file} is ${size} bytes, within ${limit} but over the ${warn} warning line`)
+}
+if (existsSync('lib/client.js')) console.log(`check-manifest: lib/client.js ${statSync('lib/client.js').size} bytes`)
+
 // A `+` left at the start of a JSX line renders as text (M3 finding 52: "+" before the EXPLAIN buttons);
 // conflict markers and patch envelopes stop the build outright. No line of this code base starts so.
 const RESIDUE = /^(\+\s+\S|<<<<<<< |>>>>>>> |\*\*\* (Begin|End) Patch)/
@@ -66,6 +84,15 @@ for (const dir of ['src', 'test', 'scripts', 'locale']) {
       if (RESIDUE.test(line)) problems.push(`${file.split(sep).join('/')}:${index + 1}: patch-tool residue`)
     })
   }
+}
+
+// The browser half takes its look from the DSH theme (M4 round 1, D24): no literal colours, pixel font
+// sizes or hard-coded radii under src/client; styles.css maps the roles once (scripts/lib/style-rules.mjs).
+for (const file of sourceFiles('src/client')) {
+  const text = readFileSync(file, 'utf8')
+  for (const problem of styleProblems(file.split(sep).join('/'), text)) problems.push(problem)
+  // Every control names itself (M4 round 9, D34): a glyph-only button needs an aria-label.
+  for (const problem of a11yProblems(file.split(sep).join('/'), text)) problems.push(problem)
 }
 
 if (problems.length > 0) {

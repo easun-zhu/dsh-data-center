@@ -8,11 +8,12 @@
  * user carry nothing (the form sends '' / 0 / ''). The rules therefore ask for `database` instead of the
  * three network fields — DBeaver's SQLite driver models it the same way.
  */
-import type { ConnectionInput, Engine, Flavor, TlsMode } from './contracts.ts'
+import type { ConnectionColor, ConnectionInput, Engine, Flavor, TlsMode } from './contracts.ts'
+import { CONNECTION_COLORS, ENVIRONMENT_MAX_LENGTH } from './contracts.ts'
 
 /** Where an issue sits; the Client renders it under the matching form field. */
 export const CONNECTION_FIELDS = [
-  'connection', 'name', 'engine', 'flavor', 'host', 'port', 'user', 'database', 'auth.kind', 'auth.passwordRef', 'tls',
+  'connection', 'name', 'engine', 'flavor', 'host', 'port', 'user', 'database', 'auth.kind', 'auth.passwordRef', 'tls', 'environment', 'color',
 ] as const
 export type ConnectionField = (typeof CONNECTION_FIELDS)[number]
 
@@ -30,6 +31,10 @@ export type ConnectionRule =
   /** A typed password but no reference to store it under. */
   | 'password-needs-ref'
   | 'bad-tls'
+  /** The environment label is longer than `ENVIRONMENT_MAX_LENGTH` characters once trimmed (D27). */
+  | 'bad-environment'
+  /** `color` is not one of the five semantic tints (D27). */
+  | 'bad-color'
 
 export interface ConnectionIssue {
   readonly field: ConnectionField
@@ -64,6 +69,16 @@ export function connectionTarget(view: { readonly engine: string; readonly host:
 
 function text(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
+}
+
+/** The environment label as stored and shown (D27): trimmed, '' when absent or blank. */
+export function normalizeEnvironment(value: unknown): string {
+  return text(value)
+}
+
+/** The tint as stored and shown (D27): a valid tint, else `neutral` (records from before D27 carry none). */
+export function connectionColorOf(value: unknown): ConnectionColor {
+  return CONNECTION_COLORS.includes(value as ConnectionColor) ? (value as ConnectionColor) : 'neutral'
 }
 
 /**
@@ -104,6 +119,13 @@ export function connectionIssues(input: unknown, password?: string): readonly Co
     issues.push({ field: 'auth.passwordRef', rule: 'password-needs-ref' })
   }
   if (!CONNECTION_TLS_MODES.includes(definition.tls as TlsMode)) issues.push({ field: 'tls', rule: 'bad-tls' })
+  // D27: both fields are optional; a blank environment is "none", an absent tint is `neutral`.
+  if (definition.environment !== undefined && normalizeEnvironment(definition.environment).length > ENVIRONMENT_MAX_LENGTH) {
+    issues.push({ field: 'environment', rule: 'bad-environment' })
+  }
+  if (definition.color !== undefined && !CONNECTION_COLORS.includes(definition.color as ConnectionColor)) {
+    issues.push({ field: 'color', rule: 'bad-color' })
+  }
   return issues
 }
 

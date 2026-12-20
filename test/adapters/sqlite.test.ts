@@ -188,6 +188,36 @@ test('sqlite: metadata lists the main database, tables, columns / indexes / fore
   }
 })
 
+test('sqlite: searchObjects finds tables and views of the main database by substring, sorted by name; _ and % are literal; internal tables stay out', async () => {
+  const { dir, path } = tempDatabase()
+  const tag = Math.random().toString(36).slice(2, 8)
+  const setup = new DatabaseSync(path)
+  setup.exec(`
+    CREATE TABLE dc_m4_${tag}_a_b (id INTEGER PRIMARY KEY, v TEXT);
+    CREATE TABLE dc_m4_${tag}_axb (id INTEGER);
+    CREATE VIEW dc_m4_${tag}_v AS SELECT 1 AS n;
+    INSERT INTO dc_m4_${tag}_a_b (v) VALUES ('%');
+  `)
+  setup.close()
+  const connection = await adapter.connect(resolved(path))
+  try {
+    const search = connection.metadata!.searchObjects!
+    const ours = async (text: string, limit = 200) => (await search(text, { limit })).filter((hit) => hit.name.includes(tag))
+    assert.deepEqual((await ours(`${tag}_`)).map((hit) => `${hit.database}:${hit.kind}:${hit.name}`), [
+      'main:table:dc_m4_' + tag + '_a_b', 'main:table:dc_m4_' + tag + '_axb', 'main:view:dc_m4_' + tag + '_v',
+    ], 'the database is `main`, as listDatabases reports it; name order')
+    assert.ok((await ours(`${tag}_`)).every((hit) => Object.isFrozen(hit) && hit.schema === undefined))
+    assert.deepEqual((await ours(`${tag}_a_b`)).map((hit) => hit.name), [`dc_m4_${tag}_a_b`], 'the underscore is literal: axb does not match a_b')
+    assert.deepEqual(await ours(`${tag}_%`), [], 'the percent sign is literal (the value with one is data, not a name)')
+    assert.equal((await ours(`${tag}_`, 2)).length, 2, 'capped by the limit')
+    assert.deepEqual(await ours('dc_m4_no_such_object_anywhere'), [], 'no hit is an empty list')
+    assert.deepEqual(await search('sqlite_', { limit: 200 }), [], 'the internal sqlite_* tables are never hits')
+  } finally {
+    await connection.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('sqlite: the planner is EXPLAIN QUERY PLAN text; ANALYZE is version-unsupported', async () => {
   const { dir, path } = tempDatabase()
   const setup = new DatabaseSync(path)

@@ -42,6 +42,8 @@ await esbuild.build({
   target: 'es2022',
   minify: true,
   external: ['react', 'react/jsx-runtime', 'react-dom'],
+  // styles.css rides inside the bundle as text; client/index.ts injects it (M4 round 1, D24).
+  loader: { '.css': 'text' },
   banner: {
     js: `window.__ModuleLoader__.load({ id: ${JSON.stringify(PKG)}, factory: (require) => {\nvar module = { exports: {} }; var exports = module.exports;`,
   },

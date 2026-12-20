@@ -3,13 +3,18 @@
 DeepSeek Harness（DSH）的数据库工作台插件：管理连接、在 SQL 编辑器里执行 SQL 并查看有界结果，右侧嵌入 DBA 会话，让 AI 在同一连接上查结构、看执行计划、经审批后执行写操作。当前支持 MySQL / OceanBase-MySQL、PostgreSQL、SQLite 与 Oracle（五种首发规格全部对真实实例验证）。
 
 - 包版本 `0.2.0-m3`；要求 DSH `>=0.3.0-rc.3`、Node `>=24`
-- 状态：**M3 代码完成**（首发版以 M3 完成为准）：`npm run typecheck` 与 282 条测试全绿，六个环境（MySQL 8.4 / PostgreSQL 14 & 17 / Oracle 26ai / OceanBase 4.4 / SQLite）的集成测试全部在线通过；M2 / M3 的运行时行为逐轮在 DSH 里实测中，见下面的验证记录与 [支持矩阵](docs/数据库管理插件-支持矩阵.md)、[DBeaver 对照](docs/数据库管理插件-DBeaver对照.md)
+- 状态：**M3 代码完成**（首发版以 M3 完成为准），**M4 打磨进行中**（设计见 [M4 设计](docs/数据库管理插件-M4设计.md)）：`npm run typecheck` 与 401 条测试全绿（384 条 node 测试 + 17 条 jsdom 组件测试），六个环境（MySQL 8.4 / PostgreSQL 14 & 17 / Oracle 26ai / OceanBase 4.4 / SQLite）的集成测试全部在线通过；M2 / M3 的运行时行为逐轮在 DSH 里实测中，见下面的验证记录与 [支持矩阵](docs/数据库管理插件-支持矩阵.md)、[DBeaver 对照](docs/数据库管理插件-DBeaver对照.md)
 
 ## 功能
 
 - **连接管理**：MySQL / PostgreSQL / SQLite / Oracle / OceanBase 表单；密码存 DSH 凭据存储，连接记录不含密钥；进页面时没有连接被选中，工具栏下拉「选择连接…」选一条即自动连接（左键点行、保存连接同样）；右键 断开 / 编辑 / 删除（删除要确认并顺带清凭据）；JSON 导入 / 导出（不含密码）。
-- **SQL 编辑器**：CodeMirror，高亮、表 / 列名补全、多标签，`Ctrl+Enter` 运行（Web 运行时 `Alt+Enter`）；语句切分 / 分类 → 逐条执行 → 有界结果仓（1000 行 / 8 MB）→ 虚拟滚动表格；取消、超时、结果过期。编辑区初始为空、可以全部关掉，不预置示例 SQL；打开的标签（文本、各自的库、详情标签、活动标签）在刷新 / 重启后原样恢复（存在 DSH 的 `preferences` 里，M3 第十一轮）。
-- **对象浏览**：连接详情 tab 的库 → 表 → 列 / 索引 / 外键 / DDL（可复制），PostgreSQL 按 `schema.表`；会话列表。
+- **SQL 编辑器**：CodeMirror，高亮、表 / 列名补全、多标签；`Ctrl+Enter`（Web 运行时 `Alt+Enter`）执行选中的或光标所在的那条语句（编辑器里高亮当前语句，M4 第一轮），工具栏「执行全部」跑整个编辑区；「Aa 格式化」把选区或整个标签排整齐（自研打印器，语句边界与字面量不变，M4 第四轮）；「⤴ 发给 AI」把当前语句作为引用放进绑定对话的草稿；语句切分 / 分类 → 逐条执行 → 有界结果仓（1000 行 / 8 MB）→ 可排序 / 过滤 / 复制的虚拟滚动表格（M4 第三轮）；取消、超时、结果过期。编辑区初始为空、可以全部关掉，不预置示例 SQL；打开的标签（文本、各自的库、详情标签、活动标签）在刷新 / 重启后原样恢复（存在 DSH 的 `preferences` 里，M3 第十一轮）。
+- **对象浏览**：连接详情 tab 的库 → 表 → 列 / 索引 / 外键 / DDL（可复制），PostgreSQL 按 `schema.表`；会话列表；表列表带快速过滤（超过 300 张表自动虚拟化，M4 第十轮）。
+- **环境标签与搜索**（M4 第五、六轮）：连接可标环境（`prod / uat / dev`，≤ 30 字符）与五种色调——列表行色条 + 胶囊、工具栏、AI 面板、工具卡、**审批摘要行首**都看得到，`db_inspect` 与 persona 也知道生产目标要谨慎；连接列表的搜索框按名称 / 主机 / 端口 / 用户 / 库 / 环境过滤，输入 ≥ 2 个字符时同时对工作连接搜对象（表 / 视图 / 过程 / 函数，Host 下推 `LIKE`，PostgreSQL 限当前库），点表直接落到详情（Alt / ⌘ 点落到「数据」），命中的表立刻可补全。
+- **结果网格**（M4 第三、七轮）：列头三态排序（Shift 追加）、列头 / 行 / 单元格右键、过滤条（14 个运算符）、列的显示 / 隐藏、列宽拖动，只作用于已取回的有界结果；值查看器（文本 / JSON 折叠树 / 十六进制 / 图片，双击或 Enter）；只用键盘也能漫游（焦点格、方向键、Ctrl+C）。
+- **执行历史**（M4 第六轮）：手动运行的 SQL 记在本机（500 条、每条截到 64 KB），结果区「历史」面板按连接看、放到新标签 / 重新运行 / 复制 / 删除；默认开，设置里可关、可清；AI 运行不记。
+- **导出**：CSV（带 BOM）/ JSON / Markdown / INSERT（按引擎引用，先问表名）/ HTML / XML / XLSX（自写 OOXML），范围可选「当前视图」或「全部」（M3 第五轮、M4 第三、八轮）。
+- **多行值编辑**（M4 第七轮）：编辑网格的格子右键或 Shift+Enter 打开多行编辑器（文本 / JSON / 十六进制），与内联输入走同一条预览 → 应用路径。
 - **表数据编辑**（M3）：表详情的「数据」分区是可编辑网格——双击改格子、标记删除、插入行，「预览更改」列出将要执行的参数化语句，「应用」只跑预览过的那些并在一个事务里提交；行按主键（或 owner 确认过的唯一键）定位，UPDATE / DELETE 带原行全部列做乐观匹配，有冲突整批回滚；无键表只读。
 - **库作用域**（M3）：工具栏与 AI 面板都有库下拉；每个 SQL 标签的运行目标 = 当前连接 + 标签自己的库。
 - **AI 面板**（M2）：右侧嵌入完整 DSH 会话，`database-dba` 预设提供 `db_inspect / db_read / db_explain / db_execute` 四个工具；写操作走 Prepare → 一行摘要的原生审批卡 → 复核清单摘要后执行；`db_read / db_execute / db_explain` 有表格工具卡；```sql 代码块可「在工作台打开」。
@@ -20,7 +25,7 @@ DeepSeek Harness（DSH）的数据库工作台插件：管理连接、在 SQL �
 - **Oracle**（M3 第七轮）：node-oracledb Thin 模式打进 Host bundle（无 Instant Client，Electron 下可用）；连接的「数据库」字段是服务名，库列表显示 schema；`ALL_*` 视图元数据（主键索引被识别为 `primary`）、`DBMS_METADATA` 的 DDL、`ALL_SOURCE` 的过程源码；`DBMS_XPLAN` 的估计 / 实际计划；`V$SESSION` 与 `KILL SESSION`（需 `SELECT_CATALOG_ROLE` / `ALTER SYSTEM`）；NUMBER 与 CLOB 保真，日期到毫秒。
 - **OceanBase-MySQL**（M3 第八轮）：复用 MySQL 适配器的口味路径，对 4.4 实测：版本门禁读 `ob_version()`、`FORMAT=JSON` 逐行拼成扁平算子数组（精简树按它的形状读）、会话走 `PROCESSLIST`、事务真值来自缓存（无 `innodb_trx`）、`EXPLAIN ANALYZE` 关闭；`CREATE / DROP PROCEDURE`、`DATABASE`、`TEMPORARY TABLE`、`USE` 这些预编译协议拒绝的语句改走文本协议（MySQL 同样受益）。
 - **SQLite**（M3 第六轮）：「数据库文件」就是一个连接（`:memory:` 也行）；每条连接一个子进程跑 Node 内置的 `node:sqlite`，取消即杀进程再拉起；整数保真、二进制 `hex:`；`PRAGMA` / `sqlite_master` 元数据（rowid 表的主键会被合成出来，编辑网格可用）；`EXPLAIN QUERY PLAN`；没有会话和存储过程。
-- **导出与计划**（M3 第五轮）：结果区的「导出」把整个有界结果写成 CSV（带 BOM）/ JSON / Markdown / INSERT 语句（按引擎引用，先问表名）；工具栏「EXPLAIN / EXPLAIN ANALYZE」把当前标签的一条语句交给 planner，结果区的「计划」tab 显示精简树、涉及的表和计划原文。
+- **计划**（M3 第五轮）：工具栏「EXPLAIN / EXPLAIN ANALYZE」把当前标签的一条语句交给 planner，结果区的「计划」tab 显示精简树、涉及的表和计划原文（导出见上面的「导出」）。
 - **安全边界**：手动执行与 AI 执行共用唯一的执行路径（回归测试守护）；AI 危险操作开关在设置页；会话审批策略为 `never` 时需要确认的运行直接拒绝，不会被误读成用户拒绝。
 
 ## 当前进度
@@ -32,7 +37,7 @@ DeepSeek Harness（DSH）的数据库工作台插件：管理连接、在 SQL �
 | M1 | 只读工作台：连接管理、PostgreSQL、CodeMirror 编辑器、对象树与 DDL | ✅ |
 | M2 | AI 闭环：四个工具、审批门禁、AI 面板、工具卡 | ✅ 代码完成 · 🟡 实测中 |
 | M3 | 管理与编辑：表数据编辑、库作用域、`@` 对比连接、托管事务 UX、会话管理、存储过程、导出、计划树、SQLite / Oracle 适配器、OceanBase-MySQL 验证、支持矩阵与 DBeaver 对照全部落地 | ✅ 代码完成 · 🟡 运行时实测中 |
-| M4 | 打磨：主题 / 中英文 / 快捷键 / 性能 / 可访问性 | ⏳ |
+| M4 | 打磨：主题 / 中英文 / 快捷键 / 性能 / 可访问性 / UX 评审，加上运行当前语句、网格排序过滤、格式化、环境标签等日常顺手项（[M4 设计](docs/数据库管理插件-M4设计.md)） | 🟡 第一至十轮已落地（2026-12-20）：执行当前 / 执行全部与当前语句高亮、主题与字号跟随 DSH、网格排序 / 过滤 / 复制为、格式化 / 生成 SQL / 发给 AI、环境标签与连接搜索、可访问性基线（键盘漫游、弹框焦点陷阱、按钮可访问名）、对象搜索 + 执行历史、值查看器 + 多行值编辑、HTML / XML / XLSX 导出、性能探针与体积预算；UX 评审（源码层面）P0 全部与 17 条 P1 已关闭；`client.js` 768 KB / 预算 900 KB；⏳ 浏览器半边逐轮实测与截图评审中 |
 
 ## 开发
 
@@ -66,7 +71,7 @@ src/shared/    两边共用：错误码表、语句类别、版本、能力、�
 src/host/      index.ts · tools.ts · config.ts · agent-tools.ts · remote/ · domain/ · ports/ · adapters/{mysql,postgres,sqlite,oracle}/ · storage/
 src/client/    index.ts · remote/ · stores/ · views/ · page/ · editor/ · grid/ · exporters/
 test/          domain/ · host/ · adapters/ · client/ · shared/ · regressions/（P0）
-docs/          总体设计、架构评审、S0 / M0–M3 验证记录、支持矩阵、DBeaver 对照、DETAIL.md（插件页说明）
+docs/          总体设计、架构评审、S0 / M0–M4 验证记录、M4 设计、支持矩阵、DBeaver 对照、DETAIL.md（插件页说明）
 prototype/     隔离区：preflight（领域底稿）、s0（尖刺包与驱动冒烟），不参与构建
 scripts/       esbuild 构建（Host / Client / SQLite runner）、边界 / 清单检查、stage
 ```
@@ -76,6 +81,6 @@ scripts/       esbuild 构建（Host / Client / SQLite runner）、边界 / 清�
 ## 文档
 
 - [总体设计](docs/数据库管理插件-总体设计.md)——决策记录与分期（§14）
-- 验证记录：[S0](docs/数据库管理插件-S0验证记录.md) · [M0](docs/数据库管理插件-M0验证记录.md) · [M1](docs/数据库管理插件-M1验证记录.md) · [M2](docs/数据库管理插件-M2验证记录.md) · [M3](docs/数据库管理插件-M3验证记录.md)——每轮的诉求 → 落点、证据与发现
+- 验证记录：[S0](docs/数据库管理插件-S0验证记录.md) · [M0](docs/数据库管理插件-M0验证记录.md) · [M1](docs/数据库管理插件-M1验证记录.md) · [M2](docs/数据库管理插件-M2验证记录.md) · [M3](docs/数据库管理插件-M3验证记录.md) · [M4](docs/数据库管理插件-M4验证记录.md)——每轮的诉求 → 落点、证据与发现
 - [支持矩阵](docs/数据库管理插件-支持矩阵.md)：五种首发规格逐项的能力与限制（依据来自在线集成测试）· [DBeaver 对照](docs/数据库管理插件-DBeaver对照.md)：常用功能逐项对照
 - [架构评审 v0.3](docs/数据库管理插件-架构评审-v0.3.md) · [v0.3 复核](docs/数据库管理插件-v0.3复核.md) · [开工前修正验收](docs/数据库管理插件-开工前修正验收.md) · [问题分析](docs/数据库管理插件-问题分析.md)

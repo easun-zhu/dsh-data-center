@@ -68,6 +68,22 @@ test('connection export: import judges every entry with the shared rules, keeps 
   assert.equal(toConnectionInput({ ...A, tls: 'maybe' }), undefined)
 })
 
+test('connection export: the environment label and tint ride along; files from before D27 carry neither and still import (M4 round 5)', () => {
+  const labelled: ConnectionInput = { ...A, environment: 'prod', color: 'error' }
+  const parsed = parseConnectionsExport(serializeConnections([labelled, B]))
+  assert.equal(parsed.ok, true)
+  if (!parsed.ok) return
+  assert.deepEqual(parsed.imported.entries.map((entry) => entry.input), [labelled, B], 'the version stays 1: old readers ignore the two fields, new readers fill none')
+  // A blank label is dropped on the way in; an unknown tint is dropped rather than refused (it is decoration, not a coordinate).
+  assert.deepEqual(toConnectionInput({ ...A, environment: '   ', color: 'neutral' }), { ...A, color: 'neutral' })
+  assert.equal('environment' in toConnectionInput({ ...A, environment: '   ' })!, false)
+  assert.equal('color' in toConnectionInput({ ...A, color: 'purple' })!, false)
+  // A label too long for the record is an import issue on its own field.
+  const tooLong = parseConnectionsExport(JSON.stringify({ format: CONNECTIONS_EXPORT_FORMAT, version: 1, connections: [{ ...A, environment: 'x'.repeat(31) }] }))
+  assert.equal(tooLong.ok, true)
+  if (tooLong.ok) assert.deepEqual(tooLong.imported.entries[0]?.issues, [{ field: 'environment', rule: 'bad-environment' }])
+})
+
 test('connection export: files that are not exports say which problem they have', () => {
   assert.deepEqual(parseConnectionsExport('{ not json'), { ok: false, error: 'not-json' })
   assert.deepEqual(parseConnectionsExport('[]'), { ok: false, error: 'not-connections-file' })

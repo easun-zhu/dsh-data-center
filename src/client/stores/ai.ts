@@ -111,6 +111,8 @@ export interface AiSessionServices {
   readonly sessions: {
     create(options: { workspaceId?: string; agentPreset?: string }): Promise<string>
     retain(sessionId: string, options: { source: string; facets: Readonly<Record<string, true>> }): SessionReferenceLike
+    /** The session-scoped context (DSH's `sessions.scope`); 「发给 AI」 reads the conversation's draft editor through it. */
+    scope?(sessionId: string): { get(name: string): unknown } | undefined
   }
   readonly uiWorkspace: { openSession(sessionId: string): void }
   /**
@@ -137,6 +139,11 @@ export class AiSessions {
     this.#services = deps.services
     this.#api = deps.api
     this.#store = deps.store
+  }
+
+  /** The DSH client services behind the conversations; 「发给 AI」 quotes into a draft through them. */
+  get services(): AiSessionServices {
+    return this.#services
   }
 
   /**

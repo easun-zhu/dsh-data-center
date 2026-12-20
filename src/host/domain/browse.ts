@@ -8,7 +8,8 @@
  */
 import {
   DomainError,
-  type BrowseState, type DatabaseObject, type DbSessionInfo, type EffectiveCapabilities, type ErrorInfo, type IndexObject, type RowIdentity, type ServerInfo,
+  OBJECT_SEARCH_LIMIT, OBJECT_SEARCH_MAX_TEXT, OBJECT_SEARCH_MIN_TEXT,
+  type BrowseState, type DatabaseObject, type DbSessionInfo, type EffectiveCapabilities, type ErrorInfo, type IndexObject, type ObjectHit, type ObjectSearchRequest, type RowIdentity, type ServerInfo,
   type RoutineObject, type RoutineRef, type RoutineSource, type TableDescription, type TableFacts, type TableObject, type TableRef,
 } from '../../shared/index.ts'
 import type { Connection } from '../ports/index.ts'
@@ -61,6 +62,32 @@ export function assertRoutineRef(ref: RoutineRef): void {
   if (ref.kind !== 'procedure' && ref.kind !== 'function') {
     throw new DomainError('database/invalid-request', 'kind must be procedure or function.', { field: 'kind' })
   }
+}
+
+/**
+ * The object search's text and limit as the adapter sees them (M4 round 6, D28): the text trimmed and
+ * between OBJECT_SEARCH_MIN_TEXT and OBJECT_SEARCH_MAX_TEXT characters, the limit a positive integer
+ * clamped to OBJECT_SEARCH_LIMIT. Refusals name the field, as the other request checks do.
+ */
+export function searchRequestOf(req: ObjectSearchRequest): { readonly text: string; readonly limit: number } {
+  if (req === null || typeof req !== 'object') {
+    throw new DomainError('database/invalid-request', 'A search request { text } is required.', { field: 'text' })
+  }
+  const text = typeof req.text === 'string' ? req.text.trim() : ''
+  if (text.length < OBJECT_SEARCH_MIN_TEXT) {
+    throw new DomainError('database/invalid-request', `A search text needs at least ${OBJECT_SEARCH_MIN_TEXT} characters.`, { field: 'text' })
+  }
+  if (text.length > OBJECT_SEARCH_MAX_TEXT) {
+    throw new DomainError('database/invalid-request', `A search text is at most ${OBJECT_SEARCH_MAX_TEXT} characters.`, { field: 'text' })
+  }
+  let limit = OBJECT_SEARCH_LIMIT
+  if (req.limit !== undefined) {
+    if (!Number.isInteger(req.limit) || req.limit < 1) {
+      throw new DomainError('database/invalid-request', 'limit must be a positive integer.', { field: 'limit' })
+    }
+    limit = Math.min(req.limit, OBJECT_SEARCH_LIMIT)
+  }
+  return Object.freeze({ text, limit })
 }
 
 /**
@@ -176,6 +203,12 @@ export class BrowseConnections {
   async getRoutineSource(id: string, ref: RoutineRef): Promise<RoutineSource> {
     assertRoutineRef(ref)
     return this.#read(id, 'routine source', (connection) => connection.metadata?.getRoutineSource?.(ref))
+  }
+
+  /** Objects by name across the connection's databases (M4 round 6, D28); `database/unsupported` where the adapter has no search. */
+  async searchObjects(id: string, text: string, options: { readonly limit: number }): Promise<readonly ObjectHit[]> {
+    requireName(text, 'text')
+    return this.#read(id, 'object search', (connection) => connection.metadata?.searchObjects?.(text, options))
   }
 
   async listSessions(id: string): Promise<readonly DbSessionInfo[]> {

@@ -12,7 +12,7 @@ import { errorText, toErrorInfo, useStore } from '../stores/index.ts'
 import { ui, type Translate } from '../views/index.ts'
 import { useWorkbench } from './context.tsx'
 import { connectionIssueText } from './ConnectionPanel.tsx'
-import { Modal } from './Modal.tsx'
+import { Modal } from '../views/index.ts'
 
 type Status = 'new' | 'overwrite' | 'invalid'
 
@@ -84,40 +84,40 @@ export function ImportDialog(props: { readonly t: Translate; readonly onClose: (
     <Modal title={t('connections.importTitle')} onClose={onClose}>
       <input ref={fileInput} type="file" accept="application/json,.json" style={{ display: 'none' }} data-dc-import-file=""
         onChange={(event) => { const file = event.target.files?.[0]; if (file !== undefined) void readFile(file); event.target.value = '' }} />
-      <div style={ui.muted}>{t('connections.importPasswordNote')}</div>
+      <div className="dc-muted">{t('connections.importPasswordNote')}</div>
       {result === null && (
-        <button type="button" style={ui.button} onClick={() => fileInput.current?.click()} disabled={busy} data-dc-import-pick="">
+        <button type="button" className="dc-btn" data-dc-modal-autofocus="" onClick={() => fileInput.current?.click()} disabled={busy} data-dc-import-pick="">
           {fileName ?? t('connections.importPick')}
         </button>
       )}
-      {fileError !== null && <div style={ui.error} data-dc-import-error="">{fileErrorText(fileError)}</div>}
+      {fileError !== null && <div className="dc-error" role="alert" data-dc-import-error="">{fileErrorText(fileError)}</div>}
       {imported !== null && result === null && (() => {
         const c = counts(imported.entries)
         return (
           <>
             <div data-dc-import-summary="">{t('connections.importSummary', c)}</div>
-            <div style={{ ...ui.scroll, maxHeight: 260, border: '1px solid var(--dsw-alias-border-l3)', borderRadius: 6 }} data-dc-import-entries="">
+            <div className="dc-box" style={{ ...ui.scroll, maxHeight: 260 }} data-dc-import-entries="">
               {imported.entries.map((entry) => {
                 const status = statusOf(entry)
                 return (
                   <div key={entry.index} data-dc-import-entry="" data-dc-import-status={status}
-                    style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 8, padding: '3px 8px', borderBottom: '1px solid var(--dsw-alias-border-l1)', fontSize: 12 }}>
+                    className="dc-sm" style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 8, padding: '3px 8px', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1)' }}>
                     <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      <span style={ui.monospace}>{entry.name}</span>
-                      {entry.input !== undefined && <span style={ui.muted}> · {connectionTarget(entry.input)}</span>}
+                      <span className="dc-mono">{entry.name}</span>
+                      {entry.input !== undefined && <span className="dc-muted"> · {connectionTarget(entry.input)}</span>}
                     </div>
-                    <span style={status === 'invalid' ? ui.error : ui.muted}>{t(`connections.importStatus.${status}`)}</span>
+                    <span className={status === 'invalid' ? 'dc-error' : 'dc-muted'}>{t(`connections.importStatus.${status}`)}</span>
                     {status === 'invalid' && (
-                      <div style={{ ...ui.error, gridColumn: '1 / -1' }} data-dc-import-issues="">{entry.issues.map((issue) => connectionIssueText(t, issue)).join('；')}</div>
+                      <div className="dc-error" style={{ gridColumn: '1 / -1' }} data-dc-import-issues="">{entry.issues.map((issue) => connectionIssueText(t, issue)).join('；')}</div>
                     )}
                   </div>
                 )
               })}
             </div>
             <div style={{ ...ui.row, justifyContent: 'flex-end', gap: 6, marginTop: 8 }}>
-              <button type="button" style={ui.button} onClick={onClose} disabled={busy}>{t('connections.cancel')}</button>
-              <button type="button" style={ui.button} onClick={() => fileInput.current?.click()} disabled={busy}>{t('connections.importPick')}</button>
-              <button type="button" style={ui.buttonPrimary} onClick={() => { void run() }} disabled={busy || planned.length === 0} data-dc-import-run="">
+              <button type="button" className="dc-btn" onClick={onClose} disabled={busy}>{t('connections.cancel')}</button>
+              <button type="button" className="dc-btn" onClick={() => fileInput.current?.click()} disabled={busy}>{t('connections.importPick')}</button>
+              <button type="button" className="dc-btn dc-btn-primary" onClick={() => { void run() }} disabled={busy || planned.length === 0} data-dc-import-run="">
                 {t('connections.importRun', { n: planned.length })}
               </button>
             </div>
@@ -127,9 +127,9 @@ export function ImportDialog(props: { readonly t: Translate; readonly onClose: (
       {result !== null && (
         <div data-dc-import-result="">
           <div>{t('connections.importDone', { n: result.imported.length })}{result.failed.length > 0 ? ` · ${t('connections.importFailed', { n: result.failed.length })}` : ''}</div>
-          {result.failed.map((failure) => <div key={failure.name} style={ui.error} data-dc-import-failure="">{failure.name}: {failure.error}</div>)}
+          {result.failed.map((failure) => <div key={failure.name} className="dc-error" data-dc-import-failure="">{failure.name}: {failure.error}</div>)}
           <div style={{ ...ui.row, justifyContent: 'flex-end', gap: 6, marginTop: 8 }}>
-            <button type="button" style={ui.buttonPrimary} onClick={onClose}>{t('connections.close')}</button>
+            <button type="button" className="dc-btn dc-btn-primary" onClick={onClose}>{t('connections.close')}</button>
           </div>
         </div>
       )}

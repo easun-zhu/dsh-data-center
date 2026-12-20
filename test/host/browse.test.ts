@@ -7,7 +7,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DomainError } from '../../src/shared/index.ts'
-import { BrowseConnections, ConnectionRegistry, callerFromAuthenticatedPeer, deriveRowIdentity } from '../../src/host/domain/index.ts'
+import { BrowseConnections, ConnectionRegistry, callerFromAuthenticatedPeer, callerFromToolInvocation, deriveRowIdentity } from '../../src/host/domain/index.ts'
+import { likePattern } from '../../src/host/ports/index.ts'
 import { FAKE_BROWSE, FakeAdapter, FakeCredentials, InMemoryConnectionStore, TEST_INPUT, TEST_RECORD, makeHarness } from '../helpers/fakes.ts'
 
 const OWNER = callerFromAuthenticatedPeer({ principal: { kind: 'owner' } })
@@ -199,4 +200,59 @@ test('registry: delete keeps a credential another connection still references, a
   assert.ok(two !== undefined)
   await registry.delete(two.id)
   assert.deepEqual(credentials.removed, ['DC_DB_SHARED_PASSWORD'])
+})
+
+/* ---------- M4 round 6: object search (D28) ---------- */
+
+test('search: the facet is optional — a product without it answers database/unsupported; a held connection is reused and a transient one closed', async () => {
+  const adapter = new FakeAdapter([], {}, FAKE_BROWSE)
+  const held = await browseWith(adapter)
+  assert.equal(await codeOf((await browseWith(new FakeAdapter())).searchObjects('c1', 'ord', { limit: 200 })), 'database/unsupported')
+  const hits = await held.searchObjects('c1', 'ord', { limit: 200 })
+  assert.deepEqual(hits, FAKE_BROWSE.search!.ord)
+  assert.equal(adapter.connections.length, 1)
+  assert.equal(adapter.connections[0]?.closed, true, 'transient connection closed after the read')
+  assert.equal(await codeOf(held.searchObjects('c1', '  ', { limit: 200 })), 'database/invalid-request')
+  await held.connect('c1')
+  await held.searchObjects('c1', 'ord', { limit: 1 })
+  assert.equal(adapter.connections.length, 2, 'the held connection is reused')
+  assert.deepEqual(adapter.connections[1]?.searchCalls, [{ text: 'ord', limit: 1 }], 'the adapter sees the text and the limit as given')
+})
+
+test('service.searchObjects: owner-only; text trimmed and 2–200 chars; limit validated, clamped to 200 and 200 by default; a broken connection is dropped', async () => {
+  const { service, adapter } = await makeHarness({ browse: FAKE_BROWSE })
+  const agent = callerFromToolInvocation({ agent: { id: 'session-1' } })
+  assert.equal(await codeOf(service.searchObjects(agent, 'c1', { text: 'ord' })), 'database/permission-denied')
+  assert.equal(adapter.connections.length, 0, 'nothing opened for an agent caller')
+  for (const req of [{ text: '' }, { text: '  o  ' }, { text: 'x'.repeat(201) }, { text: 5 }, {}]) {
+    assert.equal(await codeOf(service.searchObjects(OWNER, 'c1', req as never)), 'database/invalid-request', JSON.stringify(req))
+  }
+  assert.equal(await codeOf(service.searchObjects(OWNER, 'c1', null as never)), 'database/invalid-request')
+  for (const limit of [0, -1, 1.5, '10']) {
+    assert.equal(await codeOf(service.searchObjects(OWNER, 'c1', { text: 'ord', limit } as never)), 'database/invalid-request', `limit ${String(limit)}`)
+  }
+  assert.equal(await codeOf(service.searchObjects(OWNER, 'nope', { text: 'ord' })), 'database/connection-not-found')
+  assert.equal(adapter.connections.length, 0, 'shape refusals happen before a dial')
+  assert.deepEqual(await service.searchObjects(OWNER, 'c1', { text: '  ord  ', limit: 5 }), FAKE_BROWSE.search!.ord)
+  assert.deepEqual(adapter.connections[0]?.searchCalls, [{ text: 'ord', limit: 5 }], 'trimmed, limit as given')
+  await service.searchObjects(OWNER, 'c1', { text: 'ord', limit: 5_000 })
+  assert.equal(adapter.connections[1]?.searchCalls[0]?.limit, 200, 'clamped to the cap')
+  await service.searchObjects(OWNER, 'c1', { text: 'ord' })
+  assert.equal(adapter.connections[2]?.searchCalls[0]?.limit, 200, 'the default is the cap')
+  assert.deepEqual(await service.searchObjects(OWNER, 'c1', { text: 'nothing matches' }), [], 'no hit is an empty list, not an error')
+  // A read that says the held connection is broken drops it, like the other list reads do.
+  const broken = await makeHarness({ browse: { ...FAKE_BROWSE, search: { ord: new DomainError('database/driver', 'lost', { code: 'PROTOCOL_CONNECTION_LOST' }) } } })
+  await broken.service.connect(OWNER, 'c1')
+  assert.equal(await codeOf(broken.service.searchObjects(OWNER, 'c1', { text: 'ord' })), 'database/driver')
+  assert.deepEqual(await broken.service.connectionStates(OWNER), {})
+})
+
+test('likePattern: a substring search with %, _ and the escape character itself made literal; the escape is the caller\'s', () => {
+  assert.equal(likePattern('orders', '!'), '%orders%')
+  assert.equal(likePattern('a_b', '!'), '%a!_b%')
+  assert.equal(likePattern('50%', '\\'), '%50\\%%')
+  assert.equal(likePattern('a!b', '!'), '%a!!b%', 'the escape character is escaped first')
+  assert.equal(likePattern('a\\b', '\\'), '%a\\\\b%')
+  assert.equal(likePattern('%%_!!', '!'), '%!%!%!_!!!!%', 'the escape character is doubled first, so nothing later can be mistaken for an escape')
+  assert.equal(likePattern('', '!'), '%%', 'an empty text matches everything — which is why the Domain insists on two characters')
 })

@@ -13,10 +13,10 @@
  */
 import {
   DomainError, compareVersions, parseVersion, quoteIdentifier,
-  type DatabaseObject, type EffectiveCapabilities, type ForeignKeyObject, type IndexKind, type IndexObject,
+  type DatabaseObject, type EffectiveCapabilities, type ForeignKeyObject, type IndexKind, type IndexObject, type ObjectHit,
   type ResultCell, type ResultColumn, type ResultRow, type ServerInfo, type TableFacts, type TableObject, type TableRef,
 } from '../../../shared/index.ts'
-import type { Connection, ExecuteOptions, ExecuteOutcome, MetadataReader, Planner, ResolvedConnection, TxControl } from '../../ports/index.ts'
+import { likePattern, type Connection, type ExecuteOptions, type ExecuteOutcome, type MetadataReader, type Planner, type ResolvedConnection, type TxControl } from '../../ports/index.ts'
 import { ABORTED, mapRunnerError } from './errors.ts'
 import { SqliteProcessClient, type RunnerColumns } from './process.ts'
 
@@ -120,6 +120,18 @@ export class SqliteConnection implements Connection {
           name: String(row[0]), kind: row[1] === 'view' ? 'view' as const : 'table' as const,
           ...(row[1] === 'view' ? {} : { engine: 'sqlite' }),
         } satisfies TableObject))
+      },
+      // Tables and views of the one database (M4 round 6); SQLite has no routines. The escape character is
+      // spelled out because a bare LIKE has none in SQLite, and a SQLite string literal is taken as written.
+      searchObjects: async (text, { limit }) => {
+        const pattern = likePattern(text, '\\')
+        const outcome = await query(
+          "SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ESCAPE '\\' AND name LIKE ? ESCAPE '\\' ORDER BY name LIMIT ?",
+          [pattern, limit],
+        )
+        return outcome.rows.map((row) => Object.freeze({
+          database: 'main', name: String(row[0]), kind: row[1] === 'view' ? 'view' as const : 'table' as const,
+        }) satisfies ObjectHit)
       },
       describeTable: async (ref) => {
         const head = (await query("SELECT type FROM sqlite_master WHERE name = ? AND type IN ('table', 'view')", [ref.table])).rows[0]

@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { BrowseState, ConnectionView, RunEvent, TableDescription } from '../../src/shared/index.ts'
-import { createBrowseStore, createConnectionsStore, createEditorStore, createResultsStore, sqlNamespaceOf, tableKey } from '../../src/client/stores/index.ts'
+import { createBrowseStore, createConnectionsStore, createEditorStore, createResultsStore, filterConnections, sqlNamespaceOf, tableKey } from '../../src/client/stores/index.ts'
 import type { DatabaseApi, RemoteResult } from '../../src/client/remote/index.ts'
 
 const ok = <T>(value: T): RemoteResult<T> => ({ ok: true, value })
@@ -41,12 +41,20 @@ function fakeApi(options: { events?: RunEvent[]; pages?: Record<string, { rows: 
     async killDbSession() { throw new Error('not used') },
     async listProcedures() { throw new Error('not used') },
     async getRoutineSource() { throw new Error('not used') },
+    async searchObjects() { throw new Error('not used') },
+    async listHistory() { throw new Error('not used') },
+    async deleteHistory() { throw new Error('not used') },
+    async clearHistory() { throw new Error('not used') },
+    async historyOptions() { return ok(null) },
+    async saveHistoryOptions() { return ok(undefined) },
     async beginTx() { throw new Error('not used') },
     async commitTx() { throw new Error('not used') },
     async rollbackTx() { throw new Error('not used') },
     async transactions() { return ok([]) },
     async editorLayout() { return ok(null) },
     async saveEditorLayout() { return ok(undefined) },
+    async formatOptions() { return ok(null) },
+    async saveFormatOptions() { return ok(undefined) },
     watch() { throw new Error('not used') },
     async explain() { throw new Error('not used') },
     run(req, signal) {
@@ -132,6 +140,33 @@ test('results: fetchAll pages through the whole bounded result an export wants',
   assert.equal(full.kind, 'data')
 })
 
+test('results: a tab carries its grid view; fetchAll keeps it, so a sort made before the last page covers every row once it arrives', async () => {
+  const api = fakeApi({
+    events: [
+      { type: 'run/started', runId: 'run-1', connectionId: 'c1', statementCount: 1 },
+      { type: 'result/created', runId: 'run-1', resultId: 'r1', statementIndex: 0, columns: [{ name: 'n', type: 'INT' }] },
+      { type: 'run/completed', runId: 'run-1', durationMs: 3, status: STATUS },
+    ],
+    pages: {
+      'r1:': { rows: [['3'], ['1']], nextCursor: '2', bufferedRows: 3, truncated: false },
+      'r1:2': { rows: [['2']], nextCursor: null, bufferedRows: 3, truncated: false },
+    },
+  })
+  const store = createResultsStore(api)
+  await store.startRun({ connectionId: 'c1', sql: 'SELECT n FROM t' })
+  const key = store.getSnapshot().tabs[0]!.key
+  assert.deepEqual(store.getSnapshot().tabs[0]!.view, { sort: [], filters: [], hidden: [], widths: {} })
+  // What the grid does on a header click: pull the remaining pages, then record the sort.
+  const pulling = store.fetchAll(key)
+  store.setView(key, (view) => ({ ...view, sort: [...view.sort, { column: 'n', direction: 'desc' }] }))
+  const full = await pulling
+  assert.equal(full.rows.length, 3)
+  assert.deepEqual(full.view.sort, [{ column: 'n', direction: 'desc' }], 'paging never resets the view')
+  store.setView('missing', (view) => view)
+  store.setView(key, (view) => ({ ...view, hidden: ['n'] }))
+  assert.deepEqual(store.getSnapshot().tabs[0]!.view.hidden, ['n'])
+})
+
 test('results: the run stream becomes a tab, the first page is pulled after completion, and cancel reaches the Host with the run id', async () => {
   const api = fakeApi({
     events: [
@@ -174,7 +209,7 @@ test('results: a stream that throws reports the error without a run', async () =
 })
 
 test('connections: load mirrors the Host list and selects nothing until chosen; save upserts, selects and opens; remove clears the choice', async () => {
-  const first: ConnectionView = { id: 'a', name: 'A', engine: 'mysql', flavor: 'native', host: 'h', port: 1, user: 'u', database: '', auth: { kind: 'none' }, credentialConfigured: false, tls: 'disabled', readOnly: false, revision: 1 }
+  const first: ConnectionView = { id: 'a', name: 'A', engine: 'mysql', flavor: 'native', host: 'h', port: 1, user: 'u', database: '', auth: { kind: 'none' }, credentialConfigured: false, tls: 'disabled', readOnly: false, revision: 1, environment: '', color: 'neutral' }
   const api = fakeApi({ connections: [first] })
   const store = createConnectionsStore(api)
   await store.load()
@@ -195,7 +230,7 @@ test('connections: load mirrors the Host list and selects nothing until chosen; 
 })
 
 test('connections: choosing a connection opens it — activate shares one dial and leaves an open connection alone; the placeholder keeps it open (M3 round 12)', async () => {
-  const boom: ConnectionView = { id: 'boom', name: 'Boom', engine: 'mysql', flavor: 'native', host: 'h', port: 1, user: 'u', database: '', auth: { kind: 'none' }, credentialConfigured: false, tls: 'disabled', readOnly: false, revision: 1 }
+  const boom: ConnectionView = { id: 'boom', name: 'Boom', engine: 'mysql', flavor: 'native', host: 'h', port: 1, user: 'u', database: '', auth: { kind: 'none' }, credentialConfigured: false, tls: 'disabled', readOnly: false, revision: 1, environment: '', color: 'neutral' }
   const api = fakeApi({ connections: [boom] })
   const store = createConnectionsStore(api)
   await store.load()
@@ -367,4 +402,35 @@ test('editor: a saved strip is restored only into an empty store, drops tabs the
   assert.deepEqual(store.getSnapshot(), { tabs: [], activeId: null })
   store.restore(layout)
   assert.equal(store.getSnapshot().activeId, 'b', 'without a keeper the saved active tab comes back as is')
+})
+
+test('connections: the search box filters by name / host / user / database / environment — words AND, case-insensitive; the store keeps the text (M4 round 5, D27)', async () => {
+  const view = (id: string, patch: Partial<ConnectionView>): ConnectionView => ({
+    id, name: id, engine: 'mysql', flavor: 'native', host: '127.0.0.1', port: 3306, user: 'root', database: 'app', auth: { kind: 'none' }, credentialConfigured: false, tls: 'disabled', readOnly: false, revision: 1, environment: '', color: 'neutral', ...patch,
+  })
+  const items = [
+    view('prod-orders', { name: 'Orders PROD', host: 'db.prod.internal', user: 'app', database: 'orders', environment: 'prod', color: 'error' }),
+    view('uat-orders', { name: 'orders uat', host: '10.0.0.2', user: 'readonly', database: 'orders', environment: 'uat', color: 'warn' }),
+    view('local', { name: 'local84', host: '127.0.0.1', port: 3308, user: 'root', database: 'mysql' }),
+  ]
+  const names = (query: string) => filterConnections(items, query).map((item) => item.id)
+  assert.deepEqual(names(''), items.map((item) => item.id), 'an empty query leaves the list alone (same order, same objects)')
+  assert.deepEqual(names('   '), items.map((item) => item.id))
+  assert.deepEqual(names('orders'), ['prod-orders', 'uat-orders'], 'name match is case-insensitive')
+  assert.deepEqual(names('PROD'), ['prod-orders'], 'the environment label is searchable')
+  assert.deepEqual(names('orders uat'), ['uat-orders'], 'words AND across fields')
+  assert.deepEqual(names('3308 root'), ['local'], 'port and user are fields too')
+  assert.deepEqual(names('readonly'), ['uat-orders'], 'user match')
+  assert.deepEqual(names('nothing'), [])
+  const api = fakeApi({ connections: items })
+  const store = createConnectionsStore(api)
+  await store.load()
+  assert.equal(store.getSnapshot().query, '')
+  assert.equal(store.filtered().length, 3)
+  store.setQuery('prod')
+  assert.deepEqual(store.filtered().map((item) => item.id), ['prod-orders'])
+  store.setQuery('prod')
+  assert.equal(store.getSnapshot().query, 'prod', 'setting the same text does not churn the snapshot')
+  store.setQuery('')
+  assert.equal(store.filtered().length, 3)
 })

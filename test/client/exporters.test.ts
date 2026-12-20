@@ -1,10 +1,11 @@
 /**
  * Result exporters (M3 round 5): CSV quoting and BOM, JSON typing, Markdown escaping, INSERT literals per
- * engine with batching. Pure functions; the download itself is the page's.
+ * engine with batching; the HTML / XML envelope (M4 round 8, D30 — the formats themselves in
+ * exporters-html / -xml / -xlsx). Pure functions; the download itself is the page's.
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { exportRows, quoteIdentifier, sqlLiteral, toCsv, toInserts, toJson, toMarkdown } from '../../src/client/exporters/index.ts'
+import { EXPORT_FORMATS, exportRows, quoteIdentifier, sqlLiteral, toCsv, toInserts, toJson, toMarkdown } from '../../src/client/exporters/index.ts'
 
 const columns = [{ name: 'id', type: 'INT' }, { name: 'name', type: 'VARCHAR' }, { name: 'note', type: 'TEXT' }, { name: 'flag', type: 'TINYINT' }, { name: 'blob', type: 'BLOB' }]
 const rows: readonly (readonly (string | number | boolean | null)[])[] = [
@@ -77,4 +78,16 @@ test('exporters: the file envelope per format, and INSERT without a table is ref
   assert.match(sql.text, /INSERT INTO `t` /)
   assert.throws(() => exportRows('insert', columns, rows, { engine: 'mysql' }), /table name/)
   assert.throws(() => exportRows('insert', columns, rows, { engine: 'mysql', table: '  ' }), /table name/)
+})
+
+test('exporters: the M4 formats join the same envelope — HTML and XML as text, XLSX (in exporters-xlsx) as bytes', () => {
+  assert.deepEqual(EXPORT_FORMATS, ['csv', 'json', 'markdown', 'insert', 'html', 'xml', 'xlsx'])
+  const html = exportRows('html', columns, rows, { engine: 'mysql', now, connection: 'app-prod', statement: 'SELECT 1' })
+  assert.equal(html.filename, 'export-20261219-123456.html')
+  assert.equal(html.mime, 'text/html;charset=utf-8')
+  assert.match(html.text, /<caption>app-prod · SELECT 1 · 2026-12-19T12:34:56.000Z<\/caption>/)
+  const xml = exportRows('xml', columns, rows, { engine: 'mysql', now })
+  assert.equal(xml.filename, 'export-20261219-123456.xml')
+  assert.equal(xml.mime, 'application/xml;charset=utf-8')
+  assert.match(xml.text, /^<\?xml version="1\.0" encoding="UTF-8"\?>\n<result columns="5" rows="2">\n/)
 })

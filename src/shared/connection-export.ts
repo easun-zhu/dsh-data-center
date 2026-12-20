@@ -5,8 +5,8 @@
  * recipient enters the secret again (or shares the environment variable). The parser is shared so the
  * file shape is judged the same way wherever it is read; the Host stays authoritative on save.
  */
-import type { ConnectionInput } from './contracts.ts'
-import { CONNECTION_ENGINES, CONNECTION_FLAVORS, CONNECTION_TLS_MODES, connectionIssues, type ConnectionIssue } from './connection-rules.ts'
+import { CONNECTION_COLORS, type ConnectionColor, type ConnectionInput } from './contracts.ts'
+import { CONNECTION_ENGINES, CONNECTION_FLAVORS, CONNECTION_TLS_MODES, connectionIssues, normalizeEnvironment, type ConnectionIssue } from './connection-rules.ts'
 
 export const CONNECTIONS_EXPORT_FORMAT = 'dsh-data-center/connections'
 export const CONNECTIONS_EXPORT_VERSION = 1
@@ -61,6 +61,9 @@ export function toConnectionInput(value: unknown): ConnectionInput | undefined {
     auth: kind === 'env' ? { kind: 'env', passwordRef: typeof auth?.passwordRef === 'string' ? auth.passwordRef : '' } : { kind: 'none' },
     tls: tls as ConnectionInput['tls'],
     ...(typeof source.readOnly === 'boolean' ? { readOnly: source.readOnly } : {}),
+    // D27 fields ride along when present; files from before them carry neither (version stays 1).
+    ...(normalizeEnvironment(source.environment) !== '' ? { environment: normalizeEnvironment(source.environment) } : {}),
+    ...(CONNECTION_COLORS.includes(source.color as ConnectionColor) ? { color: source.color as ConnectionColor } : {}),
   }
 }
 

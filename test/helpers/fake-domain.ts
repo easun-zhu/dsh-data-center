@@ -8,7 +8,7 @@
 import type { ConnectionRecord } from '../../src/host/domain/index.ts'
 import type { DataCenterDomain, DiagnosticRecord, KvTableLike } from '../../src/host/storage/index.ts'
 import type { Preferences } from '../../src/host/storage/spec.ts'
-import type { AiPolicy, SessionBinding } from '../../src/shared/index.ts'
+import type { AiPolicy, HistoryRecord, SessionBinding } from '../../src/shared/index.ts'
 
 /** Mirrors `SAFE_KEY_RE` in DSH's per-record unit. */
 export const DSH_SAFE_KEY_RE = /^[a-zA-Z0-9_-]+$/
@@ -72,6 +72,7 @@ export interface FakeDataCenterDomain extends DataCenterDomain {
     readonly preferences: FakeKvTable<Preferences>
     readonly ai_sessions: FakeKvTable<SessionBinding>
     readonly diagnostics: FakeKvTable<DiagnosticRecord>
+    readonly history: FakeKvTable<HistoryRecord>
   }
 }
 
@@ -81,7 +82,8 @@ export function fakeDataCenterDomain(): FakeDataCenterDomain {
   const preferences = new FakeKvTable<Preferences>('preferences')
   const ai_sessions = new FakeKvTable<SessionBinding>('ai_sessions')
   const diagnostics = new FakeKvTable<DiagnosticRecord>('diagnostics')
-  const tables = { connections, policy, preferences, ai_sessions, diagnostics }
+  const history = new FakeKvTable<HistoryRecord>('history')
+  const tables = { connections, policy, preferences, ai_sessions, diagnostics, history }
   const lookup: Readonly<Record<string, object>> = tables
   let global: { lastConnectionId: string | null } = { lastConnectionId: null }
   const domain = {

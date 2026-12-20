@@ -11,11 +11,11 @@ import { Types, type ExecuteValues } from 'mysql2'
 import mysql, { type FieldPacket, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise'
 import {
   DomainError, atTarget, compareVersions, parseVersion, quoteIdentifier,
-  type DatabaseObject, type DbSessionInfo, type EffectiveCapabilities, type ForeignKeyObject, type IndexKind, type IndexObject,
+  type DatabaseObject, type DbSessionInfo, type EffectiveCapabilities, type ForeignKeyObject, type IndexKind, type IndexObject, type ObjectHit, type ObjectHitKind,
   type ResultCell, type ResultColumn, type ResultRow, type RoutineObject, type RoutineRef, type RoutineSource,
   type ServerInfo, type TableFacts, type TableObject, type TableRef, type TlsMode,
 } from '../../../shared/index.ts'
-import type { Connection, ExecuteOptions, ExecuteOutcome, MetadataReader, Planner, ResolvedConnection, SessionAdmin, TxControl } from '../../ports/index.ts'
+import { likePattern, type Connection, type ExecuteOptions, type ExecuteOutcome, type MetadataReader, type Planner, type ResolvedConnection, type SessionAdmin, type TxControl } from '../../ports/index.ts'
 import { ABORTED, mapDriverError } from './errors.ts'
 
 const FIDELITY = { supportBigNumbers: true, bigNumberStrings: true, dateStrings: true, rowsAsArray: true } as const
@@ -66,6 +66,16 @@ function text(value: unknown): string | undefined {
   if (value === null || value === undefined) return undefined
   const string = String(value)
   return string === '' ? undefined : string
+}
+
+/** The kind column of the object search (M4 round 6) as the four contract kinds; anything else reads as a table. */
+function hitKind(value: unknown): ObjectHitKind {
+  switch (String(value)) {
+    case 'view': return 'view'
+    case 'procedure': return 'procedure'
+    case 'function': return 'function'
+    default: return 'table'
+  }
 }
 
 /** Defaults and other text columns: null stays null, binary arrives as hex, everything else as text. */
@@ -268,6 +278,22 @@ export class MySqlConnection implements Connection {
         ...(text(row.returns) === undefined ? {} : { returns: text(row.returns) }),
         comment: text(row.comment) ?? '',
       }) satisfies RoutineObject),
+      // Tables and routines of every non-system database (M4 round 6). `!` is the LIKE escape character:
+      // it is one plain character under both sql_modes, whereas a backslash only is when NO_BACKSLASH_ESCAPES
+      // is off. information_schema shows what the account may see, the same set as SHOW DATABASES.
+      searchObjects: async (text, { limit }) => {
+        const pattern = likePattern(text, '!')
+        return (await this.#named(
+          'SELECT TABLE_SCHEMA AS `database`, TABLE_NAME AS name, IF(TABLE_TYPE = \'VIEW\', \'view\', \'table\') AS kind '
+          + 'FROM information_schema.TABLES WHERE TABLE_SCHEMA NOT IN (\'information_schema\', \'mysql\', \'performance_schema\', \'sys\') '
+          + 'AND TABLE_NAME LIKE ? ESCAPE \'!\' '
+          + 'UNION ALL SELECT ROUTINE_SCHEMA, ROUTINE_NAME, IF(ROUTINE_TYPE = \'PROCEDURE\', \'procedure\', \'function\') '
+          + 'FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA NOT IN (\'information_schema\', \'mysql\', \'performance_schema\', \'sys\') '
+          + 'AND ROUTINE_NAME LIKE ? ESCAPE \'!\' '
+          + 'ORDER BY name, `database` LIMIT ?',
+          [pattern, pattern, limit],
+        )).map((row) => Object.freeze({ database: String(row.database), name: String(row.name), kind: hitKind(row.kind) }) satisfies ObjectHit)
+      },
       getRoutineSource: async (ref) => {
         // SHOW CREATE PROCEDURE / FUNCTION gives the server's text with its sql_mode and character set
         // lines; it needs the routine to be visible (SHOW_ROUTINE or SELECT on mysql.proc). The column

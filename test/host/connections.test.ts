@@ -102,3 +102,29 @@ test('connections: delete reports a missing connection and list mirrors the stor
   assert.equal(await codeOf(reg.delete('c-1')), 'database/connection-not-found')
   assert.equal((await reg.list()).length, 1)
 })
+
+test('connections: the environment label is trimmed or dropped, the tint defaults to neutral, and records from before D27 read as unlabelled (M4 round 5)', async () => {
+  const { reg, store } = registry()
+  const plain = await reg.save(TEST_INPUT)
+  assert.equal(plain.environment, '')
+  assert.equal(plain.color, 'neutral')
+  assert.equal('environment' in (await store.get('c-1'))!, false, 'no label, no field')
+  assert.equal((await store.get('c-1'))?.color, 'neutral', 'the tint is always written, so the zod schema stays simple')
+  const labelled = await reg.save({ ...TEST_INPUT, id: 'c-1', name: 'renamed', environment: '  prod ', color: 'error' })
+  assert.equal(labelled.environment, 'prod')
+  assert.equal(labelled.color, 'error')
+  // An over-long label or an unknown tint is refused on its own field before anything is written.
+  assert.equal(await codeOf(reg.save({ ...TEST_INPUT, id: 'c-1', environment: 'x'.repeat(31) })), 'database/invalid-request')
+  const longField = await reg.save({ ...TEST_INPUT, id: 'c-1', environment: 'x'.repeat(31) }).catch((error: { details?: { field?: string } }) => error.details?.field)
+  assert.equal(longField, 'environment')
+  assert.equal(await codeOf(reg.save({ ...TEST_INPUT, id: 'c-1', color: 'purple' as never })), 'database/invalid-request')
+  // Clearing the label on edit drops the field again; the tint stays whatever the form sent.
+  const cleared = await reg.save({ ...TEST_INPUT, id: 'c-1', environment: '   ' })
+  assert.equal(cleared.environment, '')
+  assert.equal('environment' in (await store.get('c-1'))!, false)
+  // A record written before D27 has neither field: the view normalises instead of throwing.
+  await store.put({ ...(await store.get('c-1'))!, id: 'old', environment: undefined, color: undefined } as never)
+  const old = (await reg.list()).find((item) => item.id === 'old')
+  assert.equal(old?.environment, '')
+  assert.equal(old?.color, 'neutral')
+})

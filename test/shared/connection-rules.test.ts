@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { connectionIssues, connectionTarget, firstConnectionIssue, requiredConnectionFields } from '../../src/shared/index.ts'
+import { connectionColorOf, connectionIssues, connectionTarget, firstConnectionIssue, normalizeEnvironment, requiredConnectionFields } from '../../src/shared/index.ts'
 import { TEST_INPUT } from '../helpers/fakes.ts'
 
 const none = { ...TEST_INPUT, auth: { kind: 'none' as const } }
@@ -77,4 +77,29 @@ test('connection rules: Oracle needs every network field and the service name in
   assert.deepEqual(connectionIssues({ ...oracle, host: '', database: '  ' }), [{ field: 'host', rule: 'required' }, { field: 'database', rule: 'required' }])
   assert.deepEqual(connectionIssues({ ...oracle, port: 0 }), [{ field: 'port', rule: 'port-range' }])
   assert.deepEqual(requiredConnectionFields('oracle'), ['name', 'host', 'port', 'user', 'database'])
+})
+
+test('connection rules: the environment label is optional, at most 30 characters once trimmed; the tint is one of five (M4 round 5, D27)', () => {
+  // Absent and blank are both "no environment"; every tint passes.
+  assert.deepEqual(connectionIssues(none), [])
+  assert.deepEqual(connectionIssues({ ...none, environment: undefined, color: undefined }), [])
+  assert.deepEqual(connectionIssues({ ...none, environment: '   ' }), [])
+  for (const color of ['business', 'success', 'warn', 'error', 'neutral']) {
+    assert.deepEqual(connectionIssues({ ...none, environment: ' prod ', color }), [], color)
+  }
+  // 30 characters pass, 31 do not — counted after trimming, so a padded 30 still passes.
+  assert.deepEqual(connectionIssues({ ...none, environment: 'x'.repeat(30) }), [])
+  assert.deepEqual(connectionIssues({ ...none, environment: `  ${'x'.repeat(30)}  ` }), [])
+  assert.deepEqual(connectionIssues({ ...none, environment: 'x'.repeat(31) }), [{ field: 'environment', rule: 'bad-environment' }])
+  assert.deepEqual(connectionIssues({ ...none, color: 'purple' }), [{ field: 'color', rule: 'bad-color' }])
+  assert.deepEqual(connectionIssues({ ...none, color: 3 }), [{ field: 'color', rule: 'bad-color' }])
+  // The two issues come after the ones before them in form order (after TLS).
+  assert.deepEqual(connectionIssues({ ...none, tls: 'maybe', environment: 'x'.repeat(31), color: 'purple' }).map((issue) => issue.field), ['tls', 'environment', 'color'])
+  // Normalisation helpers the Host and the export share.
+  assert.equal(normalizeEnvironment('  prod\t'), 'prod')
+  assert.equal(normalizeEnvironment(undefined), '')
+  assert.equal(normalizeEnvironment(42), '')
+  assert.equal(connectionColorOf('warn'), 'warn')
+  assert.equal(connectionColorOf(undefined), 'neutral')
+  assert.equal(connectionColorOf('purple'), 'neutral')
 })

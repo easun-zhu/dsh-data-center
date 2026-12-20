@@ -19,7 +19,7 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { JsonSchemaNode, PreToolDecision, ToolCallView, ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { DatabaseService, PreparedToolRun } from './domain/index.ts'
-import { connectionTarget, type AgentResultRows, type AgentRunResult, type ExplainResult, type InspectResult, type PlanSummary, type ResultCell } from '../shared/index.ts'
+import { connectionTarget, type AgentResultRows, type AgentRunResult, type ConnectionColor, type ExplainResult, type InspectResult, type PlanSummary, type ResultCell } from '../shared/index.ts'
 
 export interface ApprovalLike {
   overrideOf(session: unknown): string | undefined
@@ -95,8 +95,9 @@ function size(bytes: number | undefined): string {
   return `${bytes} B`
 }
 
-function connectionLine(connection: { name: string; engine: string; host: string; port: number; database: string; readOnly: boolean }): string {
-  return `"${connection.name}" (${connection.engine}, ${connectionTarget(connection)}${connection.readOnly ? ', read-only' : ''})`
+function connectionLine(connection: { name: string; engine: string; host: string; port: number; database: string; readOnly: boolean; environment?: string }): string {
+  const environment = connection.environment === undefined || connection.environment === '' ? '' : `, environment: ${connection.environment}`
+  return `"${connection.name}" (${connection.engine}, ${connectionTarget(connection)}${connection.readOnly ? ', read-only' : ''}${environment})`
 }
 
 function policyLine(policy: Record<string, unknown>): string {
@@ -115,6 +116,8 @@ export interface DbRunMeta {
   readonly kind: 'dsh-data-center/run'
   readonly decision: 'allow' | 'ask'
   readonly state: string
+  /** The target as the card's header names it (D27): the record's name and, when labelled, its environment and tint. Never a coordinate. */
+  readonly connection?: { readonly name: string; readonly environment?: string; readonly color?: ConnectionColor }
   readonly statements: readonly { readonly index: number; readonly sql: string; readonly categories: readonly string[]; readonly status: string; readonly affectedRows?: number; readonly durationMs?: number }[]
   readonly results: readonly { readonly columns: readonly { readonly name: string; readonly type: string }[]; readonly rows: readonly (readonly ResultCell[])[]; readonly rowCount: number; readonly truncated: boolean }[]
 }
@@ -132,6 +135,7 @@ export function runPresentationMeta(value: AgentRunResult): PresentationMeta {
     kind: 'dsh-data-center/run',
     decision: value.decision,
     state: value.state,
+    connection: connectionMeta(value.connection),
     statements: value.statements.map((statement) => ({
       index: statement.index, sql: statement.sql, categories: [...statement.categories], status: statement.status,
       ...(statement.affectedRows === undefined ? {} : { affectedRows: statement.affectedRows }),
@@ -154,12 +158,23 @@ export interface DbExplainMeta {
   readonly plan: string
   readonly summary?: PlanSummary
   readonly tables: readonly string[]
+  readonly connection?: { readonly name: string; readonly environment?: string; readonly color?: string }
+}
+
+/** The connection facts the card header shows: the record's name, its environment label and tint when there is one (D27). */
+function connectionMeta(connection: { readonly name: string; readonly environment?: string; readonly color?: ConnectionColor }): { readonly name: string; readonly environment?: string; readonly color?: ConnectionColor } {
+  return {
+    name: connection.name,
+    ...(connection.environment === undefined || connection.environment === '' ? {} : { environment: connection.environment }),
+    ...(connection.color === undefined ? {} : { color: connection.color }),
+  }
 }
 
 export function explainPresentationMeta(value: ExplainResult): PresentationMeta {
   const plan = value.plan.length > 20_000 ? `${value.plan.slice(0, 20_000)}\n… (truncated)` : value.plan
   return {
     kind: 'dsh-data-center/explain', analyze: value.analyze, format: value.format, plan,
+    connection: connectionMeta(value.connection),
     ...(value.summary === undefined ? {} : { summary: value.summary as unknown as JsonValue }),
     tables: [...new Set((value.summary?.tables ?? []).map((table) => table.name))],
   }
@@ -175,6 +190,10 @@ export function renderInspect(value: InspectResult): ContentBlock[] {
       const lines = [head, '']
       if (server !== undefined) {
         lines.push(`Server: ${server.product} ${server.version}${server.supported ? '' : ` (below the supported minimum ${server.minimumVersion})`}; string escapes: ${server.stringEscapes}.`)
+      }
+      // D27: the label the user gave the connection, with the care it asks for — said once, where the model looks first.
+      if (value.connection.environment !== undefined && value.connection.environment !== '') {
+        lines.push(`Environment: ${value.connection.environment}. Treat a production target with extra care: prefer reads, keep writes minimal, and state what you are about to change before using db_execute.`)
       }
       if (value.policy !== undefined) lines.push(policyLine(value.policy as unknown as Record<string, unknown>))
       return [{ type: 'text', text: lines.join('\n') }]

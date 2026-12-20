@@ -10,7 +10,7 @@
  */
 import { defineDomain, domainTable, type DomainSpec } from '@deepseek-ai/dsh-storage-domain'
 import z, { type ZodType } from 'zod'
-import type { AiPolicy, EditorLayout, SessionBinding } from '../../shared/index.ts'
+import type { AiPolicy, EditorLayout, FormatPreferences, SessionBinding } from '../../shared/index.ts'
 import type { ConnectionRecord } from '../domain/index.ts'
 
 const engine = z.enum(['mysql', 'postgres', 'sqlite', 'oracle'])
@@ -35,6 +35,9 @@ export const connectionRecord = z.object({
   revision: z.number().int().nonnegative(),
   createdAt: z.number(),
   updatedAt: z.number(),
+  // Added in M4 round 5 (D27); records written before it carry neither and read as "no environment / neutral".
+  environment: z.string().max(30).optional(),
+  color: z.enum(['business', 'success', 'warn', 'error', 'neutral']).optional(),
 })
 
 export const aiPolicyRecord = z.object({
@@ -86,7 +89,16 @@ export interface Preferences {
   readonly layout: Readonly<Record<string, string>>
   /** Added in M3 round 11; records written before it have no field and read as "nothing to restore". */
   readonly editor?: EditorLayout | null
+  /** Added in M4 round 4 (formatter options); absent means the defaults. */
+  readonly format?: FormatPreferences | null
+  /** Added in M4 round 6 (execution history switch, D29); absent means enabled, the default. */
+  readonly history?: { readonly enabled: boolean } | null
 }
+
+export const formatPreferencesRecord = z.object({
+  keywordCase: z.enum(['upper', 'lower', 'preserve']),
+  indent: z.union([z.literal(2), z.literal(4), z.literal('tab')]),
+})
 
 /**
  * Workbench conversation → connection binding (design §5.2, D15 / D21): one row per conversation and
@@ -117,6 +129,32 @@ export const diagnosticRecord = z.object({
   detail: z.string(),
 })
 
+// Imported here, next to its only use, so the record types above stay untouched while they are being edited.
+import { HISTORY_SQL_MAX, type HistoryRecord } from '../../shared/index.ts'
+
+/**
+ * One execution-history row (M4 round 6, D29): the owner's manual runs as a ring of the last 500. The key
+ * `<startedAt 13 digits>-<seq 4 digits>` (domain/history.ts `historyKey`) is not part of the record; key
+ * order is time order. The SQL is clipped before it gets here (HISTORY_SQL_MAX bytes of UTF-8), and the
+ * bound repeats that so an oversized row can never be written. Like every row here it may contain
+ * literal data from the statements — the settings page says so.
+ */
+export const historyRecord = z.object({
+  at: z.number(),
+  connectionId: z.string().min(1),
+  database: z.string(),
+  sql: z.string().max(HISTORY_SQL_MAX),
+  durationMs: z.number().nonnegative().optional(),
+  state: z.enum(['running', 'completed', 'cancelled', 'failed']),
+  error: z.object({ code: z.string().min(1) }).optional(),
+  truncated: z.boolean(),
+})
+
+/** The history switch (`preferences.history`, D29). */
+export const historyPreferencesRecord = z.object({
+  enabled: z.boolean(),
+})
+
 /** Explicit value types: inferring them through zod v4 object types is what trips TS2589. */
 function table<V>(schema: ZodType<V>): ReturnType<typeof domainTable<string, V>> {
   return domainTable<string, V>(schema)
@@ -132,10 +170,13 @@ const rawSpec = {
     preferences: table<Preferences>(z.object({
       layout: z.record(z.string(), z.string()),
       editor: editorLayoutRecord.nullable().optional() as unknown as ZodType<EditorLayout | null | undefined>,
+      format: formatPreferencesRecord.nullable().optional() as unknown as ZodType<FormatPreferences | null | undefined>,
+      history: historyPreferencesRecord.nullable().optional() as unknown as ZodType<{ readonly enabled: boolean } | null | undefined>,
     }) as unknown as ZodType<Preferences>),
     // Table names must match /^[a-z][a-z0-9_]*$/ (storage-domain spec rule).
     ai_sessions: table<SessionBinding>(sessionBindingRecord as unknown as ZodType<SessionBinding>),
     diagnostics: table<DiagnosticRecord>(diagnosticRecord as unknown as ZodType<DiagnosticRecord>),
+    history: table<HistoryRecord>(historyRecord as unknown as ZodType<HistoryRecord>),
   },
   global: {
     schema: z.object({ lastConnectionId: z.string().nullable() }) as unknown as ZodType<{ lastConnectionId: string | null }>,
@@ -168,6 +209,7 @@ export interface DataCenterDomain {
   table(name: 'preferences'): KvTableLike<Preferences>
   table(name: 'ai_sessions'): KvTableLike<SessionBinding>
   table(name: 'diagnostics'): KvTableLike<DiagnosticRecord>
+  table(name: 'history'): KvTableLike<HistoryRecord>
   readonly global: { get(): { lastConnectionId: string | null }; set(value: { lastConnectionId: string | null }): Promise<void> }
   close(): Promise<void>
 }

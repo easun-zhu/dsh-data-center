@@ -8,18 +8,18 @@ import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typer
 import { createAdapterRegistry } from '../adapters/index.ts'
 import { resolveLimits } from '../config.ts'
 import {
-  DEFAULT_AI_POLICY, ConnectionRegistry, DatabaseService, PolicyService, SessionBindings,
+  DEFAULT_AI_POLICY, ConnectionRegistry, DatabaseService, ExecutionHistory, PolicyService, SessionBindings,
   callerFromAuthenticatedPeer,
   type Caller,
 } from '../domain/index.ts'
 import {
-  DshCredentialResolver, DomainConnectionStore, DomainPolicyRepository, DomainPreferences, DomainSessionBindingStore, openDataCenterDomain,
+  DshCredentialResolver, DomainConnectionStore, DomainHistoryStore, DomainPolicyRepository, DomainPreferences, DomainSessionBindingStore, openDataCenterDomain,
   type CredentialServiceLike, type DataCenterDomain, type DiagnosticRecord,
 } from '../storage/index.ts'
 import {
   DomainError,
-  type AiPolicy, type AiPolicySettings, type BrowseState, type ConnectionInput, type ConnectionView, type DatabaseObject, type EditorLayout,
-  type DbSessionInfo, type ResultPage, type RoutineObject, type RoutineRef, type RoutineSource,
+  type AiPolicy, type AiPolicySettings, type BrowseState, type ConnectionInput, type ConnectionView, type DatabaseObject, type EditorLayout, type FormatPreferences,
+  type DbSessionInfo, type HistoryEntry, type HistoryOptions, type ObjectHit, type ObjectSearchRequest, type ResultPage, type RoutineObject, type RoutineRef, type RoutineSource,
   type RunEvent, type RunRequest, type RunStatus, type ServerInfo, type SessionBinding, type TableDescription,
   type TableEditPreview, type TableEditRequest, type TableEditResult, type TableObject, type TableRef, type TableRowPage, type TxEvent, type TxView,
   type WorkbenchExplainRequest, type WorkbenchExplainResult,
@@ -47,6 +47,7 @@ export class DatabaseController extends TypertRemoteService {
   private storageDomain: DataCenterDomain | undefined
   private domainService: DatabaseService | undefined
   private preferences: DomainPreferences | undefined
+  private historyStore: DomainHistoryStore | undefined
   private readonly ready: Promise<void>
   /** Counter keeping diagnostics keys unique within one millisecond. */
   private traceSeq = 0
@@ -97,6 +98,8 @@ export class DatabaseController extends TypertRemoteService {
     const bindingStore = new DomainSessionBindingStore(domain)
     const bindings = new SessionBindings()
     bindings.restore(await bindingStore.list())
+    this.historyStore = new DomainHistoryStore(domain)
+    const preferences = this.preferences
     this.domainService = new DatabaseService({
       connections: new ConnectionRegistry({
         store: new DomainConnectionStore(domain),
@@ -107,6 +110,8 @@ export class DatabaseController extends TypertRemoteService {
       limits: resolveLimits(undefined),
       bindings,
       bindingStore,
+      // The history switch is read per run (a cheap in-memory record read), so a flip in the settings applies at once.
+      history: new ExecutionHistory(this.historyStore, { enabled: async () => (await preferences.historyOptions())?.enabled ?? true }),
     })
   }
 
@@ -216,6 +221,12 @@ export class DatabaseController extends TypertRemoteService {
   @Remote
   getRoutineSource(id: string, ref: RoutineRef): Promise<RoutineSource> {
     return this.guarded((service, caller) => service.getRoutineSource(caller, id, ref))
+  }
+
+  /** Tables, views and routines whose name contains the text, over the connection's databases (M4 round 6, D28); at most 200 hits. */
+  @Remote
+  searchObjects(id: string, req: ObjectSearchRequest): Promise<readonly ObjectHit[]> {
+    return this.guarded((service, caller) => service.searchObjects(caller, id, req))
   }
 
   /* ---------- managed transactions (design D12, M3): the client addresses a lease by its tab ---------- */
@@ -347,6 +358,52 @@ export class DatabaseController extends TypertRemoteService {
   @Remote
   saveEditorLayout(layout: EditorLayout): Promise<void> {
     return this.guarded(async () => { await this.preferences!.saveEditorLayout(layout) })
+  }
+
+  /** The formatter options (M4 round 4); null before the first save. */
+  @Remote
+  formatOptions(): Promise<FormatPreferences | null> {
+    return this.guarded(async () => this.preferences!.formatOptions())
+  }
+
+  @Remote
+  saveFormatOptions(options: FormatPreferences): Promise<void> {
+    return this.guarded(async () => { await this.preferences!.saveFormatOptions(options) })
+  }
+
+  /* ---------- execution history (M4 round 6, D29): the owner's manual runs, newest first ---------- */
+
+  /**
+   * One page of history, newest first. `connectionId` null = every connection; `limit` defaults to 100
+   * and is capped at 500; `before` is the key of the oldest row the client holds — the page continues
+   * strictly below it, so a row deleted in between skips nothing twice. An empty page = no more.
+   */
+  @Remote
+  listHistory(connectionId: string | null, limit: number, before: string | null): Promise<readonly HistoryEntry[]> {
+    return this.guarded(async () => this.historyStore!.list({ connectionId, limit, before }))
+  }
+
+  /** Deletes one row by its key; an unknown key is a no-op (the row is gone either way). */
+  @Remote
+  deleteHistory(key: string): Promise<void> {
+    return this.guarded(async () => { await this.historyStore!.delete(key) })
+  }
+
+  /** 「清空历史」: every row, every connection. Turning the switch off keeps them; only this removes them. */
+  @Remote
+  clearHistory(): Promise<void> {
+    return this.guarded(async () => { await this.historyStore!.clear() })
+  }
+
+  /** The history switch (D29); null before the first save — which means enabled, the default. */
+  @Remote
+  historyOptions(): Promise<HistoryOptions | null> {
+    return this.guarded(async () => this.preferences!.historyOptions())
+  }
+
+  @Remote
+  saveHistoryOptions(options: HistoryOptions): Promise<void> {
+    return this.guarded(async () => { await this.preferences!.saveHistoryOptions(options) })
   }
 
   /* ---------- conversation ↔ connection bindings (design §5.2) ---------- */

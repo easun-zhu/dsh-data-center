@@ -4,6 +4,7 @@ export * from './authorization.ts'
 export * from './browse.ts'
 export * from './connections.ts'
 export * from './events.ts'
+export * from './history.ts'
 export { summarizePlan } from './plan-summary.ts'
 export * from './policy.ts'
 export {

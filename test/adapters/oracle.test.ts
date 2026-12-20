@@ -190,6 +190,47 @@ test('oracle: metadata reads the ALL_* views by owner — schemas, tables and vi
   }
 })
 
+test('oracle: searchObjects finds tables, views and routines of the account\'s schema by substring (both sides uppercased); _ and % are literal; database = owner', { skip: available ? false : skip('Oracle not reachable'), timeout: 60_000 }, async () => {
+  const connection = await adapter.connect(resolved())
+  const exec = (sql: string) => connection.execute(sql, { maxRows: 1, signal })
+  const tag = Math.random().toString(36).slice(2, 8).toUpperCase()
+  const clean = async (): Promise<void> => {
+    for (const drop of [`DROP VIEW dc_m4_${tag}_v`, `DROP PACKAGE dc_m4_${tag}_pk`, `DROP PROCEDURE dc_m4_${tag}_p`, `DROP FUNCTION dc_m4_${tag}_f`, `DROP TABLE dc_m4_${tag}_a_b PURGE`, `DROP TABLE dc_m4_${tag}_axb PURGE`]) await exec(drop).catch(() => undefined)
+  }
+  await clean()
+  try {
+    await exec(`CREATE TABLE dc_m4_${tag}_a_b (id NUMBER)`)
+    await exec(`CREATE TABLE dc_m4_${tag}_axb (id NUMBER)`)
+    await exec(`CREATE VIEW dc_m4_${tag}_v AS SELECT 1 AS n FROM dual`)
+    await exec(`CREATE PROCEDURE dc_m4_${tag}_p AS BEGIN NULL; END`)
+    await exec(`CREATE FUNCTION dc_m4_${tag}_f RETURN NUMBER DETERMINISTIC IS BEGIN RETURN 1; END`)
+    await exec(`CREATE PACKAGE dc_m4_${tag}_pk AS PROCEDURE nop; END`)
+    await exec(`CREATE PACKAGE BODY dc_m4_${tag}_pk AS PROCEDURE nop IS BEGIN NULL; END; END`)
+    const search = connection.metadata!.searchObjects!
+    const ours = async (text: string, limit = 200) => (await search(text, { limit })).filter((hit) => hit.name.includes(`_${tag}_`))
+    const hits = await ours(tag.toLowerCase())
+    // Oracle sorts by binary order (`X` < `_`), so AXB comes before A_B; kinds follow ALL_OBJECTS' types, and a
+    // package — spec and body — is one hit, as in listProcedures.
+    assert.deepEqual(hits.map((hit) => `${hit.database}:${hit.kind}:${hit.name}`), [
+      `${OWNER}:table:DC_M4_${tag}_AXB`, `${OWNER}:table:DC_M4_${tag}_A_B`, `${OWNER}:function:DC_M4_${tag}_F`,
+      `${OWNER}:procedure:DC_M4_${tag}_P`, `${OWNER}:procedure:DC_M4_${tag}_PK`, `${OWNER}:view:DC_M4_${tag}_V`,
+    ], 'lower-case text finds upper-case identifiers, in name order; the database is the owner, as for listTables')
+    assert.ok(hits.every((hit) => Object.isFrozen(hit) && hit.schema === undefined))
+    assert.deepEqual((await ours(`${tag}_A_B`)).map((hit) => hit.name), [`DC_M4_${tag}_A_B`], 'the underscore is literal: AXB does not match A_B')
+    assert.deepEqual(await ours(`${tag}_%`), [], 'the percent sign is literal')
+    assert.equal((await ours(tag, 2)).length, 2, 'capped by the limit')
+    assert.deepEqual(await ours('dc_m4_no_such_object'), [], 'no hit is an empty list')
+    // Oracle-maintained schemas (SYS, SYSTEM, …) are never hits, exactly as listDatabases leaves them out:
+    // a one-letter search would otherwise drown in dictionary objects.
+    const wide = await search('A', { limit: 200 })
+    assert.ok(wide.length > 0, 'the account\'s own objects match a one-letter search')
+    assert.ok(wide.every((hit) => hit.database === OWNER), JSON.stringify(wide.filter((hit) => hit.database !== OWNER).slice(0, 5)))
+  } finally {
+    await clean()
+    await connection.close()
+  }
+})
+
 test('oracle: plans — EXPLAIN PLAN + DISPLAY for the estimate, a real run + DISPLAY_CURSOR for ANALYZE; sessions need the dictionary privilege', { skip: available ? false : skip('Oracle not reachable'), timeout: 60_000 }, async () => {
   const connection = await adapter.connect(resolved())
   const exec = (sql: string) => connection.execute(sql, { maxRows: 1, signal })

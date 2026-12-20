@@ -482,6 +482,43 @@ for (const target of TARGETS) {
       }
     })
   })
+
+  test(`postgres [${target.label}]: searchObjects finds relations and routines of the current database by substring (ILIKE); _ and % are literal; the schema is reported`, { skip }, async () => {
+    const tag = Math.random().toString(36).slice(2, 8)
+    const database = parsed.pathname.replace(/^\//, '')
+    const setup = admin()
+    await setup.connect()
+    try {
+      await setup.query(`CREATE TABLE public.dc_m4_${tag}_a_b (id integer)`)
+      await setup.query(`CREATE TABLE public.dc_m4_${tag}_axb (id integer)`)
+      await setup.query(`CREATE VIEW public.dc_m4_${tag}_v AS SELECT 1 AS n`)
+      await setup.query(`CREATE FUNCTION public.dc_m4_${tag}_f() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$`)
+      const connection = await adapter.connect(resolved())
+      try {
+        const search = connection.metadata!.searchObjects!
+        const ours = async (text: string, limit = 200) => (await search(text, { limit })).filter((hit) => hit.name.includes(tag))
+        const hits = await ours(`${tag.toUpperCase()}_`)
+        assert.deepEqual(hits.map((hit) => `${hit.database}:${hit.schema}:${hit.kind}:${hit.name}`), [
+          `${database}:public:table:dc_m4_${tag}_a_b`, `${database}:public:table:dc_m4_${tag}_axb`, `${database}:public:function:dc_m4_${tag}_f`, `${database}:public:view:dc_m4_${tag}_v`,
+        ], 'lower-case names found by upper-case text (ILIKE), in name order, with the current database and the schema')
+        assert.ok(hits.every((hit) => Object.isFrozen(hit)))
+        assert.deepEqual((await ours(`${tag}_a_b`)).map((hit) => hit.name), [`dc_m4_${tag}_a_b`], 'the underscore is literal: axb does not match a_b')
+        assert.deepEqual(await ours(`${tag}_%`), [], 'the percent sign is literal')
+        assert.equal((await ours(`${tag}_`, 2)).length, 2, 'capped by the limit')
+        assert.deepEqual(await ours('dc_m4_no_such_object_anywhere'), [], 'no hit is an empty list')
+        // System schemas stay out: pg_catalog and information_schema objects are never hits.
+        assert.equal((await search('pg_', { limit: 200 })).some((hit) => hit.schema === 'pg_catalog' || hit.schema === 'information_schema'), false)
+      } finally {
+        await connection.close()
+      }
+    } finally {
+      for (const sql of [
+        `DROP TABLE IF EXISTS public.dc_m4_${tag}_a_b`, `DROP TABLE IF EXISTS public.dc_m4_${tag}_axb`,
+        `DROP VIEW IF EXISTS public.dc_m4_${tag}_v`, `DROP FUNCTION IF EXISTS public.dc_m4_${tag}_f()`,
+      ]) await setup.query(sql).catch(() => undefined)
+      await setup.end()
+    }
+  })
 }
 
 test('postgres: DDL is assembled from describeTable facts with quoted identifiers (no server needed)', () => {

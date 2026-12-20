@@ -4,8 +4,8 @@
  */
 import {
   DomainError,
-  type ConnectionAuth, type ConnectionId, type ConnectionInput, type ConnectionIssue, type ConnectionView,
-  type Engine, type Flavor, type ServerInfo, type TlsMode, firstConnectionIssue,
+  type ConnectionAuth, type ConnectionColor, type ConnectionId, type ConnectionInput, type ConnectionIssue, type ConnectionView,
+  type Engine, type Flavor, type ServerInfo, type TlsMode, connectionColorOf, firstConnectionIssue, normalizeEnvironment,
 } from '../../shared/index.ts'
 import type { AdapterResolver, Connection, ResolvedConnection } from '../ports/index.ts'
 import { requireProduct, type ProductProfile } from './product-profile.ts'
@@ -25,6 +25,9 @@ export interface ConnectionRecord {
   readonly revision: number
   readonly createdAt: number
   readonly updatedAt: number
+  /** D27: absent on records written before M4 round 5 (read as "no environment" / `neutral`). */
+  readonly environment?: string
+  readonly color?: ConnectionColor
 }
 
 /** Persistence of connection records; implemented over the storage domain (host/storage). */
@@ -75,6 +78,8 @@ function hostMessage(issue: ConnectionIssue, input: ConnectionInput): string {
     case 'bad-ref': return 'The credential reference must be an environment-variable name (letters, digits, underscores).'
     case 'password-needs-ref': return 'A password needs an env credential reference.'
     case 'bad-tls': return 'tls must be disabled, unverified or verified.'
+    case 'bad-environment': return 'The environment label must be at most 30 characters once trimmed.'
+    case 'bad-color': return 'color must be one of business, success, warn, error, neutral.'
   }
 }
 
@@ -92,6 +97,8 @@ export function validateConnectionInput(input: ConnectionInput, password?: strin
   const host = sqlite ? '' : typeof input.host === 'string' ? input.host.trim() : ''
   const user = sqlite ? '' : typeof input.user === 'string' ? input.user.trim() : ''
   const port = sqlite ? 0 : typeof input.port === 'number' ? input.port : Number(input.port)
+  // D27: a blank environment is stored as "none" (field omitted), an absent tint as `neutral`.
+  const environment = normalizeEnvironment(input.environment)
   return Object.freeze({
     name,
     engine: input.engine,
@@ -103,6 +110,8 @@ export function validateConnectionInput(input: ConnectionInput, password?: strin
     auth: Object.freeze({ ...input.auth }) as ConnectionAuth,
     tls: sqlite ? 'disabled' : input.tls,
     readOnly: input.readOnly === true,
+    ...(environment === '' ? {} : { environment }),
+    color: connectionColorOf(input.color),
   })
 }
 
@@ -219,6 +228,9 @@ export class ConnectionRegistry {
       tls: record.tls,
       readOnly: record.readOnly,
       revision: record.revision,
+      // Normalised for the UI (D27): old records read as "no environment" / `neutral`.
+      environment: normalizeEnvironment(record.environment),
+      color: connectionColorOf(record.color),
     })
   }
 

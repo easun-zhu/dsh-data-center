@@ -4,8 +4,10 @@
  *   1. shared/ depends on zod (and node builtins) only.
  *   2. Host: remote → domain → ports ← adapters; tools/index/config → domain; storage and ai are reached
  *      only through domain; adapters never reference domain.
- *   3. Client: page → views/stores → remote → shared; page → editor/grid/exporters; editor/grid/exporters
- *      import shared and their own module only (the editor brings CodeMirror, the grid stays free of it).
+ *   3. Client: page → views/stores → remote → shared; page → editor/grid/exporters; views → grid/exporters
+ *      (the data grid copies through the exporters); stores → grid (a result tab keeps its grid view);
+ *      editor/grid/exporters import shared and their own module only (the editor brings CodeMirror, the grid
+ *      stays free of it).
  *   4. Across modules only `<module>/index.ts` may be imported; deep paths stay inside their module.
  *   5. Client never references Host code; drivers (`mysql2`, `pg`) live only in their adapter folder;
  *      Host-side DSH packages are imported only by host/.
@@ -38,8 +40,9 @@ const ALLOWED = {
   // Client entries may wire any Client module.
   [CLIENT]: [CLIENT, 'client/page', 'client/views', 'client/stores', 'client/remote', 'client/editor', 'client/grid', 'client/exporters'],
   'client/page': ['client/views', 'client/stores', 'client/editor', 'client/grid', 'client/exporters'],
-  'client/views': ['client/stores', 'client/grid'],
-  'client/stores': ['client/remote'],
+  'client/views': ['client/stores', 'client/grid', 'client/exporters'],
+  // The results store keeps a tab's grid view (sort / filters / hidden columns, M4 round 3); grid/ has no dependencies itself.
+  'client/stores': ['client/remote', 'client/grid'],
   'client/remote': [],
   'client/editor': [],
   'client/grid': [],
@@ -55,6 +58,8 @@ const BARE = {
   client: { allow: ['@deepseek-ai/*', 'react', 'react/jsx-runtime', 'react-dom'], builtin: false },
   // CodeMirror lives only in client/editor (design §4: the editor is the one place that needs it).
   'client/editor': { allow: ['@deepseek-ai/*', 'react', 'react/jsx-runtime', 'react-dom', 'codemirror', '@codemirror/*', '@lezer/*'], builtin: false },
+  // fflate's zipSync writes the XLSX container (M4 round 8, D30); only the exporters touch it.
+  'client/exporters': { allow: ['@deepseek-ai/*', 'fflate'], builtin: false },
 }
 
 /** Driver package → the only folder that may import it. */

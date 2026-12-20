@@ -13,7 +13,7 @@ import {
   DEFAULT_AI_POLICY, SessionBindings, callerFromAuthenticatedPeer, callerFromToolInvocation, clipCell, describeDenial,
   inspectRequest, summarizePlan,
 } from '../../src/host/domain/index.ts'
-import { AgentToolSet, NEVER_POLICY_TEXT, explainPresentationMeta, markdownTable, presentCall, type ToolExecLike } from '../../src/host/agent-tools.ts'
+import { AgentToolSet, NEVER_POLICY_TEXT, explainPresentationMeta, markdownTable, presentCall, renderInspect, runPresentationMeta, type ToolExecLike } from '../../src/host/agent-tools.ts'
 import { FAKE_BROWSE, makeHarness, rows, runAll, status, TEST_RECORD } from '../helpers/fakes.ts'
 import type { PlanOutcome } from '../../src/host/ports/index.ts'
 
@@ -338,6 +338,34 @@ test('db_inspect: serverInfo carries the live policy, objects lists databases or
   assert.throws(() => inspectRequest({ action: 'sessions', scope: {} }), { code: 'database/invalid-request' })
   assert.throws(() => inspectRequest({ action: 'objects', scope: { database: 'a', extra: 1 } }), { code: 'database/invalid-request' })
   assert.throws(() => inspectRequest({ action: 'serverInfo', connectionId: 'c1' }), { code: 'database/invalid-request' })
+})
+
+test('D27: a labelled connection reaches the model (serverInfo line, connection view) and the tool card (presentation meta); an unlabelled one shows nothing', async () => {
+  const { service, caller } = await boundHarness({ record: { ...TEST_RECORD, environment: 'prod', color: 'error' } })
+  const prepare = async (args: unknown) => { const result = await service.agent.prepare(caller, 'db_inspect', args); assert.equal(result.ok, true); return result.ok ? result.run : (undefined as never) }
+  const info = await service.agent.inspect(caller, await prepare({ action: 'serverInfo' }))
+  assert.equal(info.connection.environment, 'prod')
+  assert.equal(info.connection.color, 'error')
+  const text = renderInspect(info).map((block) => (block.type === 'text' ? block.text : '')).join('\n')
+  assert.match(text, /"test" \(mysql, 127\.0\.0\.1:3308\/test, environment: prod\)/, 'the connection line names the environment')
+  assert.match(text, /Environment: prod\. Treat a production target with extra care/, 'and the serverInfo rendering says what to do about it')
+  // The tool card's durable payload carries name + label + tint, never a coordinate.
+  const { service: plainService, caller: plainCaller } = await boundHarness()
+  const prepared = await plainService.agent.prepare(plainCaller, 'db_read', { sql: 'SELECT 1' })
+  assert.equal(prepared.ok, true)
+  if (prepared.ok) {
+    const run = await plainService.agent.execute(plainCaller, prepared.run, { signal: new AbortController().signal })
+    const meta = runPresentationMeta(run) as { connection?: unknown }
+    assert.deepEqual(meta.connection, { name: 'test' }, 'unlabelled: the name only, no empty label key')
+  }
+  const { service: labelledService, caller: labelledCaller } = await boundHarness({ record: { ...TEST_RECORD, environment: 'prod', color: 'error' } })
+  const labelled = await labelledService.agent.prepare(labelledCaller, 'db_read', { sql: 'SELECT 1' })
+  assert.equal(labelled.ok, true)
+  if (labelled.ok) {
+    const run = await labelledService.agent.execute(labelledCaller, labelled.run, { signal: new AbortController().signal })
+    const meta = runPresentationMeta(run) as { connection?: unknown }
+    assert.deepEqual(meta.connection, { name: 'test', environment: 'prod', color: 'error' })
+  }
 })
 
 test('db_explain: estimated plans go through the planner facet with a compact tree; analyze needs a plain read and a capable server', async () => {

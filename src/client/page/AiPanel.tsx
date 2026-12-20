@@ -8,7 +8,7 @@
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import type { ErrorInfo } from '../../shared/index.ts'
 import { toErrorInfo, useStore, type SessionReferenceLike } from '../stores/index.ts'
-import { ui, type Translate } from '../views/index.ts'
+import { ui, EnvTag, type Translate } from '../views/index.ts'
 import { useWorkbench } from './context.tsx'
 
 /** The framework-wired session area the `main` slot receives when it declares a session-scoped child. */
@@ -56,26 +56,26 @@ export function AiPanel(props: AiPanelProps): ReactNode {
 
   if (ai.collapsed) {
     return (
-      <div data-dc-ai-rail="" style={{ ...ui.panel, flex: 'none', width: 36, borderLeft: '1px solid var(--dsw-alias-border-l3)', alignItems: 'center', paddingTop: 8 }}>
-        <button type="button" style={{ ...ui.buttonGhost, writingMode: 'vertical-rl', padding: '8px 2px' }} onClick={() => workbench.ai.setCollapsed(false)} title={t('ai.expand')} data-dc-ai-expand="">AI</button>
+      <div data-dc-ai-rail="" className="dc-panel" style={{ flex: 'none', width: 36, borderLeft: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', alignItems: 'center', paddingTop: 8 }}>
+        <button type="button" className="dc-btn dc-btn-ghost" style={{ writingMode: 'vertical-rl', padding: '8px 2px' }} onClick={() => workbench.ai.setCollapsed(false)} title={t('ai.expand')} data-dc-ai-expand="">AI</button>
       </div>
     )
   }
 
   return (
-    <div data-dc-ai-panel="" style={{ ...ui.panel, flex: 'none', width: ai.width, position: 'relative' }}>
+    <div data-dc-ai-panel="" className="dc-panel" style={{ flex: 'none', width: ai.width, position: 'relative' }}>
       <div
         data-dc-ai-splitter=""
         onMouseDown={(event) => { onSplitterDown(event) }}
         style={{ position: 'absolute', left: -SPLITTER / 2, top: 0, bottom: 0, width: SPLITTER, cursor: 'col-resize', zIndex: 2 }}
         title={t('ai.resize')}
       />
-      <div style={{ ...ui.header, borderBottom: '1px solid var(--dsw-alias-border-l3)', flex: 'none' }}>
-        <span style={{ ...ui.muted, flex: 1 }} data-dc-ai-title="">{t('ai.title')}{selected === undefined ? '' : ` · ${selected.name}`}</span>
-        <button type="button" style={ui.buttonGhost} onClick={() => workbench.ai.setCollapsed(true)} title={t('ai.collapse')} data-dc-ai-collapse="">›</button>
+      <div className="dc-header" style={{ borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', flex: 'none' }}>
+        <span className="dc-muted" style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 6 }} data-dc-ai-title="">{t('ai.title')}{selected === undefined ? '' : ` · ${selected.name}`}{selected !== undefined && <EnvTag environment={selected.environment} color={selected.color} />}</span>
+        <button type="button" className="dc-btn dc-btn-ghost" onClick={() => workbench.ai.setCollapsed(true)} title={t('ai.collapse')} aria-label={t('ai.collapse')} data-dc-ai-collapse="">›</button>
       </div>
-      {selected === undefined && <div style={{ ...ui.muted, padding: 12 }}>{t('ai.noConnection')}</div>}
-      {selected !== undefined && workbench.aiSessions === undefined && <div style={{ ...ui.muted, padding: 12 }}>{t('ai.unavailable')}</div>}
+      {selected === undefined && <div className="dc-muted" style={{ padding: 12 }}>{t('ai.noConnection')}</div>}
+      {selected !== undefined && workbench.aiSessions === undefined && <div className="dc-muted" style={{ padding: 12 }}>{t('ai.unavailable')}</div>}
       {selected !== undefined && workbench.aiSessions !== undefined && (
         <Conversation
           t={t} report={report} renderSlot={renderSlot} SessionProvider={SessionProvider}
@@ -143,11 +143,11 @@ function Conversation(props: AiPanelProps & { readonly connectionId: string; rea
 
   return (
     <>
-      <div style={{ ...ui.header, flex: 'none', gap: 6 }}>
-        <button type="button" style={ui.button} disabled={reference === null} onClick={() => { freshNext.current = true; setGeneration((count) => count + 1) }} title={t('ai.newConversationHint')} data-dc-ai-new="">{t('ai.newConversation')}</button>
-        <button type="button" style={ui.button} disabled={reference === null} onClick={() => { if (reference !== null) sessions.openInMain(reference.sessionId) }} title={t('ai.openInMainHint')} data-dc-ai-open-main="">{t('ai.openInMain')}</button>
+      <div className="dc-header" style={{ flex: 'none', gap: 6 }}>
+        <button type="button" className="dc-btn" disabled={reference === null} onClick={() => { freshNext.current = true; setGeneration((count) => count + 1) }} title={t('ai.newConversationHint')} data-dc-ai-new="">{t('ai.newConversation')}</button>
+        <button type="button" className="dc-btn" disabled={reference === null} onClick={() => { if (reference !== null) sessions.openInMain(reference.sessionId) }} title={t('ai.openInMainHint')} data-dc-ai-open-main="">{t('ai.openInMain')}</button>
         <select
-          style={{ ...ui.input, marginLeft: 'auto', maxWidth: 160 }}
+          className="dc-input" style={{ marginLeft: 'auto', maxWidth: 160 }}
           value={binding?.database ?? ''}
           onChange={(event) => setDatabase(event.target.value)}
           disabled={reference === null}
@@ -159,15 +159,15 @@ function Conversation(props: AiPanelProps & { readonly connectionId: string; rea
         </select>
       </div>
       {comparisons.length > 0 && (
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, padding: '4px 10px', borderBottom: '1px solid var(--dsw-alias-border-l1)', flex: 'none', alignItems: 'center' }} data-dc-ai-comparisons={comparisons.length}>
-          <span style={ui.muted}>{t('ai.comparisons')}</span>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, padding: '4px 10px', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1)', flex: 'none', alignItems: 'center' }} data-dc-ai-comparisons={comparisons.length}>
+          <span className="dc-muted">{t('ai.comparisons')}</span>
           {comparisons.map((comparison) => {
             const item = connections.items.find((candidate) => candidate.id === comparison.connectionId)
             return (
-              <span key={comparison.connectionId} style={{ display: 'inline-flex', alignItems: 'center', gap: 2, padding: '1px 4px 1px 6px', borderRadius: 6, border: '1px solid var(--dsw-alias-border-l3)', ...ui.monospace, fontSize: 12 }} data-dc-ai-comparison={comparison.connectionId}>
+              <span key={comparison.connectionId} className="dc-pill dc-mono" style={{ padding: '1px 4px 1px 6px' }} data-dc-ai-comparison={comparison.connectionId}>
                 {item === undefined ? comparison.connectionId : `@${item.name}${comparison.database === null ? '' : `/${comparison.database}`}`}
-                <button type="button" style={{ ...ui.buttonGhost, padding: '0 2px', fontSize: 12 }} disabled={reference === null}
-                  title={t('ai.comparisonRemove')} data-dc-ai-comparison-remove={comparison.connectionId}
+                <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 2px' }} disabled={reference === null}
+                  title={t('ai.comparisonRemove')} aria-label={t('ai.comparisonRemove')} data-dc-ai-comparison-remove={comparison.connectionId}
                   onClick={() => removeComparison(comparison.connectionId)}>×</button>
               </span>
             )
@@ -175,11 +175,11 @@ function Conversation(props: AiPanelProps & { readonly connectionId: string; rea
         </div>
       )}
       {failure !== null && (
-        <div role="alert" style={{ ...ui.error, padding: 12, whiteSpace: 'pre-wrap' }} data-dc-ai-error="">
+        <div role="alert" className="dc-error" style={{ padding: 12, whiteSpace: 'pre-wrap' }} data-dc-ai-error="">
           {t('ai.failed')} [{failure.code}] {failure.message}
         </div>
       )}
-      {failure === null && reference === null && <div style={{ ...ui.muted, padding: 12 }}>{t('ai.connecting')}</div>}
+      {failure === null && reference === null && <div className="dc-muted" style={{ padding: 12 }}>{t('ai.connecting')}</div>}
       {reference !== null && (
         <SessionProvider session={reference}>
           {renderSlot('database.ai.conversation', { headline: t('ai.headline', { name: connectionName }) })}

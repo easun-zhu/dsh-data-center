@@ -71,6 +71,19 @@ test('R2: a write that needs confirmation gets a ONE-LINE reason (the approval c
   assert.equal(result.prepared.statements[2].rawSql, wipe.rawSql)
 })
 
+test('R2: a labelled connection leads the approval line with its environment (M4 round 5, D27) — prod reads before the name does', () => {
+  const result = prepareRun(agentA, { statements: [update] }, { policy: policy({ allowUpdate: true }), connection: { ...connection, displayName: 'orders', environment: 'prod' } })
+  assert.equal(result.ok, true)
+  if (!result.ok) return
+  const { zh, en } = result.prepared.displayReason
+  assert.ok(zh.startsWith('prod · orders · 1 条语句 · 1 条写'), zh)
+  assert.ok(en.startsWith('prod · orders · 1 statement(s) · 1 write(s)'), en)
+  // Without a label the line is exactly what it was; an empty label counts as none.
+  const plain = prepareRun(agentA, { statements: [update] }, { policy: policy({ allowUpdate: true }), connection: { ...connection, displayName: 'orders', environment: '' } })
+  assert.equal(plain.ok, true)
+  if (plain.ok) assert.ok(plain.prepared.displayReason.zh.startsWith('orders · 1 条语句'), plain.prepared.displayReason.zh)
+})
+
 test('R2: a session whose approval policy is never cannot ask, and says so instead of reading as a rejection', () => {
   const result = prepareRun(agentA, { statements: [update] }, { policy: policy({ allowUpdate: true }), connection })
   assert.equal(result.ok, true)

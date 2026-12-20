@@ -4,7 +4,8 @@
  * mirror `host/remote/controller.ts` method for method.
  */
 import type {
-  AiPolicy, AiPolicySettings, BrowseState, ConnectionInput, ConnectionView, DatabaseObject, DbSessionInfo, EditorLayout, ResultPage,
+  AiPolicy, AiPolicySettings, BrowseState, ConnectionInput, ConnectionView, DatabaseObject, DbSessionInfo, EditorLayout, FormatPreferences, HistoryEntry, HistoryOptions, ObjectHit,
+  ObjectSearchRequest, ResultPage,
   RoutineObject, RoutineRef, RoutineSource, RunEvent, RunRequest, RunStatus, ServerInfo, SessionBinding, TableDescription, TableEditPreview, TableEditRequest, TableEditResult,
   TableObject, TableRef, TableRowPage, TxEvent, TxView, WorkbenchExplainRequest, WorkbenchExplainResult,
 } from '../../shared/index.ts'
@@ -38,6 +39,21 @@ export interface DatabaseApi {
   listProcedures(id: string, database: string): Promise<RemoteResult<readonly RoutineObject[]>>
   /** The server's own source text of one routine (M3). */
   getRoutineSource(id: string, ref: RoutineRef): Promise<RemoteResult<RoutineSource>>
+  /**
+   * Tables, views and routines whose name contains `req.text` (trimmed, 2–200 chars), over the connection's
+   * databases (M4 round 6, D28). Sorted by name, at most `limit` (default and cap 200) hits;
+   * `hits.length === limit` means "there may be more". `database/unsupported` where the engine has no search.
+   */
+  searchObjects(id: string, req: ObjectSearchRequest): Promise<RemoteResult<readonly ObjectHit[]>>
+  /** The owner's manual runs, newest first (D29); `connectionId` null = every connection, `before` = the key of the oldest row held (null = the top). */
+  listHistory(connectionId: string | null, limit: number, before: string | null): Promise<RemoteResult<readonly HistoryEntry[]>>
+  /** Deletes one history row by its key; an unknown key is a no-op. */
+  deleteHistory(key: string): Promise<RemoteResult<void>>
+  /** Removes every history row; turning the switch off keeps them. */
+  clearHistory(): Promise<RemoteResult<void>>
+  /** The history switch (D29); null before the first save, which means enabled. */
+  historyOptions(): Promise<RemoteResult<HistoryOptions | null>>
+  saveHistoryOptions(options: HistoryOptions): Promise<RemoteResult<void>>
   run(req: RunRequest, signal?: AbortSignal): StreamHandle<RunEvent>
   cancel(runId: string): Promise<RemoteResult<boolean>>
   runStatus(runId: string): Promise<RemoteResult<RunStatus>>
@@ -77,6 +93,9 @@ export interface DatabaseApi {
   editorLayout(): Promise<RemoteResult<EditorLayout | null>>
   /** Persists the editor strip: SQL text, each tab's database and the active tab; runtime state never lands here. */
   saveEditorLayout(layout: EditorLayout): Promise<RemoteResult<void>>
+  /** The formatter options (M4 round 4); null before the first save. */
+  formatOptions(): Promise<RemoteResult<FormatPreferences | null>>
+  saveFormatOptions(options: FormatPreferences): Promise<RemoteResult<void>>
 }
 
 export interface RemoteLike {
@@ -127,6 +146,12 @@ export const databaseContribution = {
     descriptor('killDbSession', ['id', 'sessionId']),
     descriptor('listProcedures', ['id', 'database']),
     descriptor('getRoutineSource', ['id', 'ref']),
+    descriptor('searchObjects', ['id', 'req']),
+    descriptor('listHistory', ['connectionId', 'limit', 'before']),
+    descriptor('deleteHistory', ['key']),
+    descriptor('clearHistory', []),
+    descriptor('historyOptions', []),
+    descriptor('saveHistoryOptions', ['options']),
     descriptor('run', ['req'], true),
     descriptor('cancel', ['runId']),
     descriptor('runStatus', ['runId']),
@@ -150,6 +175,8 @@ export const databaseContribution = {
     descriptor('clientTrace', ['kind', 'detail']),
     descriptor('editorLayout', []),
     descriptor('saveEditorLayout', ['layout']),
+    descriptor('formatOptions', []),
+    descriptor('saveFormatOptions', ['options']),
   ],
 }
 

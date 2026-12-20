@@ -16,27 +16,31 @@
  * Test or Save, for `*` marks and inline errors in the user's language; the Host re-checks everything
  * and an `invalid-request` that names a field is shown under that field instead of in the footer.
  */
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import {
-  CONNECTION_FIELDS, connectionIssues, requiredConnectionFields, serializeConnections, toConnectionInput,
-  type ConnectionField, type ConnectionInput, type ConnectionIssue, type ConnectionView, type Engine, type Flavor, type TlsMode,
+  CONNECTION_COLORS, CONNECTION_FIELDS, ENVIRONMENT_MAX_LENGTH, connectionIssues, requiredConnectionFields, serializeConnections, toConnectionInput,
+  type ConnectionColor, type ConnectionField, type ConnectionInput, type ConnectionIssue, type ConnectionView, type Engine, type Flavor, type ObjectHit, type TlsMode,
 } from '../../shared/index.ts'
 // `connectionTarget` is the context menu's target here; the shared address helper goes by another name.
 import { connectionTarget as targetText } from '../../shared/index.ts'
-import { errorText, toErrorInfo, useStore } from '../stores/index.ts'
-import { ui, type Translate } from '../views/index.ts'
+import { errorText, filterConnections, toErrorInfo, useStore } from '../stores/index.ts'
+import { ui, EnvTag, type Translate } from '../views/index.ts'
 import {
-  connectionTarget, fallbackContextMenu, type ConnectionMenuTarget, type OpenContextMenu, type UseContextMenuLike,
+  fallbackContextMenu, type OpenContextMenu, type UseContextMenuLike,
 } from './contextMenu.ts'
+import { ConnectionList } from './ConnectionList.tsx'
+import { ObjectSearchResults } from './ObjectSearch.tsx'
 import { useWorkbench } from './context.tsx'
 import { ImportDialog } from './ImportDialog.tsx'
-import { ConfirmDialog, Modal } from './Modal.tsx'
+import { ConfirmDialog, Modal } from '../views/index.ts'
 
 interface FormState {
   name: string; engine: Engine; flavor: Flavor; host: string; port: string; user: string; password: string; database: string; passwordRef: string; tls: TlsMode; readOnly: boolean
+  /** M4 round 5 (D27): the environment label ('' = none) and its tint. */
+  environment: string; color: ConnectionColor
 }
 
-const EMPTY: FormState = { name: '', engine: 'mysql', flavor: 'native', host: '127.0.0.1', port: '3306', user: 'root', password: '', database: '', passwordRef: '', tls: 'unverified', readOnly: false }
+const EMPTY: FormState = { name: '', engine: 'mysql', flavor: 'native', host: '127.0.0.1', port: '3306', user: 'root', password: '', database: '', passwordRef: '', tls: 'unverified', readOnly: false, environment: '', color: 'neutral' }
 
 /** The well-known port per product, so switching the product in the form moves the port along with it. */
 const DEFAULT_PORTS: Readonly<Record<string, string>> = { 'mysql+native': '3306', 'mysql+oceanbase': '2881', 'postgres+native': '5432', 'sqlite+native': '', 'oracle+native': '1521' }
@@ -55,6 +59,9 @@ function toInput(form: FormState, id?: string): ConnectionInput {
     ...(form.database.trim() === '' ? {} : { database: form.database.trim() }),
     auth: sqlite || form.passwordRef.trim() === '' ? { kind: 'none' } : { kind: 'env', passwordRef: form.passwordRef.trim() },
     tls: sqlite ? 'disabled' : form.tls, readOnly: form.readOnly,
+    // D27: a blank label is "no environment"; the tint always travels (neutral = none).
+    ...(form.environment.trim() === '' ? {} : { environment: form.environment.trim() }),
+    color: form.color,
   }
 }
 
@@ -67,13 +74,14 @@ function fromConnection(item: ConnectionView): FormState {
   return {
     ...EMPTY, name: item.name, engine: item.engine, flavor: item.flavor, host: item.host, port: String(item.port), user: item.user, database: item.database,
     passwordRef: item.auth.kind === 'env' ? item.auth.passwordRef : '', tls: item.tls, readOnly: item.readOnly,
+    environment: item.environment, color: item.color,
   }
 }
 
 /** Locale keys of the labels a field is shown with; rules without one read fine on their own. */
 const LABEL_KEYS: Partial<Record<ConnectionField, string>> = {
   name: 'connections.name', engine: 'connections.engine', host: 'connections.host', port: 'connections.port', user: 'connections.user',
-  database: 'connections.database', 'auth.passwordRef': 'connections.passwordRef', tls: 'connections.tls',
+  database: 'connections.database', 'auth.passwordRef': 'connections.passwordRef', tls: 'connections.tls', environment: 'connections.environment', color: 'connections.color',
 }
 
 function isField(value: unknown): value is ConnectionField {
@@ -170,38 +178,45 @@ function ConnectionForm(props: FormProps): ReactNode {
     }
   }
 
-  /** One form row: label (with `*` for required fields), control, then the inline errors of `keys` under it. */
+  /** The DOM ids that tie a control to its label and its error text (M4 round 9: real `<label for>`, `aria-describedby`, `role="alert"`). */
+  const fieldId = (key: ConnectionField | 'password'): string => `dc-field-${key.replace('.', '-')}`
+  const errorNodes = (keys: readonly (ConnectionField | 'password')[]): readonly { readonly key: ConnectionField | 'password'; readonly text: string }[] => keys.flatMap((key) => {
+    if (hostIssue?.field === key) return [{ key, text: hostIssue.text }]
+    const issue = issues.find((candidate) => candidate.field === key)
+    return issue === undefined ? [] : [{ key, text: connectionIssueText(t, issue) }]
+  })
+  const errorsOf = (keys: readonly (ConnectionField | 'password')[]): ReactNode => errorNodes(keys).map((error) => (
+    <div key={error.key} id={`${fieldId(error.key)}-error`} role="alert" className="dc-error" style={{ ...ui.fieldError }} data-dc-field-error={error.key}>{error.text}</div>
+  ))
+  /** One form row: label (with `*` for required fields, tied to the first key's control), control, then the inline errors of `keys` under it. */
   const field = (keys: readonly (ConnectionField | 'password')[], label: string, node: ReactNode): ReactNode => {
-    const errors = keys.flatMap((key) => {
-      if (hostIssue?.field === key) return [{ key, text: hostIssue.text }]
-      const issue = issues.find((candidate) => candidate.field === key)
-      return issue === undefined ? [] : [{ key, text: connectionIssueText(t, issue) }]
-    })
     return (
       <div>
         <div style={ui.row}>
-          <span style={ui.label}>{label}{star(keys)}</span>
+          <label className="dc-label" htmlFor={fieldId(keys[0]!)}>{label}{star(keys)}</label>
           {node}
         </div>
-        {errors.map((error) => <div key={error.key} style={{ ...ui.error, ...ui.fieldError }} data-dc-field-error={error.key}>{error.text}</div>)}
+        {errorsOf(keys)}
       </div>
     )
   }
   const required = (key: ConnectionField | 'password'): boolean => (requiredConnectionFields(form.engine) as readonly string[]).includes(key)
   const star = (keys: readonly (ConnectionField | 'password')[]): ReactNode => (keys.some(required) ? <span style={ui.required} aria-hidden="true"> *</span> : null)
   const inputProps = (key: ConnectionField | 'password') => ({
+    id: fieldId(key),
     'data-dc-field': key,
     'aria-required': required(key),
-    'aria-invalid': issues.some((issue) => issue.field === key) || hostIssue?.field === key,
+    'aria-invalid': errorNodes([key]).length > 0,
+    'aria-describedby': errorNodes([key]).length === 0 ? undefined : `${fieldId(key)}-error`,
   })
 
   return (
     <Modal title={editingId === undefined ? t('connections.newTitle') : t('connections.editTitle')} onClose={onClose}>
       <div ref={formRef} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-        {field(['name'], t('connections.name'), <input style={ui.input} value={form.name} autoFocus {...inputProps('name')}
+        {field(['name'], t('connections.name'), <input className="dc-input" value={form.name} data-dc-modal-autofocus="" {...inputProps('name')}
           onChange={(e) => patch({ name: e.target.value, passwordRef: form.passwordRef === '' || form.passwordRef === refFor(form.name) ? refFor(e.target.value) : form.passwordRef })} />)}
         {field(['engine'], t('connections.engine'), (
-          <select style={ui.input} value={`${form.engine}+${form.flavor}`} data-dc-engine="" onChange={(e) => {
+          <select className="dc-input" value={`${form.engine}+${form.flavor}`} data-dc-engine="" onChange={(e) => {
             const [engine, flavor] = e.target.value.split('+') as [Engine, Flavor]
             const current = `${form.engine}+${form.flavor}`
             // A port the user did not change from the previous product's default follows the product.
@@ -217,26 +232,26 @@ function ConnectionForm(props: FormProps): ReactNode {
         ))}
         {form.engine === 'sqlite' ? (
           /* SQLite: the database file is the whole target (DBeaver's model); no host, port, user, password or TLS. */
-          field(['database'], t('connections.databaseFile'), <input style={{ ...ui.input, ...ui.monospace }} value={form.database} placeholder={t('connections.databaseFileHint')} onChange={(e) => patch({ database: e.target.value })} {...inputProps('database')} data-dc-sqlite-path="" />)
+          field(['database'], t('connections.databaseFile'), <input className="dc-input dc-mono" value={form.database} placeholder={t('connections.databaseFileHint')} onChange={(e) => patch({ database: e.target.value })} {...inputProps('database')} data-dc-sqlite-path="" />)
         ) : (
           <>
         {/* Host and port share one row; the port box is a fixed 88px so five digits always show (M0 UI round 3). */}
         {field(['host', 'port'], t('connections.host'), (
           <div style={{ display: 'flex', flex: 1, minWidth: 0, alignItems: 'center', gap: 8 }}>
-            <input style={ui.input} value={form.host} onChange={(e) => patch({ host: e.target.value })} {...inputProps('host')} />
-            <span style={{ ...ui.label, width: 'auto' }}>{t('connections.port')}{star(['port'])}</span>
-            <input style={{ ...ui.input, flex: 'none', width: 88 }} value={form.port} inputMode="numeric" maxLength={5}
+            <input className="dc-input" value={form.host} onChange={(e) => patch({ host: e.target.value })} {...inputProps('host')} />
+            <label className="dc-label" style={{ width: 'auto' }} htmlFor={fieldId('port')}>{t('connections.port')}{star(['port'])}</label>
+            <input className="dc-input" style={{ flex: 'none', width: 88 }} value={form.port} inputMode="numeric" maxLength={5}
               onChange={(e) => patch({ port: e.target.value.replace(/\D/g, '').slice(0, 5) })} {...inputProps('port')} />
           </div>
         ))}
-        {field(['user'], t('connections.user'), <input style={ui.input} value={form.user} onChange={(e) => patch({ user: e.target.value })} {...inputProps('user')} />)}
-        {field(['password'], t('connections.password'), <input style={ui.input} type="password" value={form.password} autoComplete="off"
+        {field(['user'], t('connections.user'), <input className="dc-input" value={form.user} onChange={(e) => patch({ user: e.target.value })} {...inputProps('user')} />)}
+        {field(['password'], t('connections.password'), <input className="dc-input" type="password" value={form.password} autoComplete="off"
           placeholder={editingId === undefined ? t('connections.passwordHint', { ref: form.passwordRef.trim() === '' ? 'DC_DB_…_PASSWORD' : form.passwordRef.trim() }) : t('connections.passwordKeep')}
           onChange={(e) => patch({ password: e.target.value })} {...inputProps('password')} />)}
-        {field(['database'], form.engine === 'oracle' ? t('connections.service') : t('connections.database'), <input style={ui.input} value={form.database} placeholder={form.engine === 'oracle' ? t('connections.serviceHint') : t('connections.databaseHint')} onChange={(e) => patch({ database: e.target.value })} {...inputProps('database')} data-dc-database-field="" />)}
-        {field(['auth.passwordRef'], t('connections.passwordRef'), <input style={ui.input} value={form.passwordRef} spellCheck={false} onChange={(e) => patch({ passwordRef: e.target.value })} {...inputProps('auth.passwordRef')} />)}
+        {field(['database'], form.engine === 'oracle' ? t('connections.service') : t('connections.database'), <input className="dc-input" value={form.database} placeholder={form.engine === 'oracle' ? t('connections.serviceHint') : t('connections.databaseHint')} onChange={(e) => patch({ database: e.target.value })} {...inputProps('database')} data-dc-database-field="" />)}
+        {field(['auth.passwordRef'], t('connections.passwordRef'), <input className="dc-input" value={form.passwordRef} spellCheck={false} onChange={(e) => patch({ passwordRef: e.target.value })} {...inputProps('auth.passwordRef')} />)}
         {field(['tls'], t('connections.tls'), (
-          <select style={ui.input} value={form.tls} onChange={(e) => patch({ tls: e.target.value as TlsMode })}>
+          <select className="dc-input" value={form.tls} onChange={(e) => patch({ tls: e.target.value as TlsMode })}>
             <option value="unverified">{t('connections.tls.unverified')}</option>
             <option value="verified">{t('connections.tls.verified')}</option>
             <option value="disabled">{t('connections.tls.disabled')}</option>
@@ -244,28 +259,44 @@ function ConnectionForm(props: FormProps): ReactNode {
         ))}
           </>
         )}
-        <label style={ui.row}><input type="checkbox" checked={form.readOnly} onChange={(e) => patch({ readOnly: e.target.checked })} /><span style={ui.muted}>{t('connections.readOnly')}</span></label>
-        {connections.test.state === 'running' && <div style={ui.muted}>{t('connections.testing')}</div>}
+        {/* D27: the environment label and its tint — shown on the list row, toolbar, AI panel, tool card and approval summary. */}
+        {field(['environment'], t('connections.environment'), <input className="dc-input" value={form.environment} placeholder={t('connections.environmentHint')} maxLength={ENVIRONMENT_MAX_LENGTH}
+          onChange={(e) => patch({ environment: e.target.value })} {...inputProps('environment')} data-dc-environment="" />)}
+        <div>
+          <div style={{ ...ui.row, alignItems: 'center' }}>
+            <span className="dc-label">{t('connections.color')}</span>
+            <div role="radiogroup" aria-label={t('connections.color')} style={{ display: 'flex', gap: 4 }} data-dc-color-picker="">
+              {CONNECTION_COLORS.map((color) => (
+                <button key={color} type="button" role="radio" className="dc-env-dot" data-dc-color={color} aria-checked={form.color === color}
+                  title={t(`connections.color.${color}`)} aria-label={t(`connections.color.${color}`)} onClick={() => patch({ color })} />
+              ))}
+            </div>
+            {form.environment.trim() === '' ? <span className="dc-muted">{t('connections.colorNeedsEnvironment')}</span> : <EnvTag environment={form.environment.trim()} color={form.color} />}
+          </div>
+          {errorsOf(['color'])}
+        </div>
+        <label style={ui.row}><input type="checkbox" checked={form.readOnly} onChange={(e) => patch({ readOnly: e.target.checked })} /><span className="dc-muted">{t('connections.readOnly')}</span></label>
+        {connections.test.state === 'running' && <div className="dc-muted">{t('connections.testing')}</div>}
         {connections.test.state === 'ok' && (
-          <div style={ui.ok} data-dc-test="ok">
+          <div className="dc-ok" role="status" data-dc-test="ok">
             {connections.test.info.product} {connections.test.info.version}
             {connections.test.info.supported ? '' : ` · ${t('connections.belowFloor', { min: connections.test.info.minimumVersion })}`}
             {' · '}{t('connections.escapes', { mode: connections.test.info.stringEscapes })}
           </div>
         )}
         {connections.test.state === 'error' && (
-          <div style={ui.error} data-dc-test="error">
+          <div className="dc-error" role="alert" data-dc-test="error">
             {errorText(connections.test.error)}
             {typeof connections.test.error.details.passwordRef === 'string'
               ? ` — ${t('connections.credentialMissingForm', { ref: connections.test.error.details.passwordRef })}`
               : connections.test.error.code === 'database/auth-failed' ? ` — ${t('connections.authHint')}` : ''}
           </div>
         )}
-        {formError !== null && <div style={ui.error} data-dc-form-error="">{formError}</div>}
+        {formError !== null && <div className="dc-error" data-dc-form-error="">{formError}</div>}
         <div style={{ ...ui.row, justifyContent: 'flex-end', gap: 6, marginTop: 8 }}>
-          <button type="button" style={ui.button} onClick={onClose}>{t('connections.cancel')}</button>
-          <button type="button" style={ui.button} onClick={() => { void submit(false) }} disabled={connections.test.state === 'running'}>{t('connections.test')}</button>
-          <button type="button" style={ui.buttonPrimary} onClick={() => { void submit(true) }} disabled={connections.saving || connections.test.state === 'running'}>{t('connections.save')}</button>
+          <button type="button" className="dc-btn" onClick={onClose}>{t('connections.cancel')}</button>
+          <button type="button" className="dc-btn" onClick={() => { void submit(false) }} disabled={connections.test.state === 'running'}>{t('connections.test')}</button>
+          <button type="button" className="dc-btn dc-btn-primary" onClick={() => { void submit(true) }} disabled={connections.saving || connections.test.state === 'running'}>{t('connections.save')}</button>
         </div>
       </div>
     </Modal>
@@ -286,7 +317,6 @@ export function ConnectionPanel(props: ConnectionPanelProps): ReactNode {
   const state = useStore(workbench.connections)
   // The service hands out a hook-shaped function; call it once, then bind each row with the factory.
   const menu = props.useContextMenu?.() ?? fallbackContextMenu(props.openContextMenu)
-  const selected = state.items.find((item) => item.id === state.selectedId)
   const editingId = state.formRequest?.kind === 'edit' ? state.formRequest.id : undefined
   const editing = editingId === undefined ? undefined : state.items.find((item) => item.id === editingId)
   const deleting = state.deleteRequest === null ? undefined : state.items.find((item) => item.id === state.deleteRequest)
@@ -324,41 +354,95 @@ export function ConnectionPanel(props: ConnectionPanelProps): ReactNode {
     const inputs = state.items.flatMap((item) => { const input = toConnectionInput(item); return input === undefined ? [] : [input] })
     if (inputs.length > 0) downloadConnections(inputs)
   }
+  // The search box (D27): filters the rows; ↑ / ↓ move a cursor among them, Enter picks and connects, Esc clears.
+  const searching = state.query.trim() !== ''
+  const rows = useMemo(() => filterConnections(state.items, state.query), [state.items, state.query])
+  const [cursor, setCursor] = useState(0)
+  useEffect(() => { setCursor((current) => Math.min(current, Math.max(0, rows.length - 1))) }, [rows])
+  // Object search (M4 round 6, D28): the same box, two characters or more, against the working connection; 300 ms after the last keystroke.
+  const browseState = useStore(workbench.browse)
+  const working = state.items.find((item) => item.id === state.selectedId)
+  const workingId = working?.id
+  const objectQuery = state.query.trim()
+  const objectSearch = workingId === undefined ? null : browseState[workingId]?.search ?? null
+  useEffect(() => {
+    if (workingId === undefined || objectQuery.length < 2) {
+      if (workingId !== undefined) workbench.browse.clearSearch(workingId)
+      return
+    }
+    const timer = setTimeout(() => { void workbench.browse.searchObjects(workingId, objectQuery) }, 300)
+    return () => { clearTimeout(timer) }
+  }, [workingId, objectQuery, workbench])
+  /** A hit opens in its connection's detail tab: plain = the structure, Alt / ⌘ = the data section (the request reaches a tab that may already be open). */
+  const openHit = (hit: ObjectHit, event: { readonly altKey: boolean; readonly metaKey: boolean }): void => {
+    if (workingId === undefined) return
+    workbench.detailRequests.request({
+      connectionId: workingId, database: hit.database, ...(hit.schema === undefined ? {} : { schema: hit.schema }),
+      ...(hit.kind === 'table' || hit.kind === 'view' ? { table: { name: hit.name, kind: hit.kind } } : { routine: { name: hit.name, kind: hit.kind } }),
+      section: event.altKey || event.metaKey ? 'data' : 'columns',
+    })
+    void workbench.openConnection(workingId)
+  }
+  /** ↑ on the first object hit comes back here; ↓ past the last connection row goes there. */
+  const searchRef = useRef<HTMLInputElement>(null)
+  const firstObjectStop = (): HTMLElement | null => searchRef.current?.closest('[data-dc-connections]')?.querySelector<HTMLElement>('[data-dc-object-search] [role="option"]') ?? null
+  const searchKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      if (event.key === 'ArrowDown' && (rows.length === 0 || cursor >= rows.length - 1)) {
+        const stop = firstObjectStop()
+        if (stop !== null) { stop.tabIndex = 0; stop.focus(); return }
+      }
+      if (rows.length === 0) return
+      const step = event.key === 'ArrowDown' ? 1 : -1
+      setCursor((current) => (current + step + rows.length) % rows.length)
+    } else if (event.key === 'Enter') {
+      event.preventDefault()
+      const hit = rows[cursor]
+      if (hit !== undefined) void workbench.connections.activate(hit.id)
+    } else if (event.key === 'Escape') {
+      event.preventDefault()
+      if (state.query !== '') workbench.connections.setQuery('')
+      else event.currentTarget.blur()
+    }
+  }
 
   return (
-    <div style={{ ...ui.panel, ...ui.border, width: 240, flex: 'none' }} data-dc-connections="">
-      <div style={ui.header}>
+    <div className="dc-panel" style={{ ...ui.border, width: 240, flex: 'none' }} data-dc-connections="">
+      <div className="dc-header">
         <span style={{ flex: 1 }}>{t('connections.title')}</span>
-        <button type="button" style={ui.buttonGhost} onClick={() => setImporting(true)} title={t('connections.import')} data-dc-import-open="">{t('connections.import')}</button>
-        <button type="button" style={ui.buttonGhost} onClick={exportAll} disabled={state.items.length === 0} title={t('connections.export')} data-dc-export="">{t('connections.export')}</button>
-        <button type="button" style={ui.buttonGhost} onClick={() => { void workbench.connections.load() }} title={t('connections.reload')}>⟳</button>
-        <button type="button" style={ui.buttonPrimary} onClick={() => workbench.connections.requestCreate()}>{t('connections.new')}</button>
+        <button type="button" className="dc-btn dc-btn-ghost" onClick={() => setImporting(true)} title={t('connections.import')} data-dc-import-open="">{t('connections.import')}</button>
+        <button type="button" className="dc-btn dc-btn-ghost" onClick={exportAll} disabled={state.items.length === 0} title={t('connections.export')} data-dc-export="">{t('connections.export')}</button>
+        <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { void workbench.connections.load() }} title={t('connections.reload')} aria-label={t('connections.reload')}>⟳</button>
+        <button type="button" className="dc-btn dc-btn-primary" onClick={() => workbench.connections.requestCreate()}>{t('connections.new')}</button>
+      </div>
+      <div style={{ padding: '6px 10px 0' }}>
+        <input
+          ref={searchRef} className="dc-input" type="search" value={state.query} placeholder={t('connections.search.placeholder')} aria-label={t('connections.search.placeholder')}
+          onChange={(e) => workbench.connections.setQuery(e.target.value)} onKeyDown={searchKeyDown} data-dc-connection-search=""
+          style={{ width: '100%', boxSizing: 'border-box' }}
+        />
       </div>
       <div style={ui.scroll}>
-        {state.phase === 'error' && state.error !== null && <div style={{ ...ui.error, padding: '4px 10px' }} data-dc-connections-error="">{errorText(state.error)}</div>}
-        {state.phase === 'ready' && state.items.length === 0 && <div style={{ ...ui.muted, padding: '6px 10px' }}>{t('connections.empty')}</div>}
-        {state.items.map((item) => {
-          const target: ConnectionMenuTarget = connectionTarget(item.id, item.name)
-          const status = state.browse[item.id]?.state ?? 'disconnected'
-          return (
-            <div key={item.id} data-dc-connection={item.id} data-dc-connection-state={status}
-              {...menu.getTriggerProps(target)}
-              onMouseDown={(e) => { void (e.button === 0 ? workbench.connections.activate(item.id) : workbench.connections.select(item.id)) }} onDoubleClick={() => { void openConnection(item) }}
-              style={{ padding: '6px 10px', cursor: 'pointer', background: item.id === selected?.id ? 'var(--dsw-alias-interactive-bg-active)' : 'transparent', display: 'flex', alignItems: 'flex-start', gap: 6 }}>
-              <span data-dc-connection-dot="" style={{ flex: 'none', marginTop: 4, width: 8, height: 8, borderRadius: '50%', ...dotStyle(status) }} />
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {item.name}
-                  {item.auth.kind === 'env' && !item.credentialConfigured && <span style={ui.error} title={t('connections.credentialMissing')}> ●</span>}
-                  {item.readOnly ? <span style={ui.muted}> · {t('connections.readOnlyShort')}</span> : ''}
-                </div>
-                <div style={{ ...ui.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {targetText(item)}{status === 'connected' ? ` · ${state.browse[item.id]?.info?.version ?? ''}` : ''}
-                </div>
-              </div>
-            </div>
-          )
-        })}
+        {state.phase === 'error' && state.error !== null && <div className="dc-error" style={{ padding: '4px 10px' }} data-dc-connections-error="">{errorText(state.error)}</div>}
+        {state.phase === 'ready' && state.items.length === 0 && <div className="dc-muted" style={{ padding: '6px 10px' }}>{t('connections.empty')}</div>}
+        {searching && rows.length === 0 && <div className="dc-muted" style={{ padding: '6px 10px' }}>{t('connections.search.none')}</div>}
+        <ConnectionList
+          t={t} items={rows} selectedId={state.selectedId} cursorId={searching ? rows[cursor]?.id ?? null : null} browse={state.browse}
+          triggerProps={menu.getTriggerProps}
+          onActivate={(id) => { void workbench.connections.activate(id) }}
+          onSelect={(id) => { void workbench.connections.select(id) }}
+          onOpen={(id) => { const hit = state.items.find((item) => item.id === id); if (hit !== undefined) void openConnection(hit) }}
+        />
+        {objectQuery.length >= 2 && workingId !== undefined && (
+          objectSearch === null
+            ? <div className="dc-muted" style={{ padding: '6px 10px' }} data-dc-object-search-pending="">{t('search.objectsPending', { text: objectQuery })}</div>
+            : <ObjectSearchResults t={t} search={objectSearch} connectionId={workingId} engine={working?.engine ?? 'mysql'} onOpen={openHit}
+                onBackToSearch={() => { searchRef.current?.focus() }} />
+        )}
+        {objectQuery.length >= 2 && workingId === undefined && (
+          <div className="dc-muted" style={{ padding: '6px 10px' }} data-dc-object-search-noconnection="">{t('search.noConnection')}</div>
+        )}
       </div>
       {editing !== undefined && (
         <ConnectionForm t={t} initial={fromConnection(editing)} editingId={editing.id} onClose={() => workbench.connections.clearRequests()} />
@@ -370,20 +454,11 @@ export function ConnectionPanel(props: ConnectionPanelProps): ReactNode {
         <ConfirmDialog title={t('connections.deleteTitle')} confirmLabel={t('connections.delete')} cancelLabel={t('connections.cancel')}
           danger busy={deleteBusy} onConfirm={() => { void confirmDelete() }} onCancel={() => workbench.connections.clearRequests()}>
           <div>{t('connections.deleteBody', { name: deleting.name, target: targetText(deleting) })}</div>
-          <div style={ui.muted}>{credentialNote(deleting)}</div>
-          {deleteError !== null && <div style={ui.error} data-dc-delete-error="">{deleteError}</div>}
+          <div className="dc-muted">{credentialNote(deleting)}</div>
+          {deleteError !== null && <div className="dc-error" data-dc-delete-error="">{deleteError}</div>}
         </ConfirmDialog>
       )}
       {importing && <ImportDialog t={t} onClose={() => setImporting(false)} />}
     </div>
   )
-}
-
-function dotStyle(status: string): CSSProperties {
-  switch (status) {
-    case 'connected': return { background: 'var(--dsw-alias-state-success-primary)' }
-    case 'connecting': return { background: 'var(--dsw-alias-label-tertiary)' }
-    case 'error': return { background: 'var(--dsw-alias-state-error-primary)' }
-    default: return { border: '1px solid var(--dsw-alias-border-l3)' }
-  }
 }

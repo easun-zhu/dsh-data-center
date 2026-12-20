@@ -24,7 +24,7 @@ import { requireAgent, type AgentCaller, type SessionBindings } from './authoriz
 import type { BrowseConnections } from './browse.ts'
 import type { ConnectionRecord, ConnectionRegistry } from './connections.ts'
 import { summarizePlan } from './plan-summary.ts'
-import { assertPreparedRunUnchanged, describePolicyReasons, prepareRun, type PreparedRun, type PreparedStatementInput, type PrepareResult } from './prepared-run.ts'
+import { assertPreparedRunUnchanged, describePolicyReasons, prepareRun, type PreparedConnection, type PreparedRun, type PreparedStatementInput, type PrepareResult } from './prepared-run.ts'
 import type { PolicyDecision, PolicyReason, PolicyService } from './policy.ts'
 import type { ResultStore } from './result-store.ts'
 import type { PerRunConnectionProvider } from './run-connection.ts'
@@ -93,6 +93,8 @@ export function connectionView(record: ConnectionRecord, database?: string | nul
     id: record.id, name: record.name, engine: record.engine, flavor: record.flavor,
     host: record.host, port: record.port, user: record.user, database: database || record.database,
     readOnly: record.readOnly || role === 'comparison', role,
+    ...(record.environment === undefined || record.environment === '' ? {} : { environment: record.environment }),
+    ...(record.color === undefined || record.color === 'neutral' ? {} : { color: record.color }),
   })
 }
 
@@ -172,7 +174,7 @@ export class AgentGateway {
     const analyzed = analyzeToolSql(tool as SqlAgentToolName, rawArgs, caps.product.engine, { stringEscapes: caps.stringEscapes })
     const decision = prepareRun(caller, manifestInput(analyzed.statements), {
       policy: this.#policy.snapshot(),
-      connection: { id: record.id, revision: record.revision, readOnly: caps.readOnly, supported: caps.supported, displayName: record.name },
+      connection: preparedConnectionOf(record, caps),
     })
     if (!decision.ok) {
       const denied = decision.decision as Extract<PolicyDecision, { outcome: 'deny' }>
@@ -369,7 +371,7 @@ export class AgentGateway {
     const analyzed = analyzeToolSql(run.tool as SqlAgentToolName, run.args, caps.product.engine, { stringEscapes: caps.stringEscapes })
     const again: PrepareResult = prepareRun(caller, manifestInput(analyzed.statements), {
       policy: this.#policy.snapshot(),
-      connection: { id: record.id, revision: record.revision, readOnly: caps.readOnly, supported: caps.supported, displayName: record.name },
+      connection: preparedConnectionOf(record, caps),
     })
     if (!again.ok || again.prepared.digest !== prepared.digest) {
       throw new DomainError('database/approval-stale', 'The connection, its capabilities or the policy changed after this run was prepared; prepare again.', {
@@ -377,5 +379,17 @@ export class AgentGateway {
         ...(!again.ok ? { decision: again.decision.outcome } : {}),
       })
     }
+  }
+}
+
+/**
+ * The connection facts a prepared run freezes for the approval card: the name the user gave the
+ * record and, when labelled, its environment (D27) — `prod · orders · 1 write` is read before the
+ * card's buttons are. Capabilities come from the browse read, the rest from the record.
+ */
+function preparedConnectionOf(record: ConnectionRecord, caps: EffectiveCapabilities): PreparedConnection {
+  return {
+    id: record.id, revision: record.revision, readOnly: caps.readOnly, supported: caps.supported, displayName: record.name,
+    ...(record.environment === undefined || record.environment === '' ? {} : { environment: record.environment }),
   }
 }

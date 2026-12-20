@@ -12,8 +12,8 @@ import {
 } from '../../src/client/stores/index.ts'
 
 const CONNECTIONS: readonly ConnectionView[] = [
-  { id: 'c1', name: 'local84', engine: 'mysql', flavor: 'native', host: '127.0.0.1', port: 3308, user: 'root', database: 'mysql', auth: { kind: 'env', passwordRef: 'DC_DB_LOCAL84_PASSWORD' }, credentialConfigured: true, tls: 'unverified', readOnly: false, revision: 1 },
-  { id: 'c2', name: 'uat pg', engine: 'postgres', flavor: 'native', host: '10.0.0.2', port: 5432, user: 'postgres', database: '', auth: { kind: 'none' }, credentialConfigured: false, tls: 'disabled', readOnly: false, revision: 1 },
+  { id: 'c1', name: 'local84', engine: 'mysql', flavor: 'native', host: '127.0.0.1', port: 3308, user: 'root', database: 'mysql', auth: { kind: 'env', passwordRef: 'DC_DB_LOCAL84_PASSWORD' }, credentialConfigured: true, tls: 'unverified', readOnly: false, revision: 1, environment: '', color: 'neutral' },
+  { id: 'c2', name: 'uat pg', engine: 'postgres', flavor: 'native', host: '10.0.0.2', port: 5432, user: 'postgres', database: '', auth: { kind: 'none' }, credentialConfigured: false, tls: 'disabled', readOnly: false, revision: 1, environment: '', color: 'neutral' },
 ]
 const t = (key: string, params?: Record<string, string | number>): string => (key === 'mention.section.database' ? `databases of ${params?.name ?? ''}` : key)
 const SESSION = { sessionId: 'sess-1' } as unknown as ClientSessionContext

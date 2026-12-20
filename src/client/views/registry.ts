@@ -3,7 +3,9 @@
  * render for a tab. M0 ships `data` and `messages`; `plan` arrives with db_explain (M2).
  */
 import type { ComponentType } from 'react'
-import type { ResultTab, RunView } from '../stores/index.ts'
+import type { ResultColumn, ResultRow } from '../../shared/index.ts'
+import type { ResultTab, RunView, Workbench } from '../stores/index.ts'
+import type { GridMenuTrigger } from '../grid/index.ts'
 
 export type Translate = (key: string, params?: Record<string, string | number>) => string
 
@@ -11,6 +13,12 @@ export interface ResultViewProps {
   readonly tab: ResultTab
   readonly run: RunView | undefined
   readonly t: Translate
+  /** The workbench (the data grid changes a tab's view through `results.setView` and copies through the connections' engines). */
+  readonly workbench: Workbench
+  /** The context-menu trigger for grid headers and rows; absent when DSH's menu service is not mounted and no fallback exists. */
+  readonly contextMenu?: GridMenuTrigger
+  /** Open the value viewer (M4 round 7) on a cell: the row as the grid shows it and the column, null for the row-number cell. */
+  readonly onViewValue?: (row: ResultRow, column: ResultColumn | null) => void
 }
 
 export interface ResultViewDefinition {

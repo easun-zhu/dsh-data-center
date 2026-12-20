@@ -142,6 +142,31 @@ test('OceanBase-MySQL: metadata (STATISTICS without EXPRESSION falls back), SHOW
   })
 })
 
+test('OceanBase-MySQL: searchObjects reads information_schema.TABLES ∪ ROUTINES across databases (M4 round 6); _ is literal', { skip: available ? false : skip('OceanBase not reachable'), timeout: 60_000 }, async () => {
+  await withProbeDatabase(async () => {
+    const tag = Math.random().toString(36).slice(2, 8)
+    const connection = await adapter.connect(resolved())
+    try {
+      await connection.execute(`CREATE TABLE \`${DB}\`.dc_m4_${tag}_a_b (id INT PRIMARY KEY)`, { maxRows: 1, signal })
+      await connection.execute(`CREATE TABLE \`${DB}\`.dc_m4_${tag}_axb (id INT PRIMARY KEY)`, { maxRows: 1, signal })
+      await connection.execute(`CREATE VIEW \`${DB}\`.dc_m4_${tag}_v AS SELECT 1 AS n`, { maxRows: 1, signal })
+      await connection.execute(`CREATE PROCEDURE \`${DB}\`.dc_m4_${tag}_p() BEGIN SELECT 1; END`, { maxRows: 1, signal })
+      const search = connection.metadata!.searchObjects!
+      const ours = async (text: string, limit = 200) => (await search(text, { limit })).filter((hit) => hit.name.includes(tag))
+      const hits = await ours(`${tag}_`)
+      // The server's collation decides how `_` sorts against letters (general_ci differs from 8.0's 0900): compare as a set.
+      assert.deepEqual(hits.map((hit) => `${hit.database}:${hit.kind}:${hit.name}`).sort(), [
+        `${DB}:procedure:dc_m4_${tag}_p`, `${DB}:table:dc_m4_${tag}_a_b`, `${DB}:table:dc_m4_${tag}_axb`, `${DB}:view:dc_m4_${tag}_v`,
+      ], 'the same query as native MySQL, including the `!` escape clause, runs on OceanBase')
+      assert.deepEqual((await ours(`${tag}_a_b`)).map((hit) => hit.name), [`dc_m4_${tag}_a_b`], 'the underscore is literal')
+      assert.deepEqual(await ours(`${tag}_%`), [], 'the percent sign is literal')
+      assert.equal((await ours(`${tag}_`, 1)).length, 1, 'capped by the limit')
+    } finally {
+      await connection.close()
+    }
+  })
+})
+
 test('OceanBase-MySQL: sessions come from PROCESSLIST (no performance_schema.threads) and KILL QUERY from a second connection stops a statement', { skip: available ? false : skip('OceanBase not reachable'), timeout: 60_000 }, async () => {
   const connection = await adapter.connect(resolved())
   const victim = await adapter.connect(resolved())

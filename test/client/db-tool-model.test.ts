@@ -73,3 +73,16 @@ test('explain cards: pending while explaining, the plan summary when settled, th
   assert.equal(failed.state, 'error')
   assert.equal(failed.error, 'database/version-unsupported')
 })
+
+test('a labelled target shows its environment on the card header; records from before D27 show none (M4 round 5)', () => {
+  const labelled = dbRunCardModel('db_execute', { phase: 'result', block: { meta: { ...runMeta, connection: { name: 'orders', environment: 'prod', color: 'error' } } } })
+  assert.equal(labelled.environment, 'prod')
+  assert.equal(labelled.environmentColor, 'error')
+  const unlabelled = dbRunCardModel('db_execute', { phase: 'result', block: { meta: { ...runMeta, connection: { name: 'orders' } } } })
+  assert.equal('environment' in unlabelled, false, 'no label, no key — deepEqual on the whole model keeps working')
+  const legacy = dbRunCardModel('db_execute', { phase: 'result', block: { meta: runMeta } })
+  assert.equal('environment' in legacy, false)
+  const explained = dbExplainCardModel({ phase: 'result', block: { meta: { kind: 'dsh-data-center/explain', analyze: false, format: 'text', plan: 'x', tables: [], connection: { name: 'orders', environment: 'uat' } } } })
+  assert.equal(explained.environment, 'uat')
+  assert.equal(explained.environmentColor, undefined)
+})

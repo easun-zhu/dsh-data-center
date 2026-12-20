@@ -28,9 +28,25 @@ export interface ConnectionsState {
   /** The panel should open the create/edit form (context-menu actions, footer buttons). */
   readonly deleteRequest: string | null
   readonly formRequest: FormRequest | null
+  /** The list's search text (M4 round 5, D27): filters the rows by name / address / user / database / environment. */
+  readonly query: string
 }
 
 export type FormRequest = { readonly kind: 'create' } | { readonly kind: 'edit'; readonly id: string }
+
+/**
+ * The rows a search text leaves (pure, D27): the text is split on whitespace into words that must all
+ * match (AND), each case-insensitively against the name, host, port, user, database and environment.
+ * An empty query leaves the list as it is.
+ */
+export function filterConnections<T extends Pick<ConnectionView, 'name' | 'host' | 'port' | 'user' | 'database' | 'environment'>>(items: readonly T[], query: string): readonly T[] {
+  const words = query.trim().toLowerCase().split(/\s+/).filter((word) => word !== '')
+  if (words.length === 0) return items
+  return items.filter((item) => {
+    const haystack = `${item.name}\n${item.host}\n${String(item.port)}\n${item.user}\n${item.database}\n${item.environment}`.toLowerCase()
+    return words.every((word) => haystack.includes(word))
+  })
+}
 
 export interface ConnectionsStore extends Store<ConnectionsState> {
   load(): Promise<void>
@@ -53,6 +69,10 @@ export interface ConnectionsStore extends Store<ConnectionsState> {
   requestEdit(id: string): void
   requestDelete(id: string): void
   clearRequests(): void
+  /** Sets the list's search text (D27). */
+  setQuery(query: string): void
+  /** The rows the current search text leaves, in list order. */
+  filtered(): readonly ConnectionView[]
   readonly api: DatabaseApi
 }
 
@@ -71,7 +91,7 @@ export function errorText(info: ErrorInfo): string {
 export function createConnectionsStore(api: DatabaseApi, hooks: { readonly onDropped?: (id: string) => void } = {}): ConnectionsStore {
   const store = createStore<ConnectionsState>({
     phase: 'idle', items: [], selectedId: null, saving: false, test: { state: 'idle' }, error: null,
-    browse: {}, deleteRequest: null, formRequest: null,
+    browse: {}, deleteRequest: null, formRequest: null, query: '',
   })
   let lastSelected: string | null = null
   const dropped = (id: string): void => { hooks.onDropped?.(id) }
@@ -204,5 +224,10 @@ export function createConnectionsStore(api: DatabaseApi, hooks: { readonly onDro
     requestEdit(id) { store.update((s) => ({ ...s, formRequest: { kind: 'edit', id } })) },
     requestDelete(id) { store.update((s) => ({ ...s, deleteRequest: id })) },
     clearRequests() { store.update((s) => ({ ...s, formRequest: null, deleteRequest: null })) },
+    setQuery(query) { store.update((s) => (s.query === query ? s : { ...s, query })) },
+    filtered() {
+      const { items, query } = store.getSnapshot()
+      return filterConnections(items, query)
+    },
   }
 }

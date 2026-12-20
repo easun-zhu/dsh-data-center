@@ -3,9 +3,9 @@
  * Nothing above `host/` sees a KvTable or a CredentialRef: the service talks to ConnectionStore,
  * PolicyRepository and CredentialResolver only.
  */
-import { DomainError, type AiPolicy, type ConnectionId, type EditorLayout, type SessionBinding } from '../../shared/index.ts'
-import { bindingKey, type ConnectionRecord, type ConnectionStore, type CredentialResolver, type PolicyRepository, type SessionBindingStore } from '../domain/index.ts'
-import { editorLayoutRecord, type DataCenterDomain, type Preferences } from './spec.ts'
+import { HISTORY_KEEP, DomainError, type AiPolicy, type ConnectionId, type EditorLayout, type FormatPreferences, type HistoryEntry, type HistoryOptions, type HistoryRecord, type SessionBinding } from '../../shared/index.ts'
+import { bindingKey, pageHistory, type ConnectionRecord, type ConnectionStore, type CredentialResolver, type HistoryStore, type PolicyRepository, type SessionBindingStore } from '../domain/index.ts'
+import { editorLayoutRecord, formatPreferencesRecord, historyPreferencesRecord, type DataCenterDomain, type Preferences } from './spec.ts'
 
 const POLICY_KEY = 'default'
 const PREFERENCES_KEY = 'default'
@@ -86,7 +86,103 @@ export class DomainPreferences {
     }
     const table = this.#domain.table('preferences')
     const current = table.get(PREFERENCES_KEY)
-    await table.put(PREFERENCES_KEY, { layout: current?.layout ?? {}, editor: parsed.data as unknown as EditorLayout })
+    // Every save keeps the sibling fields (M4 finding 33): the strip, the formatter options and the history switch.
+    await table.put(PREFERENCES_KEY, {
+      layout: current?.layout ?? {}, editor: parsed.data as unknown as EditorLayout,
+      ...(current?.format === undefined ? {} : { format: current.format }),
+      ...(current?.history === undefined ? {} : { history: current.history }),
+    })
+  }
+
+  /** The formatter options (M4 round 4); null before the first save — the client uses its defaults then. */
+  async formatOptions(): Promise<FormatPreferences | null> {
+    return this.#domain.table('preferences').get(PREFERENCES_KEY)?.format ?? null
+  }
+
+  async saveFormatOptions(options: FormatPreferences): Promise<void> {
+    const parsed = formatPreferencesRecord.safeParse(options)
+    if (!parsed.success) {
+      throw new DomainError('database/invalid-request', 'The formatting options could not be saved.', { fields: parsed.error.issues.map((issue) => issue.path.join('.')) })
+    }
+    const table = this.#domain.table('preferences')
+    const current = table.get(PREFERENCES_KEY)
+    await table.put(PREFERENCES_KEY, {
+      layout: current?.layout ?? {}, editor: current?.editor ?? null, format: parsed.data as unknown as FormatPreferences,
+      ...(current?.history === undefined ? {} : { history: current.history }),
+    })
+  }
+
+  /** The history switch (M4 round 6, D29); null before the first save, which means enabled. */
+  async historyOptions(): Promise<HistoryOptions | null> {
+    return this.#domain.table('preferences').get(PREFERENCES_KEY)?.history ?? null
+  }
+
+  async saveHistoryOptions(options: HistoryOptions): Promise<void> {
+    const parsed = historyPreferencesRecord.safeParse(options)
+    if (!parsed.success) {
+      throw new DomainError('database/invalid-request', 'The history options could not be saved.', { fields: parsed.error.issues.map((issue) => issue.path.join('.')) })
+    }
+    const table = this.#domain.table('preferences')
+    const current = table.get(PREFERENCES_KEY)
+    await table.put(PREFERENCES_KEY, {
+      layout: current?.layout ?? {}, editor: current?.editor ?? null, history: parsed.data,
+      ...(current?.format === undefined ? {} : { format: current.format }),
+    })
+  }
+}
+
+/**
+ * The execution history (M4 round 6, D29) over the `history` table: rows keyed `<startedAt>-<seq>`, so
+ * the newest first is simply the keys in descending order. `list` is what the Remote pages with; `put`,
+ * `delete` and `keys` are the Domain's writer port.
+ */
+export class DomainHistoryStore implements HistoryStore {
+  readonly #domain: DataCenterDomain
+
+  constructor(domain: DataCenterDomain) {
+    this.#domain = domain
+  }
+
+  async put(key: string, record: HistoryRecord): Promise<void> {
+    await this.#domain.table('history').put(key, record)
+  }
+
+  async delete(key: string): Promise<void> {
+    assertHistoryKey(key)
+    await this.#domain.table('history').delete(key)
+  }
+
+  async keys(): Promise<readonly string[]> {
+    return [...this.#domain.table('history').keys()]
+  }
+
+  /**
+   * One page, newest first (the rule itself is `pageHistory` in the Domain). `limit` defaults to 100
+   * and is capped at HISTORY_KEEP; `before` must be a key of this table; `connectionId` null = all.
+   */
+  async list(options: { readonly connectionId?: string | null; readonly limit?: number; readonly before?: string | null }): Promise<readonly HistoryEntry[]> {
+    const limit = options.limit ?? 100
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new DomainError('database/invalid-request', 'limit must be a positive integer.', { field: 'limit' })
+    }
+    if (options.before !== undefined && options.before !== null) assertHistoryKey(options.before)
+    const connectionId = options.connectionId ?? null
+    if (connectionId !== null && (typeof connectionId !== 'string' || connectionId === '')) {
+      throw new DomainError('database/invalid-request', 'connectionId must be a connection id or null.', { field: 'connectionId' })
+    }
+    return pageHistory(this.#domain.table('history').entries(), { connectionId, limit: Math.min(limit, HISTORY_KEEP), before: options.before ?? null })
+  }
+
+  /** Removes every row; what 「清空历史」 calls. Turning the switch off keeps them, only this deletes them. */
+  async clear(): Promise<void> {
+    for (const key of await this.keys()) await this.#domain.table('history').delete(key)
+  }
+}
+
+/** Keys are the per-record unit's file names: anything but `[a-zA-Z0-9_-]+` is refused here with a reason, before the unit refuses it. */
+function assertHistoryKey(key: unknown): asserts key is string {
+  if (typeof key !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(key)) {
+    throw new DomainError('database/invalid-request', 'A history key is made of letters, digits, - and _ only.', { field: 'key' })
   }
 }
 

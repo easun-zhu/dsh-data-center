@@ -27,9 +27,9 @@ export class ErrorBoundary extends Component<BoundaryProps, { readonly failed: s
   render(): ReactNode {
     if (this.state.failed !== null) {
       return (
-        <div role="alert" data-dc-error="" style={{ ...ui.panel, padding: 16, whiteSpace: 'pre-wrap' }}>
-          <div style={ui.error}>{this.props.t('app.failed')}</div>
-          <div style={{ ...ui.muted, marginTop: 6 }}>{this.state.failed}</div>
+        <div role="alert" data-dc-error="" className="dc-panel" style={{ padding: 16, whiteSpace: 'pre-wrap' }}>
+          <div className="dc-error">{this.props.t('app.failed')}</div>
+          <div className="dc-muted" style={{ marginTop: 6 }}>{this.state.failed}</div>
         </div>
       )
     }

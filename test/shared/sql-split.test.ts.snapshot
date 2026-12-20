@@ -1,0 +1,1008 @@
+exports[`splitter corpus: analyzeSql output is pinned (snapshot taken before the splitter moved into shared/) 1`] = `
+[
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT 1",
+        "start": 0,
+        "end": 8,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT 1",
+        "start": 0,
+        "end": 8,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT 1",
+        "start": 0,
+        "end": 8,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT 1",
+        "start": 5,
+        "end": 13,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 2",
+        "start": 18,
+        "end": 26,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT \\";\\" AS sep",
+        "start": 0,
+        "end": 17,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "/* note */ SELECT 2",
+        "start": 19,
+        "end": 38,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "-- lead\\nSELECT 1 -- trailing",
+        "start": 0,
+        "end": 28,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "# hash comment\\nSELECT 1 # tail",
+        "start": 0,
+        "end": 30,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "-- not a comment in mysql\\nSELECT 1",
+        "start": 0,
+        "end": 34,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "-- a comment elsewhere\\nSELECT 1",
+        "start": 0,
+        "end": 31,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT 1 /* outer /* inner */ still comment */",
+        "start": 0,
+        "end": 46,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT 1 /* not nested */",
+        "start": 0,
+        "end": 25,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 2",
+        "start": 28,
+        "end": 36,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT 'a''b; c'",
+        "start": 0,
+        "end": 16,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "DELETE FROM t",
+        "start": 18,
+        "end": 31,
+        "categories": [
+          "delete"
+        ],
+        "noWhere": true,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT \`a;b\`, \`c\`\`d\` FROM t",
+        "start": 0,
+        "end": 27,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 2",
+        "start": 29,
+        "end": 37,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT \\"a;b\\" FROM t",
+        "start": 0,
+        "end": 19,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 2",
+        "start": 21,
+        "end": 29,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT $$; DELETE FROM orders; $$",
+        "start": 0,
+        "end": 33,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "DO $body$ BEGIN RAISE NOTICE '%'; END; $body$",
+        "start": 0,
+        "end": 45,
+        "categories": [
+          "call"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 1",
+        "start": 47,
+        "end": 55,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT q'[a;'b;]' FROM dual",
+        "start": 0,
+        "end": 27,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "DELETE FROM t",
+        "start": 29,
+        "end": 42,
+        "categories": [
+          "delete"
+        ],
+        "noWhere": true,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT e'it\\\\'s; ok'",
+        "start": 0,
+        "end": 19,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 2",
+        "start": 21,
+        "end": 29,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT 'C:\\\\'",
+        "start": 0,
+        "end": 12,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "DROP TABLE t",
+        "start": 14,
+        "end": 26,
+        "categories": [
+          "drop"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 'a' --'",
+        "start": 28,
+        "end": 42,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT 'C:\\\\'",
+        "start": 0,
+        "end": 12,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "DROP TABLE t",
+        "start": 14,
+        "end": 26,
+        "categories": [
+          "drop"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 'a'",
+        "start": 28,
+        "end": 38,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT 'a\\\\'b'",
+        "start": 0,
+        "end": 13,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 2",
+        "start": 15,
+        "end": 23,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "CREATE OR REPLACE PROCEDURE p AS BEGIN DELETE FROM orders; END;",
+        "start": 0,
+        "end": 63,
+        "categories": [
+          "other"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "CREATE OR REPLACE PROCEDURE p AS BEGIN DELETE FROM orders; END",
+        "start": 0,
+        "end": 62,
+        "categories": [
+          "other"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "CREATE OR REPLACE PROCEDURE p AS BEGIN DELETE FROM orders; END;",
+        "start": 0,
+        "end": 63,
+        "categories": [
+          "other"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 1",
+        "start": 64,
+        "end": 72,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "CREATE PROCEDURE p() BEGIN DELETE FROM a; END;",
+        "start": 0,
+        "end": 46,
+        "categories": [
+          "other"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 1",
+        "start": 47,
+        "end": 55,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "CREATE TRIGGER tr AFTER INSERT ON a BEGIN DELETE FROM b; END;",
+        "start": 0,
+        "end": 61,
+        "categories": [
+          "other"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 2",
+        "start": 62,
+        "end": 70,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "BEGIN DELETE FROM orders; END;",
+        "start": 0,
+        "end": 30,
+        "categories": [
+          "other"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 1",
+        "start": 31,
+        "end": 39,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "BEGIN\\n  NULL;\\nEND;",
+        "start": 0,
+        "end": 18,
+        "categories": [
+          "other"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 2 FROM dual",
+        "start": 21,
+        "end": 39,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "CREATE PROCEDURE p IS BEGIN NULL; END;",
+        "start": 0,
+        "end": 38,
+        "categories": [
+          "other"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 3 FROM dual",
+        "start": 41,
+        "end": 59,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "BEGIN NULL; END;",
+        "start": 0,
+        "end": 16,
+        "categories": [
+          "other"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "/ SELECT 4 FROM dual",
+        "start": 17,
+        "end": 37,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "DECLARE\\n  x NUMBER;\\nBEGIN\\n  NULL;\\nEND;",
+        "start": 0,
+        "end": 38,
+        "categories": [
+          "other"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 1 FROM dual",
+        "start": 41,
+        "end": 59,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "/\\nSELECT 2 FROM dual",
+        "start": 61,
+        "end": 81,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT\\r\\n  1",
+        "start": 0,
+        "end": 11,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 2",
+        "start": 14,
+        "end": 22,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT (1 + (2 * 3))",
+        "start": 0,
+        "end": 20,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 2",
+        "start": 22,
+        "end": 30,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "INSERT INTO t (a, b) VALUES (1, 2), (3, 4)",
+        "start": 0,
+        "end": 42,
+        "categories": [
+          "insert"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "UPDATE t SET a = a + 1 WHERE b > 0",
+        "start": 44,
+        "end": 78,
+        "categories": [
+          "update"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "DELETE FROM t",
+        "start": 80,
+        "end": 93,
+        "categories": [
+          "delete"
+        ],
+        "noWhere": true,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT 1",
+        "start": 0,
+        "end": 8,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 2",
+        "start": 11,
+        "end": 19,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT 1",
+        "start": 0,
+        "end": 8,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "PRAGMA journal_mode = WAL",
+        "start": 0,
+        "end": 25,
+        "categories": [
+          "maintain"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 1",
+        "start": 27,
+        "end": 35,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT 1 FROM t -- comment with ; inside\\nWHERE x = 1",
+        "start": 0,
+        "end": 52,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 2",
+        "start": 54,
+        "end": 62,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": []
+  },
+  {
+    "ok": true,
+    "statements": []
+  },
+  {
+    "ok": true,
+    "statements": []
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "SELECT * FROM orders FOR UPDATE",
+        "start": 0,
+        "end": 31,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": true,
+        "explainAnalyzes": false
+      },
+      {
+        "rawSql": "SELECT 2",
+        "start": 33,
+        "end": 41,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  },
+  {
+    "ok": true,
+    "statements": [
+      {
+        "rawSql": "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders",
+        "start": 0,
+        "end": 47,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": true
+      },
+      {
+        "rawSql": "SELECT 3",
+        "start": 49,
+        "end": 57,
+        "categories": [
+          "read"
+        ],
+        "noWhere": false,
+        "locks": false,
+        "explainAnalyzes": false
+      }
+    ]
+  }
+]
+`;

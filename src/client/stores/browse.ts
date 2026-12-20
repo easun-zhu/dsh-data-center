@@ -3,10 +3,21 @@
  * cached until the connection is disconnected, edited or deleted. Everything comes from the Host; nothing
  * here decides.
  */
-import type { DatabaseObject, DbSessionInfo, ErrorInfo, RoutineObject, RoutineRef, RoutineSource, TableDescription, TableObject, TableRef } from '../../shared/index.ts'
+import type { DatabaseObject, DbSessionInfo, ErrorInfo, ObjectHit, RoutineObject, RoutineRef, RoutineSource, TableDescription, TableObject, TableRef } from '../../shared/index.ts'
+import { OBJECT_SEARCH_MIN_TEXT, OBJECT_SEARCH_LIMIT } from '../../shared/index.ts'
 import { unwrap, type DatabaseApi } from '../remote/index.ts'
 import { toErrorInfo } from './connections.ts'
 import { createStore, type Store } from './snapshot.ts'
+
+/** One object search on a connection (M4 round 6, D28): the text as sent, the hits, and the state of the call. */
+export interface ObjectSearch {
+  readonly text: string
+  readonly hits: readonly ObjectHit[]
+  readonly loading: boolean
+  readonly error: ErrorInfo | null
+  /** `hits.length === OBJECT_SEARCH_LIMIT` may mean "there are more": the UI says so. */
+  readonly maybeMore: boolean
+}
 
 export interface ConnectionBrowse {
   readonly databases: readonly DatabaseObject[] | null
@@ -33,6 +44,8 @@ export interface ConnectionBrowse {
   readonly routineSources: Readonly<Record<string, RoutineSource>>
   readonly routineSourceErrors: Readonly<Record<string, ErrorInfo>>
   readonly loadingRoutineSource: Readonly<Record<string, boolean>>
+  /** The latest object search (M4 round 6, D28); null until the first one. */
+  readonly search: ObjectSearch | null
 }
 
 export type BrowseState = Readonly<Record<string, ConnectionBrowse>>
@@ -53,13 +66,23 @@ export type SqlNamespace = Readonly<Record<string, Readonly<Record<string, reado
 export function sqlNamespaceOf(entry: ConnectionBrowse | undefined): SqlNamespace {
   const out: Record<string, Record<string, readonly string[]>> = {}
   if (entry === undefined) return out
+  const columnsOf = (database: string, schema: string | undefined, name: string): readonly string[] =>
+    entry.descriptions[tableKey({ database, schema, table: name })]?.columns.map((column) => column.name) ?? []
   for (const [database, tables] of Object.entries(entry.tables)) {
     const names: Record<string, readonly string[]> = {}
     for (const table of tables) {
       const label = table.schema === undefined ? table.name : `${table.schema}.${table.name}`
-      names[label] = entry.descriptions[tableKey({ database, schema: table.schema, table: table.name })]?.columns.map((column) => column.name) ?? []
+      names[label] = columnsOf(database, table.schema, table.name)
     }
     out[database] = names
+  }
+  // Search hits (D28) count as listed: a table just found completes at once.
+  for (const hit of entry.search?.hits ?? []) {
+    if (hit.kind !== 'table' && hit.kind !== 'view') continue
+    const names = out[hit.database] ?? {}
+    const label = hit.schema === undefined ? hit.name : `${hit.schema}.${hit.name}`
+    if (names[label] === undefined) names[label] = columnsOf(hit.database, hit.schema, hit.name)
+    out[hit.database] = names
   }
   return out
 }
@@ -76,6 +99,13 @@ export interface BrowseStore extends Store<BrowseState> {
   killSession(id: string, sessionId: number): Promise<void>
   loadRoutines(id: string, database: string): Promise<void>
   loadRoutineSource(id: string, ref: RoutineRef): Promise<void>
+  /**
+   * Searches the connection's objects by name (M4 round 6, D28); the Host pushes the LIKE down. A text
+   * under two characters clears the search instead. Only the newest call's answer lands: an older answer
+   * that arrives late is dropped, so fast typing never shows the previous text's hits.
+   */
+  searchObjects(id: string, text: string): Promise<void>
+  clearSearch(id: string): void
   /** Drops everything cached for a connection (disconnected, edited or deleted). */
   forget(id: string): void
 }
@@ -88,6 +118,7 @@ export const EMPTY_BROWSE: ConnectionBrowse = Object.freeze({
   ddls: {}, ddlErrors: {}, loadingDdl: {},
   routines: {}, routinesErrors: {}, loadingRoutines: {},
   routineSources: {}, routineSourceErrors: {}, loadingRoutineSource: {},
+  search: null,
 })
 
 function without<T>(record: Readonly<Record<string, T>>, key: string): Readonly<Record<string, T>> {
@@ -100,6 +131,8 @@ export function createBrowseStore(api: DatabaseApi): BrowseStore {
   const patch = (id: string, fn: (entry: ConnectionBrowse) => ConnectionBrowse): void => {
     store.update((s) => ({ ...s, [id]: fn(s[id] ?? EMPTY_BROWSE) }))
   }
+  /** The search whose answer is awaited per connection; anything older is superseded. */
+  const searching = new Map<string, symbol>()
   return {
     ...store,
     async loadDatabases(id) {
@@ -181,6 +214,31 @@ export function createBrowseStore(api: DatabaseApi): BrowseStore {
       } catch (error) {
         patch(id, (e) => ({ ...e, loadingRoutineSource: { ...e.loadingRoutineSource, [key]: false }, routineSourceErrors: { ...e.routineSourceErrors, [key]: toErrorInfo(error) } }))
       }
+    },
+    async searchObjects(id, text) {
+      const trimmed = text.trim()
+      if (trimmed.length < OBJECT_SEARCH_MIN_TEXT) {
+        searching.delete(id)
+        patch(id, (e) => ({ ...e, search: null }))
+        return
+      }
+      const token = Symbol(trimmed)
+      searching.set(id, token)
+      patch(id, (e) => ({ ...e, search: { text: trimmed, hits: e.search?.text === trimmed ? e.search.hits : [], loading: true, error: null, maybeMore: false } }))
+      try {
+        const hits = await unwrap(api.searchObjects(id, { text: trimmed }))
+        if (searching.get(id) !== token) return
+        patch(id, (e) => ({ ...e, search: { text: trimmed, hits, loading: false, error: null, maybeMore: hits.length >= OBJECT_SEARCH_LIMIT } }))
+      } catch (error) {
+        if (searching.get(id) !== token) return
+        patch(id, (e) => ({ ...e, search: { text: trimmed, hits: [], loading: false, error: toErrorInfo(error), maybeMore: false } }))
+      } finally {
+        if (searching.get(id) === token) searching.delete(id)
+      }
+    },
+    clearSearch(id) {
+      searching.delete(id)
+      patch(id, (e) => (e.search === null ? e : { ...e, search: null }))
     },
     forget(id) {
       store.update((s) => {

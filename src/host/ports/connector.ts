@@ -3,7 +3,7 @@
  * compatibility promise. Optional facets are simply absent when a product lacks them.
  */
 import type {
-  DatabaseObject, DbSessionInfo, EffectiveCapabilities, Engine, Flavor, ProductRef, ResultColumn, ResultRow, RoutineObject, RoutineRef, RoutineSource,
+  DatabaseObject, DbSessionInfo, EffectiveCapabilities, Engine, Flavor, ObjectHit, ProductRef, ResultColumn, ResultRow, RoutineObject, RoutineRef, RoutineSource,
   ServerInfo, TableFacts, TableObject, TableRef, TlsMode,
 } from '../../shared/index.ts'
 
@@ -98,6 +98,23 @@ export interface MetadataReader {
   listProcedures?(database: string): Promise<readonly RoutineObject[]>
   /** The server's own source text of one routine (M3); absent with `listProcedures`. */
   getRoutineSource?(ref: RoutineRef): Promise<RoutineSource>
+  /**
+   * Tables, views, procedures and functions whose name contains `text` (M4 round 6, D28), over every
+   * database the account may see — the match is pushed down as LIKE with the user's `%` / `_` escaped
+   * (`likePattern` below). At most `options.limit` rows, sorted by name; the Domain reports
+   * `database/unsupported` where the facet is absent.
+   */
+  searchObjects?(text: string, options: { readonly limit: number }): Promise<readonly ObjectHit[]>
+}
+
+/**
+ * A substring search as a LIKE pattern: `%` on both sides, and the user's `%`, `_` and the escape
+ * character itself made literal with `escape`. Every adapter passes the result as a bound parameter
+ * and writes the matching `ESCAPE '<escape>'` clause, so the pattern never crosses a string literal.
+ */
+export function likePattern(text: string, escape: string): string {
+  const literal = text.replaceAll(escape, escape + escape).replaceAll('%', escape + '%').replaceAll('_', escape + '_')
+  return `%${literal}%`
 }
 
 export interface SessionAdmin {

@@ -1,6 +1,6 @@
 {
   "name": "dsh-data-center",
-  "version": "0.2.0-m3",
+  "version": "0.2.0-m4",
   "private": true,
   "type": "module",
   "description": "Database workbench for DeepSeek Harness: connections, a SQL editor with bounded results, and a DBA agent panel.",
@@ -23,7 +23,8 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "node --max-old-space-size=8192 node_modules/typescript/bin/tsc --noEmit",
-    "test": "node --no-warnings --test --experimental-strip-types --test-timeout=30000 \"test/**/*.test.ts\"",
+    "test": "node --no-warnings --test --experimental-strip-types --test-timeout=30000 \"test/**/*.test.ts\" && npm run test:components",
+    "test:components": "vitest run",
     "test:mysql": "node --no-warnings --test --experimental-strip-types --test-timeout=30000 test/adapters/mysql.test.ts",
     "check": "node scripts/check-boundaries.mjs && node scripts/check-manifest.mjs",
     "stage": "node scripts/build.mjs && node scripts/stage.mjs",
@@ -64,6 +65,7 @@
     "@codemirror/view": "^6.44.3",
     "@lezer/highlight": "^1.2.5",
     "codemirror": "^6.0.2",
+    "fflate": "^0.8.4",
     "mysql2": "^3.27.0",
     "oracledb": "^6.10.0",
     "pg": "^8.23.1"
@@ -87,9 +89,11 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "esbuild": "^0.25.12",
+    "jsdom": "^31.3.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "typescript": "^5.9.0",
+    "vitest": "^4.1.12",
     "zod": "4.6.6"
   }
 }

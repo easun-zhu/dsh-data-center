@@ -20,6 +20,8 @@ export interface DbRunMetaLike {
   readonly kind: 'dsh-data-center/run'
   readonly decision?: 'allow' | 'ask'
   readonly state?: string
+  /** The target as the Host names it (D27): name plus the environment label / tint when there is one. */
+  readonly connection?: { readonly name?: string; readonly environment?: string; readonly color?: string }
   readonly statements?: readonly { readonly index: number; readonly sql: string; readonly categories: readonly string[]; readonly status: string; readonly affectedRows?: number; readonly durationMs?: number }[]
   readonly results?: readonly { readonly columns: readonly { readonly name: string; readonly type: string }[]; readonly rows: readonly (readonly unknown[])[]; readonly rowCount: number; readonly truncated: boolean }[]
 }
@@ -30,6 +32,7 @@ export interface DbExplainMetaLike {
   readonly format?: 'json' | 'text'
   readonly plan?: string
   readonly summary?: { readonly nodes: readonly { readonly depth: number; readonly operation: string; readonly table?: string; readonly index?: string; readonly rows?: number; readonly cost?: number }[]; readonly tables: readonly { readonly name: string; readonly rows?: number; readonly index?: string }[] }
+  readonly connection?: { readonly name?: string; readonly environment?: string; readonly color?: string }
 }
 
 export interface CardStatement {
@@ -56,6 +59,9 @@ export interface DbCardModel {
   readonly results: readonly CardResult[]
   readonly error?: string
   readonly decision?: 'allow' | 'ask'
+  /** The target connection's environment label and tint (D27); absent when the connection has none or the record predates it. */
+  readonly environment?: string
+  readonly environmentColor?: string
 }
 
 /** The statements of a call from its arguments, before any result exists. */
@@ -126,17 +132,30 @@ export function dbRunCardModel(tool: 'db_read' | 'db_execute', view: ToolViewBlo
     state, summary: clip(summary, 80), statements, results,
     ...(errorText === undefined ? {} : { error: errorText }),
     ...(meta.decision === undefined ? {} : { decision: meta.decision }),
+    ...(meta.connection?.environment === undefined ? {} : { environment: meta.connection.environment, ...(meta.connection.color === undefined ? {} : { environmentColor: meta.connection.color }) }),
   }
 }
 
-export function dbExplainCardModel(view: ToolViewBlockLike | undefined): { readonly state: 'pending' | 'ok' | 'error'; readonly summary: string; readonly meta?: DbExplainMetaLike; readonly sql: string; readonly error?: string } {
+export interface DbExplainCardModel {
+  readonly state: 'pending' | 'ok' | 'error'
+  readonly summary: string
+  readonly meta?: DbExplainMetaLike
+  readonly sql: string
+  readonly error?: string
+  /** D27: the target's environment label and tint, when it has one. */
+  readonly environment?: string
+  readonly environmentColor?: string
+}
+
+export function dbExplainCardModel(view: ToolViewBlockLike | undefined): DbExplainCardModel {
   const phase = view?.phase ?? 'preparing'
   const block = view?.block ?? {}
   const sql = parseArgsRaw(block.argsRaw, block.args)[0] ?? ''
   if (phase !== 'result') return { state: 'pending', summary: 'explaining', sql }
   const meta = typeof block.meta === 'object' && block.meta !== null && (block.meta as { kind?: unknown }).kind === 'dsh-data-center/explain' ? block.meta as DbExplainMetaLike : undefined
+  const environment = meta?.connection?.environment === undefined ? {} : { environment: meta.connection.environment, ...(meta.connection.color === undefined ? {} : { environmentColor: meta.connection.color }) }
   if (block.isError === true) {
-    return { state: 'error', summary: 'failed', sql, error: block.error?.reason ?? block.content?.find((item) => item.type === 'text')?.text ?? block.error?.code }
+    return { state: 'error', summary: 'failed', sql, error: block.error?.reason ?? block.content?.find((item) => item.type === 'text')?.text ?? block.error?.code, ...environment }
   }
-  return { state: 'ok', summary: meta?.analyze ? 'actual plan' : 'estimated plan', sql, ...(meta === undefined ? {} : { meta }) }
+  return { state: 'ok', summary: meta?.analyze ? 'actual plan' : 'estimated plan', sql, ...(meta === undefined ? {} : { meta }), ...environment }
 }

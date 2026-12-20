@@ -8,9 +8,9 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { DEFAULT_AI_POLICY, bindingKey } from '../../src/host/domain/index.ts'
+import { DEFAULT_AI_POLICY, bindingKey, historyKey } from '../../src/host/domain/index.ts'
 import { DomainError } from '../../src/shared/index.ts'
-import { DomainConnectionStore, DomainPolicyRepository, DomainPreferences, DomainSessionBindingStore } from '../../src/host/storage/index.ts'
+import { DomainConnectionStore, DomainHistoryStore, DomainPolicyRepository, DomainPreferences, DomainSessionBindingStore } from '../../src/host/storage/index.ts'
 import { TEST_RECORD } from '../helpers/fakes.ts'
 import { DSH_SAFE_KEY_RE, fakeDataCenterDomain } from '../helpers/fake-domain.ts'
 
@@ -105,4 +105,41 @@ test('preferences: the editor strip (M3 round 11) is saved into the record next 
   const tooMany = { tabs: Array.from({ length: 101 }, (_, index) => ({ kind: 'sql', id: `t${index}`, title: 'SQL', text: '', database: null })), activeId: null }
   await assert.rejects(preferences.saveEditorLayout(tooMany as never), (error: unknown) => error instanceof DomainError && error.code === 'database/invalid-request' && JSON.stringify(error.details).includes('tabs'))
   assert.deepEqual(await preferences.editorLayout(), { tabs: [], activeId: null }, 'the refused save changed nothing')
+})
+
+test('history (M4 round 6): rows round-trip under path-safe keys, and preferences.history survives saving the editor strip and the format options', async () => {
+  const domain = fakeDataCenterDomain()
+  const store = new DomainHistoryStore(domain)
+  const key = historyKey(1_763_000_000_000, 1)
+  assert.match(key, DSH_SAFE_KEY_RE, 'the key is a file name in the per-record unit')
+  await store.put(key, { at: 1_763_000_000_000, connectionId: 'c1', database: 'app', sql: 'SELECT 1', state: 'running', truncated: false })
+  await store.put(key, { at: 1_763_000_000_000, connectionId: 'c1', database: 'app', sql: 'SELECT 1', state: 'completed', durationMs: 3, truncated: false })
+  assert.deepEqual(domain.tables.history.get(key), { at: 1_763_000_000_000, connectionId: 'c1', database: 'app', sql: 'SELECT 1', state: 'completed', durationMs: 3, truncated: false })
+  assert.deepEqual(await store.list({ connectionId: 'c1', limit: 10 }), [{ key, at: 1_763_000_000_000, connectionId: 'c1', database: 'app', sql: 'SELECT 1', state: 'completed', durationMs: 3, truncated: false }])
+  await assert.rejects(domain.tables.history.put('a:key', domain.tables.history.get(key)!), /not path-safe/, 'the fake meets the unit\'s rule for this table too')
+
+  const preferences = new DomainPreferences(domain)
+  assert.equal(await preferences.historyOptions(), null, 'never saved: enabled, the default')
+  await assert.rejects(
+    preferences.saveHistoryOptions({ enabled: 'yes' } as never),
+    (error: unknown) => error instanceof DomainError && error.code === 'database/invalid-request' && JSON.stringify(error.details).includes('enabled'),
+  )
+  assert.equal(await preferences.historyOptions(), null, 'the refused save changed nothing')
+  await preferences.saveHistoryOptions({ enabled: false })
+  assert.deepEqual(await preferences.historyOptions(), { enabled: false })
+  // M4 finding 33: the other two saves keep the switch, and the switch's save keeps them.
+  await preferences.saveEditorLayout({ tabs: [], activeId: null })
+  await preferences.saveFormatOptions({ keywordCase: 'upper', indent: 2 })
+  assert.deepEqual(await preferences.historyOptions(), { enabled: false }, 'saving the strip and the options kept the switch')
+  await preferences.saveHistoryOptions({ enabled: true })
+  assert.deepEqual(domain.tables.preferences.get('default'), {
+    layout: {}, editor: { tabs: [], activeId: null }, format: { keywordCase: 'upper', indent: 2 }, history: { enabled: true },
+  }, 'saving the switch kept the strip and the options')
+  // A record written before D29 has no `history`: it is not invented, and reads as the default.
+  await domain.tables.preferences.put('default', { layout: { root: '300px' }, editor: null, format: null })
+  await preferences.saveEditorLayout({ tabs: [], activeId: null })
+  assert.deepEqual(domain.tables.preferences.get('default'), { layout: { root: '300px' }, editor: { tabs: [], activeId: null }, format: null })
+  assert.equal(await preferences.historyOptions(), null)
+  await store.clear()
+  assert.equal(domain.tables.history.size, 0)
 })

@@ -9,6 +9,12 @@ export type ConnectionId = string
 export type RunId = string
 export type ResultId = string
 export type Engine = 'mysql' | 'postgres' | 'sqlite' | 'oracle'
+
+/** Workbench formatting preferences (M4 round 4, D31), stored in `preferences.format`; absent means the defaults. */
+export interface FormatPreferences {
+  readonly keywordCase: 'upper' | 'lower' | 'preserve'
+  readonly indent: 2 | 4 | 'tab'
+}
 export type Flavor = 'native' | 'oceanbase'
 
 export type TlsMode = 'disabled' | 'unverified' | 'verified'
@@ -22,6 +28,21 @@ export type ConnectionAuth =
   | { readonly kind: 'none' }
   | { readonly kind: 'env'; readonly passwordRef: string }
 
+/**
+ * Environment label of a connection (M4 round 5, D27): a free word such as `prod` / `uat` / `dev`,
+ * trimmed, at most `ENVIRONMENT_MAX_LENGTH` characters; empty = none. It is shown wherever the
+ * connection is named — list, toolbar, AI panel, tool card, approval summary — so a production
+ * target is recognisable before anything runs against it. Never guessed from the name.
+ */
+export const ENVIRONMENT_MAX_LENGTH = 30
+
+/**
+ * The five semantic tints of an environment (D27), mapped onto DSH's state palette: brand blue,
+ * green, amber, red, grey. `neutral` is "no tint". Semantic tokens only, so light / dark follow DSH.
+ */
+export type ConnectionColor = 'business' | 'success' | 'warn' | 'error' | 'neutral'
+export const CONNECTION_COLORS: readonly ConnectionColor[] = ['business', 'success', 'warn', 'error', 'neutral']
+
 export interface ConnectionInput {
   readonly id?: ConnectionId
   readonly name: string
@@ -34,6 +55,9 @@ export interface ConnectionInput {
   readonly auth: ConnectionAuth
   readonly tls: TlsMode
   readonly readOnly?: boolean
+  /** D27: optional on input (absent = unchanged semantics: none / neutral). */
+  readonly environment?: string
+  readonly color?: ConnectionColor
 }
 
 /** A connection as the UI sees it: no secret, plus whether the referenced credential is configured. */
@@ -51,6 +75,10 @@ export interface ConnectionView {
   readonly tls: TlsMode
   readonly readOnly: boolean
   readonly revision: number
+  /** Normalised: '' when the connection has no environment label (records from before D27 read as ''). */
+  readonly environment: string
+  /** Normalised: `neutral` when the connection carries no tint. */
+  readonly color: ConnectionColor
 }
 
 export interface ServerInfo {
@@ -517,6 +545,10 @@ export interface AgentConnectionView {
   readonly readOnly: boolean
   /** primary or a read-only comparison connection (D21). */
   readonly role: BindingRole
+  /** The environment label the user gave the connection (D27); absent when there is none. */
+  readonly environment?: string
+  /** The label's tint (D27); absent when `neutral`. */
+  readonly color?: ConnectionColor
 }
 
 export interface InspectResult {
@@ -601,4 +633,73 @@ export interface ExplainResult {
   readonly plan: string
   readonly summary?: PlanSummary
   readonly durationMs?: number
+}
+
+/* ---------- object search (M4 round 6, D28): tables, views, procedures and functions by name, over every database the account sees ---------- */
+
+export type ObjectHitKind = 'table' | 'view' | 'procedure' | 'function'
+
+/**
+ * One object whose name contains the search text. `database` means what it means for `listTables` on
+ * that engine: the schema (database) name on MySQL / OceanBase, the current database on PostgreSQL
+ * (its catalogs are per database, so the search never crosses databases there), `main` on SQLite and
+ * the owner (schema) on Oracle. `schema` is set only where the engine has a schema level inside a
+ * database (PostgreSQL).
+ */
+export interface ObjectHit {
+  readonly database: string
+  readonly schema?: string
+  readonly name: string
+  readonly kind: ObjectHitKind
+}
+
+export interface ObjectSearchRequest {
+  /** Trimmed; `%` and `_` are matched literally (every adapter escapes them before pushing LIKE down). */
+  readonly text: string
+  /** At most `limit` hits, sorted by name; absent = OBJECT_SEARCH_LIMIT. `hits.length === limit` may mean "there are more". */
+  readonly limit?: number
+}
+
+/** Shorter texts would match half of a real catalog; longer ones are a paste gone wrong. */
+export const OBJECT_SEARCH_MIN_TEXT = 2
+export const OBJECT_SEARCH_MAX_TEXT = 200
+export const OBJECT_SEARCH_LIMIT = 200
+
+/* ---------- execution history (M4 round 6, D29): the owner's manual runs, a ring of the last HISTORY_KEEP rows ---------- */
+
+export type HistoryState = 'running' | 'completed' | 'cancelled' | 'failed'
+
+/**
+ * One execution-history row as it is stored. The key is not part of the record: it is
+ * `<startedAt, 13 digits>-<seq, 4 digits>` (domain/history.ts `historyKey`), so key order is time order.
+ * Only the owner's manual runs land here — Agent runs are already in the conversation log, and a table
+ * edit's apply and the grid's own SELECT are the plugin's statements, not the user's.
+ */
+export interface HistoryRecord {
+  /** When the run started (epoch milliseconds). */
+  readonly at: number
+  readonly connectionId: ConnectionId
+  /** The database the run executed in: the tab's choice or the connection's default. */
+  readonly database: string
+  /** The script as sent, clipped to HISTORY_SQL_MAX bytes of UTF-8 (never inside a code point); `truncated` says whether it was. */
+  readonly sql: string
+  /** Absent while the run is still going. */
+  readonly durationMs?: number
+  readonly state: HistoryState
+  /** The Domain error code of a failed run (`database/…`). */
+  readonly error?: { readonly code: string }
+  readonly truncated: boolean
+}
+
+/** A history row as the UI reads it: the record plus its key — the cursor for "more" and the id to delete. */
+export interface HistoryEntry extends HistoryRecord {
+  readonly key: string
+}
+
+export const HISTORY_SQL_MAX = 65_536
+export const HISTORY_KEEP = 500
+
+/** The history switch (design: `preferences.history.enabled`, on by default). */
+export interface HistoryOptions {
+  readonly enabled: boolean
 }

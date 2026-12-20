@@ -16,7 +16,7 @@ const tick = (ms = 5): Promise<void> => new Promise((resolve) => setTimeout(reso
 
 const SQL: EditorLayout['tabs'][number] = { kind: 'sql', id: 's1', title: 'SQL 1', text: 'SELECT 1', database: null }
 const connection = (id: string): ConnectionView => ({
-  id, name: id, engine: 'mysql', flavor: 'native', host: 'h', port: 1, user: 'u', database: 'app', auth: { kind: 'none' }, credentialConfigured: true, tls: 'disabled', readOnly: false, revision: 1,
+  id, name: id, engine: 'mysql', flavor: 'native', host: 'h', port: 1, user: 'u', database: 'app', auth: { kind: 'none' }, credentialConfigured: true, tls: 'disabled', readOnly: false, revision: 1, environment: '', color: 'neutral',
 })
 
 function harness(options: { saved?: EditorLayout | null; unreachable?: boolean; connections?: ConnectionView[] } = {}) {

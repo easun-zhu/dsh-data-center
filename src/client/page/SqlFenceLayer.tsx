@@ -35,7 +35,7 @@ function SqlFenceOf(props: { readonly t: Translate; readonly code: string; reado
     <div style={{ position: 'relative' }} data-dc-sql-fence="">
       {children}
       <button
-        type="button" style={{ ...ui.buttonGhost, position: 'absolute', top: 4, right: 8, background: 'var(--dsw-alias-bg-base)' }}
+        type="button" className="dc-btn dc-btn-ghost" style={{ position: 'absolute', top: 4, right: 8, background: 'var(--dsw-alias-bg-base)' }}
         title={t('ai.openInWorkbenchHint')} data-dc-sql-open=""
         onClick={() => { workbench.openSqlInEditor(code); showWorkbench() }}
       >

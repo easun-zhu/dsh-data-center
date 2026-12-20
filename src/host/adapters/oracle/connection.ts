@@ -21,10 +21,10 @@
 import oracledb, { type BindParameters, type Connection as OraConnection } from 'oracledb'
 import {
   DomainError, atTarget, compareVersions, parseVersion,
-  type DatabaseObject, type DbSessionInfo, type EffectiveCapabilities, type ForeignKeyObject, type IndexKind, type IndexObject,
+  type DatabaseObject, type DbSessionInfo, type EffectiveCapabilities, type ForeignKeyObject, type IndexKind, type IndexObject, type ObjectHit, type ObjectHitKind,
   type ResultCell, type ResultColumn, type ResultRow, type RoutineObject, type RoutineRef, type RoutineSource, type ServerInfo, type TableFacts, type TableObject, type TableRef,
 } from '../../../shared/index.ts'
-import type { Connection, ExecuteOptions, ExecuteOutcome, MetadataReader, Planner, ResolvedConnection, SessionAdmin, TxControl } from '../../ports/index.ts'
+import { likePattern, type Connection, type ExecuteOptions, type ExecuteOutcome, type MetadataReader, type Planner, type ResolvedConnection, type SessionAdmin, type TxControl } from '../../ports/index.ts'
 import { ABORTED, mapDriverError } from './errors.ts'
 
 // Exact values (S5: the connection-level fetchAsString did not take effect, the module-level one does).
@@ -78,6 +78,16 @@ function text(value: unknown): string | undefined {
   if (value === null || value === undefined) return undefined
   const string = String(value)
   return string === '' ? undefined : string
+}
+
+/** The kind column of the object search (M4 round 6) as the four contract kinds; anything else reads as a table. */
+function hitKind(value: unknown): ObjectHitKind {
+  switch (String(value)) {
+    case 'view': return 'view'
+    case 'procedure': return 'procedure'
+    case 'function': return 'function'
+    default: return 'table'
+  }
 }
 
 /** `NUMBER(10,2)`, `VARCHAR2(100)`, `TIMESTAMP(6)`, `FLOAT(126)`… as the dictionary spells them. */
@@ -204,6 +214,22 @@ export class OracleConnection implements Connection {
           kind: String(row.OBJECT_TYPE) === 'FUNCTION' ? 'function' as const : 'procedure' as const,
           ...(String(row.OBJECT_TYPE) === 'PACKAGE' ? { comment: 'PACKAGE' } : {}),
         } satisfies RoutineObject))
+      },
+      // Every schema the account may see, filtered the way listDatabases filters it (M4 round 6):
+      // Oracle-maintained schemas stay out, the account's own is always in, and ALL_OBJECTS itself hides
+      // what the account cannot access. Identifiers are usually upper case, so both sides are uppercased;
+      // the escape character is spelled out, and an Oracle string literal is taken as written.
+      searchObjects: async (text, { limit }) => {
+        const rows = await this.#query(
+          "SELECT o.owner AS db_name, o.object_name AS name, "
+          + "CASE o.object_type WHEN 'TABLE' THEN 'table' WHEN 'VIEW' THEN 'view' WHEN 'MATERIALIZED VIEW' THEN 'view' WHEN 'PROCEDURE' THEN 'procedure' WHEN 'PACKAGE' THEN 'procedure' ELSE 'function' END AS kind "
+          + "FROM all_objects o WHERE o.object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW', 'PROCEDURE', 'FUNCTION', 'PACKAGE') "
+          + "AND o.owner IN (SELECT username FROM all_users WHERE oracle_maintained = 'N' OR username = :owner) "
+          + "AND UPPER(o.object_name) LIKE UPPER(:pattern) ESCAPE '\\' "
+          + 'ORDER BY o.object_name, o.owner FETCH FIRST :limit ROWS ONLY',
+          { owner: this.#resolved.user.toUpperCase(), pattern: likePattern(text, '\\'), limit },
+        )
+        return rows.map((row) => Object.freeze({ database: String(row.DB_NAME), name: String(row.NAME), kind: hitKind(row.KIND) }) satisfies ObjectHit)
       },
       getRoutineSource: async (ref) => {
         const type = (await this.#query(

@@ -5,10 +5,13 @@
 import type { SessionBinding } from '../../shared/index.ts'
 import { unwrap, type DatabaseApi } from '../remote/index.ts'
 import { createAiStore, AiSessions, type AiSessionServices, type AiStore } from './ai.ts'
+import { createPreferencesStore, type PreferencesStore } from './preferences.ts'
 import { createBrowseStore, type BrowseStore } from './browse.ts'
 import { createConnectionsStore, type ConnectionsStore } from './connections.ts'
+import { createDetailRequestStore, type DetailRequestStore } from './detail-request.ts'
 import { createEditorStore, type EditorStore } from './editor.ts'
 import { attachEditorPersistence } from './editor-persistence.ts'
+import { createHistoryStore, type HistoryStore } from './history.ts'
 import { createResultsStore, type ResultsStore } from './results.ts'
 import { createSettingsStore, type SettingsStore } from './settings.ts'
 import { createTableEditStore, type TableEditStore } from './table-edit.ts'
@@ -16,10 +19,13 @@ import { createTransactionsStore, type TransactionsStore } from './transactions.
 
 export * from './snapshot.ts'
 export * from './ai.ts'
+export * from './preferences.ts'
 export * from './browse.ts'
 export * from './connections.ts'
+export * from './detail-request.ts'
 export * from './editor.ts'
 export * from './editor-persistence.ts'
+export * from './history.ts'
 export * from './mention.ts'
 export * from './results.ts'
 export * from './settings.ts'
@@ -34,6 +40,12 @@ export interface Workbench {
   readonly results: ResultsStore
   readonly settings: SettingsStore
   readonly ai: AiStore
+  /** Workbench preferences (M4 round 4): the formatter options. */
+  readonly preferences: PreferencesStore
+  /** "Open this object" requests from the object search to a connection's detail tab (M4 round 6, D28). */
+  readonly detailRequests: DetailRequestStore
+  /** The execution history mirror and its switch (M4 round 6, D29). */
+  readonly history: HistoryStore
   /** Table data editing sessions, one per open table (M3). */
   readonly tableEdit: TableEditStore
   /** Managed transactions per SQL tab (M3): the Host's lease mirror and the tab's commit mode. */
@@ -81,6 +93,8 @@ export function createWorkbench(api: DatabaseApi, services?: AiSessionServices):
   const results = createResultsStore(api)
   const transactions = createTransactionsStore(api)
   const ai = createAiStore(api)
+  const preferences = createPreferencesStore(api)
+  void preferences.load()
   const aiSessions = services === undefined ? undefined : new AiSessions({ services, api, store: ai })
   transactions.start()
   return {
@@ -91,6 +105,9 @@ export function createWorkbench(api: DatabaseApi, services?: AiSessionServices):
     results,
     settings: createSettingsStore(api),
     ai,
+    preferences,
+    detailRequests: createDetailRequestStore(),
+    history: createHistoryStore(api),
     tableEdit,
     transactions,
     aiSessions,

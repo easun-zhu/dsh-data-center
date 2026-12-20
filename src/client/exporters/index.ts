@@ -1,13 +1,22 @@
 /**
- * Result exporters (design §2 `exporters/`, M3 round 5): CSV / JSON / Markdown / INSERT statements from a
- * result tab's columns and rows. Pure functions over shared types — no store, no DOM; the download is the
- * page's job. Values are the cells exactly as the grid shows them: numbers and booleans typed, binary as a
- * tagged `hex:` string, everything else text, NULL as null.
+ * Result exporters (design §2 `exporters/`, M3 round 5; HTML / XML / XLSX in M4 round 8, §3.10 D30): CSV /
+ * JSON / Markdown / INSERT statements / HTML / XML / XLSX from a result tab's columns and rows. Pure
+ * functions over shared types — no store, no DOM; the download is the page's job. Values are the cells
+ * exactly as the grid shows them: numbers and booleans typed, binary as a tagged `hex:` string, everything
+ * else text, NULL as null.
  */
 import type { Engine, ResultCell, ResultColumn, ResultRow } from '../../shared/index.ts'
+import { toHtml } from './html.ts'
+import { toXml } from './xml.ts'
+import { toXlsx } from './xlsx.ts'
 
-export type ExportFormat = 'csv' | 'json' | 'markdown' | 'insert'
-export const EXPORT_FORMATS: readonly ExportFormat[] = Object.freeze(['csv', 'json', 'markdown', 'insert'])
+export { toHtml, type HtmlMeta } from './html.ts'
+export { toXml } from './xml.ts'
+export { toXlsx } from './xlsx.ts'
+
+export type ExportFormat = 'csv' | 'json' | 'markdown' | 'insert' | 'html' | 'xml' | 'xlsx'
+/** Menu order of the export `<select>`; the M4 formats follow the M3 four. */
+export const EXPORT_FORMATS: readonly ExportFormat[] = Object.freeze(['csv', 'json', 'markdown', 'insert', 'html', 'xml', 'xlsx'])
 
 export interface ExportOptions {
   /** Quoting and literals of `insert` follow the engine. */
@@ -18,16 +27,42 @@ export interface ExportOptions {
   readonly rowsPerStatement?: number
   /** What CSV and Markdown print for NULL; a spreadsheet shows nothing. */
   readonly nullText?: string
-  /** File-name timestamp; injectable for tests. */
+  /** HTML's caption names the connection and the statement; the other formats do not use them. */
+  readonly connection?: string
+  readonly statement?: string
+  /** File-name timestamp and the HTML caption's time; injectable for tests. */
   readonly now?: Date
 }
 
-export interface ExportFile {
+/** A text format's file (CSV, JSON, Markdown, INSERT, HTML, XML). */
+export interface TextExportFile {
   readonly text: string
   readonly filename: string
   readonly mime: string
 }
 
+/** XLSX: the zipped workbook as bytes; the page wraps them in a Blob. */
+export interface BinaryExportFile {
+  readonly bytes: Uint8Array<ArrayBuffer>
+  readonly filename: string
+  readonly mime: string
+}
+
+/** Narrow on `text` (or let `exportFilePart` do it): the compiler then keeps a bytes-less read impossible. */
+export type ExportFile = TextExportFile | BinaryExportFile
+
+/** The one Blob part of a file — its text, or XLSX's bytes: `new Blob([exportFilePart(file)], { type: file.mime })`. */
+export function exportFilePart(file: ExportFile): string | Uint8Array<ArrayBuffer> {
+  return 'text' in file ? file.text : file.bytes
+}
+
+/**
+ * The overloads keep `exportRows('insert', …).text` typed as a string for a literal text format (the grid
+ * copies a row as INSERT through here); a format chosen at runtime resolves to the union.
+ */
+export function exportRows(format: Exclude<ExportFormat, 'xlsx'>, columns: readonly ResultColumn[], rows: readonly ResultRow[], options: ExportOptions): TextExportFile
+export function exportRows(format: 'xlsx', columns: readonly ResultColumn[], rows: readonly ResultRow[], options: ExportOptions): BinaryExportFile
+export function exportRows(format: ExportFormat, columns: readonly ResultColumn[], rows: readonly ResultRow[], options: ExportOptions): ExportFile
 export function exportRows(format: ExportFormat, columns: readonly ResultColumn[], rows: readonly ResultRow[], options: ExportOptions): ExportFile {
   const stamp = (options.now ?? new Date()).toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
   switch (format) {
@@ -43,6 +78,16 @@ export function exportRows(format: ExportFormat, columns: readonly ResultColumn[
       }
       return { text: toInserts(columns, rows, options.engine, options.table.trim(), options.rowsPerStatement ?? 100), filename: `export-${stamp}.sql`, mime: 'text/plain;charset=utf-8' }
     }
+    case 'html':
+      return {
+        text: toHtml(columns, rows, { connection: options.connection, statement: options.statement, exportedAt: options.now }),
+        filename: `export-${stamp}.html`,
+        mime: 'text/html;charset=utf-8',
+      }
+    case 'xml':
+      return { text: toXml(columns, rows), filename: `export-${stamp}.xml`, mime: 'application/xml;charset=utf-8' }
+    case 'xlsx':
+      return { bytes: toXlsx(columns, rows), filename: `export-${stamp}.xlsx`, mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }
   }
 }
 
@@ -59,6 +104,20 @@ export function toCsv(columns: readonly ResultColumn[], rows: readonly ResultRow
   for (const row of rows) lines.push(columns.map((_column, index) => csvCell(row[index] ?? null, nullText)).join(','))
   // The BOM is what makes Excel on Windows open a UTF-8 file as UTF-8; other tools ignore it.
   return `\uFEFF${lines.join('\r\n')}\r\n`
+}
+
+/* ---------- TSV: what the clipboard wants (Excel / Numbers paste a tab-separated block into cells) ---------- */
+
+function tsvCell(cell: ResultCell, nullText: string): string {
+  // Tabs and line breaks inside a cell would split it in the paste target; spaces keep the block rectangular.
+  return cell === null ? nullText : String(cell).replace(/[\t\r\n]+/g, ' ')
+}
+
+/** Tab-separated, no quoting, NULL as the given text (empty by default, so a paste shows a blank cell). */
+export function toTsv(columns: readonly ResultColumn[], rows: readonly ResultRow[], nullText = ''): string {
+  const lines = [columns.map((column) => tsvCell(column.name, '')).join('\t')]
+  for (const row of rows) lines.push(columns.map((_column, index) => tsvCell(row[index] ?? null, nullText)).join('\t'))
+  return `${lines.join('\n')}\n`
 }
 
 /* ---------- JSON: an array of objects, cells typed as the grid has them ---------- */
