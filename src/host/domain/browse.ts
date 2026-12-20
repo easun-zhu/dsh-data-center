@@ -9,7 +9,7 @@
 import {
   DomainError,
   type BrowseState, type DatabaseObject, type DbSessionInfo, type EffectiveCapabilities, type ErrorInfo, type IndexObject, type RowIdentity, type ServerInfo,
-  type TableDescription, type TableFacts, type TableObject, type TableRef,
+  type RoutineObject, type RoutineRef, type RoutineSource, type TableDescription, type TableFacts, type TableObject, type TableRef,
 } from '../../shared/index.ts'
 import type { Connection } from '../ports/index.ts'
 import { toErrorInfo } from './runner.ts'
@@ -48,6 +48,19 @@ export function assertTableRef(ref: TableRef): void {
   requireName(ref.database, 'database')
   requireName(ref.table, 'table')
   if (ref.schema !== undefined) requireName(ref.schema, 'schema')
+}
+
+/** `{ database, name, kind }` with non-blank names and a known kind; also what the routine entry points check (M3). */
+export function assertRoutineRef(ref: RoutineRef): void {
+  if (ref === null || typeof ref !== 'object') {
+    throw new DomainError('database/invalid-request', 'A routine reference { database, name, kind } is required.', { field: 'ref' })
+  }
+  requireName(ref.database, 'database')
+  requireName(ref.name, 'name')
+  if (ref.schema !== undefined) requireName(ref.schema, 'schema')
+  if (ref.kind !== 'procedure' && ref.kind !== 'function') {
+    throw new DomainError('database/invalid-request', 'kind must be procedure or function.', { field: 'kind' })
+  }
 }
 
 /**
@@ -153,8 +166,25 @@ export class BrowseConnections {
     return this.#read(id, 'DDL', (connection) => connection.metadata?.getDdl?.(ref))
   }
 
+  /** Stored procedures and functions of one database (M3); `database/unsupported` where the product has none. */
+  async listProcedures(id: string, database: string): Promise<readonly RoutineObject[]> {
+    requireName(database, 'database')
+    return this.#read(id, 'routine metadata', (connection) => connection.metadata?.listProcedures?.(database))
+  }
+
+  /** The server's own source text of one routine (M3). */
+  async getRoutineSource(id: string, ref: RoutineRef): Promise<RoutineSource> {
+    assertRoutineRef(ref)
+    return this.#read(id, 'routine source', (connection) => connection.metadata?.getRoutineSource?.(ref))
+  }
+
   async listSessions(id: string): Promise<readonly DbSessionInfo[]> {
     return this.#read(id, 'session listing', (connection) => connection.sessions?.list())
+  }
+
+  /** Ends another server session over the held (or a transient) connection (M3 会话管理). */
+  async killSession(id: string, sessionId: number): Promise<void> {
+    await this.#read(id, 'session kill', (connection) => connection.sessions?.kill(sessionId))
   }
 
   /**

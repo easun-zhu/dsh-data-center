@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { connectionIssues, firstConnectionIssue } from '../../src/shared/index.ts'
+import { connectionIssues, connectionTarget, firstConnectionIssue, requiredConnectionFields } from '../../src/shared/index.ts'
 import { TEST_INPUT } from '../helpers/fakes.ts'
 
 const none = { ...TEST_INPUT, auth: { kind: 'none' as const } }
@@ -48,4 +48,33 @@ test('connection rules: issues come in form order and the Host refuses the first
   const issues = connectionIssues({ ...TEST_INPUT, name: '', port: 70000, tls: 'maybe', auth: { kind: 'env', passwordRef: 'x y' } })
   assert.deepEqual(issues.map((issue) => issue.field), ['name', 'port', 'auth.passwordRef', 'tls'])
   assert.equal(firstConnectionIssue({ ...TEST_INPUT, name: '', port: 70000 })?.rule, 'required')
+})
+
+test('connection rules: SQLite asks for the database file instead of host / port / user (M3)', () => {
+  const sqlite = { ...none, engine: 'sqlite' as const, host: '', port: 0, user: '', database: 'D:\\data\\app.db' }
+  assert.deepEqual(connectionIssues(sqlite), [])
+  assert.deepEqual(connectionIssues({ ...sqlite, database: '  ' }), [{ field: 'database', rule: 'required' }])
+  assert.deepEqual(connectionIssues({ ...sqlite, database: ':memory:' }), [])
+  assert.deepEqual(connectionIssues({ ...sqlite, port: Number.NaN, host: undefined }), [], 'the network fields are not judged')
+  assert.deepEqual(connectionIssues({ ...sqlite, tls: 'maybe' }), [{ field: 'tls', rule: 'bad-tls' }])
+  assert.deepEqual(connectionIssues({ ...sqlite, auth: { kind: 'env', passwordRef: 'x y' } }), [{ field: 'auth.passwordRef', rule: 'bad-ref' }])
+  assert.deepEqual(requiredConnectionFields('sqlite'), ['name', 'database'])
+  assert.deepEqual(requiredConnectionFields('mysql'), ['name', 'host', 'port', 'user'])
+  assert.deepEqual(requiredConnectionFields(undefined), ['name', 'host', 'port', 'user'])
+})
+
+test('connection target: servers show host:port/db, SQLite shows its file', () => {
+  assert.equal(connectionTarget({ engine: 'mysql', host: '127.0.0.1', port: 3308, database: 'app' }), '127.0.0.1:3308/app')
+  assert.equal(connectionTarget({ engine: 'postgres', host: 'h', port: 5432, database: '' }), 'h:5432')
+  assert.equal(connectionTarget({ engine: 'sqlite', host: '', port: 0, database: 'D:\\data\\app.db' }), 'D:\\data\\app.db')
+  assert.equal(connectionTarget({ engine: 'sqlite', host: '', port: 0 }), '')
+})
+
+test('connection rules: Oracle needs every network field and the service name in the database field (M3)', () => {
+  const oracle = { ...none, engine: 'oracle' as const, database: 'FREEPDB1' }
+  assert.deepEqual(connectionIssues(oracle), [])
+  assert.deepEqual(connectionIssues({ ...oracle, database: '' }), [{ field: 'database', rule: 'required' }])
+  assert.deepEqual(connectionIssues({ ...oracle, host: '', database: '  ' }), [{ field: 'host', rule: 'required' }, { field: 'database', rule: 'required' }])
+  assert.deepEqual(connectionIssues({ ...oracle, port: 0 }), [{ field: 'port', rule: 'port-range' }])
+  assert.deepEqual(requiredConnectionFields('oracle'), ['name', 'host', 'port', 'user', 'database'])
 })

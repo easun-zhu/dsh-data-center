@@ -6,6 +6,7 @@ import {
   releaseAfterRun,
   type LeasedConnection,
   type TxConnectionProvider,
+  type TxLeaseEvent,
   type TxOwner,
 } from '../../src/host/domain/tx-leases.ts'
 
@@ -392,4 +393,111 @@ test('R5: auto-commit release rolls back a missed BEGIN; unknown state or failed
     assert.equal(provider.released.length, 0)
     assert.deepEqual(provider.destroyed, [c])
   }
+})
+
+/* ---------- M3 round 4: what the workbench's 提交 / 回滚 need — lookup by tab, streaming use, discard, events ---------- */
+
+test('M3: txOf / list find a tab\'s lease with its database and statement count; other owners and kinds stay apart', async () => {
+  const { manager } = make()
+  assert.equal(manager.txOf(tabA), undefined)
+  assert.deepEqual(manager.list(), [])
+  const first = await manager.begin(tabA, 'conn-a', 'app')
+  const edit: TxOwner = { kind: 'table-edit', editId: 'edit-1' }
+  await manager.begin(edit, 'conn-a')
+  const view = manager.txOf(tabA)!
+  assert.equal(view.id, first)
+  assert.equal(view.database, 'app')
+  assert.equal(view.statements, 0)
+  assert.equal(view.busy, false)
+  assert.equal(manager.txOf(tabB), undefined)
+  assert.equal(manager.txOf(edit)!.owner.kind, 'table-edit')
+  assert.equal(manager.list().length, 2)
+  assert.equal(await manager.begin(tabA, 'conn-a', 'other').then(() => 'second lease allowed', (error: DomainError) => error.code), 'second lease allowed', 'the one-per-tab rule lives in the service, not here')
+})
+
+test('M3: withLeaseIterable streams while the lease is busy, counts the run, and keeps a second run waiting', async () => {
+  const { manager } = make()
+  const txId = await manager.begin(tabA, 'conn-a')
+  const events: TxLeaseEvent[] = []
+  manager.onEvent((event) => events.push(event))
+  const seen: string[] = []
+  /** A run that yields once, waits on its gate, then yields again; `seen` records what the lease looked like when it entered. */
+  async function* work(label: string, gate?: Promise<void>): AsyncIterable<string> {
+    seen.push(`${label}:busy=${manager.txOf(tabA)!.busy}`)
+    yield label
+    if (gate !== undefined) await gate
+    yield `${label}-2`
+  }
+  for await (const item of manager.withLeaseIterable(txId, tabA, () => work('one'))) seen.push(item)
+  assert.deepEqual(seen, ['one:busy=true', 'one', 'one-2'])
+  assert.equal(manager.txOf(tabA)!.statements, 1)
+  assert.equal(manager.txOf(tabA)!.busy, false)
+  // Two runs at once: the second waits for the first instead of interleaving on the pinned connection.
+  const a: string[] = []
+  const b: string[] = []
+  let openGate: (() => void) | undefined
+  const gate = new Promise<void>((resolve) => { openGate = resolve })
+  const runA = (async () => { for await (const item of manager.withLeaseIterable(txId, tabA, () => work('a', gate))) a.push(item) })()
+  await tick()
+  assert.deepEqual(a, ['a'], 'the first run has yielded once and is parked on its gate, holding the lease')
+  assert.equal(manager.txOf(tabA)!.busy, true)
+  const runB = (async () => { for await (const item of manager.withLeaseIterable(txId, tabA, () => work('b'))) b.push(item) })()
+  await tick()
+  assert.deepEqual(b, [], 'the second run is parked while the first is busy')
+  assert.equal(seen.includes('b:busy=true'), false, 'the second run has not entered the lease yet')
+  openGate!()
+  await runA
+  await runB
+  assert.deepEqual(b, ['b', 'b-2'])
+  assert.equal(seen.includes('b:busy=true'), true, 'the second run entered after the first left')
+  assert.equal(manager.txOf(tabA)!.statements, 3)
+  // Lifecycle as observed (the listener was attached after begin): changed on every enter and leave — three runs.
+  assert.deepEqual(events.map((event) => event.type), Array<string>(6).fill('changed'))
+  await manager.commit(txId, tabA)
+  assert.equal(events.at(-1)!.type, 'committed')
+  assert.equal(manager.txOf(tabA), undefined)
+  assert.deepEqual(manager.list(), [])
+})
+
+test('M3: discard rolls back if it can and destroys the connection regardless; the lease is gone and reported', async () => {
+  const { provider, manager } = make()
+  const events: TxLeaseEvent[] = []
+  manager.onEvent((event) => events.push(event))
+  const txId = await manager.begin(tabA, 'conn-a')
+  const connection = provider.created[0]!
+  await manager.discard(txId, tabA)
+  assert.equal(connection.rollbackCount, 1)
+  assert.equal(provider.released.length, 0)
+  assert.deepEqual(provider.destroyed, [connection])
+  assert.equal(manager.txOf(tabA), undefined)
+  assert.equal(events.at(-1)!.type, 'destroyed')
+  await assert.rejects(manager.discard(txId, tabA), errorCode('database/tx-not-found'))
+  // A failing rollback still destroys; a busy lease is refused by name.
+  const second = await manager.begin(tabB, 'conn-b')
+  provider.created[1]!.failRollback = true
+  await manager.discard(second, tabB)
+  assert.deepEqual(provider.destroyed, [connection, provider.created[1]!])
+  const third = await manager.begin(tabA, 'conn-a')
+  const busy = manager.withLease(third, tabA, () => new Promise<void>(() => undefined))
+  await tick()
+  await assert.rejects(manager.discard(third, tabA), errorCode('database/tx-busy'))
+  void busy
+})
+
+test('M3: a failed commit or rollback reports destroyed; the idle sweep reports rolled-back', async () => {
+  const { provider, manager } = make({ idleMs: 10 })
+  const events: TxLeaseEvent[] = []
+  manager.onEvent((event) => events.push(event))
+  const failing = await manager.begin(tabA, 'conn-a')
+  provider.created[0]!.failCommit = true
+  await assert.rejects(manager.commit(failing, tabA))
+  assert.equal(events.at(-1)!.type, 'destroyed')
+  let clock = 0
+  const timed = new TxManager(new FakeProvider(), { idleMs: 10, now: () => clock, newId: () => 'timed' })
+  const timedEvents: TxLeaseEvent[] = []
+  timed.onEvent((event) => timedEvents.push(event))
+  await timed.begin(tabB, 'conn-b')
+  clock = 11
+  assert.equal(await timed.sweepIdle(), 1)
+  assert.equal(timedEvents.at(-1)!.type, 'rolled-back')
 })

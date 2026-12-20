@@ -3,11 +3,12 @@
  * Nothing above `host/` sees a KvTable or a CredentialRef: the service talks to ConnectionStore,
  * PolicyRepository and CredentialResolver only.
  */
-import { DomainError, type AiPolicy, type ConnectionId, type SessionBinding } from '../../shared/index.ts'
+import { DomainError, type AiPolicy, type ConnectionId, type EditorLayout, type SessionBinding } from '../../shared/index.ts'
 import { bindingKey, type ConnectionRecord, type ConnectionStore, type CredentialResolver, type PolicyRepository, type SessionBindingStore } from '../domain/index.ts'
-import type { DataCenterDomain, Preferences } from './spec.ts'
+import { editorLayoutRecord, type DataCenterDomain, type Preferences } from './spec.ts'
 
 const POLICY_KEY = 'default'
+const PREFERENCES_KEY = 'default'
 
 export class DomainConnectionStore implements ConnectionStore {
   readonly #domain: DataCenterDomain
@@ -64,6 +65,28 @@ export class DomainPreferences {
   async layout(): Promise<Readonly<Record<string, string>>> {
     const record: Preferences | undefined = this.#domain.table('preferences').get('default')
     return record === undefined ? {} : record.layout
+  }
+
+  /** The editor strip as it was last saved (design §12); null before the first save. */
+  async editorLayout(): Promise<EditorLayout | null> {
+    return this.#domain.table('preferences').get(PREFERENCES_KEY)?.editor ?? null
+  }
+
+  /**
+   * Replaces the editor strip, keeping the splitter positions; the record is validated here first so
+   * an oversized or malformed strip is refused with a reason instead of failing inside the storage
+   * domain. `put` rather than `update`: the record may not exist yet.
+   */
+  async saveEditorLayout(layout: EditorLayout): Promise<void> {
+    const parsed = editorLayoutRecord.safeParse(layout)
+    if (!parsed.success) {
+      throw new DomainError('database/invalid-request', 'The editor layout could not be saved: it is malformed or too large.', {
+        fields: parsed.error.issues.map((issue) => issue.path.join('.')),
+      })
+    }
+    const table = this.#domain.table('preferences')
+    const current = table.get(PREFERENCES_KEY)
+    await table.put(PREFERENCES_KEY, { layout: current?.layout ?? {}, editor: parsed.data as unknown as EditorLayout })
   }
 }
 

@@ -7,7 +7,7 @@
  * names it back through the tools' `target` argument. Pure helpers first (tested in Node), the DSH
  * `InputTriggerSource` adapter last; nothing here talks to a driver.
  */
-import type { ConnectionView, SessionBinding } from '../../shared/index.ts'
+import { connectionTarget, type ConnectionView, type SessionBinding } from '../../shared/index.ts'
 import type {
   CandidateRequest, ClientSessionContext, HeaderRequest, InputTriggerCandidate, InputTriggerPick, InputTriggerSource, PickOutcome,
 } from '@deepseek-ai/dsh-client-ui-input-trigger/client'
@@ -68,7 +68,7 @@ export function connectionMentionCandidates(deps: MentionCandidatesDeps, session
         return {
           name: connection.name,
           label: mentionText(connection.name),
-          description: `${connection.engine} ${connection.host}:${connection.port}${connection.database === '' ? '' : ` / ${connection.database}`}`,
+          description: `${connection.engine} ${connectionTarget(connection)}`,
           value: mentionRef(connection.id),
           drill: true,
           section: deps.t('mention.section'),
@@ -101,7 +101,9 @@ export function serializeMention(connections: readonly ConnectionView[], ref: st
   const connection = connections.find((candidate) => candidate.id === connectionId)
   if (connection === undefined) return parseMentionRef(ref).connectionId
   const scope = database ?? (connection.database === '' ? null : connection.database)
-  return `${mentionText(connection.name, database)} — database connection "${connection.name}" (${connection.engine} ${connection.host}:${connection.port}${scope === null ? '' : `, database ${scope}`}). Use it through the database tools' \`target\` argument.`
+  // Servers: engine host:port (the database follows as `database X`); SQLite: the file.
+  const where = connection.engine === 'sqlite' ? connection.database : `${connection.host}:${connection.port}`
+  return `${mentionText(connection.name, database)} — database connection "${connection.name}" (${connection.engine} ${where}${scope === null ? '' : `, database ${scope}`}). Use it through the database tools' \`target\` argument.`
 }
 
 export interface ConnectionMentionDeps {

@@ -4,8 +4,8 @@
  *   1. shared/ depends on zod (and node builtins) only.
  *   2. Host: remote → domain → ports ← adapters; tools/index/config → domain; storage and ai are reached
  *      only through domain; adapters never reference domain.
- *   3. Client: page → views/stores → remote → shared; page → editor/grid; editor/grid import shared and
- *      their own module only (the editor brings CodeMirror, the grid stays free of it).
+ *   3. Client: page → views/stores → remote → shared; page → editor/grid/exporters; editor/grid/exporters
+ *      import shared and their own module only (the editor brings CodeMirror, the grid stays free of it).
  *   4. Across modules only `<module>/index.ts` may be imported; deep paths stay inside their module.
  *   5. Client never references Host code; drivers (`mysql2`, `pg`) live only in their adapter folder;
  *      Host-side DSH packages are imported only by host/.
@@ -36,13 +36,14 @@ const ALLOWED = {
   'host/storage': ['host/domain'],
   'host/ai': ['host/domain'],
   // Client entries may wire any Client module.
-  [CLIENT]: [CLIENT, 'client/page', 'client/views', 'client/stores', 'client/remote', 'client/editor', 'client/grid'],
-  'client/page': ['client/views', 'client/stores', 'client/editor', 'client/grid'],
+  [CLIENT]: [CLIENT, 'client/page', 'client/views', 'client/stores', 'client/remote', 'client/editor', 'client/grid', 'client/exporters'],
+  'client/page': ['client/views', 'client/stores', 'client/editor', 'client/grid', 'client/exporters'],
   'client/views': ['client/stores', 'client/grid'],
   'client/stores': ['client/remote'],
   'client/remote': [],
   'client/editor': [],
   'client/grid': [],
+  'client/exporters': [],
 }
 /** Every module may import shared/ (through its index). */
 const ALWAYS = [SHARED]
@@ -50,14 +51,16 @@ const ALWAYS = [SHARED]
 /** Bare-package rules per half. */
 const BARE = {
   [SHARED]: { allow: ['zod'], builtin: true },
-  host: { allow: ['@deepseek-ai/*', 'zod', 'mysql2', 'pg'], builtin: true },
+  host: { allow: ['@deepseek-ai/*', 'zod', 'mysql2', 'pg', 'oracledb'], builtin: true },
   client: { allow: ['@deepseek-ai/*', 'react', 'react/jsx-runtime', 'react-dom'], builtin: false },
   // CodeMirror lives only in client/editor (design §4: the editor is the one place that needs it).
   'client/editor': { allow: ['@deepseek-ai/*', 'react', 'react/jsx-runtime', 'react-dom', 'codemirror', '@codemirror/*', '@lezer/*'], builtin: false },
 }
 
 /** Driver package → the only folder that may import it. */
-const DRIVER_HOMES = { mysql2: 'host/adapters/mysql', pg: 'host/adapters/postgres' }
+const DRIVER_HOMES = { mysql2: 'host/adapters/mysql', pg: 'host/adapters/postgres', oracledb: 'host/adapters/oracle' }
+/** Built-in modules that stand in for a driver → the only folder that may import them. */
+const BUILTIN_DRIVER_HOMES = { 'node:sqlite': 'host/adapters/sqlite' }
 
 function walk(dir, out = []) {
   for (const entry of readdirSync(dir)) {
@@ -140,7 +143,14 @@ for (const file of walk(ROOT)) {
     // A module's own rule (client/editor may import CodeMirror) wins over the half's rule.
     const rules = BARE[module] ?? BARE[half]
     if (rules === undefined) { errors.push(`${at}: no bare-import rule for module ${module}`); continue }
-    if (specifier.startsWith('node:')) continue
+    if (specifier.startsWith('node:')) {
+      // A built-in that stands in for a driver (node:sqlite) lives only in its adapter folder.
+      const builtinHome = BUILTIN_DRIVER_HOMES[specifier]
+      if (builtinHome !== undefined && dir.split(sep).join('/') !== builtinHome) {
+        errors.push(`${at}: "${specifier}" is imported outside ${builtinHome}`)
+      }
+      continue
+    }
     if (rules.builtin && isBuiltin(specifier)) continue
     const pkg = specifier.startsWith('@') ? specifier.split('/').slice(0, 2).join('/') : specifier.split('/')[0]
     const driverHome = DRIVER_HOMES[pkg]

@@ -13,9 +13,9 @@ import { randomUUID } from 'node:crypto'
 import {
   DomainError,
   type AiPolicy, type AiPolicySettings, type BrowseState, type ConnectionInput, type ConnectionView, type DatabaseObject,
-  type DbSessionInfo, type ErrorInfo, type ExecutionLimits, type ResultPage, type RunEvent, type RunId, type RunRequest,
-  type RunStatus, type ServerInfo, type SessionBinding, type TableDescription, type TableEditPreview, type TableEditRequest, type TableEditResult,
-  type TableObject, type TableRef, type TableRowPage,
+  type DbSessionInfo, type ErrorInfo, type ExecutionLimits, type WorkbenchExplainRequest, type WorkbenchExplainResult, type ResultPage, type RoutineObject, type RoutineRef, type RoutineSource,
+  type RunEvent, type RunId, type RunRequest, type RunStatus, type ServerInfo, type SessionBinding, type TableDescription,
+  type TableEditPreview, type TableEditRequest, type TableEditResult, type TableObject, type TableRef, type TableRowPage, type TxEvent, type TxView,
 } from '../../shared/index.ts'
 import type { Connection } from '../ports/index.ts'
 import { callerFromToolInvocation, requireOwner, SessionBindings, type AgentCaller, type Caller, type OwnerCaller, type SessionBindingStore, type ToolInvocationIdentity } from './authorization.ts'
@@ -25,12 +25,15 @@ import { ConnectionRegistry, type ConnectionRecord } from './connections.ts'
 import { RunEvents } from './events.ts'
 import { decideManual } from './policy.ts'
 import type { PolicyRepository, PolicyService } from './policy.ts'
+import { summarizePlan } from './plan-summary.ts'
 import { ResultStore } from './result-store.ts'
 import { PerRunConnectionProvider } from './run-connection.ts'
 import { RunRunner, toErrorInfo, type LeasedDbConnection } from './runner.ts'
 import { RunRegistry } from './runs.ts'
 import { analyzeSql, type AnalyzedStatement } from './sql-risk.ts'
-import { TxManager, releaseAfterRun, type ConnectionCompletion, type LeasedConnection, type ReleaseOutcome, type TxConnectionProvider, type TxOwner } from './tx-leases.ts'
+import {
+  TxManager, releaseAfterRun, type ConnectionCompletion, type LeasedConnection, type ReleaseOutcome, type TxConnectionProvider, type TxLeaseView, type TxOwner,
+} from './tx-leases.ts'
 import { applyTableEditPreview, buildTableEditPreview, editMetadataOf, rowsAsObjects, tableRowsSql, type EditStatementExecutor } from './table-edit.ts'
 
 export interface DatabaseServiceDeps {
@@ -78,6 +81,27 @@ function validateRunRequest(req: RunRequest): void {
   for (const field of ['origin', 'sessionId', 'agentId', 'txId']) {
     if (field in req) throw new DomainError('database/invalid-request', `"${field}" is Host-owned and cannot be supplied.`, { field })
   }
+  if (req.tabId !== undefined && (typeof req.tabId !== 'string' || req.tabId === '')) {
+    throw new DomainError('database/invalid-request', 'tabId must be a non-empty string when supplied.', { field: 'tabId' })
+  }
+}
+
+function requireTabId(tabId: unknown): asserts tabId is string {
+  if (typeof tabId !== 'string' || tabId === '') {
+    throw new DomainError('database/invalid-request', 'A SQL tab id is required.', { field: 'tabId' })
+  }
+}
+
+/** Only the owner's editor-tab leases are the client's business; a table edit's lease is internal. */
+function txViewOf(lease: TxLeaseView): TxView | undefined {
+  if (lease.owner.kind !== 'editor-tab') return undefined
+  return Object.freeze({
+    tabId: lease.owner.tabId, connectionId: lease.connectionId, database: lease.database, startedAt: lease.startedAt, statements: lease.statements, busy: lease.busy,
+  })
+}
+
+function txViewsOf(leases: readonly TxLeaseView[]): readonly TxView[] {
+  return Object.freeze(leases.map(txViewOf).filter((view): view is TxView => view !== undefined))
 }
 
 export class DatabaseService {
@@ -95,6 +119,7 @@ export class DatabaseService {
   readonly #bindingStore: SessionBindingStore | undefined
   readonly #newId: () => string
   readonly #now: () => number
+  readonly #sweep: NodeJS.Timeout
   /** The Agent entry (design §6 `prepareAgent / executeAgent`, §10): read-only handle, see agent.ts. */
   readonly agent: AgentGateway
 
@@ -110,6 +135,9 @@ export class DatabaseService {
     this.#runner = new RunRunner({ results: this.#results, now: this.#now })
     this.#provider = new PerRunConnectionProvider(deps.connections)
     this.#tx = new TxManager(this.#provider, { idleMs: this.#limits.txIdleMs, now: this.#now })
+    // Idle transactions roll back by themselves (D12): the sweep runs on the Host clock and the mirror hears of it.
+    this.#sweep = setInterval(() => { void this.#tx.sweepIdle().catch(() => undefined) }, 30_000)
+    this.#sweep.unref?.()
     this.#browse = new BrowseConnections({ open: async (id) => this.#connections.open(await this.#connections.get(id)) })
     this.#bindings = deps.bindings ?? new SessionBindings()
     this.#bindingStore = deps.bindingStore
@@ -275,9 +303,94 @@ export class DatabaseService {
     return this.#browse.getDdl(id, ref)
   }
 
+  /** Stored procedures and functions of one database (M3); `database/unsupported` where the product has none. */
+  async listProcedures(caller: Caller, id: string, database: string): Promise<readonly RoutineObject[]> {
+    requireOwner(caller)
+    return this.#browse.listProcedures(id, database)
+  }
+
+  /** The server's own source text of one routine (M3). */
+  async getRoutineSource(caller: Caller, id: string, ref: RoutineRef): Promise<RoutineSource> {
+    requireOwner(caller)
+    return this.#browse.getRoutineSource(id, ref)
+  }
+
   async listDbSessions(caller: Caller, id: string): Promise<readonly DbSessionInfo[]> {
     requireOwner(caller)
     return this.#browse.listSessions(id)
+  }
+
+  /** Owner: ends another server session (M3 会话管理); the listing connection's own session is refused. */
+  async killDbSession(caller: Caller, id: string, sessionId: number): Promise<void> {
+    requireOwner(caller)
+    if (!Number.isInteger(sessionId) || sessionId < 0) {
+      throw new DomainError('database/invalid-request', 'sessionId must be a non-negative integer.', { field: 'sessionId' })
+    }
+    await this.#browse.killSession(id, sessionId)
+  }
+
+  /* ---------- owner: managed transactions (design D12, M3): a lease is addressed by its tab, never by an id ---------- */
+
+  /** Owner: the tab's transaction starts on a pinned connection of `connectionId`, opened in `database`. */
+  async beginTx(caller: Caller, tabId: string, connectionId: string, database: string | null = null): Promise<TxView> {
+    requireOwner(caller)
+    requireTabId(tabId)
+    if (database !== null && (typeof database !== 'string' || database.trim() === '')) {
+      throw new DomainError('database/invalid-request', 'database must be a non-empty name when supplied.', { field: 'database' })
+    }
+    const record = await this.#connections.get(connectionId)
+    const owner: TxOwner = { kind: 'editor-tab', tabId }
+    // One transaction per tab (the toolbar has one 提交 / 回滚 pair per tab): a second begin is refused by name.
+    if (this.#tx.txOf(owner) !== undefined) {
+      throw new DomainError('database/tx-busy', 'This editor tab already holds a transaction; commit or roll it back first.', {
+        tabId, reason: 'already-holds-transaction',
+      })
+    }
+    await this.#tx.begin(owner, record.id, database ?? undefined)
+    const view = txViewOf(this.#tx.txOf(owner)!)
+    if (view === undefined) throw new DomainError('database/tx-uncertain', 'The transaction could not be observed after it began.', { tabId })
+    return view
+  }
+
+  /** Owner: commits the tab's transaction and releases its connection; `tx-not-found` when the tab holds none. */
+  async commitTx(caller: Caller, tabId: string): Promise<void> {
+    await this.#finishTx(caller, tabId, 'commit')
+  }
+
+  /** Owner: rolls the tab's transaction back (also what a closing tab does). */
+  async rollbackTx(caller: Caller, tabId: string): Promise<void> {
+    await this.#finishTx(caller, tabId, 'rollback')
+  }
+
+  /** Every transaction the owner's SQL tabs hold right now (the mirror after a reload). */
+  async transactions(caller: Caller): Promise<readonly TxView[]> {
+    requireOwner(caller)
+    return txViewsOf(this.#tx.list())
+  }
+
+  /** `tx/*` events for the Remote `watch` stream; table-edit leases are not reported. */
+  onTxEvent(listener: (event: TxEvent) => void): () => void {
+    return this.#tx.onEvent((event) => {
+      const tx = txViewOf(event.lease)
+      if (tx === undefined) return
+      const snapshot = txViewsOf(this.#tx.list())
+      if (event.type === 'begun' || event.type === 'changed') {
+        listener(Object.freeze({ type: event.type === 'begun' ? 'tx/begun' : 'tx/changed', tx, snapshot }))
+        return
+      }
+      listener(Object.freeze({ type: `tx/${event.type}`, tabId: tx.tabId, connectionId: tx.connectionId, snapshot }))
+    })
+  }
+
+  async #finishTx(caller: Caller, tabId: string, action: 'commit' | 'rollback'): Promise<void> {
+    requireOwner(caller)
+    requireTabId(tabId)
+    const owner: TxOwner = { kind: 'editor-tab', tabId }
+    const lease = this.#tx.txOf(owner)
+    if (lease === undefined) {
+      throw new DomainError('database/tx-not-found', 'This editor tab holds no transaction.', { tabId })
+    }
+    await this.#tx[action](lease.id, owner)
   }
 
   /* ---------- owner: manual run (the only road to a driver) ---------- */
@@ -287,13 +400,28 @@ export class DatabaseService {
     validateRunRequest(req)
     const runId = this.#newId()
     const record = await this.#connections.get(req.connectionId)
-    const leased = await this.#provider.acquire(record.id, req.database)
+    // A run on a tab that holds a transaction (M3) stays on the pinned connection: the lease decides
+    // the connection and the database, and nothing is released until the user commits or rolls back.
+    const txOwner: TxOwner | undefined = req.tabId === undefined ? undefined : { kind: 'editor-tab', tabId: req.tabId }
+    const held = txOwner === undefined ? undefined : this.#tx.txOf(txOwner)
+    if (held !== undefined) this.#assertRunOnLease(held, record, req.database)
     let handedToRunner = false
+    let fresh: LeasedDbConnection | undefined
+    let forward: (() => void) | undefined
     try {
-      const capabilities = await leased.connection.effectiveCapabilities()
+      if (held === undefined) fresh = await this.#provider.acquire(record.id, req.database)
+      // A fresh run reads its capabilities from its own connection; a lease run from the pinned connection
+      // it is about to use — neither opens a second dial for a probe.
+      const capabilities = fresh !== undefined
+        ? await fresh.connection.effectiveCapabilities()
+        : await (this.#tx.peek(held!.id, txOwner!) as LeasedDbConnection).connection.effectiveCapabilities()
       const statements = analyzeSql(req.sql, capabilities.product.engine, { stringEscapes: capabilities.stringEscapes })
       if (statements.length === 0) throw new DomainError('database/invalid-request', 'The script contains no statement.', { field: 'sql' })
-      const decision = decideManual(statements, { readOnly: capabilities.readOnly })
+      let decision = decideManual(statements, { readOnly: capabilities.readOnly })
+      // Raw BEGIN/COMMIT in a script get a lease of their own (D12); on a tab that already holds one they are refused.
+      if (held !== undefined && decision.outcome === 'allow' && decision.requiresScriptLease) {
+        decision = Object.freeze({ outcome: 'deny', reasons: Object.freeze([Object.freeze({ code: 'raw-transaction-control' as const })]) })
+      }
       if (decision.outcome === 'deny') {
         throw new DomainError('database/policy-denied', 'The connection refuses this script.', {
           connectionId: record.id,
@@ -310,25 +438,27 @@ export class DatabaseService {
       // One controller for the whole run: the caller's transport signal and the registry's cancel()
       // both reach it; the runner adds its own timeout on top.
       const controller = new AbortController()
-      const forward = (): void => { controller.abort(signal.reason ?? 'user') }
+      forward = (): void => { controller.abort(signal.reason ?? 'user') }
       if (signal.aborted) forward()
       else signal.addEventListener('abort', forward, { once: true })
       this.#runs.start(runId, record.id, initial, controller)
       handedToRunner = true
-      const release = (completion: ConnectionCompletion): Promise<ReleaseOutcome> => releaseAfterRun(this.#provider, leased, completion)
-      const run = this.#runner.run({
+      const runInput = (leased: LeasedDbConnection, release: (completion: ConnectionCompletion) => Promise<ReleaseOutcome>) => ({
         runId, connectionId: record.id, leased, statements, maxRows, stopOnError,
         timeoutMs: this.#limits.queryTimeoutMs, signal: controller.signal, release,
       })
+      const pinned = held!
+      const run = fresh !== undefined
+         ? this.#runner.run(runInput(fresh, (completion) => releaseAfterRun(this.#provider, fresh!, completion)))
+         : this.#runOnLease(pinned, txOwner!, runInput)
       for await (const event of run) {
         if (isFinal(event)) this.#runs.finish(runId, event.status)
         this.#events.emit(event)
         yield event
       }
-      signal.removeEventListener('abort', forward)
     } catch (error) {
       if (!handedToRunner) {
-        await releaseAfterRun(this.#provider, leased, 'unknown').catch(() => 'destroyed' as const)
+        if (fresh !== undefined) await releaseAfterRun(this.#provider, fresh, 'unknown').catch(() => 'destroyed' as const)
         throw error
       }
       // The runner reports its own failures as events; anything else here is a bug worth surfacing.
@@ -341,7 +471,50 @@ export class DatabaseService {
       const event: RunEvent = { type: 'run/failed', runId, error: info, status }
       this.#events.emit(event)
       yield event
+    } finally {
+      if (forward !== undefined) signal.removeEventListener('abort', forward)
     }
+  }
+
+  /**
+   * A run on a lease must target what the lease pinned: another connection, or another database than
+   * the pinned connection was opened in, would silently run somewhere else than the user is looking at.
+   */
+  #assertRunOnLease(held: TxLeaseView, record: ConnectionRecord, database: string | undefined): void {
+    const tabId = held.owner.kind === 'editor-tab' ? held.owner.tabId : ''
+    if (held.connectionId !== record.id) {
+      throw new DomainError('database/tx-busy', 'This editor tab holds a transaction on another connection; commit or roll it back first.', {
+        tabId, reason: 'other-connection', connectionId: record.id, heldConnectionId: held.connectionId,
+      })
+    }
+    const leaseDatabase = held.database ?? record.database
+    const runDatabase = database ?? record.database
+    if (leaseDatabase !== runDatabase) {
+      throw new DomainError('database/tx-busy', 'This editor tab holds a transaction in another database; commit or roll it back first.', {
+        tabId, reason: 'other-database', database: runDatabase, heldDatabase: leaseDatabase,
+      })
+    }
+  }
+
+  /**
+   * The lease stays busy for the whole run (a second run on the tab waits), and the pinned connection
+   * stays with it: only a run that left the driver state unknown (a cancelled or timed-out statement)
+   * ends the lease — rolled back if the driver still can, destroyed either way — and only once the
+   * lease is idle again, since a busy lease refuses to be discarded.
+   */
+  async *#runOnLease(
+    held: TxLeaseView,
+    owner: TxOwner,
+    input: (leased: LeasedDbConnection, release: (completion: ConnectionCompletion) => Promise<ReleaseOutcome>) => Parameters<RunRunner['run']>[0],
+  ): AsyncIterable<RunEvent> {
+    let unknown = false
+    yield* this.#tx.withLeaseIterable(held.id, owner, (connection) =>
+      this.#runner.run(input(connection as LeasedDbConnection, async (completion) => {
+        if (completion !== 'unknown') return 'released'
+        unknown = true
+        return 'destroyed'
+      })))
+    if (unknown) await this.#tx.discard(held.id, owner)
   }
 
   async cancel(caller: Caller, runId: RunId): Promise<boolean> {
@@ -360,6 +533,81 @@ export class DatabaseService {
     requireOwner(caller)
     this.#results.sweepExpired()
     return this.#results.page(resultId, cursor ?? undefined, limit ?? 200)
+  }
+
+  /* ---------- owner: EXPLAIN from the toolbar (M3 计划树) ---------- */
+
+  /**
+   * The toolbar's EXPLAIN: the active tab's single statement through the planner facet, on a dedicated
+   * connection. An estimated plan admits what servers explain — reads and writes; ANALYZE really runs the
+   * statement, so it admits plain reads only (design §8). The connection is released like a run's: a plan
+   * that was interrupted or failed leaves the driver state unknown and the connection destroyed.
+     */
+  async explainManual(caller: Caller, req: WorkbenchExplainRequest, signal: AbortSignal = new AbortController().signal): Promise<WorkbenchExplainResult> {
+    requireOwner(caller)
+    if (req === null || typeof req !== 'object') throw new DomainError('database/invalid-request', 'An explain request is required.')
+    if (typeof req.connectionId !== 'string' || req.connectionId === '') throw new DomainError('database/invalid-request', 'connectionId is required.', { field: 'connectionId' })
+    if (typeof req.sql !== 'string' || req.sql.trim() === '') throw new DomainError('database/invalid-request', 'sql is required.', { field: 'sql' })
+    if (req.analyze !== undefined && typeof req.analyze !== 'boolean') throw new DomainError('database/invalid-request', 'analyze must be a boolean.', { field: 'analyze' })
+    if (req.database !== undefined && (typeof req.database !== 'string' || req.database.trim() === '')) {
+      throw new DomainError('database/invalid-request', 'database must be a non-empty name when supplied.', { field: 'database' })
+    }
+    const record = await this.#connections.get(req.connectionId)
+    const leased = await this.#provider.acquire(record.id, req.database)
+    // One controller for the plan: the caller's signal and the query timeout both reach the planner.
+    const controller = new AbortController()
+    const forward = (): void => { controller.abort(signal.reason ?? 'user') }
+    if (signal.aborted) forward()
+    else signal.addEventListener('abort', forward, { once: true })
+    const timer = setTimeout(() => controller.abort('timeout'), this.#limits.queryTimeoutMs)
+    timer.unref?.()
+    let completion: ConnectionCompletion = 'clean'
+    let asked = false
+    try {
+      const caps = await leased.connection.effectiveCapabilities()
+      const statements = analyzeSql(req.sql, caps.product.engine, { stringEscapes: caps.stringEscapes })
+      if (statements.length !== 1) {
+        throw new DomainError('database/invalid-request', 'EXPLAIN takes exactly one statement.', { field: 'sql', count: statements.length })
+      }
+      const statement = statements[0]!
+      const analyze = req.analyze === true
+      if (analyze && !caps.explainAnalyze) {
+        throw new DomainError('database/version-unsupported', 'This server cannot EXPLAIN ANALYZE; ask for the estimated plan.', {
+          capability: 'explainAnalyze', product: caps.product.displayName, version: caps.version,
+        })
+      }
+      const plainRead = !statement.locks && statement.categories.length > 0 && statement.categories.every((category) => category === 'read')
+      const explainable = statement.categories.length > 0 && statement.categories.every((category) => category === 'read' || category === 'insert' || category === 'update' || category === 'delete')
+      if (!explainable) {
+        throw new DomainError('database/invalid-request', 'This statement cannot be explained.', { field: 'sql', categories: statement.categories })
+      }
+      if (analyze && !plainRead) {
+        throw new DomainError('database/policy-denied', 'EXPLAIN ANALYZE runs the statement; it is for plain reads only. Writes go through a normal run.', {
+          connectionId: record.id, reasons: [{ code: 'analyze-write', category: statement.categories.find((category) => category !== 'read') ?? 'other' }],
+        })
+      }
+      const decision = decideManual([statement], { readOnly: caps.readOnly })
+      if (decision.outcome === 'deny') {
+        throw new DomainError('database/policy-denied', 'The connection refuses this statement.', { connectionId: record.id, readOnly: caps.readOnly, reasons: decision.reasons })
+      }
+      const planner = leased.connection.planner
+      if (planner === undefined) throw new DomainError('database/unsupported', 'This connection does not support EXPLAIN.', { capability: 'EXPLAIN' })
+      asked = true
+      const outcome = await planner.explain(statement.rawSql, { analyze, signal: controller.signal })
+      const summary = outcome.format === 'json' ? summarizePlan(caps.product.engine, outcome.plan) : undefined
+      return Object.freeze({
+        connectionId: record.id, sql: statement.rawSql, analyze, format: outcome.format, plan: outcome.plan,
+        ...(summary === undefined ? {} : { summary }), durationMs: outcome.durationMs,
+      } satisfies WorkbenchExplainResult)
+    } catch (error) {
+      // A plan the server was asked for and did not deliver leaves the driver state open to doubt.
+      completion = asked ? (controller.signal.aborted ? 'unknown' : 'dirty') : 'clean'
+      throw error
+    } finally {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', forward)
+      await releaseAfterRun(this.#provider, leased, completion).catch(() => 'destroyed' as const)
+    }
   }
 
   /* ---------- owner: table data editing (design D17, M3) ---------- */
@@ -462,6 +710,7 @@ export class DatabaseService {
   }
 
   async shutdown(): Promise<void> {
+    clearInterval(this.#sweep)
     this.#runs.cancelAll()
     await this.#tx.shutdown()
     await this.#browse.shutdown()

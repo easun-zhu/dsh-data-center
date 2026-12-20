@@ -99,6 +99,22 @@ function summarizePostgres(value: unknown, nodes: PlanNode[], tables: Map<string
   if (Array.isArray(children)) summarizePostgres(children, nodes, tables, depth + 1)
 }
 
+/**
+ * OceanBase's `EXPLAIN FORMAT=JSON` (MySQL mode, 4.4) answers a flat array of operators — `{ ID, OPERATOR,
+ * NAME, "EST.ROWS", "EST.TIME(us)" }` — one node each, in plan order; `NAME` is the table (or the
+ * index) the operator works on.
+ */
+function summarizeOceanbase(parsed: unknown, nodes: PlanNode[], tables: Map<string, PlanTable>): boolean {
+  if (!Array.isArray(parsed) || parsed.length === 0 || !parsed.every((entry) => isObject(entry) && entry.OPERATOR !== undefined)) return false
+  for (const entry of parsed as Record<string, unknown>[]) {
+    if (nodes.length >= MAX_NODES) break
+    const table = typeof entry.NAME === 'string' && entry.NAME !== '' ? entry.NAME : undefined
+    nodes.push({ depth: 0, operation: String(entry.OPERATOR), ...(table === undefined ? {} : { table }), rows: numberish(entry['EST.ROWS']) })
+    if (table !== undefined && !tables.has(table) && tables.size < MAX_TABLES) tables.set(table, { name: table, rows: numberish(entry['EST.ROWS']) })
+  }
+  return true
+}
+
 /** Builds the summary from the server's JSON plan; `undefined` when the text is not parseable JSON (other engines: nodes only). */
 export function summarizePlan(engine: string, plan: string): PlanSummary | undefined {
   let parsed: unknown
@@ -110,6 +126,7 @@ export function summarizePlan(engine: string, plan: string): PlanSummary | undef
   const nodes: PlanNode[] = []
   const tables = new Map<string, PlanTable>()
   if (engine === 'postgres') summarizePostgres(parsed, nodes, tables, 0)
+  else if (summarizeOceanbase(parsed, nodes, tables)) void 0
   else summarizeMysql(isObject(parsed) && isObject(parsed.query_block) ? parsed.query_block : parsed, nodes, tables, 0, 'query_block')
   if (nodes.length === 0) return undefined
   return Object.freeze({ nodes: Object.freeze(nodes.map((node) => Object.freeze(node))), tables: Object.freeze([...tables.values()].map((table) => Object.freeze(table))) })

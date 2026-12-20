@@ -33,7 +33,7 @@ export const TOOL_SURFACES = Object.freeze({
   }),
 } as const)
 
-export const INSPECT_ACTIONS: readonly InspectAction[] = Object.freeze(['serverInfo', 'objects', 'describe', 'ddl', 'sessions'])
+export const INSPECT_ACTIONS: readonly InspectAction[] = Object.freeze(['serverInfo', 'objects', 'describe', 'ddl', 'routines', 'sessions'])
 
 export type AgentToolName = keyof typeof TOOL_SURFACES
 export type SqlAgentToolName = 'db_read' | 'db_explain' | 'db_execute'
@@ -156,7 +156,7 @@ export interface InspectRequest {
   readonly action: InspectAction
   /** Required by describe / ddl. */
   readonly ref?: TableRef
-  /** Accepted by objects: which database's tables to list; absent lists databases. */
+  /** Accepted by objects (which database's tables; absent lists databases) and required by routines (which database's procedures and functions). */
   readonly scope?: { readonly database?: string }
 }
 
@@ -170,7 +170,7 @@ function requireName(value: unknown, field: string): string {
   return value.trim()
 }
 
-/** db_inspect arguments: a closed action list, `ref` only where a table is needed, `scope` only for objects. */
+/** db_inspect arguments: a closed action list, `ref` only where a table is needed, `scope` for objects and routines. */
 export function inspectRequest(rawArgs: unknown): InspectRequest {
   const args = validateToolArguments('db_inspect', rawArgs)
   const action = args.action
@@ -192,7 +192,7 @@ export function inspectRequest(rawArgs: unknown): InspectRequest {
     invalid(`ref is not accepted by action "${action}".`, { field: 'ref' })
   }
   let scope: { database?: string } | undefined
-  if (action === 'objects') {
+  if (action === 'objects' || action === 'routines') {
     if (args.scope !== undefined) {
       const raw = requireObject(args.scope, 'scope', '{ database? }')
       for (const key of Object.keys(raw)) {
@@ -200,6 +200,7 @@ export function inspectRequest(rawArgs: unknown): InspectRequest {
       }
       scope = Object.freeze(raw.database === undefined ? {} : { database: requireName(raw.database, 'scope.database') })
     }
+    if (action === 'routines' && scope?.database === undefined) invalid('routines needs scope.database.', { field: 'scope.database' })
   } else if (args.scope !== undefined) {
     invalid(`scope is not accepted by action "${action}".`, { field: 'scope' })
   }

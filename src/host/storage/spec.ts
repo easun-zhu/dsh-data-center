@@ -10,7 +10,7 @@
  */
 import { defineDomain, domainTable, type DomainSpec } from '@deepseek-ai/dsh-storage-domain'
 import z, { type ZodType } from 'zod'
-import type { AiPolicy, SessionBinding } from '../../shared/index.ts'
+import type { AiPolicy, EditorLayout, SessionBinding } from '../../shared/index.ts'
 import type { ConnectionRecord } from '../domain/index.ts'
 
 const engine = z.enum(['mysql', 'postgres', 'sqlite', 'oracle'])
@@ -53,16 +53,48 @@ export const aiPolicyRecord = z.object({
   revision: z.number().int().nonnegative(),
 })
 
-/** Splitter positions (design §4) as CSS length strings; keyed by splitter name. */
+/** Bounds of the persisted editor strip (design §12): the record is one JSON document, so both stay finite. */
+export const EDITOR_TABS_MAX = 100
+export const EDITOR_TEXT_MAX = 1_000_000
+
+/** The editor strip as persisted; validated at the durable boundary like every other record. */
+export const editorLayoutRecord = z.object({
+  tabs: z.array(z.discriminatedUnion('kind', [
+    z.object({
+      kind: z.literal('sql'),
+      id: z.string().min(1).max(64),
+      title: z.string().max(200),
+      text: z.string().max(EDITOR_TEXT_MAX),
+      database: z.object({ connectionId: z.string().min(1), name: z.string() }).nullable(),
+    }),
+    z.object({
+      kind: z.literal('connection'),
+      id: z.string().min(1).max(64),
+      title: z.string().max(200),
+      connectionId: z.string().min(1),
+    }),
+  ])).max(EDITOR_TABS_MAX),
+  activeId: z.string().nullable(),
+})
+
+/**
+ * Splitter positions (design §4) as CSS length strings, keyed by splitter name; `editor` is the editor
+ * strip as the user left it (design §12 store `editor`: SQL text, each tab's database, detail tabs,
+ * the active tab — never transactions or runs).
+ */
 export interface Preferences {
   readonly layout: Readonly<Record<string, string>>
+  /** Added in M3 round 11; records written before it have no field and read as "nothing to restore". */
+  readonly editor?: EditorLayout | null
 }
 
 /**
  * Workbench conversation → connection binding (design §5.2, D15 / D21): one row per conversation and
- * connection, keyed `<sessionId>::<connectionId>` (rows written before D21 were keyed by the session
- * alone and carry no `role`: they read as the primary). A conversation whose connection was deleted
- * keeps its row as history; the tools then fail with connection-not-found.
+ * connection, keyed `bindingKey(sessionId, connectionId)` = `<sessionId>__<connectionId>` with each id
+ * escaped to the per-record key alphabet (`[a-zA-Z0-9_-]`, which every key here must match because it
+ * becomes a file name). Rows written before D21 were keyed by the session id alone and carry no `role`:
+ * they read as the primary. A conversation whose connection was deleted keeps its row as history; the
+ * tools then fail with connection-not-found.
  */
 export const sessionBindingRecord = z.object({
   sessionId: z.string().min(1),
@@ -97,7 +129,10 @@ const rawSpec = {
   tables: {
     connections: table<ConnectionRecord>(connectionRecord as unknown as ZodType<ConnectionRecord>),
     policy: table<AiPolicy>(aiPolicyRecord as unknown as ZodType<AiPolicy>),
-    preferences: table<Preferences>(z.object({ layout: z.record(z.string(), z.string()) }) as unknown as ZodType<Preferences>),
+    preferences: table<Preferences>(z.object({
+      layout: z.record(z.string(), z.string()),
+      editor: editorLayoutRecord.nullable().optional() as unknown as ZodType<EditorLayout | null | undefined>,
+    }) as unknown as ZodType<Preferences>),
     // Table names must match /^[a-z][a-z0-9_]*$/ (storage-domain spec rule).
     ai_sessions: table<SessionBinding>(sessionBindingRecord as unknown as ZodType<SessionBinding>),
     diagnostics: table<DiagnosticRecord>(diagnosticRecord as unknown as ZodType<DiagnosticRecord>),

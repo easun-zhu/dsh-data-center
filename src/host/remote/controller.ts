@@ -13,14 +13,16 @@ import {
   type Caller,
 } from '../domain/index.ts'
 import {
-  DshCredentialResolver, DomainConnectionStore, DomainPolicyRepository, DomainSessionBindingStore, openDataCenterDomain,
+  DshCredentialResolver, DomainConnectionStore, DomainPolicyRepository, DomainPreferences, DomainSessionBindingStore, openDataCenterDomain,
   type CredentialServiceLike, type DataCenterDomain, type DiagnosticRecord,
 } from '../storage/index.ts'
 import {
   DomainError,
-  type AiPolicy, type AiPolicySettings, type BrowseState, type ConnectionInput, type ConnectionView, type DatabaseObject,
-  type DbSessionInfo, type ResultPage, type RunEvent, type RunRequest, type RunStatus, type ServerInfo, type SessionBinding, type TableDescription,
-  type TableEditPreview, type TableEditRequest, type TableEditResult, type TableObject, type TableRef, type TableRowPage,
+  type AiPolicy, type AiPolicySettings, type BrowseState, type ConnectionInput, type ConnectionView, type DatabaseObject, type EditorLayout,
+  type DbSessionInfo, type ResultPage, type RoutineObject, type RoutineRef, type RoutineSource,
+  type RunEvent, type RunRequest, type RunStatus, type ServerInfo, type SessionBinding, type TableDescription,
+  type TableEditPreview, type TableEditRequest, type TableEditResult, type TableObject, type TableRef, type TableRowPage, type TxEvent, type TxView,
+  type WorkbenchExplainRequest, type WorkbenchExplainResult,
 } from '../../shared/index.ts'
 
 const POLICY_KEY = 'default'
@@ -44,6 +46,7 @@ export class DatabaseController extends TypertRemoteService {
   // check through a Proxy ("Cannot read from private field", M0 UI round 1). check-boundaries enforces it.
   private storageDomain: DataCenterDomain | undefined
   private domainService: DatabaseService | undefined
+  private preferences: DomainPreferences | undefined
   private readonly ready: Promise<void>
   /** Counter keeping diagnostics keys unique within one millisecond. */
   private traceSeq = 0
@@ -86,6 +89,7 @@ export class DatabaseController extends TypertRemoteService {
   private async open(): Promise<void> {
     const domain = await openDataCenterDomain(this.ctx.storageDomain)
     this.storageDomain = domain
+    this.preferences = new DomainPreferences(domain)
     const policyTable = domain.table('policy')
     if (policyTable.get(POLICY_KEY) === undefined) await policyTable.put(POLICY_KEY, DEFAULT_AI_POLICY)
     const credentials = this.ctx.get('credentials') as CredentialServiceLike | undefined
@@ -196,8 +200,76 @@ export class DatabaseController extends TypertRemoteService {
     return this.guarded((service, caller) => service.listDbSessions(caller, id))
   }
 
-  /* ---------- manual run ---------- */
+  /** Ends another server session of the connection (M3 会话管理). */
+  @Remote
+  killDbSession(id: string, sessionId: number): Promise<void> {
+    return this.guarded((service, caller) => service.killDbSession(caller, id, sessionId))
+  }
 
+  /** Stored procedures and functions of one database (M3 存储过程). */
+  @Remote
+  listProcedures(id: string, database: string): Promise<readonly RoutineObject[]> {
+    return this.guarded((service, caller) => service.listProcedures(caller, id, database))
+  }
+
+  /** The server's own source text of one routine (M3 存储过程). */
+  @Remote
+  getRoutineSource(id: string, ref: RoutineRef): Promise<RoutineSource> {
+    return this.guarded((service, caller) => service.getRoutineSource(caller, id, ref))
+  }
+
+  /* ---------- managed transactions (design D12, M3): the client addresses a lease by its tab ---------- */
+
+  @Remote
+  beginTx(tabId: string, connectionId: string, database?: string | null): Promise<TxView> {
+    return this.guarded((service, caller) => service.beginTx(caller, tabId, connectionId, database ?? null))
+  }
+
+  @Remote
+  commitTx(tabId: string): Promise<void> {
+    return this.guarded((service, caller) => service.commitTx(caller, tabId))
+  }
+
+  @Remote
+  rollbackTx(tabId: string): Promise<void> {
+    return this.guarded((service, caller) => service.rollbackTx(caller, tabId))
+  }
+
+  /** Every transaction the owner's SQL tabs hold (the mirror's catch-up after a reload). */
+  @Remote
+  transactions(): Promise<readonly TxView[]> {
+    return this.guarded((service, caller) => service.transactions(caller))
+  }
+
+  /**
+   * The `tx/*` event stream (design §12 `tx/changed`): stays open until the caller cancels it. Every
+   * event carries the owner's whole transaction snapshot, so a client that reopens it needs no replay.
+   */
+  @Remote({ mode: 'stream' })
+  async *watch(signal: AbortSignal): AsyncIterable<TxEvent> {
+    const service = await this.service()
+    this.caller()
+    const queue: TxEvent[] = []
+    let wake: (() => void) | undefined
+    let closed = false
+    const off = service.onTxEvent((event) => { queue.push(event); wake?.() })
+    signal.addEventListener('abort', () => { closed = true; wake?.() }, { once: true })
+    try {
+      while (!closed) {
+        const event = queue.shift()
+        if (event !== undefined) {
+          yield event
+          continue
+        }
+        await new Promise<void>((resolve) => { wake = resolve })
+        wake = undefined
+      }
+    } finally {
+      off()
+    }
+  }
+
+  /* ---------- manual run ---------- */
   /** The run's event stream; the first event is `run/started`, the last one of run/completed|cancelled|failed. */
   @Remote({ mode: 'stream' })
   async *run(req: RunRequest, signal: AbortSignal): AsyncIterable<RunEvent> {
@@ -223,6 +295,12 @@ export class DatabaseController extends TypertRemoteService {
   @Remote
   resultPage(runId: string, resultId: string, cursor?: string | null, limit?: number): Promise<ResultPage> {
     return this.guarded((service, caller) => service.resultPage(caller, runId, resultId, cursor, limit))
+  }
+
+  /** The toolbar's EXPLAIN (M3 计划树): one statement through the planner facet; ANALYZE only for plain reads. */
+  @Remote
+  explain(req: WorkbenchExplainRequest): Promise<WorkbenchExplainResult> {
+    return this.guarded((service, caller) => service.explainManual(caller, req))
   }
 
   /* ---------- table data editing (design D17, M3) ---------- */
@@ -255,6 +333,20 @@ export class DatabaseController extends TypertRemoteService {
   @Remote
   updateAiPolicy(patch: Partial<AiPolicySettings>): Promise<AiPolicy> {
     return this.guarded((service, caller) => service.updateAiPolicy(caller, patch))
+  }
+
+  /* ---------- workbench preferences (design §12) ---------- */
+
+  /** The editor strip as the user left it (design §12 store `editor`): tabs in order and the active one; null before the first save. */
+  @Remote
+  editorLayout(): Promise<EditorLayout | null> {
+    return this.guarded(async () => this.preferences!.editorLayout())
+  }
+
+  /** Persists the editor strip: SQL text, each tab's database and the active tab; transactions and runs never land here. */
+  @Remote
+  saveEditorLayout(layout: EditorLayout): Promise<void> {
+    return this.guarded(async () => { await this.preferences!.saveEditorLayout(layout) })
   }
 
   /* ---------- conversation ↔ connection bindings (design §5.2) ---------- */

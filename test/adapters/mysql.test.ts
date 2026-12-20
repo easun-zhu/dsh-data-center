@@ -9,8 +9,9 @@ import test from 'node:test'
 import mysql from 'mysql2/promise'
 import { DomainError, type ResultRow } from '../../src/shared/index.ts'
 import { buildTableEditPreview, deriveRowIdentity, editMetadataOf, editParam, rowsAsObjects, summarizePlan } from '../../src/host/domain/index.ts'
-import type { ResolvedConnection } from '../../src/host/ports/index.ts'
+import type { ExecuteOutcome, ResolvedConnection } from '../../src/host/ports/index.ts'
 import { MySqlAdapter, foldIndexRows, mapDriverError, toCell } from '../../src/host/adapters/mysql/index.ts'
+import { TEXT_PROTOCOL } from '../../src/host/adapters/mysql/connection.ts'
 
 const TARGET = process.env.DC_MYSQL_URL ?? 'mysql://root:root@127.0.0.1:3308/'
 const parsed = new URL(TARGET)
@@ -41,6 +42,11 @@ const available = await reachable(Number(parsed.port || 3306), parsed.hostname)
 const skip = (reason: string): string => `${reason} (${TARGET})`
 const DB = 'dc_m0_probe'
 const signal = new AbortController().signal
+
+/** The first cell of a rows outcome, as text. */
+function firstCell(outcome: ExecuteOutcome): string {
+  return String([...(outcome as unknown as { rows: readonly (readonly unknown[])[] }).rows][0]![0])
+}
 
 /**
  * Tables need a schema; the probe database is created and dropped by the test itself over the text
@@ -212,6 +218,69 @@ test('mysql: metadata lists databases and tables from information_schema; root s
   } finally {
     await connection.close()
   }
+})
+
+test('mysql: killing another session ends it (KILL); the own session and a gone id are refused by name, and the listing marks itself', { skip: available ? false : skip('MySQL not reachable') }, async () => {
+  const victim = await adapter.connect(resolved())
+  const connection = await adapter.connect(resolved())
+  try {
+    const probe = await victim.execute('SELECT CONNECTION_ID() AS id', { maxRows: 1, signal })
+    assert.equal(probe.kind, 'rows')
+    const id = Number(firstCell(probe))
+    const sessions = await connection.sessions!.list()
+    const mine = sessions.filter((session) => session.self === true)
+    assert.equal(mine.length, 1, 'exactly the listing connection is marked as itself')
+    assert.equal(sessions.find((session) => session.id === id)?.self, undefined, 'the victim is somebody else')
+    await assert.rejects(connection.sessions!.kill(mine[0]!.id), (error: unknown) => (error as DomainError).code === 'database/invalid-request')
+    await assert.rejects(connection.sessions!.kill(1.5), (error: unknown) => (error as DomainError).code === 'database/invalid-request')
+    await assert.rejects(connection.sessions!.kill(9_999_999), (error: unknown) => (error as DomainError).code === 'database/object-not-found')
+    await connection.sessions!.kill(id)
+    await assert.rejects(
+      victim.execute('SELECT 1', { maxRows: 1, signal }),
+      (error: unknown) => error instanceof DomainError && /connection-refused|connection-lost|driver|closed/.test(error.code),
+    )
+    assert.equal((await connection.sessions!.list()).some((session) => session.id === id), false, 'the listing no longer shows it')
+  } finally {
+    await connection.close()
+    await victim.close().catch(() => undefined)
+  }
+})
+
+test('mysql: routines list procedures and functions of a database with comments and return types; the source is SHOW CREATE', { skip: available ? false : skip('MySQL not reachable') }, async () => {
+  await withProbeDatabase(async () => {
+    const setup = await mysql.createConnection({ host: parsed.hostname, port: Number(parsed.port || 3306), user: decodeURIComponent(parsed.username), password: decodeURIComponent(parsed.password), ssl: { rejectUnauthorized: false } })
+    try {
+      await setup.query(`CREATE PROCEDURE ${DB}.touch_orders() BEGIN UPDATE orders SET note = 'touched'; END`)
+      await setup.query(`CREATE FUNCTION ${DB}.line_total(q INT, p INT) RETURNS INT DETERMINISTIC RETURN q * p`)
+    } finally {
+      await setup.end()
+    }
+    const connection = await adapter.connect(resolved())
+    try {
+      // Routine DDL is refused by the prepared protocol (ER_UNSUPPORTED_PS): the adapter sends it as text.
+      await connection.execute(`DROP PROCEDURE ${DB}.touch_orders`, { maxRows: 1, signal })
+      await connection.execute(`CREATE PROCEDURE ${DB}.touch_orders() BEGIN UPDATE orders SET note = 'touched'; END`, { maxRows: 1, signal })
+      assert.equal(TEXT_PROTOCOL.test('CREATE PROCEDURE p() BEGIN SELECT 1; END'), true)
+      assert.equal(TEXT_PROTOCOL.test('create temporary table t (id int)'), true)
+      assert.equal(TEXT_PROTOCOL.test('USE app'), true)
+      assert.equal(TEXT_PROTOCOL.test('CREATE TABLE t (id int)'), false, 'plain DDL stays on the binary protocol (S5)')
+      assert.equal(TEXT_PROTOCOL.test('SELECT 1'), false)
+      const routines = await connection.metadata!.listProcedures!(DB)
+      assert.deepEqual(routines.map((routine) => `${routine.kind}:${routine.name}`), ['function:line_total', 'procedure:touch_orders'])
+      assert.equal(routines[0]!.returns, 'int')
+      const source = await connection.metadata!.getRoutineSource!({ database: DB, name: 'touch_orders', kind: 'procedure' })
+      assert.match(source.source, /CREATE DEFINER=.*PROCEDURE `touch_orders`/)
+      assert.match(source.source, /UPDATE orders/)
+      assert.equal(source.language, 'SQL')
+      await assert.rejects(
+        connection.metadata!.getRoutineSource!({ database: DB, name: 'nope', kind: 'function' }),
+        (error: unknown) => /object-not-found|permission-denied|driver/.test((error as DomainError).code),
+      )
+      assert.deepEqual(await connection.metadata!.listProcedures!('dc_m0_missing'), [], 'a database without routines is an empty list')
+    } finally {
+      await connection.close()
+    }
+  })
 })
 
 test('mysql: a limited account sees only its own databases and its own session (PROCESSLIST fallback)', { skip: available ? false : skip('MySQL not reachable') }, async () => {

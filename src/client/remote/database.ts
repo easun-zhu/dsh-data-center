@@ -4,9 +4,9 @@
  * mirror `host/remote/controller.ts` method for method.
  */
 import type {
-  AiPolicy, AiPolicySettings, BrowseState, ConnectionInput, ConnectionView, DatabaseObject, DbSessionInfo, ResultPage,
-  RunEvent, RunRequest, RunStatus, ServerInfo, SessionBinding, TableDescription, TableEditPreview, TableEditRequest, TableEditResult,
-  TableObject, TableRef, TableRowPage,
+  AiPolicy, AiPolicySettings, BrowseState, ConnectionInput, ConnectionView, DatabaseObject, DbSessionInfo, EditorLayout, ResultPage,
+  RoutineObject, RoutineRef, RoutineSource, RunEvent, RunRequest, RunStatus, ServerInfo, SessionBinding, TableDescription, TableEditPreview, TableEditRequest, TableEditResult,
+  TableObject, TableRef, TableRowPage, TxEvent, TxView, WorkbenchExplainRequest, WorkbenchExplainResult,
 } from '../../shared/index.ts'
 
 export interface RemoteResult<T> {
@@ -32,10 +32,27 @@ export interface DatabaseApi {
   describeTable(id: string, ref: TableRef): Promise<RemoteResult<TableDescription>>
   getDdl(id: string, ref: TableRef): Promise<RemoteResult<string>>
   listDbSessions(id: string): Promise<RemoteResult<readonly DbSessionInfo[]>>
+  /** Ends another server session of the connection (M3 会话管理). */
+  killDbSession(id: string, sessionId: number): Promise<RemoteResult<void>>
+  /** Stored procedures and functions of one database (M3 存储过程). */
+  listProcedures(id: string, database: string): Promise<RemoteResult<readonly RoutineObject[]>>
+  /** The server's own source text of one routine (M3). */
+  getRoutineSource(id: string, ref: RoutineRef): Promise<RemoteResult<RoutineSource>>
   run(req: RunRequest, signal?: AbortSignal): StreamHandle<RunEvent>
   cancel(runId: string): Promise<RemoteResult<boolean>>
   runStatus(runId: string): Promise<RemoteResult<RunStatus>>
   resultPage(runId: string, resultId: string, cursor?: string | null, limit?: number): Promise<RemoteResult<ResultPage>>
+  /** The toolbar's EXPLAIN (M3): one statement through the planner facet; ANALYZE only for plain reads. */
+  explain(req: WorkbenchExplainRequest): Promise<RemoteResult<WorkbenchExplainResult>>
+  /* ---------- managed transactions (M3): a lease is addressed by its SQL tab ---------- */
+  /** Starts the tab's transaction on a pinned connection of `connectionId`, opened in `database` (null = its default). */
+  beginTx(tabId: string, connectionId: string, database: string | null): Promise<RemoteResult<TxView>>
+  commitTx(tabId: string): Promise<RemoteResult<void>>
+  rollbackTx(tabId: string): Promise<RemoteResult<void>>
+  /** Every transaction the owner's tabs hold (the mirror's catch-up). */
+  transactions(): Promise<RemoteResult<readonly TxView[]>>
+  /** `tx/*` events from the Host until `signal` aborts; every event carries the whole snapshot. */
+  watch(signal: AbortSignal): StreamHandle<TxEvent>
   /** The first rows of one table for the editing grid (M3), as column → value objects. */
   readTableRows(connectionId: string, ref: TableRef, limit?: number): Promise<RemoteResult<TableRowPage>>
   /** The parameterized statements an edit set would run (D17); nothing is executed. */
@@ -56,6 +73,10 @@ export interface DatabaseApi {
   sessionBindings(): Promise<RemoteResult<readonly SessionBinding[]>>
   /** Diagnostics from the browser half (finding 26): one record in the Host's `diagnostics` table. */
   clientTrace(kind: string, detail: string): Promise<RemoteResult<void>>
+  /** The editor strip as it was left (design §12): tabs in order and the active one; null before the first save. */
+  editorLayout(): Promise<RemoteResult<EditorLayout | null>>
+  /** Persists the editor strip: SQL text, each tab's database and the active tab; runtime state never lands here. */
+  saveEditorLayout(layout: EditorLayout): Promise<RemoteResult<void>>
 }
 
 export interface RemoteLike {
@@ -103,10 +124,19 @@ export const databaseContribution = {
     descriptor('describeTable', ['id', 'ref']),
     descriptor('getDdl', ['id', 'ref']),
     descriptor('listDbSessions', ['id']),
+    descriptor('killDbSession', ['id', 'sessionId']),
+    descriptor('listProcedures', ['id', 'database']),
+    descriptor('getRoutineSource', ['id', 'ref']),
     descriptor('run', ['req'], true),
     descriptor('cancel', ['runId']),
     descriptor('runStatus', ['runId']),
     descriptor('resultPage', ['runId', 'resultId', 'cursor', 'limit']),
+    descriptor('explain', ['req']),
+    descriptor('beginTx', ['tabId', 'connectionId', 'database']),
+    descriptor('commitTx', ['tabId']),
+    descriptor('rollbackTx', ['tabId']),
+    descriptor('transactions', []),
+    descriptor('watch', [], true),
     descriptor('readTableRows', ['connectionId', 'ref', 'limit']),
     descriptor('previewTableEdit', ['req']),
     descriptor('applyTableEdit', ['req']),
@@ -118,6 +148,8 @@ export const databaseContribution = {
     descriptor('setSessionDatabase', ['sessionId', 'database', 'connectionId']),
     descriptor('sessionBindings', []),
     descriptor('clientTrace', ['kind', 'detail']),
+    descriptor('editorLayout', []),
+    descriptor('saveEditorLayout', ['layout']),
   ],
 }
 

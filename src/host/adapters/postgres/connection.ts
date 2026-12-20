@@ -14,7 +14,8 @@ import pg, { type Client, type QueryArrayConfig, type QueryArrayResult } from 'p
 import {
   DomainError, atTarget, compareVersions, parseVersion, quoteIdentifier,
   type DatabaseObject, type DbSessionInfo, type EffectiveCapabilities, type ForeignKeyObject, type IndexKind, type IndexObject,
-  type ResultCell, type ResultColumn, type ResultRow, type ServerInfo, type TableFacts, type TableObject, type TableRef, type TlsMode,
+  type ResultCell, type ResultColumn, type ResultRow, type RoutineObject, type RoutineRef, type RoutineSource,
+  type ServerInfo, type TableFacts, type TableObject, type TableRef, type TlsMode,
 } from '../../../shared/index.ts'
 import type { Connection, ExecuteOptions, ExecuteOutcome, MetadataReader, Planner, ResolvedConnection, SessionAdmin, TxControl } from '../../ports/index.ts'
 import { buildTableDdl, buildViewDdl } from './ddl.ts'
@@ -111,6 +112,10 @@ async function dial(resolved: ResolvedConnection, database: string | undefined):
     ssl: sslOption(resolved.tls),
     application_name: 'dsh-data-center',
   })
+  // A backend the server terminates (pg_terminate_backend from the session list, a failover, a network
+  // drop) makes pg emit `error` on the idle client; without a listener that event is an uncaught exception
+  // in the Host. The next query reports the loss; here it is only kept from crashing the process.
+  client.on('error', () => undefined)
   try {
     await client.connect()
     return client
@@ -203,6 +208,37 @@ export class PostgresConnection implements Connection {
         }
         return buildTableDdl(facts)
       },
+      listProcedures: async (database) => (await this.#query(
+        // prokind: 'p' procedure (11+), 'f' ordinary function; aggregates, window and trigger functions are skipped.
+        'SELECT n.nspname, p.proname, p.prokind, pg_get_function_result(p.oid), d.description, l.lanname '
+        + 'FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace LEFT JOIN pg_language l ON l.oid = p.prolang '
+        + 'LEFT JOIN pg_description d ON d.objoid = p.oid AND d.objsubid = 0 '
+        + 'WHERE n.nspname NOT IN (\'pg_catalog\', \'information_schema\') AND n.nspname NOT LIKE \'pg_toast%\' AND p.prokind IN (\'p\', \'f\') '
+        + 'ORDER BY n.nspname, p.prokind, p.proname',
+        [], await this.#forDatabase(database),
+      )).rows.map((row) => Object.freeze({
+        schema: String(row[0]),
+        name: String(row[1]),
+        kind: String(row[2]) === 'p' ? 'procedure' as const : 'function' as const,
+        ...(text(row[3]) === undefined ? {} : { returns: text(row[3]) }),
+        comment: text(row[4]) ?? '',
+      }) satisfies RoutineObject),
+      getRoutineSource: async (ref) => {
+        // pg_get_functiondef prints CREATE [OR REPLACE] {PROCEDURE|FUNCTION} with the body for both kinds.
+        const kind = ref.kind === 'procedure' ? 'p' : 'f'
+        const rows = await this.#query<[string, string]>(
+          'SELECT pg_get_functiondef(p.oid), l.lanname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace '
+          + 'LEFT JOIN pg_language l ON l.oid = p.prolang WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind = $3',
+          [ref.schema ?? 'public', ref.name, kind], await this.#forDatabase(ref.database),
+        )
+        const source = rows.rows[0]
+        if (source === undefined) {
+          throw new DomainError('database/object-not-found', `The ${ref.kind} "${ref.schema ?? 'public'}.${ref.name}" was not found in database "${ref.database}", or the account cannot see it.`, {
+            database: ref.database, schema: ref.schema, routine: ref.name,
+          })
+        }
+        return Object.freeze({ source: source[0], language: source[1] } satisfies RoutineSource)
+      },
     }
     this.sessions = {
       list: async () => (await this.#query(
@@ -222,6 +258,18 @@ export class PostgresConnection implements Connection {
         timeSeconds: Math.max(0, count(row[6]) ?? 0),
         statement: text(row[7]) ?? null,
       } satisfies DbSessionInfo)),
+      kill: async (id) => {
+        // The listing never shows this connection's own backend; pg_terminate_backend answers false
+        // (with a warning) for a backend that is gone already, which is the same outcome for the user.
+        if (!Number.isInteger(id) || id < 0) throw new DomainError('database/invalid-request', 'A session id is a non-negative integer.', { field: 'sessionId' })
+        if (id === this.#pid) {
+          throw new DomainError('database/invalid-request', 'This is the workbench\'s own browsing session; it cannot be killed from here.', { sessionId: id })
+        }
+        const rows = await this.#query<[boolean]>('SELECT pg_terminate_backend($1)', [id])
+        if (rows.rows[0]?.[0] !== true) {
+          throw new DomainError('database/object-not-found', 'The session no longer exists.', { sessionId: id })
+        }
+      },
     }
     this.planner = {
       explain: async (sql, { analyze, signal }) => {

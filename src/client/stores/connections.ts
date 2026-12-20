@@ -3,6 +3,8 @@
  * (saving/testing) are local. Secrets typed in the form go straight to the Host and are never kept.
  * Browse state (connected / error, design §4 连接管理区) comes from the Host too: the Host owns the
  * connections it holds open, so after a reload the list asks for the states that are not "disconnected".
+ * Nothing is selected until the user chooses (M3 round 12): the toolbar's picker starts on its
+ * placeholder, and choosing a connection — there, on a row, or by saving one — opens it (`activate`).
  */
 import type { BrowseState, ConnectionInput, ConnectionView, ErrorInfo, ServerInfo } from '../../shared/index.ts'
 import { RemoteFailure, unwrap, type DatabaseApi } from '../remote/index.ts'
@@ -33,6 +35,12 @@ export type FormRequest = { readonly kind: 'create' } | { readonly kind: 'edit';
 export interface ConnectionsStore extends Store<ConnectionsState> {
   load(): Promise<void>
   select(id: string | null): Promise<void>
+  /**
+   * Makes `id` the working connection and opens it when it is not open (M3 round 12): the toolbar's
+   * picker, a click on a row and a freshly saved connection all go through here, so choosing a
+   * connection is connecting it; two gestures in a row share one dial.
+   */
+  activate(id: string): Promise<BrowseState>
   save(input: ConnectionInput, password?: string): Promise<ConnectionView>
   remove(id: string): Promise<void>
   test(input: ConnectionInput, password?: string): Promise<void>
@@ -67,6 +75,41 @@ export function createConnectionsStore(api: DatabaseApi, hooks: { readonly onDro
   })
   let lastSelected: string | null = null
   const dropped = (id: string): void => { hooks.onDropped?.(id) }
+  /** One dial per connection at a time: a click and a double-click, or a pick while connecting, share it. */
+  const dials = new Map<string, Promise<BrowseState>>()
+  /** The dial a connection currently runs; a disconnect drops it, so a late result knows it was superseded. */
+  const tokens = new Map<string, symbol>()
+  const isConnected = (id: string): boolean => store.getSnapshot().browse[id]?.state === 'connected'
+  const select = async (id: string | null): Promise<void> => {
+    lastSelected = id
+    store.update((s) => ({ ...s, selectedId: id }))
+  }
+  const dial = (id: string): Promise<BrowseState> => {
+    const inFlight = dials.get(id)
+    if (inFlight !== undefined) return inFlight
+    store.update((s) => ({ ...s, browse: { ...s.browse, [id]: { state: 'connecting' } } }))
+    const token = Symbol(id)
+    const attempt: Promise<BrowseState> = (async (): Promise<BrowseState> => {
+      try {
+        const state = await unwrap(api.connect(id))
+        // A disconnect that came while this dial was out supersedes it; the Host side is closed in disconnect().
+        if (tokens.get(id) === token) store.update((s) => ({ ...s, browse: { ...s.browse, [id]: state } }))
+        return state
+      } catch (error) {
+        const info = toErrorInfo(error)
+        if (tokens.get(id) === token) store.update((s) => ({ ...s, browse: { ...s.browse, [id]: { state: 'error', error: info } } }))
+        return { state: 'error', error: info }
+      } finally {
+        if (tokens.get(id) === token) {
+          tokens.delete(id)
+          dials.delete(id)
+        }
+      }
+    })()
+    dials.set(id, attempt)
+    tokens.set(id, token)
+    return attempt
+  }
   return {
     api,
     ...store,
@@ -74,9 +117,8 @@ export function createConnectionsStore(api: DatabaseApi, hooks: { readonly onDro
       store.update((s) => ({ ...s, phase: 'loading', error: null }))
       try {
         const [items, browse] = await Promise.all([unwrap(api.listConnections()), unwrap(api.connectionStates())])
-        const selectedId = lastSelected !== null && items.some((item) => item.id === lastSelected)
-          ? lastSelected
-          : items[0]?.id ?? null
+        // Nothing is chosen until the user picks; a reload keeps the choice only while it still exists.
+        const selectedId = lastSelected !== null && items.some((item) => item.id === lastSelected) ? lastSelected : null
         lastSelected = selectedId
         store.update((s) => ({ ...s, phase: 'ready', items, selectedId, browse }))
       } catch (error) {
@@ -84,8 +126,11 @@ export function createConnectionsStore(api: DatabaseApi, hooks: { readonly onDro
       }
     },
     async select(id) {
-      lastSelected = id
-      store.update((s) => ({ ...s, selectedId: id }))
+      await select(id)
+    },
+    async activate(id) {
+      await select(id)
+      return isConnected(id) ? store.getSnapshot().browse[id]! : dial(id)
     },
     async save(input, password) {
       store.update((s) => ({ ...s, saving: true, error: null }))
@@ -98,6 +143,8 @@ export function createConnectionsStore(api: DatabaseApi, hooks: { readonly onDro
           return { ...s, saving: false, items: [...others, saved].sort((a, b) => a.name.localeCompare(b.name)), selectedId: saved.id, browse }
         })
         dropped(saved.id)
+        // The form closes at once; the new or edited connection opens in the background (the row's dot follows).
+        void dial(saved.id)
         return saved
       } catch (error) {
         store.update((s) => ({ ...s, saving: false, error: toErrorInfo(error) }))
@@ -110,7 +157,7 @@ export function createConnectionsStore(api: DatabaseApi, hooks: { readonly onDro
         dropped(id)
         store.update((s) => {
           const items = s.items.filter((item) => item.id !== id)
-          const selectedId = s.selectedId === id ? items[0]?.id ?? null : s.selectedId
+          const selectedId = s.selectedId === id ? null : s.selectedId
           lastSelected = selectedId
           const { [id]: _dropped, ...browse } = s.browse
           return { ...s, items, selectedId, browse }
@@ -133,27 +180,25 @@ export function createConnectionsStore(api: DatabaseApi, hooks: { readonly onDro
       store.update((s) => (s.test.state === 'idle' ? s : { ...s, test: { state: 'idle' } }))
     },
     async connect(id) {
-      store.update((s) => ({ ...s, browse: { ...s.browse, [id]: { state: 'connecting' } } }))
-      try {
-        const state = await unwrap(api.connect(id))
-        store.update((s) => ({ ...s, browse: { ...s.browse, [id]: state } }))
-        return state
-      } catch (error) {
-        const info = toErrorInfo(error)
-        store.update((s) => ({ ...s, browse: { ...s.browse, [id]: { state: 'error', error: info } } }))
-        return { state: 'error', error: info }
-      }
+      return dial(id)
     },
     async disconnect(id) {
+      const superseded = dials.get(id)
+      dials.delete(id)
+      tokens.delete(id)
       dropped(id)
       store.update((s) => {
         const { [id]: _dropped, ...browse } = s.browse
         return { ...s, browse }
       })
       await unwrap(api.disconnect(id))
+      // A dial that was still out lands after this disconnect on the Host: close what it opened.
+      if (superseded !== undefined) {
+        void superseded.then((state) => (state.state === 'connected' ? unwrap(api.disconnect(id)).catch(() => undefined) : undefined))
+      }
     },
     isConnected(id) {
-      return store.getSnapshot().browse[id]?.state === 'connected'
+      return isConnected(id)
     },
     requestCreate() { store.update((s) => ({ ...s, formRequest: { kind: 'create' } })) },
     requestEdit(id) { store.update((s) => ({ ...s, formRequest: { kind: 'edit', id } })) },

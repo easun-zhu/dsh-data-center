@@ -8,6 +8,10 @@
  * Client (lib/client.js): the browser module-loader registration contract
  *   window.__ModuleLoader__.load({ id: "<pkg>", factory: (require) => { var module = {exports:{}}; ... } });
  * with platform-shared modules (react) external, served from the browser module table.
+ *
+ * SQLite runner (lib/sqlite-runner.js): the child process the SQLite adapter spawns (design §7.2: a
+ * process, because node:sqlite cannot be interrupted inside a C++ step loop). Plain ESM, node:sqlite
+ * built in, nothing external — it runs under the Host's Node or Electron-as-Node (ELECTRON_RUN_AS_NODE).
  */
 import { readFileSync } from 'node:fs'
 import esbuild from 'esbuild'
@@ -42,6 +46,16 @@ await esbuild.build({
     js: `window.__ModuleLoader__.load({ id: ${JSON.stringify(PKG)}, factory: (require) => {\nvar module = { exports: {} }; var exports = module.exports;`,
   },
   footer: { js: 'return module.exports; } });' },
+  logLevel: 'info',
+})
+
+await esbuild.build({
+  entryPoints: { 'sqlite-runner': 'src/host/adapters/sqlite/runner.ts' },
+  outdir: 'lib',
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node22',
   logLevel: 'info',
 })
 

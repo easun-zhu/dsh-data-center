@@ -60,6 +60,7 @@ const OBVIOUS_WRITES: Readonly<Record<string, SqlCategory>> = Object.freeze({
   DETACH: 'maintain',
   OPTIMIZE: 'maintain',
   REPAIR: 'maintain',
+  KILL: 'maintain',
   BEGIN: 'transaction-control',
   START: 'transaction-control',
   COMMIT: 'transaction-control',
@@ -472,6 +473,12 @@ export function analyzeSql(sql: string, dialect: SqlDialect, options: AnalyzeOpt
         explainAnalyzes: false,
       }))
       index = endIndex + 1
+      // Oracle's `/` on its own line terminates a PL/SQL block (the SQL*Plus convention): it is a
+      // terminator of the block, not the first character of the next statement.
+      const slash = tokens[index]
+      if (dialect === 'oracle' && slash !== undefined && slash.kind === 'symbol' && sql[slash.start] === '/' && /\n\s*$/.test(sql.slice(endToken.end, slash.start))) {
+        index += 1
+      }
       current = []
       chunkStart = tokens[index]?.start ?? sql.length
       continue

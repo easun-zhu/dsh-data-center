@@ -46,7 +46,7 @@ test('binding (D15 / D21): the first connection is the primary, once; more conne
   const binding = await service.addSessionConnection(OWNER, 'sess-1', 'c1')
   assert.equal(binding.connectionId, 'c1')
   assert.equal(binding.role, 'primary')
-  assert.equal(bindingStore?.records.get('sess-1::c1')?.connectionId, 'c1')
+  assert.equal(bindingStore?.records.get('sess-1__c1')?.connectionId, 'c1')
   assert.ok(binding.boundAt > 0)
   // The same connection again only changes its database scope; another saved connection joins as a comparison.
   assert.equal((await service.addSessionConnection(OWNER, 'sess-1', 'c1')).role, 'primary')
@@ -63,7 +63,7 @@ test('binding (D15 / D21): the first connection is the primary, once; more conne
   await assert.rejects(service.removeSessionConnection(OWNER, 'sess-1', 'c1'), { code: 'database/invalid-request' }, 'the primary cannot be removed')
   await service.removeSessionConnection(OWNER, 'sess-1', 'c2')
   assert.deepEqual(service.sessionBindings().map(({ connectionId }) => connectionId), ['c1'])
-  assert.equal(bindingStore?.records.has('sess-1::c2'), false)
+  assert.equal(bindingStore?.records.has('sess-1__c2'), false)
   assert.equal(await service.removeSessionConnection(AGENT_CALLER, 'sess-1', 'c2').then(() => 'ok', (error: { code?: string }) => error.code), 'database/permission-denied')
   // SessionBindings.restore replays stored rows: a legacy row (no role) is a primary; two primaries for one
   // session (legacy + rewritten) keep the newest and demote the other.
@@ -89,7 +89,7 @@ test('a conversation may be narrowed to one database of its connection, and runs
   const binding = await service.addSessionConnection(owner, 'sess-1', 'c1', 'app')
   assert.equal(binding.connectionId, 'c1')
   assert.equal(binding.database, 'app')
-  assert.equal(bindingStore?.records.get('sess-1::c1')?.database, 'app')
+  assert.equal(bindingStore?.records.get('sess-1__c1')?.database, 'app')
   await assert.rejects(service.addSessionConnection(owner, 'sess-2', 'c1', 'nope'), (error: { code?: string; details?: { databases?: string[] } }) => {
     assert.equal(error.code, 'database/object-not-found')
     assert.deepEqual(error.details?.databases, ['information_schema', 'mysql', 'app'])
@@ -98,7 +98,7 @@ test('a conversation may be narrowed to one database of its connection, and runs
   // Unlike the connection (D15) the database may change at any time; null = the connection's configured default.
   assert.equal((await service.setSessionDatabase(owner, 'sess-1', null)).database, null)
   assert.equal((await service.setSessionDatabase(owner, 'sess-1', 'mysql', null)).database, 'mysql')
-  assert.equal(bindingStore?.records.get('sess-1::c1')?.database, 'mysql')
+  assert.equal(bindingStore?.records.get('sess-1__c1')?.database, 'mysql')
   await assert.rejects(service.setSessionDatabase(owner, 'sess-9', 'app'), { code: 'database/connection-not-bound' })
   // A manual run connects with the requested database; absent = the record's default; blank is refused.
   await runAll(service, owner, { connectionId: 'c1', sql: 'SELECT 1', database: 'app' })
@@ -324,6 +324,12 @@ test('db_inspect: serverInfo carries the live policy, objects lists databases or
   assert.match(ddl.ddl ?? '', /CREATE TABLE `orders`/)
   const sessions = await service.agent.inspect(caller, await prepare({ action: 'sessions' }))
   assert.equal(sessions.sessions?.[0]?.id, 7)
+  const routines = await service.agent.inspect(caller, await prepare({ action: 'routines', scope: { database: 'app' } }))
+  assert.equal(routines.database, 'app')
+  assert.deepEqual(routines.routines?.map((routine) => `${routine.kind}:${routine.name}`), ['procedure:total_orders', 'function:order_total'])
+  assert.throws(() => inspectRequest({ action: 'routines' }), { code: 'database/invalid-request' })
+  assert.throws(() => inspectRequest({ action: 'routines', scope: { database: '' } }), { code: 'database/invalid-request' })
+  assert.throws(() => inspectRequest({ action: 'routines', ref: { database: 'a', table: 'b' } }), { code: 'database/invalid-request' })
   assert.equal(adapter.connections.filter((connection) => connection.executed.length > 0).length, 0)
   assert.throws(() => inspectRequest({ action: 'drop' }), { code: 'database/invalid-request' })
   assert.throws(() => inspectRequest({ action: 'describe' }), { code: 'database/invalid-request' })
@@ -363,6 +369,15 @@ test('db_explain: estimated plans go through the planner facet with a compact tr
 })
 
 test('plan summaries: MySQL JSON blocks nest, PostgreSQL nodes carry tables and indexes, non-JSON yields nothing', () => {
+  // OceanBase's FORMAT=JSON is a flat operator array (M3 round 8): one node per operator, NAME is the table.
+  const oceanbase = summarizePlan('mysql', JSON.stringify([
+    { ID: 0, OPERATOR: 'TABLE GET', NAME: 'orders', 'EST.ROWS': 1, 'EST.TIME(us)': 5 },
+    { ID: 1, OPERATOR: 'TABLE SCAN', NAME: 'customers', 'EST.ROWS': 1200, 'EST.TIME(us)': 120 },
+  ]))!
+  assert.deepEqual(oceanbase.nodes, [
+    { depth: 0, operation: 'TABLE GET', table: 'orders', rows: 1 }, { depth: 0, operation: 'TABLE SCAN', table: 'customers', rows: 1200 },
+  ])
+  assert.deepEqual(oceanbase.tables.map((table) => `${table.name}:${table.rows}`), ['orders:1', 'customers:1200'])
   const mysql = summarizePlan('mysql', JSON.stringify({
     query_block: {
       select_id: 1, cost_info: { query_cost: '2.75' },

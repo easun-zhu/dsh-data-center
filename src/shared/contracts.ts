@@ -159,6 +159,35 @@ export interface TableDescription extends TableFacts {
   readonly rowIdentity: RowIdentity
 }
 
+/* ---------- routines (stored procedures and functions, design §7.1 metadata `procedures`, M3) ---------- */
+
+export type RoutineKind = 'procedure' | 'function'
+
+/** One stored procedure or function of a database, as the account may see it. */
+export interface RoutineObject {
+  readonly schema?: string
+  readonly name: string
+  readonly kind: RoutineKind
+  /** The function's return type as the server prints it; absent for procedures. */
+  readonly returns?: string
+  readonly comment?: string
+}
+
+/** Identifies one routine for getRoutineSource; `schema` where the engine has one. */
+export interface RoutineRef {
+  readonly database: string
+  readonly schema?: string
+  readonly name: string
+  readonly kind: RoutineKind
+}
+
+/** The server's own source text of a routine (`SHOW CREATE PROCEDURE`, `pg_get_functiondef`…). */
+export interface RoutineSource {
+  readonly source: string
+  /** The language the server reports (SQL, PL/pgSQL…); absent when it does not. */
+  readonly language?: string
+}
+
 /* ---------- table data editing (design D17, M3): the owner's edit set, its preview and the apply ---------- */
 
 export type EditValue = string | number | boolean | null
@@ -231,6 +260,8 @@ export interface DbSessionInfo {
   readonly state: string | null
   /** The statement being run, as the server truncates it; null when idle. */
   readonly statement: string | null
+  /** true for the listing connection's own session: it cannot be killed from here (M3). */
+  readonly self?: boolean
 }
 
 export type BrowseStateKind = 'disconnected' | 'connecting' | 'connected' | 'error'
@@ -342,6 +373,55 @@ export type RunEvent =
   | { readonly type: 'run/cancelled'; readonly runId: RunId; readonly status: RunStatus }
   | { readonly type: 'run/failed'; readonly runId: RunId; readonly error: ErrorInfo; readonly status: RunStatus }
 
+/* ---------- managed transactions (design D12, §12 store `transactions`, M3): a lease is addressed by its tab, never by an id ---------- */
+
+/** The transaction one SQL tab holds: a pinned connection in the given database; nothing here is persisted. */
+export interface TxView {
+  readonly tabId: string
+  readonly connectionId: ConnectionId
+  /** The database the pinned connection was opened in; null = the connection's configured default. */
+  readonly database: string | null
+  readonly startedAt: number
+  /** Statements run on the lease so far (runs, not individual slices). */
+  readonly statements: number
+  /** A run is using the lease right now. */
+  readonly busy: boolean
+}
+
+/**
+ * `watch` stream events (design §12 `tx/changed`): the Host's transaction state as it moves. `snapshot`
+ * carries every lease of the owner, so a client that missed earlier events catches up on every event.
+ */
+export type TxEvent =
+  | { readonly type: 'tx/begun'; readonly tx: TxView; readonly snapshot: readonly TxView[] }
+  | { readonly type: 'tx/changed'; readonly tx: TxView; readonly snapshot: readonly TxView[] }
+  | { readonly type: 'tx/committed' | 'tx/rolled-back' | 'tx/destroyed'; readonly tabId: string; readonly connectionId: ConnectionId; readonly snapshot: readonly TxView[] }
+
+export type WorkbenchEvent = RunEvent | TxEvent
+
+/* ---------- EXPLAIN from the workbench toolbar (M3 计划树): one statement through the planner facet ---------- */
+
+export interface WorkbenchExplainRequest {
+  readonly connectionId: ConnectionId
+  /** Exactly one statement; EXPLAIN takes no script. */
+  readonly sql: string
+  /** EXPLAIN ANALYZE really runs the statement: plain reads only (design §8). */
+  readonly analyze?: boolean
+  /** The database the tab runs in (absent = the connection's configured default). */
+  readonly database?: string
+}
+
+/** The plan as the server printed it, plus the Domain's compact tree when the format is JSON (the workbench's own result; the Agent's is ExplainResult). */
+export interface WorkbenchExplainResult {
+  readonly connectionId: ConnectionId
+  readonly sql: string
+  readonly analyze: boolean
+  readonly format: 'json' | 'text'
+  readonly plan: string
+  readonly summary?: PlanSummary
+  readonly durationMs: number
+}
+
 export interface AiPolicySettings {
   readonly allowInsert: boolean
   readonly allowUpdate: boolean
@@ -392,9 +472,37 @@ export interface SessionBinding {
   readonly role: BindingRole
 }
 
+/* ---------- Workbench preferences (design §12 store `editor` / `layout`): what the user left and finds again ---------- */
+
+/** A SQL editor tab as persisted: its text and the database it runs in. Runtime state (transactions, runs) never lands here. */
+export interface EditorTabSql {
+  readonly kind: 'sql'
+  readonly id: string
+  readonly title: string
+  readonly text: string
+  /** The database picked for this tab and the connection it belongs to; null = the connection's configured default. */
+  readonly database: { readonly connectionId: string; readonly name: string } | null
+}
+
+/** A connection detail tab (库 / 表 / 会话) as persisted. */
+export interface EditorTabConnection {
+  readonly kind: 'connection'
+  readonly id: string
+  readonly title: string
+  readonly connectionId: string
+}
+
+export type EditorTabRecord = EditorTabSql | EditorTabConnection
+
+/** The editor strip as the user left it: the tabs in order and the active one; an empty strip is `tabs: []`, `activeId: null`. */
+export interface EditorLayout {
+  readonly tabs: readonly EditorTabRecord[]
+  readonly activeId: string | null
+}
+
 /* ---------- Agent tool results (design §10): JSON-safe canonical values the four db_* tools return ---------- */
 
-export type InspectAction = 'serverInfo' | 'objects' | 'describe' | 'ddl' | 'sessions'
+export type InspectAction = 'serverInfo' | 'objects' | 'describe' | 'ddl' | 'routines' | 'sessions'
 
 /** The bound connection as the Agent may see it: coordinates only, never a credential reference. */
 export interface AgentConnectionView {
@@ -421,6 +529,9 @@ export interface InspectResult {
   readonly tables?: readonly TableObject[]
   readonly description?: TableDescription
   readonly ddl?: string
+  /** The routines of `database` (M3 `routines` action). */
+  readonly database?: string
+  readonly routines?: readonly RoutineObject[]
   readonly sessions?: readonly DbSessionInfo[]
 }
 

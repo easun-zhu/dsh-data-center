@@ -100,16 +100,32 @@ export function rejectCallerAndTargetFields(args: Readonly<Record<string, unknow
   }
 }
 
-/** `${sessionId}::${connectionId}` — also the storage key, so one conversation may hold several rows. */
+/**
+ * Writes `id` so it can be a record key: DSH's per-record layout turns a key into a file name and accepts
+ * only `[a-zA-Z0-9_-]` (`@deepseek-ai/dsh-storage` backend contract). Session ids are DSH's to shape
+ * (`session-<uuid>`, dash-less or bare uuids, ids from external agents) and connection ids are ours (uuids);
+ * both pass through unchanged in practice. Every other character becomes `_` + four hex digits of its
+ * UTF-16 code unit, a form that never contains `__` —which is what leaves `__` free as a separator.
+ */
+export function keySegment(id: string): string {
+  return id.replace(/[^a-zA-Z0-9-]/g, (char) => `_${char.charCodeAt(0).toString(16).padStart(4, '0')}`)
+}
+
+/**
+ * `<sessionId>__<connectionId>` —also the storage key, so one conversation may hold several rows.
+ * Rows written before D21 were keyed by the session id alone, which never contains `__`, so the two
+ * forms cannot collide. (The first D21 build keyed `<sessionId>::<connectionId>`; the per-record unit
+ * refused the colons and no workbench session could be opened —M3 finding 51.)
+ */
 export function bindingKey(sessionId: SessionId, connectionId: ConnectionId): string {
-  return `${sessionId}::${connectionId}`
+  return `${keySegment(sessionId)}__${keySegment(connectionId)}`
 }
 
 const NOT_BOUND = (field: string): DomainError => new DomainError('database/connection-not-bound', 'This conversation has no bound database connection. Mention a connection with @ in the composer and retry.', { field })
 
 /**
  * One conversation has exactly one **primary** connection for its whole lifetime (D15) and, since D21,
- * any number of **comparison** connections the user mentioned with `@` — read-only targets for
+ * any number of **comparison** connections the user mentioned with `@` —read-only targets for
  * cross-environment analysis. A connection may serve many conversations. The bindings live in memory
  * and are restored from the storage domain at open; the Domain persists a change before it lands here.
  */

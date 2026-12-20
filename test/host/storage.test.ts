@@ -1,0 +1,108 @@
+/**
+ * The repositories under `host/storage/` over a fake storage domain that enforces DSH's per-record key
+ * rule (M3 finding 51). Record keys become file names there and must match `/^[a-zA-Z0-9_-]+/`; the
+ * `ai_sessions` key is derived from foreign ids — a session id DSH issued and a connection id we issued —
+ * and the first D21 build keyed them `<sessionId>::<connectionId>`. The per-record unit refused the colons,
+ * so no workbench session could be opened and 269 tests stayed green: every other test used the in-memory
+ * binding store, which never meets that rule. These do.
+ */
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { DEFAULT_AI_POLICY, bindingKey } from '../../src/host/domain/index.ts'
+import { DomainError } from '../../src/shared/index.ts'
+import { DomainConnectionStore, DomainPolicyRepository, DomainPreferences, DomainSessionBindingStore } from '../../src/host/storage/index.ts'
+import { TEST_RECORD } from '../helpers/fakes.ts'
+import { DSH_SAFE_KEY_RE, fakeDataCenterDomain } from '../helpers/fake-domain.ts'
+
+/** The ids from the report: a session DSH opened and the connection the user had just created. */
+const SESSION = 'session-1b40d56d-3e9a-4986-9080-51b0f4b2ce8c'
+const CONNECTION = '94189eb6-fc38-4f93-9938-38a2ca78342f'
+
+test('the fake meets the rule that rejected the first D21 key: `<sessionId>::<connectionId>` is refused on write and on delete', async () => {
+  const domain = fakeDataCenterDomain()
+  const table = domain.tables.ai_sessions
+  await assert.rejects(table.put(`${SESSION}::${CONNECTION}`, { sessionId: SESSION, connectionId: CONNECTION, boundAt: 1, database: null, role: 'primary' }), /not path-safe/)
+  await assert.rejects(table.delete(`${SESSION}::${CONNECTION}`), /not path-safe/)
+})
+
+test("ai_sessions: the row DSH's ids produce is accepted, read back with the pre-M3 defaults, and removed by the same pair", async () => {
+  const domain = fakeDataCenterDomain()
+  const store = new DomainSessionBindingStore(domain)
+  await store.put({ sessionId: SESSION, connectionId: CONNECTION, boundAt: 1, database: null, role: 'primary' })
+  assert.deepEqual([...domain.tables.ai_sessions.keys()], [`${SESSION}__${CONNECTION}`])
+  assert.equal(bindingKey(SESSION, CONNECTION), `${SESSION}__${CONNECTION}`)
+  assert.deepEqual(await store.list(), [{ sessionId: SESSION, connectionId: CONNECTION, boundAt: 1, database: null, role: 'primary' }])
+  await store.remove(SESSION, CONNECTION)
+  assert.equal(domain.tables.ai_sessions.size, 0)
+  await store.remove(SESSION, CONNECTION) // absent: a no-op, as in the per-record unit
+})
+
+test('ai_sessions: ids the layout would refuse are escaped, distinct pairs keep distinct keys, and a pre-D21 row never collides', async () => {
+  const domain = fakeDataCenterDomain()
+  const store = new DomainSessionBindingStore(domain)
+  const ids = ['a:b', 'x/y', '..', '_', '__', '_5f', '会话', 'é', '😀', '']
+  for (const sessionId of ids) {
+    for (const connectionId of ids) {
+      await store.put({ sessionId, connectionId, boundAt: 1, database: null, role: 'comparison' })
+    }
+  }
+  const keys = [...domain.tables.ai_sessions.keys()]
+  assert.equal(keys.length, ids.length * ids.length)
+  assert.ok(keys.every((key) => DSH_SAFE_KEY_RE.test(key)))
+  // list() reads records, not keys; rows written before D21 (no database / role) read with the defaults.
+  const legacy = { sessionId: 'session-legacy', connectionId: 'old', boundAt: 0 }
+  domain.tables.ai_sessions.rows.set('session-legacy', legacy as never)
+  assert.ok(!keys.includes('session-legacy'))
+  await store.put({ sessionId: 'session-legacy', connectionId: 'old', boundAt: 2, database: 'app', role: 'primary' })
+  assert.deepEqual([...domain.tables.ai_sessions.keys()].filter((key) => key.startsWith('session-legacy')), ['session-legacy', 'session-legacy__old'])
+  const restored = (await store.list()).filter((record) => record.sessionId === 'session-legacy')
+  assert.deepEqual(restored.map(({ database, role }) => ({ database, role })), [{ database: null, role: 'primary' }, { database: 'app', role: 'primary' }])
+})
+
+test('connections, policy, preferences and the global slot round-trip; policy is updated in place after the controller seeds it', async () => {
+  const domain = fakeDataCenterDomain()
+  const connections = new DomainConnectionStore(domain)
+  await connections.put(TEST_RECORD)
+  assert.deepEqual(await connections.get('c1'), TEST_RECORD)
+  assert.equal((await connections.list()).length, 1)
+  assert.equal(await connections.get('nope'), undefined)
+  assert.equal(await connections.delete('c1'), true)
+  assert.equal(await connections.delete('c1'), false)
+
+  const policy = new DomainPolicyRepository(domain)
+  await assert.rejects(policy.save(DEFAULT_AI_POLICY), /missing-key/, 'the controller seeds `default` at open; update() refuses an absent key')
+  await domain.tables.policy.put('default', DEFAULT_AI_POLICY)
+  await policy.save({ ...DEFAULT_AI_POLICY, allowDrop: true })
+  assert.deepEqual(domain.tables.policy.get('default'), { ...DEFAULT_AI_POLICY, allowDrop: true })
+
+  const preferences = new DomainPreferences(domain)
+  assert.deepEqual(await preferences.layout(), {})
+  await domain.tables.preferences.put('default', { layout: { root: '300px' } })
+  assert.deepEqual(await preferences.layout(), { root: '300px' })
+  assert.equal(await preferences.lastConnectionId(), null)
+  await preferences.setLastConnectionId('c1')
+  assert.equal(await preferences.lastConnectionId(), 'c1')
+})
+
+test('preferences: the editor strip (M3 round 11) is saved into the record next to the layout, read back, and bounded', async () => {
+  const domain = fakeDataCenterDomain()
+  const preferences = new DomainPreferences(domain)
+  assert.equal(await preferences.editorLayout(), null, 'nothing to restore before the first save')
+  const layout = {
+    tabs: [
+      { kind: 'sql', id: 't1', title: 'SQL 1', text: 'SELECT 1', database: { connectionId: 'c1', name: 'app' } },
+      { kind: 'connection', id: 't2', title: 'local84', connectionId: 'c1' },
+    ] as const,
+    activeId: 't2',
+  }
+  await preferences.saveEditorLayout(layout)
+  assert.deepEqual(await preferences.editorLayout(), layout)
+  await domain.tables.preferences.put('default', { layout: { root: '300px' }, editor: layout })
+  await preferences.saveEditorLayout({ tabs: [], activeId: null })
+  assert.deepEqual(domain.tables.preferences.get('default'), { layout: { root: '300px' }, editor: { tabs: [], activeId: null } }, 'the layout survives')
+  assert.deepEqual(await preferences.editorLayout(), { tabs: [], activeId: null }, 'an emptied strip is a saved state, not "nothing"')
+  // A record is one JSON document: an oversized strip is refused with a reason, before the storage domain sees it.
+  const tooMany = { tabs: Array.from({ length: 101 }, (_, index) => ({ kind: 'sql', id: `t${index}`, title: 'SQL', text: '', database: null })), activeId: null }
+  await assert.rejects(preferences.saveEditorLayout(tooMany as never), (error: unknown) => error instanceof DomainError && error.code === 'database/invalid-request' && JSON.stringify(error.details).includes('tabs'))
+  assert.deepEqual(await preferences.editorLayout(), { tabs: [], activeId: null }, 'the refused save changed nothing')
+})

@@ -3,7 +3,7 @@
  * cached until the connection is disconnected, edited or deleted. Everything comes from the Host; nothing
  * here decides.
  */
-import type { DatabaseObject, DbSessionInfo, ErrorInfo, TableDescription, TableObject, TableRef } from '../../shared/index.ts'
+import type { DatabaseObject, DbSessionInfo, ErrorInfo, RoutineObject, RoutineRef, RoutineSource, TableDescription, TableObject, TableRef } from '../../shared/index.ts'
 import { unwrap, type DatabaseApi } from '../remote/index.ts'
 import { toErrorInfo } from './connections.ts'
 import { createStore, type Store } from './snapshot.ts'
@@ -26,6 +26,13 @@ export interface ConnectionBrowse {
   readonly ddls: Readonly<Record<string, string>>
   readonly ddlErrors: Readonly<Record<string, ErrorInfo>>
   readonly loadingDdl: Readonly<Record<string, boolean>>
+  /** Stored procedures and functions per database, and their source per routine key (see `routineKey`), M3. */
+  readonly routines: Readonly<Record<string, readonly RoutineObject[]>>
+  readonly routinesErrors: Readonly<Record<string, ErrorInfo>>
+  readonly loadingRoutines: Readonly<Record<string, boolean>>
+  readonly routineSources: Readonly<Record<string, RoutineSource>>
+  readonly routineSourceErrors: Readonly<Record<string, ErrorInfo>>
+  readonly loadingRoutineSource: Readonly<Record<string, boolean>>
 }
 
 export type BrowseState = Readonly<Record<string, ConnectionBrowse>>
@@ -33,6 +40,11 @@ export type BrowseState = Readonly<Record<string, ConnectionBrowse>>
 /** Cache key of one table; NUL cannot occur in identifiers and keeps `a.b`+`c` apart from `a`+`b.c`. */
 export function tableKey(ref: TableRef): string {
   return `${ref.database}\u0000${ref.schema ?? ''}\u0000${ref.table}`
+}
+
+/** Cache key of one routine; the kind keeps a procedure and a function of one name apart (PostgreSQL allows both). */
+export function routineKey(ref: RoutineRef): string {
+  return `${ref.database}\u0000${ref.schema ?? ''}\u0000${ref.name}\u0000${ref.kind}`
 }
 
 /** `database → table → columns` in the shape lang-sql completes from; a table shows as soon as it was listed, columns once it was opened. */
@@ -60,6 +72,10 @@ export interface BrowseStore extends Store<BrowseState> {
   loadDescription(id: string, ref: TableRef): Promise<void>
   loadDdl(id: string, ref: TableRef): Promise<void>
   loadSessions(id: string): Promise<void>
+  /** Ends another server session and reloads the list (M3); the error, if any, lands in `sessionsError`. */
+  killSession(id: string, sessionId: number): Promise<void>
+  loadRoutines(id: string, database: string): Promise<void>
+  loadRoutineSource(id: string, ref: RoutineRef): Promise<void>
   /** Drops everything cached for a connection (disconnected, edited or deleted). */
   forget(id: string): void
 }
@@ -70,6 +86,8 @@ export const EMPTY_BROWSE: ConnectionBrowse = Object.freeze({
   sessions: null, sessionsError: null, loadingSessions: false,
   descriptions: {}, descriptionErrors: {}, loadingDescriptions: {},
   ddls: {}, ddlErrors: {}, loadingDdl: {},
+  routines: {}, routinesErrors: {}, loadingRoutines: {},
+  routineSources: {}, routineSourceErrors: {}, loadingRoutineSource: {},
 })
 
 function without<T>(record: Readonly<Record<string, T>>, key: string): Readonly<Record<string, T>> {
@@ -134,6 +152,34 @@ export function createBrowseStore(api: DatabaseApi): BrowseStore {
         patch(id, (e) => ({ ...e, loadingDdl: { ...e.loadingDdl, [key]: false }, ddls: { ...e.ddls, [key]: ddl } }))
       } catch (error) {
         patch(id, (e) => ({ ...e, loadingDdl: { ...e.loadingDdl, [key]: false }, ddlErrors: { ...e.ddlErrors, [key]: toErrorInfo(error) } }))
+      }
+    },
+    async killSession(id, sessionId) {
+      patch(id, (e) => ({ ...e, sessionsError: null }))
+      try {
+        await unwrap(api.killDbSession(id, sessionId))
+        await this.loadSessions(id)
+      } catch (error) {
+        patch(id, (e) => ({ ...e, sessionsError: toErrorInfo(error) }))
+      }
+    },
+    async loadRoutines(id, database) {
+      patch(id, (e) => ({ ...e, loadingRoutines: { ...e.loadingRoutines, [database]: true }, routinesErrors: without(e.routinesErrors, database) }))
+      try {
+        const routines = await unwrap(api.listProcedures(id, database))
+        patch(id, (e) => ({ ...e, loadingRoutines: { ...e.loadingRoutines, [database]: false }, routines: { ...e.routines, [database]: routines } }))
+      } catch (error) {
+        patch(id, (e) => ({ ...e, loadingRoutines: { ...e.loadingRoutines, [database]: false }, routinesErrors: { ...e.routinesErrors, [database]: toErrorInfo(error) } }))
+      }
+    },
+    async loadRoutineSource(id, ref) {
+      const key = routineKey(ref)
+      patch(id, (e) => ({ ...e, loadingRoutineSource: { ...e.loadingRoutineSource, [key]: true }, routineSourceErrors: without(e.routineSourceErrors, key) }))
+      try {
+        const source = await unwrap(api.getRoutineSource(id, ref))
+        patch(id, (e) => ({ ...e, loadingRoutineSource: { ...e.loadingRoutineSource, [key]: false }, routineSources: { ...e.routineSources, [key]: source } }))
+      } catch (error) {
+        patch(id, (e) => ({ ...e, loadingRoutineSource: { ...e.loadingRoutineSource, [key]: false }, routineSourceErrors: { ...e.routineSourceErrors, [key]: toErrorInfo(error) } }))
       }
     },
     forget(id) {

@@ -334,6 +334,8 @@ export class AgentGateway {
         return Object.freeze({ action: 'describe', connection, description: await this.#browse.describeTable(connectionId, request.ref!) })
       case 'ddl':
         return Object.freeze({ action: 'ddl', connection, ddl: await this.#browse.getDdl(connectionId, request.ref!) })
+      case 'routines':
+        return Object.freeze({ action: 'routines', connection, database: request.scope!.database, routines: await this.#browse.listProcedures(connectionId, request.scope!.database!) })
       case 'sessions':
         return Object.freeze({ action: 'sessions', connection, sessions: await this.#browse.listSessions(connectionId) })
     }

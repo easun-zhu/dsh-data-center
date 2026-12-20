@@ -70,12 +70,26 @@ function Layout(props: {
     void workbench.runSql(connectionId, tab.text, tab.id, database)
   }
 
+  const explain = (analyze: boolean): void => {
+    const connectionId = connections.selectedId
+    const selected = connections.items.find((item) => item.id === connectionId)
+    if (connectionId === null || selected === undefined) return
+    const tab = editor.tabs.find((candidate) => candidate.id === editor.activeId) ?? editor.tabs[0]
+    if (tab === undefined || tab.kind !== 'sql' || tab.text.trim() === '') return
+    const database = tabDatabaseOf(tab, connectionId, selected.database)
+    if (database === null) {
+      workbench.results.reportError({ code: 'database/invalid-request', message: t('editor.pickDatabase'), details: {} })
+      return
+    }
+    void workbench.explainSql(connectionId, tab.text, analyze, database)
+  }
+
   return (
     <div data-dc-page="" style={{ ...ui.panel, flex: 1, paddingTop: 'var(--dsh-frame-top-clearance, 0px)' }}>
       <div style={{ display: 'flex', flex: 1, minHeight: 0 }}>
         <ConnectionPanel t={t} useContextMenu={useContextMenu} openContextMenu={openContextMenu} />
         <div style={{ ...ui.panel, flex: 1, minWidth: 0 }}>
-          <Toolbar t={t} onRun={run} />
+          <Toolbar t={t} onRun={run} onExplain={explain} />
           <EditorTabs t={t} onRun={run} />
           <ResultTabs t={t} />
           <StatusBar t={t} />

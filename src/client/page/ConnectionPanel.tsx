@@ -2,7 +2,10 @@
  * Connection management pane (design §4 连接管理区): list, connect/disconnect, create/edit/delete, test.
  *  - right-click on a row opens the shared context menu (连接 / 断开连接 / 编辑 / 删除; page/contextMenu.ts);
  *  - double-click connects (when needed) and opens the connection's detail tab (库 / 表 / 会话), the way
- *    DBeaver opens a database's contents — editing moved to the menu and the footer button;
+ *    DBeaver opens a database's contents — connect / edit / delete live in that menu (and in the detail
+ *    tab's own header), so the pane has no footer buttons (M3 round 11);
+ *  - a click on a row chooses the connection and opens it when it is not open (M3 round 12: choosing is
+ *    connecting, the same rule as the toolbar's picker); a right-click only highlights;
  *  - deleting asks first (ConfirmDialog); the typed password goes with the record unless another
  *    connection still names the same credential reference (Host rule, mirrored in the dialog text).
  * The create/edit form is a modal portalled to document.body; secrets go straight to the Host. 导出 writes
@@ -15,9 +18,11 @@
  */
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import {
-  CONNECTION_FIELDS, connectionIssues, REQUIRED_CONNECTION_FIELDS, serializeConnections, toConnectionInput,
+  CONNECTION_FIELDS, connectionIssues, requiredConnectionFields, serializeConnections, toConnectionInput,
   type ConnectionField, type ConnectionInput, type ConnectionIssue, type ConnectionView, type Engine, type Flavor, type TlsMode,
 } from '../../shared/index.ts'
+// `connectionTarget` is the context menu's target here; the shared address helper goes by another name.
+import { connectionTarget as targetText } from '../../shared/index.ts'
 import { errorText, toErrorInfo, useStore } from '../stores/index.ts'
 import { ui, type Translate } from '../views/index.ts'
 import {
@@ -42,12 +47,14 @@ function portNumber(text: string): number {
 }
 
 function toInput(form: FormState, id?: string): ConnectionInput {
+  // SQLite has no server: host / port / user carry nothing and the database field is the file.
+  const sqlite = form.engine === 'sqlite'
   return {
     ...(id === undefined ? {} : { id }),
-    name: form.name, engine: form.engine, flavor: form.flavor, host: form.host, port: portNumber(form.port), user: form.user,
+    name: form.name, engine: form.engine, flavor: form.flavor, host: sqlite ? '' : form.host, port: sqlite ? 0 : portNumber(form.port), user: sqlite ? '' : form.user,
     ...(form.database.trim() === '' ? {} : { database: form.database.trim() }),
-    auth: form.passwordRef.trim() === '' ? { kind: 'none' } : { kind: 'env', passwordRef: form.passwordRef.trim() },
-    tls: form.tls, readOnly: form.readOnly,
+    auth: sqlite || form.passwordRef.trim() === '' ? { kind: 'none' } : { kind: 'env', passwordRef: form.passwordRef.trim() },
+    tls: sqlite ? 'disabled' : form.tls, readOnly: form.readOnly,
   }
 }
 
@@ -180,7 +187,7 @@ function ConnectionForm(props: FormProps): ReactNode {
       </div>
     )
   }
-  const required = (key: ConnectionField | 'password'): boolean => (REQUIRED_CONNECTION_FIELDS as readonly string[]).includes(key)
+  const required = (key: ConnectionField | 'password'): boolean => (requiredConnectionFields(form.engine) as readonly string[]).includes(key)
   const star = (keys: readonly (ConnectionField | 'password')[]): ReactNode => (keys.some(required) ? <span style={ui.required} aria-hidden="true"> *</span> : null)
   const inputProps = (key: ConnectionField | 'password') => ({
     'data-dc-field': key,
@@ -204,10 +211,15 @@ function ConnectionForm(props: FormProps): ReactNode {
             <option value="mysql+native">MySQL</option>
             <option value="mysql+oceanbase">OceanBase (MySQL)</option>
             <option value="postgres+native">PostgreSQL</option>
-            <option value="sqlite+native" disabled>SQLite (M1)</option>
-            <option value="oracle+native" disabled>Oracle (M3)</option>
+            <option value="sqlite+native">SQLite</option>
+            <option value="oracle+native">Oracle</option>
           </select>
         ))}
+        {form.engine === 'sqlite' ? (
+          /* SQLite: the database file is the whole target (DBeaver's model); no host, port, user, password or TLS. */
+          field(['database'], t('connections.databaseFile'), <input style={{ ...ui.input, ...ui.monospace }} value={form.database} placeholder={t('connections.databaseFileHint')} onChange={(e) => patch({ database: e.target.value })} {...inputProps('database')} data-dc-sqlite-path="" />)
+        ) : (
+          <>
         {/* Host and port share one row; the port box is a fixed 88px so five digits always show (M0 UI round 3). */}
         {field(['host', 'port'], t('connections.host'), (
           <div style={{ display: 'flex', flex: 1, minWidth: 0, alignItems: 'center', gap: 8 }}>
@@ -221,7 +233,7 @@ function ConnectionForm(props: FormProps): ReactNode {
         {field(['password'], t('connections.password'), <input style={ui.input} type="password" value={form.password} autoComplete="off"
           placeholder={editingId === undefined ? t('connections.passwordHint', { ref: form.passwordRef.trim() === '' ? 'DC_DB_…_PASSWORD' : form.passwordRef.trim() }) : t('connections.passwordKeep')}
           onChange={(e) => patch({ password: e.target.value })} {...inputProps('password')} />)}
-        {field(['database'], t('connections.database'), <input style={ui.input} value={form.database} placeholder={t('connections.databaseHint')} onChange={(e) => patch({ database: e.target.value })} {...inputProps('database')} />)}
+        {field(['database'], form.engine === 'oracle' ? t('connections.service') : t('connections.database'), <input style={ui.input} value={form.database} placeholder={form.engine === 'oracle' ? t('connections.serviceHint') : t('connections.databaseHint')} onChange={(e) => patch({ database: e.target.value })} {...inputProps('database')} data-dc-database-field="" />)}
         {field(['auth.passwordRef'], t('connections.passwordRef'), <input style={ui.input} value={form.passwordRef} spellCheck={false} onChange={(e) => patch({ passwordRef: e.target.value })} {...inputProps('auth.passwordRef')} />)}
         {field(['tls'], t('connections.tls'), (
           <select style={ui.input} value={form.tls} onChange={(e) => patch({ tls: e.target.value as TlsMode })}>
@@ -230,6 +242,8 @@ function ConnectionForm(props: FormProps): ReactNode {
             <option value="disabled">{t('connections.tls.disabled')}</option>
           </select>
         ))}
+          </>
+        )}
         <label style={ui.row}><input type="checkbox" checked={form.readOnly} onChange={(e) => patch({ readOnly: e.target.checked })} /><span style={ui.muted}>{t('connections.readOnly')}</span></label>
         {connections.test.state === 'running' && <div style={ui.muted}>{t('connections.testing')}</div>}
         {connections.test.state === 'ok' && (
@@ -281,9 +295,6 @@ export function ConnectionPanel(props: ConnectionPanelProps): ReactNode {
   const [importing, setImporting] = useState(false)
   useEffect(() => { if (state.deleteRequest === null) { setDeleteBusy(false); setDeleteError(null) } }, [state.deleteRequest])
 
-  const connect = async (item: ConnectionView): Promise<void> => {
-    await workbench.connections.connect(item.id)
-  }
   /** DBeaver's double-click: make sure it is connected, then open its contents (库 / 表 / 会话) as a tab. */
   const openConnection = async (item: ConnectionView): Promise<void> => {
     await workbench.openConnection(item.id)
@@ -332,7 +343,7 @@ export function ConnectionPanel(props: ConnectionPanelProps): ReactNode {
           return (
             <div key={item.id} data-dc-connection={item.id} data-dc-connection-state={status}
               {...menu.getTriggerProps(target)}
-              onMouseDown={() => { void workbench.connections.select(item.id) }} onDoubleClick={() => { void openConnection(item) }}
+              onMouseDown={(e) => { void (e.button === 0 ? workbench.connections.activate(item.id) : workbench.connections.select(item.id)) }} onDoubleClick={() => { void openConnection(item) }}
               style={{ padding: '6px 10px', cursor: 'pointer', background: item.id === selected?.id ? 'var(--dsw-alias-interactive-bg-active)' : 'transparent', display: 'flex', alignItems: 'flex-start', gap: 6 }}>
               <span data-dc-connection-dot="" style={{ flex: 'none', marginTop: 4, width: 8, height: 8, borderRadius: '50%', ...dotStyle(status) }} />
               <div style={{ flex: 1, minWidth: 0 }}>
@@ -342,24 +353,12 @@ export function ConnectionPanel(props: ConnectionPanelProps): ReactNode {
                   {item.readOnly ? <span style={ui.muted}> · {t('connections.readOnlyShort')}</span> : ''}
                 </div>
                 <div style={{ ...ui.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {item.host}:{item.port}{item.database === '' ? '' : `/${item.database}`}{status === 'connected' ? ` · ${state.browse[item.id]?.info?.version ?? ''}` : ''}
+                  {targetText(item)}{status === 'connected' ? ` · ${state.browse[item.id]?.info?.version ?? ''}` : ''}
                 </div>
               </div>
             </div>
           )
         })}
-      </div>
-      <div style={{ padding: '6px 8px', borderTop: '1px solid var(--dsw-alias-border-l3)', flex: 'none', display: 'flex', gap: 4 }}>
-        {selected === undefined ? <span style={ui.muted}>{t('connections.noneSelected')}</span> : (
-          <>
-            <button type="button" style={{ ...ui.button, flex: 1, padding: '3px 4px' }} data-dc-connection-toggle=""
-              onClick={() => { void (workbench.connections.isConnected(selected.id) ? workbench.connections.disconnect(selected.id) : connect(selected)) }}>
-              {workbench.connections.isConnected(selected.id) ? t('connections.disconnect') : t('connections.connect')}
-            </button>
-            <button type="button" style={{ ...ui.button, flex: 1, padding: '3px 4px' }} onClick={() => workbench.connections.requestEdit(selected.id)}>{t('connections.edit')}</button>
-            <button type="button" style={{ ...ui.button, color: 'var(--dsw-alias-state-error-primary)', flex: 1, padding: '3px 4px' }} onClick={() => workbench.connections.requestDelete(selected.id)}>{t('connections.delete')}</button>
-          </>
-        )}
       </div>
       {editing !== undefined && (
         <ConnectionForm t={t} initial={fromConnection(editing)} editingId={editing.id} onClose={() => workbench.connections.clearRequests()} />
@@ -370,7 +369,7 @@ export function ConnectionPanel(props: ConnectionPanelProps): ReactNode {
       {deleting !== undefined && (
         <ConfirmDialog title={t('connections.deleteTitle')} confirmLabel={t('connections.delete')} cancelLabel={t('connections.cancel')}
           danger busy={deleteBusy} onConfirm={() => { void confirmDelete() }} onCancel={() => workbench.connections.clearRequests()}>
-          <div>{t('connections.deleteBody', { name: deleting.name, target: `${deleting.host}:${deleting.port}` })}</div>
+          <div>{t('connections.deleteBody', { name: deleting.name, target: targetText(deleting) })}</div>
           <div style={ui.muted}>{credentialNote(deleting)}</div>
           {deleteError !== null && <div style={ui.error} data-dc-delete-error="">{deleteError}</div>}
         </ConfirmDialog>

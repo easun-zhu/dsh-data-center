@@ -29,6 +29,9 @@ export function mapDriverError(error: unknown): DomainError {
     // outright (auth_socket) — the classic sign of the wrong server instance or port (M0 UI round 2).
     case code === 'ER_ACCESS_DENIED_ERROR' || code === 'ER_DBACCESS_DENIED_ERROR' || code === 'ER_ACCESS_DENIED_NO_PASSWORD_ERROR':
       return new DomainError('database/auth-failed', 'The database rejected the credentials.', details)
+    // ER_NO_SUCH_THREAD (1094): KILL named a session that is gone already (M3).
+    case code === 'ER_NO_SUCH_THREAD':
+      return new DomainError('database/object-not-found', 'The session no longer exists.', details)
     case /SSL|CERT|HANDSHAKE/.test(code):
       return new DomainError('database/tls', 'The TLS handshake failed.', details)
     default:

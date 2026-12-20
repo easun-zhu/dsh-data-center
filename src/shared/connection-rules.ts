@@ -3,6 +3,10 @@
  * issue before anything is saved, dialled or opened; the Client runs the same function for inline form
  * feedback in the user's language. Issues carry a stable `rule` instead of text so each half words them
  * its own way — the UI never parses Host messages (see errors.ts).
+ *
+ * SQLite (M3) has no server: its `database` field is the database file (`:memory:` allowed) and host / port /
+ * user carry nothing (the form sends '' / 0 / ''). The rules therefore ask for `database` instead of the
+ * three network fields — DBeaver's SQLite driver models it the same way.
  */
 import type { ConnectionInput, Engine, Flavor, TlsMode } from './contracts.ts'
 
@@ -38,8 +42,25 @@ export const CONNECTION_TLS_MODES: readonly TlsMode[] = ['disabled', 'unverified
 /** DSH credential references are environment-variable names (`ctx.credentials` semantics, S0 finding 2). */
 export const CREDENTIAL_REF_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 
-/** Required text fields, in form order; the Client marks exactly these with `*`. */
+/** Required text fields, in form order, for a server engine; the Client marks exactly these with `*`. */
 export const REQUIRED_CONNECTION_FIELDS: readonly ConnectionField[] = ['name', 'host', 'port', 'user']
+/** SQLite's required fields: the database file replaces host / port / user. */
+export const REQUIRED_SQLITE_FIELDS: readonly ConnectionField[] = ['name', 'database']
+/** Oracle's required fields: the database field is the service name and is not optional. */
+export const REQUIRED_ORACLE_FIELDS: readonly ConnectionField[] = ['name', 'host', 'port', 'user', 'database']
+
+/** The fields a form marks required for this engine. */
+export function requiredConnectionFields(engine: Engine | undefined): readonly ConnectionField[] {
+  if (engine === 'sqlite') return REQUIRED_SQLITE_FIELDS
+  if (engine === 'oracle') return REQUIRED_ORACLE_FIELDS
+  return REQUIRED_CONNECTION_FIELDS
+}
+
+/** The address a list row shows for a connection: `host:port/db` for servers, the file path for SQLite. */
+export function connectionTarget(view: { readonly engine: string; readonly host: string; readonly port: number; readonly database?: string }): string {
+  if (view.engine === 'sqlite') return view.database ?? ''
+  return `${view.host}:${view.port}${view.database === undefined || view.database === '' ? '' : `/${view.database}`}`
+}
 
 function text(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
@@ -58,14 +79,20 @@ export function connectionIssues(input: unknown, password?: string): readonly Co
   if (text(definition.name) === '') issues.push({ field: 'name', rule: 'required' })
   if (!CONNECTION_ENGINES.includes(definition.engine as Engine)) issues.push({ field: 'engine', rule: 'unsupported-engine' })
   if (!CONNECTION_FLAVORS.includes(definition.flavor as Flavor)) issues.push({ field: 'flavor', rule: 'unsupported-flavor' })
-  if (text(definition.host) === '') issues.push({ field: 'host', rule: 'required' })
-  const port = definition.port
-  if (port === undefined || port === null || port === '' || (typeof port === 'number' && Number.isNaN(port))) {
-    issues.push({ field: 'port', rule: 'required' })
-  } else if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
-    issues.push({ field: 'port', rule: 'port-range' })
+  if (definition.engine === 'sqlite') {
+    if (text(definition.database) === '') issues.push({ field: 'database', rule: 'required' })
+  } else {
+    if (text(definition.host) === '') issues.push({ field: 'host', rule: 'required' })
+    const port = definition.port
+    if (port === undefined || port === null || port === '' || (typeof port === 'number' && Number.isNaN(port))) {
+      issues.push({ field: 'port', rule: 'required' })
+    } else if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+      issues.push({ field: 'port', rule: 'port-range' })
+    }
+    if (text(definition.user) === '') issues.push({ field: 'user', rule: 'required' })
+    // Oracle dials a service name: without one the listener picks its default, which is never what the user meant.
+    if (definition.engine === 'oracle' && text(definition.database) === '') issues.push({ field: 'database', rule: 'required' })
   }
-  if (text(definition.user) === '') issues.push({ field: 'user', rule: 'required' })
   const auth = definition.auth
   const kind = auth !== null && typeof auth === 'object' ? (auth as { readonly kind?: unknown }).kind : undefined
   if (kind !== 'none' && kind !== 'env') {

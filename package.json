@@ -1,6 +1,6 @@
 {
   "name": "dsh-data-center",
-  "version": "0.2.0-m2",
+  "version": "0.2.0-m3",
   "private": true,
   "type": "module",
   "description": "Database workbench for DeepSeek Harness: connections, a SQL editor with bounded results, and a DBA agent panel.",
@@ -65,6 +65,7 @@
     "@lezer/highlight": "^1.2.5",
     "codemirror": "^6.0.2",
     "mysql2": "^3.27.0",
+    "oracledb": "^6.10.0",
     "pg": "^8.23.1"
   },
   "peerDependencies": {
@@ -81,6 +82,7 @@
     "@deepseek-ai/dsh-client-test-runtime": "^0.3.0-rc.3",
     "@deepseek-ai/dsh-client-ui-input-trigger": "^0.3.0-rc.4",
     "@types/node": "^24.0.0",
+    "@types/oracledb": "^26.1.0",
     "@types/pg": "^8.23.1",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",

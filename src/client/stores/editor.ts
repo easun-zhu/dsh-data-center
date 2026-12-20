@@ -5,30 +5,22 @@
  * picked on: a run executes in that database while the toolbar shows that connection, else in the
  * connection's configured default database; when the connection has no configured database and nothing
  * was picked, the workbench refuses to run until one is chosen (no silent "no database selected").
+ *
+ * The strip starts empty and may be emptied (M3 round 11): no sample tab appears on its own, and closing
+ * the last tab leaves an empty editor with a way to open a new one. What the user left is restored by
+ * `stores/editor-persistence.ts`, which also saves every change.
  */
+import type { EditorLayout, EditorTabConnection, EditorTabRecord, EditorTabSql } from '../../shared/index.ts'
 import { createStore, type Store } from './snapshot.ts'
 
-export interface SqlTab {
-  readonly kind: 'sql'
-  readonly id: string
-  readonly title: string
-  readonly text: string
-  /** The database picked for this tab and the connection it belongs to; null = the connection's configured default. */
-  readonly database: { readonly connectionId: string; readonly name: string } | null
-}
-
-export interface ConnectionTab {
-  readonly kind: 'connection'
-  readonly id: string
-  readonly title: string
-  readonly connectionId: string
-}
-
-export type EditorTab = SqlTab | ConnectionTab
+export type SqlTab = EditorTabSql
+export type ConnectionTab = EditorTabConnection
+export type EditorTab = EditorTabRecord
 
 export interface EditorState {
   readonly tabs: readonly EditorTab[]
-  readonly activeId: string
+  /** The active tab; null while the strip is empty. */
+  readonly activeId: string | null
 }
 
 export interface EditorStore extends Store<EditorState> {
@@ -40,27 +32,32 @@ export interface EditorStore extends Store<EditorState> {
   /** Activates the connection's detail tab, opening it when there is none; returns the tab id. */
   openConnection(connectionId: string, title: string): string
   closeTab(id: string): void
-  /** Removes every detail tab of a deleted connection (an empty strip gets a fresh SQL tab). */
+  /** Removes every detail tab of a deleted connection. */
   closeConnectionTabs(connectionId: string): void
   /** Picks (or clears, with null) the database a SQL tab runs in while the toolbar shows `connectionId`. */
   setDatabase(id: string, connectionId: string, database: string | null): void
-  readonly active: () => EditorTab
+  /** The strip as it is persisted (design §12). */
+  snapshot(): EditorLayout
+  /**
+   * Replays a saved strip, only while the store is still empty (never over what the user already opened).
+   * A tab failing `keep` is dropped; the active tab falls back to the last one, or null when nothing is left.
+   */
+  restore(layout: EditorLayout | null | undefined, keep?: (tab: EditorTab) => boolean): void
+  /** The active tab, undefined while the strip is empty. */
+  readonly active: () => EditorTab | undefined
 }
 
 export function createEditorStore(newId: () => string = () => Math.random().toString(36).slice(2, 10)): EditorStore {
-  const first: SqlTab = { kind: 'sql', id: newId(), title: 'SQL 1', text: 'SELECT VERSION() AS version, DATABASE() AS db, NOW() AS now;\n', database: null }
-  const store = createStore<EditorState>({ tabs: [first], activeId: first.id })
-  const freshSql = (): SqlTab => ({
-    kind: 'sql', id: newId(), title: `SQL ${store.getSnapshot().tabs.filter((tab) => tab.kind === 'sql').length + 1}`, text: '', database: null,
-  })
-  const replaceTabs = (tabs: readonly EditorTab[], activeId: string): void => {
-    if (tabs.length === 0) {
-      const replacement = freshSql()
-      store.set({ tabs: [replacement], activeId: replacement.id })
-      return
-    }
-    store.set({ tabs, activeId })
+  const store = createStore<EditorState>({ tabs: [], activeId: null })
+  /** `SQL n` with n one past the highest number still open, so restored and new tabs never share a title. */
+  const nextSqlTitle = (): string => {
+    const numbers = store.getSnapshot().tabs.flatMap((tab) => {
+      const match = tab.kind === 'sql' ? /^SQL (\d+)$/.exec(tab.title) : null
+      return match === null ? [] : [Number(match[1])]
+    })
+    return `SQL ${Math.max(0, ...numbers.filter(Number.isFinite)) + 1}`
   }
+  const freshSql = (): SqlTab => ({ kind: 'sql', id: newId(), title: nextSqlTitle(), text: '', database: null })
   return {
     ...store,
     setText(id, text) { store.update((s) => ({ ...s, tabs: s.tabs.map((tab) => tab.kind === 'sql' && tab.id === id ? { ...tab, text } : tab) })) },
@@ -93,15 +90,17 @@ export function createEditorStore(newId: () => string = () => Math.random().toSt
       return tab.id
     },
     closeTab(id) {
+      // Closing the active tab activates the last remaining one; closing the last leaves an empty strip.
       const s = store.getSnapshot()
       const tabs = s.tabs.filter((tab) => tab.id !== id)
-      replaceTabs(tabs, s.activeId === id ? tabs[tabs.length - 1]?.id ?? '' : s.activeId)
+      const activeId = s.activeId === id ? tabs[tabs.length - 1]?.id ?? null : s.activeId
+      store.set({ tabs, activeId })
     },
     closeConnectionTabs(connectionId) {
       const s = store.getSnapshot()
       const kept = s.tabs.filter((tab) => !(tab.kind === 'connection' && tab.connectionId === connectionId))
       if (kept.length === s.tabs.length) return
-      replaceTabs(kept, kept.some((tab) => tab.id === s.activeId) ? s.activeId : kept[kept.length - 1]?.id ?? '')
+      store.set({ tabs: kept, activeId: kept.some((tab) => tab.id === s.activeId) ? s.activeId : kept[kept.length - 1]?.id ?? null })
     },
     setDatabase(id, connectionId, database) {
       store.update((s) => ({
@@ -109,6 +108,20 @@ export function createEditorStore(newId: () => string = () => Math.random().toSt
         tabs: s.tabs.map((tab) => (tab.kind === 'sql' && tab.id === id ? { ...tab, database: database === null ? null : { connectionId, name: database } } : tab)),
       }))
     },
-    active: () => store.getSnapshot().tabs.find((tab) => tab.id === store.getSnapshot().activeId) ?? store.getSnapshot().tabs[0]!,
+    snapshot() {
+      const s = store.getSnapshot()
+      return { tabs: s.tabs, activeId: s.activeId }
+    },
+    restore(layout, keep) {
+      const s = store.getSnapshot()
+      if (s.tabs.length > 0 || layout === null || layout === undefined) return
+      const tabs = layout.tabs.filter((tab) => keep?.(tab) ?? true)
+      const activeId = layout.activeId !== null && tabs.some((tab) => tab.id === layout.activeId) ? layout.activeId : tabs[tabs.length - 1]?.id ?? null
+      store.set({ tabs, activeId })
+    },
+    active: () => {
+      const s = store.getSnapshot()
+      return s.tabs.find((tab) => tab.id === s.activeId) ?? s.tabs[0]
+    },
   }
 }

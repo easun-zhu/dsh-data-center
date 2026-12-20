@@ -19,7 +19,7 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { JsonSchemaNode, PreToolDecision, ToolCallView, ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { DatabaseService, PreparedToolRun } from './domain/index.ts'
-import type { AgentResultRows, AgentRunResult, ExplainResult, InspectResult, PlanSummary, ResultCell } from '../shared/index.ts'
+import { connectionTarget, type AgentResultRows, type AgentRunResult, type ExplainResult, type InspectResult, type PlanSummary, type ResultCell } from '../shared/index.ts'
 
 export interface ApprovalLike {
   overrideOf(session: unknown): string | undefined
@@ -96,7 +96,7 @@ function size(bytes: number | undefined): string {
 }
 
 function connectionLine(connection: { name: string; engine: string; host: string; port: number; database: string; readOnly: boolean }): string {
-  return `"${connection.name}" (${connection.engine}, ${connection.host}:${connection.port}${connection.database === '' ? '' : ` / ${connection.database}`}${connection.readOnly ? ', read-only' : ''})`
+  return `"${connection.name}" (${connection.engine}, ${connectionTarget(connection)}${connection.readOnly ? ', read-only' : ''})`
 }
 
 function policyLine(policy: Record<string, unknown>): string {
@@ -209,6 +209,10 @@ export function renderInspect(value: InspectResult): ContentBlock[] {
     }
     case 'ddl':
       return [{ type: 'text', text: [head, '', '```sql', value.ddl ?? '', '```'].join('\n') }]
+    case 'routines':
+      return [{ type: 'text', text: [head, '', markdownTable(['kind', 'name', 'returns', 'comment'], (value.routines ?? []).map((routine) => [
+        String(routine.kind), routine.schema === undefined ? String(routine.name) : `${routine.schema}.${routine.name}`, routine.returns ?? '', clip(String(routine.comment ?? ''), 80),
+      ]))].join('\n') }]
     case 'sessions':
       return [{ type: 'text', text: [head, '', markdownTable(['id', 'user', 'host', 'database', 'command', 'time', 'state', 'statement'], (value.sessions ?? []).map((session) => [
         String(session.id), session.user, session.host, session.database ?? '', session.command, `${session.timeSeconds}s`, session.state ?? '', clip(session.statement ?? '', 120),
@@ -327,8 +331,8 @@ const INSPECT_PARAMETERS: Record<string, unknown> = {
   properties: {
     action: {
       type: 'string',
-      enum: ['serverInfo', 'objects', 'describe', 'ddl', 'sessions'],
-      description: 'serverInfo: version, capabilities and the AI policy switches now in force. objects: the databases, or the tables of scope.database. describe: columns, indexes, foreign keys and row identity of ref. ddl: the server\'s CREATE statement for ref. sessions: the server\'s sessions.',
+      enum: ['serverInfo', 'objects', 'describe', 'ddl', 'routines', 'sessions'],
+      description: 'serverInfo: version, capabilities and the AI policy switches now in force. objects: the databases, or the tables of scope.database. describe: columns, indexes, foreign keys and row identity of ref. ddl: the server\'s CREATE statement for ref. routines: the stored procedures and functions of scope.database. sessions: the server\'s sessions.',
     },
     ref: {
       type: 'object',
@@ -445,6 +449,7 @@ const INSPECT_OUTPUT: JsonSchemaNode = {
     tables: { type: 'array' },
     description: { type: 'object' },
     ddl: { type: 'string' },
+    routines: { type: 'array' },
     sessions: { type: 'array' },
   },
   required: ['action', 'connection'],

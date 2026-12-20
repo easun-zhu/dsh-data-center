@@ -5,13 +5,15 @@
 import {
   DomainError,
   type ConnectionInput, type DatabaseObject, type DbSessionInfo, type EffectiveCapabilities, type ResultColumn, type ResultRow,
+  type RoutineObject, type RoutineSource,
   type ServerInfo, type SessionBinding, type TableFacts, type TableObject,
 } from '../../src/shared/index.ts'
 import type { Adapter, Connection, ExecuteOptions, ExecuteOutcome, MetadataReader, Planner, PlanOutcome, ResolvedConnection, SessionAdmin, TxControl } from '../../src/host/ports/index.ts'
 import {
-  ConnectionRegistry, DEFAULT_AI_POLICY, DatabaseService, DEFAULT_LIMITS, PolicyService, ResultStore,
+  bindingKey, ConnectionRegistry, DEFAULT_AI_POLICY, DatabaseService, DEFAULT_LIMITS, PolicyService, ResultStore,
   type ConnectionRecord, type ConnectionStore, type CredentialResolver, type PolicyRepository, type SessionBindingStore,
 } from '../../src/host/domain/index.ts'
+import { assertPathSafeKey } from './fake-domain.ts'
 
 /** A scripted outcome: a value, an error, or a function of the execute options and the exact SQL. */
 export type Scripted = ExecuteOutcome | Error | ((options: ExecuteOptions, sql: string) => Promise<ExecuteOutcome>)
@@ -47,6 +49,9 @@ export interface FakeBrowse {
   readonly sessions: readonly DbSessionInfo[] | Error
   readonly descriptions?: Readonly<Record<string, TableFacts | Error>>
   readonly ddls?: Readonly<Record<string, string | Error>>
+  /** Routines per database name and source per `<database>.<name>` key (M3). */
+  readonly routines?: Readonly<Record<string, readonly RoutineObject[] | Error>>
+  readonly routineSources?: Readonly<Record<string, RoutineSource | Error>>
 }
 
 export const FAKE_ORDERS: TableFacts = {
@@ -69,6 +74,8 @@ export const FAKE_BROWSE: FakeBrowse = {
   sessions: [{ id: 7, user: 'root', host: '172.17.0.1:1', database: 'app', command: 'Sleep', timeSeconds: 3, state: null, statement: null }],
   descriptions: { 'app.orders': FAKE_ORDERS },
   ddls: { 'app.orders': 'CREATE TABLE `orders` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB' },
+  routines: { app: [{ name: 'total_orders', kind: 'procedure', comment: 'Sums orders' }, { name: 'order_total', kind: 'function', returns: 'int' }] },
+  routineSources: { 'app.total_orders': { source: 'CREATE DEFINER=`root`@`%` PROCEDURE `total_orders`()\nBEGIN\n  SELECT COUNT(*) FROM orders;\nEND', language: 'SQL' } },
 }
 
 export class FakeConnection implements Connection {
@@ -85,6 +92,9 @@ export class FakeConnection implements Connection {
   cancelCalls = 0
   rollbacks = 0
   begins = 0
+  commits = 0
+  /** Session ids kill() was asked to end (M3). */
+  readonly killed: number[] = []
   #inTransaction = false
   #script: Scripted[]
   #plans: (PlanOutcome | Error)[]
@@ -97,7 +107,7 @@ export class FakeConnection implements Connection {
     this.caps = Object.freeze({ ...TEST_CAPS, ...caps })
     this.tx = {
       begin: async () => { this.begins += 1; this.#inTransaction = true },
-      commit: async () => { this.#inTransaction = false },
+      commit: async () => { this.commits += 1; this.#inTransaction = false },
       rollback: async () => { this.rollbacks += 1; this.#inTransaction = false },
       inTransaction: () => this.#inTransaction,
       refresh: async () => undefined,
@@ -114,8 +124,20 @@ export class FakeConnection implements Connection {
           ?? new DomainError('database/object-not-found', `No fake description for ${ref.database}.${ref.table}`, { database: ref.database, table: ref.table })),
         getDdl: async (ref) => answer(browse.ddls?.[`${ref.database}.${ref.table}`]
           ?? new DomainError('database/unsupported', `No fake DDL for ${ref.database}.${ref.table}`, { database: ref.database, table: ref.table })),
+        listProcedures: async (database) => answer(browse.routines?.[database] ?? []),
+        getRoutineSource: async (ref) => answer(browse.routineSources?.[`${ref.database}.${ref.name}`]
+          ?? new DomainError('database/object-not-found', `No fake routine source for ${ref.database}.${ref.name}`, { database: ref.database, routine: ref.name })),
       }
-      this.sessions = { list: async () => answer(browse.sessions) }
+      this.sessions = {
+        list: async () => answer(browse.sessions),
+        kill: async (id) => {
+          const sessions = browse.sessions instanceof Error ? [] : browse.sessions
+          if (!sessions.some((session) => session.id === id)) {
+            throw new DomainError('database/object-not-found', `No fake session ${id}`, { sessionId: id })
+          }
+          this.killed.push(id)
+        },
+      }
     }
     this.planner = {
       explain: async (sql, { analyze }) => {
@@ -254,8 +276,17 @@ export interface HarnessOptions {
 export class InMemoryBindingStore implements SessionBindingStore {
   readonly records = new Map<string, { sessionId: string; connectionId: string; boundAt: number; database: string | null; role: 'primary' | 'comparison' }>()
   async list(): Promise<readonly SessionBinding[]> { return [...this.records.values()] }
-  async put(record: SessionBinding) { this.records.set(`${record.sessionId}::${record.connectionId}`, { ...record }) }
-  async remove(sessionId: string, connectionId: string) { this.records.delete(`${sessionId}::${connectionId}`) }
+  /** Keyed like the real store, and checked like it too: DSH's per-record unit refuses a key that is not path-safe. */
+  async put(record: SessionBinding) {
+    const key = bindingKey(record.sessionId, record.connectionId)
+    assertPathSafeKey('ai_sessions', key)
+    this.records.set(key, { ...record })
+  }
+  async remove(sessionId: string, connectionId: string) {
+    const key = bindingKey(sessionId, connectionId)
+    assertPathSafeKey('ai_sessions', key)
+    this.records.delete(key)
+  }
 }
 
 export async function makeHarness(options: HarnessOptions = {}) {

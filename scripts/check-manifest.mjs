@@ -1,9 +1,11 @@
 /**
  * Manifest checks run after `npm run build`: every file the manifest promises exists, the patch names this
- * package, both locale files carry the same keys, and the client bundle honours the loader contract.
+ * package, both locale files carry the same keys, the client bundle honours the loader contract, and no
+ * patch-tool residue (a `+` that reached a source line, a conflict marker) is left in the sources.
  * Usage: node scripts/check-manifest.mjs
  */
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { join, sep } from 'node:path'
 
 const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
 const problems = []
@@ -46,6 +48,25 @@ if (existsSync('lib/client.js')) {
   if (/require\("mysql2"\)|require\("@deepseek-ai\/dsh-(typert|storage)/.test(text)) problems.push('lib/client.js references Host-only packages')
 }
 for (const doc of ['icon.svg', 'docs/DETAIL.md']) if (!existsSync(doc)) problems.push(`missing ${doc}`)
+
+// A `+` left at the start of a JSX line renders as text (M3 finding 52: "+" before the EXPLAIN buttons);
+// conflict markers and patch envelopes stop the build outright. No line of this code base starts so.
+const RESIDUE = /^(\+\s+\S|<<<<<<< |>>>>>>> |\*\*\* (Begin|End) Patch)/
+function sourceFiles(dir, out = []) {
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry)
+    if (statSync(full).isDirectory()) sourceFiles(full, out)
+    else if (/\.(ts|tsx|mjs|cjs|json|yml|css)$/.test(entry)) out.push(full)
+  }
+  return out
+}
+for (const dir of ['src', 'test', 'scripts', 'locale']) {
+  for (const file of sourceFiles(dir)) {
+    readFileSync(file, 'utf8').split('\n').forEach((line, index) => {
+      if (RESIDUE.test(line)) problems.push(`${file.split(sep).join('/')}:${index + 1}: patch-tool residue`)
+    })
+  }
+}
 
 if (problems.length > 0) {
   console.error(`check-manifest: ${problems.length} problem(s)`)

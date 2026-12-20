@@ -66,6 +66,7 @@ function hostMessage(issue: ConnectionIssue, input: ConnectionInput): string {
       if (issue.field === 'name') return 'A connection name is required.'
       if (issue.field === 'host') return 'A host is required.'
       if (issue.field === 'port') return 'A port is required.'
+      if (issue.field === 'database') return 'A database file is required.'
       return 'A user is required.'
     case 'unsupported-engine': return `Unsupported engine "${String(input.engine)}".`
     case 'unsupported-flavor': return `Unsupported flavor "${String(input.flavor)}".`
@@ -86,18 +87,21 @@ export function validateConnectionInput(input: ConnectionInput, password?: strin
   const issue = firstConnectionIssue(input, password)
   if (issue !== undefined) invalid(issue.field, hostMessage(issue, input))
   const name = typeof input.name === 'string' ? input.name.trim() : ''
-  const host = typeof input.host === 'string' ? input.host.trim() : ''
-  const user = typeof input.user === 'string' ? input.user.trim() : ''
+  const sqlite = input.engine === 'sqlite'
+  // SQLite has no server: whatever a caller sends for the network fields is normalised away.
+  const host = sqlite ? '' : typeof input.host === 'string' ? input.host.trim() : ''
+  const user = sqlite ? '' : typeof input.user === 'string' ? input.user.trim() : ''
+  const port = sqlite ? 0 : typeof input.port === 'number' ? input.port : Number(input.port)
   return Object.freeze({
     name,
     engine: input.engine,
     flavor: input.flavor,
     host,
-    port: input.port,
+    port,
     user,
     database: typeof input.database === 'string' ? input.database.trim() : '',
     auth: Object.freeze({ ...input.auth }) as ConnectionAuth,
-    tls: input.tls,
+    tls: sqlite ? 'disabled' : input.tls,
     readOnly: input.readOnly === true,
   })
 }
@@ -241,6 +245,10 @@ export class ConnectionRegistry {
       user: record.user,
       ...(secret === undefined ? {} : { password: secret }),
       ...((database ?? record.database) === '' ? {} : { database: database ?? record.database }),
+      // SQLite's "database" is the file; the adapter opens exactly that file whatever a picker chose.
+      ...(record.engine === 'sqlite' ? { path: record.database } : {}),
+      // Oracle's "database" is the service name; a picker's choice is a schema and must not change the dial.
+      ...(record.engine === 'oracle' ? { service: record.database } : {}),
       tls: record.tls,
       readOnly: record.readOnly || forceReadOnly,
     })

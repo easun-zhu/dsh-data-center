@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { ConnectionView, RunEvent, TableDescription } from '../../src/shared/index.ts'
+import type { BrowseState, ConnectionView, RunEvent, TableDescription } from '../../src/shared/index.ts'
 import { createBrowseStore, createConnectionsStore, createEditorStore, createResultsStore, sqlNamespaceOf, tableKey } from '../../src/client/stores/index.ts'
 import type { DatabaseApi, RemoteResult } from '../../src/client/remote/index.ts'
 
@@ -38,6 +38,17 @@ function fakeApi(options: { events?: RunEvent[]; pages?: Record<string, { rows: 
     async describeTable(id, ref) { listCalls.push(`describe:${id}:${ref.database}.${ref.table}`); return ok(options.browse?.description as never ?? null) },
     async getDdl(id, ref) { listCalls.push(`ddl:${id}:${ref.database}.${ref.table}`); return ok(options.browse?.ddl as never ?? '') },
     async listDbSessions(id) { listCalls.push(`sessions:${id}`); return ok(options.browse?.sessions as never ?? []) },
+    async killDbSession() { throw new Error('not used') },
+    async listProcedures() { throw new Error('not used') },
+    async getRoutineSource() { throw new Error('not used') },
+    async beginTx() { throw new Error('not used') },
+    async commitTx() { throw new Error('not used') },
+    async rollbackTx() { throw new Error('not used') },
+    async transactions() { return ok([]) },
+    async editorLayout() { return ok(null) },
+    async saveEditorLayout() { return ok(undefined) },
+    watch() { throw new Error('not used') },
+    async explain() { throw new Error('not used') },
     run(req, signal) {
       runs.push(req)
       const events = options.events ?? []
@@ -74,6 +85,52 @@ function fakeApi(options: { events?: RunEvent[]; pages?: Record<string, { rows: 
 
 const STATEMENT_REPORT = { index: 0, rawSql: 'SELECT 1', categories: ['read'], status: 'done' as const, durationMs: 2, resultId: 'r1', rows: 2 }
 const STATUS = { runId: 'run-1', connectionId: 'c1', state: 'completed' as const, startedAt: 0, durationMs: 3, statements: [STATEMENT_REPORT] }
+
+test('results: the toolbar\'s EXPLAIN opens a plan tab with the tree; a refused explain shows its error on the tab', async () => {
+  let explainRequest: unknown
+  const api = {
+    ...fakeApi(),
+    async explain(req: unknown) {
+      explainRequest = req
+      return ok({ connectionId: 'c1', sql: 'SELECT 1', analyze: false, format: 'json' as const, plan: '{"query_block":{}}', durationMs: 2, summary: { nodes: [{ depth: 0, operation: 'query_block' }], tables: [] } })
+    },
+  }
+  const store = createResultsStore(api)
+  await store.startExplain({ connectionId: 'c1', sql: 'SELECT 1', database: 'app' })
+  assert.deepEqual(explainRequest, { connectionId: 'c1', sql: 'SELECT 1', database: 'app' })
+  const tab = store.getSnapshot().tabs[0]!
+  assert.equal(tab.kind, 'plan')
+  assert.equal(tab.plan?.summary?.nodes[0]?.operation, 'query_block')
+  assert.equal(tab.loadingMore, false)
+  assert.equal(tab.title, 'EXPLAIN · 2 ms')
+  assert.equal(store.getSnapshot().activeKey, tab.key)
+  const failing = createResultsStore({ ...fakeApi(), async explain() { return { ok: false, error: { code: 'database/invalid-request', message: 'one statement', details: {} } } } })
+  await failing.startExplain({ connectionId: 'c1', sql: 'a; b' })
+  assert.equal(failing.getSnapshot().tabs[0]!.kind, 'plan')
+  assert.equal(failing.getSnapshot().tabs[0]!.error?.code, 'database/invalid-request')
+  assert.equal(failing.getSnapshot().tabs[0]!.loadingMore, false)
+})
+
+test('results: fetchAll pages through the whole bounded result an export wants', async () => {
+  const api = fakeApi({
+    events: [
+      { type: 'run/started', runId: 'run-1', connectionId: 'c1', statementCount: 1 },
+      { type: 'result/created', runId: 'run-1', resultId: 'r1', statementIndex: 0, columns: [{ name: 'n', type: 'LONGLONG' }] },
+      { type: 'run/completed', runId: 'run-1', durationMs: 3, status: STATUS },
+    ],
+    pages: {
+      'r1:': { rows: [['1'], ['2']], nextCursor: '2', bufferedRows: 4, truncated: false },
+      'r1:2': { rows: [['3'], ['4']], nextCursor: null, bufferedRows: 4, truncated: false },
+    },
+  })
+  const store = createResultsStore(api)
+  await store.startRun({ connectionId: 'c1', sql: 'SELECT 1' })
+  assert.equal(store.getSnapshot().tabs[0]?.rows.length, 2, 'the first page arrives with completion')
+  const full = await store.fetchAll(store.getSnapshot().tabs[0]!.key)
+  assert.deepEqual(full.rows, [['1'], ['2'], ['3'], ['4']])
+  assert.equal(full.nextCursor, null)
+  assert.equal(full.kind, 'data')
+})
 
 test('results: the run stream becomes a tab, the first page is pulled after completion, and cancel reaches the Host with the run id', async () => {
   const api = fakeApi({
@@ -116,21 +173,70 @@ test('results: a stream that throws reports the error without a run', async () =
   assert.equal(store.getSnapshot().running, false)
 })
 
-test('connections: load mirrors the Host list and selects the first; save upserts and selects; remove reselects', async () => {
+test('connections: load mirrors the Host list and selects nothing until chosen; save upserts, selects and opens; remove clears the choice', async () => {
   const first: ConnectionView = { id: 'a', name: 'A', engine: 'mysql', flavor: 'native', host: 'h', port: 1, user: 'u', database: '', auth: { kind: 'none' }, credentialConfigured: false, tls: 'disabled', readOnly: false, revision: 1 }
   const api = fakeApi({ connections: [first] })
   const store = createConnectionsStore(api)
   await store.load()
   assert.equal(store.getSnapshot().phase, 'ready')
-  assert.equal(store.getSnapshot().selectedId, 'a')
+  assert.equal(store.getSnapshot().selectedId, null, 'nothing is chosen when the list arrives')
+  assert.deepEqual(api.connectCalls, [], 'and nothing is opened')
   await store.save({ ...first, name: 'B', port: 1 })
   assert.equal(store.getSnapshot().items.length, 2)
   assert.equal(store.getSnapshot().selectedId, 'c1')
+  assert.deepEqual(api.connectCalls, ['c1'], 'a saved connection opens at once')
   await store.remove('a')
   assert.equal(store.getSnapshot().items.length, 1)
   assert.equal(store.getSnapshot().selectedId, 'c1')
+  await store.remove('c1')
+  assert.equal(store.getSnapshot().selectedId, null, 'removing the chosen connection leaves the choice empty')
   await store.test({ ...first, port: 1 }, 'pw')
   assert.equal(store.getSnapshot().test.state, 'ok')
+})
+
+test('connections: choosing a connection opens it — activate shares one dial and leaves an open connection alone; the placeholder keeps it open (M3 round 12)', async () => {
+  const boom: ConnectionView = { id: 'boom', name: 'Boom', engine: 'mysql', flavor: 'native', host: 'h', port: 1, user: 'u', database: '', auth: { kind: 'none' }, credentialConfigured: false, tls: 'disabled', readOnly: false, revision: 1 }
+  const api = fakeApi({ connections: [boom] })
+  const store = createConnectionsStore(api)
+  await store.load()
+  // Two gestures in a row (a click, then the double-click) share one dial.
+  const [first, second] = await Promise.all([store.activate('a'), store.activate('a')])
+  assert.equal(first.state, 'connected')
+  assert.equal(second.state, 'connected')
+  assert.deepEqual(api.connectCalls, ['a'])
+  assert.equal(store.getSnapshot().selectedId, 'a')
+  assert.equal((await store.activate('a')).state, 'connected', 'an open connection is not dialled again')
+  assert.deepEqual(api.connectCalls, ['a'])
+  // Choosing the placeholder only clears the working connection; disconnecting stays explicit.
+  await store.select(null)
+  assert.equal(store.getSnapshot().selectedId, null)
+  assert.equal(store.isConnected('a'), true)
+  // A failed dial is reported where the user chose it.
+  assert.equal((await store.activate('boom')).state, 'error')
+  assert.equal(store.getSnapshot().selectedId, 'boom')
+  assert.equal(store.getSnapshot().browse.boom?.error?.code, 'database/connection-refused')
+  // A reload keeps the choice only while it still exists.
+  await store.load()
+  assert.equal(store.getSnapshot().selectedId, 'boom')
+})
+
+test('connections: a dial that lands after a disconnect does not resurrect the connection — what it opened is closed again', async () => {
+  let release: ((value: RemoteResult<BrowseState>) => void) | undefined
+  const api = {
+    ...fakeApi(),
+    connect: () => new Promise<RemoteResult<BrowseState>>((resolve) => { release = resolve }),
+  } as DatabaseApi
+  const calls = api as unknown as ReturnType<typeof fakeApi>
+  const store = createConnectionsStore(api)
+  const dial = store.activate('a')
+  await Promise.resolve()
+  assert.equal(store.getSnapshot().browse.a?.state, 'connecting')
+  const disconnecting = store.disconnect('a')
+  release!({ ok: true, value: { state: 'connected', info: { product: 'MySQL', version: '8.4.13', flavor: 'native', supported: true, minimumVersion: '8.0', stringEscapes: 'backslash' } } })
+  await Promise.all([dial, disconnecting])
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(store.getSnapshot().browse.a, undefined, 'the late dial does not bring the state back')
+  assert.deepEqual(calls.disconnectCalls, ['a', 'a'], 'the Host side the dial opened is closed again')
 })
 
 test('connections: connect mirrors the Host state (connected or error), disconnect clears it, a dropped browse connection reaches the cache', async () => {
@@ -213,21 +319,52 @@ test('browse: the editor namespace lists every table the connection has shown an
   assert.deepEqual(sqlNamespaceOf(store.getSnapshot().a), { app: { 'public.orders': ['id'], 'public.customers': [] } })
 })
 
-test('editor: a connection tab opens once per connection, closes with the connection, and SQL tabs keep their kind', () => {
+test('editor: the strip starts empty, a connection tab opens once per connection, open SQL titles never repeat, and every tab may close', () => {
   let n = 0
   const store = createEditorStore(() => `t${++n}`)
-  assert.equal(store.getSnapshot().tabs[0]?.kind, 'sql')
+  assert.deepEqual(store.getSnapshot(), { tabs: [], activeId: null }, 'no sample tab appears on its own')
+  assert.equal(store.active(), undefined)
   const id = store.openConnection('c1', 'local84')
-  assert.equal(store.active().kind, 'connection')
+  assert.equal(store.active()?.kind, 'connection')
   assert.equal(store.openConnection('c1', 'renamed'), id)
   assert.equal(store.getSnapshot().tabs.find((tab) => tab.id === id)?.title, 'renamed')
-  store.addTab()
-  assert.equal(store.getSnapshot().tabs.length, 3)
+  const first = store.addTab()
+  assert.equal(store.getSnapshot().tabs.find((tab) => tab.id === first)?.title, 'SQL 1')
+  const second = store.addTab()
+  assert.equal(store.getSnapshot().tabs.find((tab) => tab.id === second)?.title, 'SQL 2')
   store.closeConnectionTabs('c1')
-  assert.equal(store.getSnapshot().tabs.length, 2)
   assert.equal(store.getSnapshot().tabs.some((tab) => tab.kind === 'connection'), false)
-  store.closeTab(store.active().id)
+  assert.equal(store.getSnapshot().activeId, second)
+  store.closeTab(second)
+  const reused = store.addTab()
+  assert.equal(store.getSnapshot().tabs.find((tab) => tab.id === reused)?.title, 'SQL 2', 'a number no longer open may be reused')
+  const third = store.addTab()
+  assert.equal(store.getSnapshot().tabs.find((tab) => tab.id === third)?.title, 'SQL 3', 'a number still open is not')
   store.closeTab(store.getSnapshot().tabs[0]!.id)
-  assert.equal(store.getSnapshot().tabs.length, 1)
-  assert.equal(store.getSnapshot().tabs[0]?.kind, 'sql')
+  store.closeTab(third)
+  store.closeTab(reused)
+  assert.deepEqual(store.getSnapshot(), { tabs: [], activeId: null }, 'closing the last tab leaves an empty strip, nothing is re-created')
+  assert.equal(store.openSql('SELECT 1'), 't6', 'SQL still finds a tab: a new one')
+  assert.deepEqual(store.getSnapshot().tabs.map((tab) => (tab.kind === 'sql' ? tab.text : tab.title)), ['SELECT 1'])
+})
+
+test('editor: a saved strip is restored only into an empty store, drops tabs the keeper refuses, and snapshots what is there', () => {
+  let n = 0
+  const store = createEditorStore(() => `t${++n}`)
+  const sql = { kind: 'sql', id: 'a', title: 'SQL 1', text: 'SELECT 1', database: { connectionId: 'c1', name: 'app' } } as const
+  const empty = { kind: 'sql', id: 'c', title: 'SQL 2', text: '', database: null } as const
+  const layout = { tabs: [sql, { kind: 'connection', id: 'b', title: 'gone', connectionId: 'c9' } as const, empty], activeId: 'b' }
+  store.restore(layout, (tab) => tab.kind !== 'connection')
+  assert.deepEqual(store.getSnapshot(), { tabs: [sql, empty], activeId: 'c' }, 'the active tab fell back to the last kept one')
+  assert.deepEqual(store.snapshot(), { tabs: [sql, empty], activeId: 'c' })
+  // A store with tabs of its own is left alone, whatever was saved.
+  store.restore({ tabs: [{ kind: 'sql', id: 'z', title: 'SQL 9', text: 'x', database: null }], activeId: 'z' })
+  assert.equal(store.getSnapshot().tabs.length, 2)
+  store.closeTab('a')
+  store.closeTab('c')
+  store.restore(null)
+  store.restore(undefined)
+  assert.deepEqual(store.getSnapshot(), { tabs: [], activeId: null })
+  store.restore(layout)
+  assert.equal(store.getSnapshot().activeId, 'b', 'without a keeper the saved active tab comes back as is')
 })

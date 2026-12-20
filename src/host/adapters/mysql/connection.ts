@@ -12,7 +12,8 @@ import mysql, { type FieldPacket, type ResultSetHeader, type RowDataPacket } fro
 import {
   DomainError, atTarget, compareVersions, parseVersion, quoteIdentifier,
   type DatabaseObject, type DbSessionInfo, type EffectiveCapabilities, type ForeignKeyObject, type IndexKind, type IndexObject,
-  type ResultCell, type ResultColumn, type ResultRow, type ServerInfo, type TableFacts, type TableObject, type TableRef, type TlsMode,
+  type ResultCell, type ResultColumn, type ResultRow, type RoutineObject, type RoutineRef, type RoutineSource,
+  type ServerInfo, type TableFacts, type TableObject, type TableRef, type TlsMode,
 } from '../../../shared/index.ts'
 import type { Connection, ExecuteOptions, ExecuteOutcome, MetadataReader, Planner, ResolvedConnection, SessionAdmin, TxControl } from '../../ports/index.ts'
 import { ABORTED, mapDriverError } from './errors.ts'
@@ -28,6 +29,13 @@ export function stringEscapesFromSqlMode(sqlMode: string): 'standard' | 'backsla
   const modes = sqlMode.split(',').map((mode) => mode.trim().toUpperCase())
   return modes.includes('NO_BACKSLASH_ESCAPES') ? 'standard' : 'backslash'
 }
+
+/**
+ * Statements the prepared-statement protocol refuses (ER_UNSUPPORTED_PS) on MySQL and OceanBase alike:
+ * routine bodies, databases, temporary tables, USE. They carry no bound values from the user (a run's
+ * slices never have parameters), so the text protocol is safe for them — one slice, one statement.
+ */
+export const TEXT_PROTOCOL = /^\s*(?:CREATE\s+(?:PROCEDURE|FUNCTION|DATABASE|SCHEMA|TEMPORARY\s+TABLE)|DROP\s+(?:PROCEDURE|FUNCTION|DATABASE|SCHEMA)|ALTER\s+(?:PROCEDURE|FUNCTION)|USE\b)/i
 
 /** Driver values → ResultCell: binary becomes a tagged hex string, everything non-scalar is stringified. */
 export function toCell(value: unknown): ResultCell {
@@ -68,7 +76,7 @@ function scalar(value: unknown): string | null {
 }
 
 /** One row of both session sources (performance_schema.threads and information_schema.PROCESSLIST aliases). */
-function toSession(row: RowDataPacket): DbSessionInfo {
+function toSession(row: RowDataPacket, selfId: number): DbSessionInfo {
   return Object.freeze({
     id: Number(row.id ?? 0),
     user: String(row.user ?? ''),
@@ -78,6 +86,7 @@ function toSession(row: RowDataPacket): DbSessionInfo {
     timeSeconds: count(row.time) ?? 0,
     state: text(row.state) ?? null,
     statement: text(row.info) ?? null,
+    ...(Number(row.id) === selfId ? { self: true } : {}),
   })
 }
 
@@ -134,9 +143,22 @@ export function foldForeignKeyRows(rows: readonly RowDataPacket[]): ForeignKeyOb
   } satisfies ForeignKeyObject))
 }
 
-/** EXPLAIN answers one text column (named `EXPLAIN`); the plan is its rows joined — a JSON document under FORMAT=JSON. */
+/**
+ * EXPLAIN answers one text column (`EXPLAIN` on MySQL, `Query Plan` on OceanBase); the plan is its rows
+ * joined — a single JSON document under FORMAT=JSON on MySQL, plain lines on OceanBase (S5).
+ */
 function explainLines(rows: readonly RowDataPacket[]): string {
-  return rows.map((row) => String(row.EXPLAIN ?? row['EXPLAIN'] ?? '')).join('\n')
+  return rows.map((row) => {
+    const named = row.EXPLAIN ?? row['EXPLAIN'] ?? row['Query Plan'] ?? row['QUERY_PLAN']
+    if (named !== undefined) return String(named)
+    const values = Object.values(row as Record<string, unknown>)
+    return values.length === 0 ? '' : String(values[0])
+  }).join('\n')
+}
+
+/** FORMAT=JSON answers one document on MySQL; OceanBase answers a plain text tree under the same syntax. */
+export function planFormatOf(plan: string): 'json' | 'text' {
+  return plan.trimStart().startsWith('{') ? 'json' : 'text'
 }
 
 export class MySqlConnection implements Connection {
@@ -236,6 +258,30 @@ export class MySqlConnection implements Connection {
           foreignKeys: Object.freeze(foldForeignKeyRows(keyRows)),
         } satisfies TableFacts)
       },
+      listProcedures: async (database) => (await this.#named(
+        'SELECT ROUTINE_NAME AS name, ROUTINE_TYPE AS type, ROUTINE_COMMENT AS comment, DTD_IDENTIFIER AS returns '
+        + 'FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? ORDER BY ROUTINE_TYPE, ROUTINE_NAME',
+        [database],
+      )).map((row) => Object.freeze({
+        name: String(row.name),
+        kind: String(row.type).toUpperCase() === 'PROCEDURE' ? 'procedure' as const : 'function' as const,
+        ...(text(row.returns) === undefined ? {} : { returns: text(row.returns) }),
+        comment: text(row.comment) ?? '',
+      }) satisfies RoutineObject),
+      getRoutineSource: async (ref) => {
+        // SHOW CREATE PROCEDURE / FUNCTION gives the server's text with its sql_mode and character set
+        // lines; it needs the routine to be visible (SHOW_ROUTINE or SELECT on mysql.proc). The column
+        // name differs between the two kinds; without the privilege the server says so.
+        const routine = `${quoteIdentifier('mysql', ref.database)}.${quoteIdentifier('mysql', ref.name)}`
+        const label = ref.kind === 'procedure' ? 'Procedure' : 'Function'
+        const rows = await this.#named(`SHOW CREATE ${ref.kind.toUpperCase()} ${routine}`)
+        const row = rows[0] as Record<string, unknown> | undefined
+        const source = row?.[`Create ${label}`]
+        if (typeof source === 'string') return Object.freeze({ source, language: 'SQL' } satisfies RoutineSource)
+        throw new DomainError('database/permission-denied', `The server returned no source for ${ref.kind} "${ref.name}": the account needs SHOW_ROUTINE (or SELECT on mysql.proc).`, {
+          database: ref.database, routine: ref.name,
+        })
+      },
       getDdl: async (ref) => {
         // SHOW CREATE TABLE also serves views (then the text is in "Create View"); no parameters exist
         // for SHOW, so the identifiers are quoted (shared quoteIdentifier) rather than bound.
@@ -257,7 +303,7 @@ export class MySqlConnection implements Connection {
             'SELECT PROCESSLIST_ID AS id, PROCESSLIST_USER AS user, PROCESSLIST_HOST AS host, PROCESSLIST_DB AS db, '
             + 'PROCESSLIST_COMMAND AS command, PROCESSLIST_TIME AS time, PROCESSLIST_STATE AS state, PROCESSLIST_INFO AS info '
             + 'FROM performance_schema.threads WHERE TYPE = \'FOREGROUND\' AND PROCESSLIST_USER IS NOT NULL ORDER BY PROCESSLIST_TIME DESC',
-          )).map(toSession)
+          )).map((row) => toSession(row, this.#serverId))
         } catch (error) {
           // #named already mapped the driver error; map again only for a raw driver error.
           const mapped = error instanceof DomainError ? error : mapDriverError(error)
@@ -266,7 +312,16 @@ export class MySqlConnection implements Connection {
         return (await this.#named(
           'SELECT ID AS id, USER AS user, HOST AS host, DB AS db, COMMAND AS command, TIME AS time, STATE AS state, INFO AS info '
           + 'FROM information_schema.PROCESSLIST ORDER BY TIME DESC',
-        )).map(toSession)
+        )).map((row) => toSession(row, this.#serverId))
+      },
+      kill: async (id) => {
+        // KILL is a statement, not a query: the id is spliced in as a validated integer (there is no
+        // placeholder for it) and the answer is an OK packet, not rows.
+        if (!Number.isInteger(id) || id < 0) throw new DomainError('database/invalid-request', 'A session id is a non-negative integer.', { field: 'sessionId' })
+        if (id === this.#serverId) {
+          throw new DomainError('database/invalid-request', 'This is the workbench\'s own browsing session; it cannot be killed from here.', { sessionId: id })
+        }
+        await this.#command(`KILL ${id}`)
       },
     }
     this.planner = {
@@ -281,9 +336,9 @@ export class MySqlConnection implements Connection {
           const plan = await this.#planRows(`EXPLAIN ANALYZE ${sql}`, signal)
           return { format: 'text' as const, plan, durationMs: Date.now() - started }
         }
-        const started = Date.now()
-        const plan = await this.#planRows(`EXPLAIN FORMAT=JSON ${sql}`, signal)
-        return { format: 'json' as const, plan, durationMs: Date.now() - started }
+         const started = Date.now()
+         const plan = await this.#planRows(`EXPLAIN FORMAT=JSON ${sql}`, signal)
+         return { format: planFormatOf(plan), plan, durationMs: Date.now() - started }
       },
     }
     this.tx = {
@@ -292,6 +347,8 @@ export class MySqlConnection implements Connection {
       rollback: async () => { await this.#probe('ROLLBACK'); this.#inTransaction = false },
       inTransaction: () => this.#inTransaction === true,
       refresh: async () => {
+        // OceanBase has no information_schema.innodb_trx: the cache is all there is.
+        if (this.#resolved.flavor === 'oceanbase') return
         // A transaction that has not touched an InnoDB table yet is not in innodb_trx: the server can
         // confirm an open transaction, but an empty table only settles the "unknown" case, never a BEGIN
         // the Domain saw.
@@ -334,12 +391,13 @@ export class MySqlConnection implements Connection {
 
   async execute(sql: string, options: ExecuteOptions): Promise<ExecuteOutcome> {
     const started = Date.now()
-    // BEGIN / START TRANSACTION are refused by the prepared-statement protocol (ER_UNSUPPORTED_PS, M0
-    // finding). The Domain has already split and classified the slice and it carries no user data, so a
-    // `begin` slice goes over the text protocol; every other statement stays on the binary protocol,
-    // bound parameters included (M3 table edits).
+    // BEGIN / START TRANSACTION and a few DDL statements are refused by the prepared-statement protocol
+    // (ER_UNSUPPORTED_PS, M0 finding and M3 round 8). The Domain has already split and classified the
+    // slice and it carries no user data, so those go over the text protocol; every other statement stays
+    // on the binary protocol, bound parameters included (M3 table edits).
     const work = options.transactionEffect === 'begin'
       ? this.#conn.query(sql)
+      : TEXT_PROTOCOL.test(sql) ? this.#conn.query({ sql, rowsAsArray: true })
       : options.params === undefined ? this.#conn.execute(sql) : this.#conn.execute(sql, options.params as ExecuteValues[])
     const [result, fields] = await this.#race(work, options.signal)
     const durationMs = Date.now() - started
@@ -455,6 +513,15 @@ export class MySqlConnection implements Connection {
 
   async #probe(sql: string): Promise<void> {
     await this.#conn.query(sql)
+  }
+
+  /** A statement that answers an OK packet (KILL): mapped like every other driver call. */
+  async #command(sql: string): Promise<void> {
+    try {
+      await this.#conn.query(sql)
+    } catch (error) {
+      throw error instanceof DomainError ? error : mapDriverError(error)
+    }
   }
 
   /** EXPLAIN over the text protocol (the wrapped statement has no parameters); the answer is named rows. */

@@ -1,17 +1,21 @@
 /**
- * A connection's contents tab (double-click on a connection, DBeaver-style): 库 on the left; 表 for the
+ * A connection's contents tab (double-click on a connection, DBeaver-style): 库 on the left; 表 / 过程 for the
  * selected database or 会话 on the right; clicking a table replaces the right side with its detail
- * (列 / 索引 / 外键 / DDL, page/TableDetail.tsx) until 「←」. Everything is read from the Host over the
- * browse connection (design §6 listDatabases / listTables / describeTable / getDdl / listDbSessions);
+ * (列 / 索引 / 外键 / DDL, page/TableDetail.tsx) until 「←」; clicking a routine shows its source the same
+ * way (M3). Everything is read from the Host over the browse connection (design §6 listDatabases /
+ * listTables / describeTable / getDdl / listProcedures / getRoutineSource / listDbSessions / killDbSession);
  * nothing here talks SQL. Lists load lazily, refresh on demand, and reload after a reconnect because
  * the cache is dropped with the connection.
  */
 import { useEffect, useState, type ReactNode } from 'react'
-import type { DbSessionInfo, TableObject } from '../../shared/index.ts'
-import { EMPTY_BROWSE, errorText, tableKey, useStore, type ConnectionBrowse } from '../stores/index.ts'
+import { connectionTarget, type DbSessionInfo, type ErrorInfo, type RoutineObject, type TableObject } from '../../shared/index.ts'
+import { EMPTY_BROWSE, errorText, routineKey, tableKey, useStore, type ConnectionBrowse } from '../stores/index.ts'
 import { ui, type Translate } from '../views/index.ts'
+import { Modal } from './Modal.tsx'
 import { TableDetail } from './TableDetail.tsx'
 import { useWorkbench } from './context.tsx'
+
+type Section = 'tables' | 'routines' | 'sessions'
 
 export function ConnectionDetail(props: { readonly t: Translate; readonly connectionId: string }): ReactNode {
   const { t, connectionId } = props
@@ -23,9 +27,13 @@ export function ConnectionDetail(props: { readonly t: Translate; readonly connec
   const info = connections.browse[connectionId]?.info
   const entry: ConnectionBrowse = browse[connectionId] ?? EMPTY_BROWSE
   const [selectedDatabase, setSelectedDatabase] = useState<string | null>(null)
-  const [section, setSection] = useState<'tables' | 'sessions'>('tables')
+  const [section, setSection] = useState<Section>('tables')
   /** The table whose detail replaces the lists on the right; null while the lists show. */
   const [selectedTable, setSelectedTable] = useState<TableObject | null>(null)
+  /** The routine whose source replaces the lists on the right (M3). */
+  const [selectedRoutine, setSelectedRoutine] = useState<RoutineObject | null>(null)
+  /** The session the 结束 confirmation is about (M3). */
+  const [killing, setKilling] = useState<DbSessionInfo | null>(null)
 
   const connected = state === 'connected'
   useEffect(() => {
@@ -44,17 +52,34 @@ export function ConnectionDetail(props: { readonly t: Translate; readonly connec
       void workbench.browse.loadTables(connectionId, selectedDatabase)
     }
   }, [connected, selectedDatabase, tables, tablesError, tablesLoading, workbench, connectionId])
+  const routines = selectedDatabase === null ? undefined : entry.routines[selectedDatabase]
+  const routinesLoading = selectedDatabase === null ? false : entry.loadingRoutines[selectedDatabase] === true
+  const routinesError = selectedDatabase === null ? undefined : entry.routinesErrors[selectedDatabase]
+  useEffect(() => {
+    if (connected && selectedDatabase !== null && section === 'routines' && routines === undefined && routinesError === undefined && !routinesLoading) {
+      void workbench.browse.loadRoutines(connectionId, selectedDatabase)
+    }
+  }, [connected, section, selectedDatabase, routines, routinesError, routinesLoading, workbench, connectionId])
 
   const refresh = (): void => {
     void workbench.browse.loadDatabases(connectionId)
-    if (selectedDatabase !== null) void workbench.browse.loadTables(connectionId, selectedDatabase)
+    if (selectedDatabase !== null) {
+      void workbench.browse.loadTables(connectionId, selectedDatabase)
+      if (routines !== undefined) void workbench.browse.loadRoutines(connectionId, selectedDatabase)
+    }
     if (section === 'sessions') void workbench.browse.loadSessions(connectionId)
   }
   const toggle = (): void => {
     void (connected ? workbench.connections.disconnect(connectionId) : workbench.connections.connect(connectionId))
   }
+  const pickDatabase = (name: string): void => {
+    setSelectedDatabase(name)
+    setSelectedTable(null)
+    setSelectedRoutine(null)
+    setSection('tables')
+  }
 
-  const heading = item === undefined ? connectionId : `${item.name} · ${item.host}:${item.port}${item.database === '' ? '' : `/${item.database}`}`
+  const heading = item === undefined ? connectionId : `${item.name} · ${connectionTarget(item)}`
   return (
     <div style={{ ...ui.panel, flex: 1 }} data-dc-connection-detail={connectionId} data-dc-connection-state={state}>
       <div style={{ ...ui.header, flex: 'none' }}>
@@ -84,7 +109,7 @@ export function ConnectionDetail(props: { readonly t: Translate; readonly connec
                 <div style={{ ...ui.error, padding: '4px 10px' }} data-dc-databases-error="">{errorText(entry.databasesError)}</div>
               )}
               {entry.databases?.map((database) => (
-                <div key={database.name} data-dc-database={database.name} onMouseDown={() => { setSelectedDatabase(database.name); setSelectedTable(null); setSection('tables') }}
+                <div key={database.name} data-dc-database={database.name} onMouseDown={() => pickDatabase(database.name)}
                   title={`${database.name} · ${database.defaultCharacterSet}`}
                   style={{ padding: '3px 10px', cursor: 'pointer', display: 'flex', gap: 6, alignItems: 'baseline', background: database.name === selectedDatabase ? 'var(--dsw-alias-interactive-bg-active)' : 'transparent' }}>
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{database.name}</span>
@@ -98,13 +123,13 @@ export function ConnectionDetail(props: { readonly t: Translate; readonly connec
                 database={selectedDatabase} schema={selectedTable.schema} table={selectedTable.name}
                 onBack={() => setSelectedTable(null)} />
             )}
-            {selectedTable === null && (
+            {selectedRoutine === null && selectedTable === null && (
               <>
             <div style={{ display: 'flex', gap: 2, padding: '2px 6px 0', borderBottom: '1px solid var(--dsw-alias-border-l3)', flex: 'none' }}>
-              {(['tables', 'sessions'] as const).map((id) => (
+              {(['tables', 'routines', 'sessions'] as const).map((id) => (
                 <div key={id} onMouseDown={() => setSection(id)} data-dc-section={id}
                   style={{ padding: '3px 8px', cursor: 'pointer', fontSize: 12, borderRadius: '6px 6px 0 0', background: section === id ? 'var(--dsw-alias-interactive-bg-active)' : 'transparent', color: section === id ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-secondary)' }}>
-                  {t(`connections.section.${id}`)}{id === 'tables' && selectedDatabase !== null ? ` · ${selectedDatabase}` : ''}
+                  {t(`connections.section.${id}`)}{id !== 'sessions' && selectedDatabase !== null ? ` · ${selectedDatabase}` : ''}
                 </div>
               ))}
             </div>
@@ -118,20 +143,59 @@ export function ConnectionDetail(props: { readonly t: Translate; readonly connec
                       ? <div style={{ ...ui.error, padding: '4px 10px' }} data-dc-tables-error="">{errorText(tablesError)}</div>
                       : <TablesView t={t} tables={tables ?? []} onOpen={(table) => setSelectedTable(table)} />
               )}
+              {section === 'routines' && (
+                selectedDatabase === null
+                  ? <div style={{ ...ui.muted, padding: 10 }}>{t('connections.pickDatabase')}</div>
+                  : routinesLoading && routines === undefined
+                    ? <div style={{ ...ui.muted, padding: 10 }}>{t('connections.loading')}</div>
+                    : routinesError !== undefined
+                      ? <div style={{ ...ui.error, padding: '4px 10px' }} data-dc-routines-error="">{errorText(routinesError)}</div>
+                      : <RoutinesView t={t} routines={routines ?? []} onOpen={(routine) => setSelectedRoutine(routine)} />
+              )}
               {section === 'sessions' && (
                 entry.loadingSessions && entry.sessions === null
                   ? <div style={{ ...ui.muted, padding: 10 }}>{t('connections.loading')}</div>
                   : entry.sessionsError !== null
                     ? <div style={{ ...ui.error, padding: '4px 10px' }} data-dc-sessions-error="">{errorText(entry.sessionsError)}</div>
-                    : <SessionsView t={t} sessions={entry.sessions ?? []} />
+                    : <SessionsView t={t} sessions={entry.sessions ?? []} onKill={(session) => setKilling(session)} />
               )}
             </div>
               </>
             )}
+            {selectedRoutine !== null && selectedDatabase !== null && (
+              <RoutineDetail key={routineKey({ database: selectedDatabase, schema: selectedRoutine.schema, name: selectedRoutine.name, kind: selectedRoutine.kind })}
+                t={t} connectionId={connectionId} database={selectedDatabase} routine={selectedRoutine} onBack={() => setSelectedRoutine(null)} />
+            )}
           </section>
         </div>
       )}
+      {killing !== null && (
+        <KillSessionDialog t={t} session={killing} error={entry.sessionsError}
+          onCancel={() => setKilling(null)}
+          onConfirm={(id) => { void workbench.browse.killSession(connectionId, id); setKilling(null) }} />
+      )}
     </div>
+  )
+}
+
+/** The 结束会话 confirmation (M3): nothing runs until confirmed; a refusal (own session, no privilege) is shown inside. */
+function KillSessionDialog(props: {
+  readonly t: Translate
+  readonly session: DbSessionInfo
+  readonly error: ErrorInfo | null
+  readonly onCancel: () => void
+  readonly onConfirm: (sessionId: number) => void
+}): ReactNode {
+  const { t, session } = props
+  return (
+    <Modal title={t('connections.session.killTitle', { id: session.id })} onClose={props.onCancel}>
+      <div style={{ lineHeight: 1.6 }} data-dc-kill-body="">{t('connections.session.killBody', { id: session.id, user: session.user, host: session.host })}</div>
+      {props.error !== null && <div style={ui.error}>{errorText(props.error)}</div>}
+      <div style={{ ...ui.row, justifyContent: 'flex-end', gap: 6, marginTop: 8 }}>
+        <button type="button" style={ui.button} onClick={props.onCancel} data-dc-kill-cancel="">{t('connections.cancel')}</button>
+        <button type="button" style={ui.buttonDangerSolid} onClick={() => props.onConfirm(session.id)} data-dc-kill-ok="">{t('connections.session.kill')}</button>
+      </div>
+    </Modal>
   )
 }
 
@@ -167,15 +231,93 @@ function TablesView(props: {
   )
 }
 
-function SessionsView(props: { readonly t: Translate; readonly sessions: readonly DbSessionInfo[] }): ReactNode {
+function RoutinesView(props: {
+  readonly t: Translate
+  readonly routines: readonly RoutineObject[]
+  /** Shows the routine's source in place of the list (M3). */
+  readonly onOpen: (routine: RoutineObject) => void
+}): ReactNode {
+  const { t } = props
+  if (props.routines.length === 0) return <div style={{ ...ui.muted, padding: 10 }}>{t('connections.noRoutines')}</div>
+  return (
+    <table style={{ borderCollapse: 'collapse', fontSize: 12, width: '100%' }} data-dc-routines="">
+      <thead><tr><th style={th}>{t('connections.routine.name')}</th><th style={th}>{t('connections.routine.kind')}</th><th style={th}>{t('connections.routine.returns')}</th><th style={th}>{t('connections.routine.comment')}</th></tr></thead>
+      <tbody>
+        {props.routines.map((routine) => (
+          <tr key={`${routine.schema ?? ''}:${routine.kind}:${routine.name}`} data-dc-routine={routine.name} data-dc-schema={routine.schema ?? ''} data-dc-routine-kind={routine.kind}
+            onMouseDown={() => props.onOpen(routine)} style={{ cursor: 'pointer' }}>
+            <td style={{ ...td, ...ui.monospace }}>{routine.schema === undefined ? routine.name : `${routine.schema}.${routine.name}`}</td>
+            <td style={td}>{t(`connections.routine.${routine.kind}`)}</td>
+            <td style={{ ...td, ...ui.monospace, color: 'var(--dsw-alias-label-secondary)' }}>{routine.returns ?? ''}</td>
+            <td style={{ ...td, ...ellipsis, color: 'var(--dsw-alias-label-secondary)' }} title={routine.comment ?? ''}>{routine.comment ?? ''}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  )
+}
+
+/** One routine's source as the server prints it (M3 存储过程), with the same header / back / copy affordances as the DDL view. */
+function RoutineDetail(props: {
+  readonly t: Translate
+  readonly connectionId: string
+  readonly database: string
+  readonly routine: RoutineObject
+  readonly onBack: () => void
+}): ReactNode {
+  const { t, connectionId, database, routine } = props
+  const workbench = useWorkbench()
+  const browse = useStore(workbench.browse)
+  const ref = { database, schema: routine.schema, name: routine.name, kind: routine.kind }
+  const key = routineKey(ref)
+  const entry: ConnectionBrowse = browse[connectionId] ?? EMPTY_BROWSE
+  const source = entry.routineSources[key]
+  const error = entry.routineSourceErrors[key]
+  const loading = entry.loadingRoutineSource[key] === true
+  useEffect(() => {
+    if (source === undefined && error === undefined && !loading) void workbench.browse.loadRoutineSource(connectionId, ref)
+  }, [source, error, loading, workbench, connectionId, database, routine.schema, routine.name, routine.kind])
+  const [copied, setCopied] = useState(false)
+  const copy = async (): Promise<void> => {
+    if (source === undefined) return
+    await navigator.clipboard?.writeText(source.source).catch(() => undefined)
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1500)
+  }
+  const title = routine.schema === undefined ? routine.name : `${routine.schema}.${routine.name}`
+  return (
+    <div style={{ ...ui.panel, flex: 1 }} data-dc-routine-detail={routine.name}>
+      <div style={{ ...ui.header, flex: 'none', gap: 6 }}>
+        <button type="button" style={ui.buttonGhost} onClick={props.onBack} data-dc-routine-back="">{t('connections.routine.back')}</button>
+        <span style={{ ...ui.monospace, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={title}>{title}</span>
+        <span style={ui.muted}>{t(`connections.routine.${routine.kind}`)}{source?.language === undefined ? '' : ` · ${source.language}`}</span>
+        <span style={{ flex: 1 }} />
+        {source !== undefined && <span style={ui.muted}>{t('connections.table.ddlChars', { n: source.source.length })}</span>}
+        <button type="button" style={ui.button} onClick={() => { void copy() }} disabled={source === undefined} data-dc-routine-copy="">{copied ? t('connections.table.copied') : t('connections.table.copyDdl')}</button>
+      </div>
+      <div style={ui.scroll}>
+        {loading && source === undefined && <div style={{ ...ui.muted, padding: 10 }}>{t('connections.loading')}</div>}
+        {error !== undefined && <div style={{ ...ui.error, padding: '4px 10px' }} data-dc-routine-source-error="">{errorText(error)}</div>}
+        {source !== undefined && <pre style={{ margin: 0, padding: '6px 10px', fontSize: 12, whiteSpace: 'pre' }} data-dc-routine-source="">{source.source}</pre>}
+      </div>
+    </div>
+  )
+}
+
+function SessionsView(props: {
+  readonly t: Translate
+  readonly sessions: readonly DbSessionInfo[]
+  /** Asks to end the session (confirmation follows; M3 会话管理). */
+  readonly onKill: (session: DbSessionInfo) => void
+}): ReactNode {
   const { t } = props
   if (props.sessions.length === 0) return <div style={{ ...ui.muted, padding: 10 }}>{t('connections.noSessions')}</div>
   return (
     <table style={{ borderCollapse: 'collapse', fontSize: 12, width: '100%' }} data-dc-sessions="">
-      <thead><tr><th style={th}>Id</th><th style={th}>{t('connections.session.user')}</th><th style={th}>{t('connections.session.database')}</th><th style={th}>{t('connections.session.command')}</th><th style={{ ...th, textAlign: 'right' }}>{t('connections.session.time')}</th><th style={th}>{t('connections.session.state')}</th><th style={th}>{t('connections.session.statement')}</th></tr></thead>
+      <thead><tr><th style={th}>Id</th><th style={th}>{t('connections.session.user')}</th><th style={th}>{t('connections.session.database')}</th><th style={th}>{t('connections.session.command')}</th><th style={{ ...th, textAlign: 'right' }}>{t('connections.session.time')}</th><th style={th}>{t('connections.session.state')}</th><th style={th}>{t('connections.session.statement')}</th><th style={th} /></tr></thead>
       <tbody>
         {props.sessions.map((session) => (
-          <tr key={session.id} data-dc-session={session.id}>
+          <tr key={session.id} data-dc-session={session.id} data-dc-session-self={session.self === true ? '' : undefined}>
             <td style={{ ...td, ...ui.monospace }}>{session.id}</td>
             <td style={td}>{session.user}@{session.host}</td>
             <td style={{ ...td, ...ui.monospace }}>{session.database ?? ''}</td>
@@ -183,6 +325,12 @@ function SessionsView(props: { readonly t: Translate; readonly sessions: readonl
             <td style={{ ...td, textAlign: 'right' }}>{t('connections.session.seconds', { n: session.timeSeconds })}</td>
             <td style={{ ...td, ...ellipsis, color: 'var(--dsw-alias-label-secondary)' }} title={session.state ?? ''}>{session.state ?? ''}</td>
             <td style={{ ...td, ...ellipsis, ...ui.monospace }} title={session.statement ?? ''}>{session.statement ?? ''}</td>
+            <td style={td}>
+              <button type="button" style={ui.buttonDanger} onClick={() => props.onKill(session)} disabled={session.self === true}
+                title={session.self === true ? t('connections.session.selfHint') : t('connections.session.killHint')} data-dc-session-kill={session.id}>
+                {t('connections.session.kill')}
+              </button>
+            </td>
           </tr>
         ))}
       </tbody>

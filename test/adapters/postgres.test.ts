@@ -10,7 +10,7 @@ import test from 'node:test'
 import pg from 'pg'
 import { DomainError, type ResultRow } from '../../src/shared/index.ts'
 import { buildTableEditPreview, deriveRowIdentity, editMetadataOf, editParam, requireProduct, rowsAsObjects, summarizePlan } from '../../src/host/domain/index.ts'
-import type { ResolvedConnection } from '../../src/host/ports/index.ts'
+import type { ExecuteOutcome, ResolvedConnection } from '../../src/host/ports/index.ts'
 import { PostgresAdapter, buildTableDdl, mapDriverError, pgArrayLiteral, stringEscapesFromStandardConformingStrings, toCell } from '../../src/host/adapters/postgres/index.ts'
 
 const TARGETS = [
@@ -33,6 +33,11 @@ const adapter = new PostgresAdapter()
 const SCHEMA = 'dc_m1_probe'
 const SIDE_DATABASE = 'dc_m1_side'
 const signal = new AbortController().signal
+
+/** The first cell of a rows outcome, as text. */
+function firstCell(outcome: ExecuteOutcome): string {
+  return String([...(outcome as unknown as { rows: readonly (readonly unknown[])[] }).rows][0]![0])
+}
 
 for (const target of TARGETS) {
   const parsed = new URL(target.url)
@@ -82,6 +87,10 @@ for (const target of TARGETS) {
       )`)
       await setup.query(`CREATE INDEX idx_orders_customer ON ${SCHEMA}.orders (customer_id)`)
       await setup.query(`CREATE VIEW ${SCHEMA}.v_orders AS SELECT id, line FROM ${SCHEMA}.orders`)
+      // Routines (M3): a SQL function with a comment and a PL/pgSQL procedure, both user-defined kinds the listing must tell apart.
+      await setup.query(`CREATE FUNCTION ${SCHEMA}.line_total(q integer, p integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT q * p $$`)
+      await setup.query(`COMMENT ON FUNCTION ${SCHEMA}.line_total(integer, integer) IS 'Line total'`)
+      await setup.query(`CREATE PROCEDURE ${SCHEMA}.touch_orders() LANGUAGE plpgsql AS $$ BEGIN UPDATE ${SCHEMA}.orders SET note = 'touched'; END $$`)
       await setup.query(`DROP DATABASE IF EXISTS ${SIDE_DATABASE}`)
       await setup.query(`CREATE DATABASE ${SIDE_DATABASE}`)
     } finally {
@@ -426,6 +435,52 @@ for (const target of TARGETS) {
       await connection.close()
       await other.close()
     }
+  })
+
+  test(`postgres [${target.label}]: killing another backend ends it (pg_terminate_backend); the own backend and a gone pid are refused by name`, { skip }, async () => {
+    const victim = await adapter.connect(resolved())
+    const connection = await adapter.connect(resolved())
+    try {
+      const probe = await victim.execute('SELECT pg_backend_pid() AS pid', { maxRows: 1, signal })
+      assert.equal(probe.kind, 'rows')
+      const pid = Number(firstCell(probe))
+      await assert.rejects(connection.sessions!.kill(pid + 1_000_000), (error: unknown) => (error as DomainError).code === 'database/object-not-found')
+      await assert.rejects(connection.sessions!.kill(1.5), (error: unknown) => (error as DomainError).code === 'database/invalid-request')
+      await connection.sessions!.kill(pid)
+      // The terminated backend answers "terminating connection" / "connection terminated" on its next use.
+      await assert.rejects(
+        victim.execute('SELECT 1', { maxRows: 1, signal }),
+        (error: unknown) => error instanceof DomainError && /connection-refused|driver|cancelled/.test(error.code),
+      )
+      assert.equal((await connection.sessions!.list()).some((session) => session.id === pid), false, 'the listing no longer shows it')
+    } finally {
+      await connection.close()
+      await victim.close().catch(() => undefined)
+    }
+  })
+
+  test(`postgres [${target.label}]: routines list procedures and functions per schema with comments, and the source comes from pg_get_functiondef`, { skip }, async () => {
+    await withProbe(async () => {
+      const connection = await adapter.connect(resolved())
+      try {
+        const routines = await connection.metadata!.listProcedures!('postgres')
+        const ours = routines.filter((routine) => routine.schema === SCHEMA)
+        assert.deepEqual(ours.map((routine) => `${routine.kind}:${routine.name}`), ['function:line_total', 'procedure:touch_orders'])
+        const fn = ours.find((routine) => routine.name === 'line_total')!
+        assert.equal(fn.returns, 'integer')
+        assert.equal(fn.comment, 'Line total')
+        const source = await connection.metadata!.getRoutineSource!({ database: 'postgres', schema: SCHEMA, name: 'touch_orders', kind: 'procedure' })
+        assert.match(source.source, /CREATE OR REPLACE PROCEDURE/i)
+        assert.match(source.source, /UPDATE .*orders/)
+        assert.equal(source.language, 'plpgsql')
+        await assert.rejects(
+          connection.metadata!.getRoutineSource!({ database: 'postgres', schema: SCHEMA, name: 'nope', kind: 'function' }),
+          (error: unknown) => (error as DomainError).code === 'database/object-not-found',
+        )
+      } finally {
+        await connection.close()
+      }
+    })
   })
 }
 

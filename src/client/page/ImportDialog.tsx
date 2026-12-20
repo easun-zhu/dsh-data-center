@@ -7,7 +7,7 @@
  */
 import { useRef, useState, type ReactNode } from 'react'
 import type { ConnectionInput } from '../../shared/index.ts'
-import { parseConnectionsExport, type ConnectionsExportParseError, type ConnectionsImport, type ImportEntry } from '../../shared/index.ts'
+import { connectionTarget, parseConnectionsExport, type ConnectionsExportParseError, type ConnectionsImport, type ImportEntry } from '../../shared/index.ts'
 import { errorText, toErrorInfo, useStore } from '../stores/index.ts'
 import { ui, type Translate } from '../views/index.ts'
 import { useWorkbench } from './context.tsx'
@@ -104,7 +104,7 @@ export function ImportDialog(props: { readonly t: Translate; readonly onClose: (
                     style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 8, padding: '3px 8px', borderBottom: '1px solid var(--dsw-alias-border-l1)', fontSize: 12 }}>
                     <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       <span style={ui.monospace}>{entry.name}</span>
-                      {entry.input !== undefined && <span style={ui.muted}> · {entry.input.host}:{entry.input.port}</span>}
+                      {entry.input !== undefined && <span style={ui.muted}> · {connectionTarget(entry.input)}</span>}
                     </div>
                     <span style={status === 'invalid' ? ui.error : ui.muted}>{t(`connections.importStatus.${status}`)}</span>
                     {status === 'invalid' && (

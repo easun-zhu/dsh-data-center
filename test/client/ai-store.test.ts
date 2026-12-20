@@ -151,13 +151,21 @@ test('AiSessions: a failing create or bind surfaces as the rejection the pane sh
 test('editor.openSql fills the active empty SQL tab, otherwise opens a new one', () => {
   let n = 0
   const editor = createEditorStore(() => `t${++n}`)
-  // The first tab ships with a sample statement: not empty, so the SQL goes to a new tab.
-  const second = editor.openSql('SELECT 1')
-  assert.equal(second, 't2')
-  assert.equal((editor.active() as { text: string }).text, 'SELECT 1')
-  assert.equal(editor.getSnapshot().tabs.length, 2)
+  // An empty strip gets the SQL in a new tab.
+  assert.equal(editor.openSql('SELECT 1'), 't1')
+  assert.equal(textOf(editor), 'SELECT 1')
+  editor.addTab()
   editor.setText('t2', '')
   assert.equal(editor.openSql('SELECT 2'), 't2')
-  assert.equal((editor.active() as { text: string }).text, 'SELECT 2')
+  assert.equal(textOf(editor), 'SELECT 2')
   assert.equal(editor.getSnapshot().tabs.length, 2)
+  editor.setActive('t1')
+  assert.equal(editor.openSql('SELECT 3'), 't3', 'a tab with text is never overwritten')
+  assert.equal(editor.getSnapshot().tabs.length, 3)
 })
+
+/** The active tab's SQL, as the editor shows it. */
+function textOf(editor: ReturnType<typeof createEditorStore>): string | undefined {
+  const tab = editor.active()
+  return tab?.kind === 'sql' ? tab.text : undefined
+}

@@ -3,8 +3,8 @@
  * compatibility promise. Optional facets are simply absent when a product lacks them.
  */
 import type {
-  DatabaseObject, DbSessionInfo, EffectiveCapabilities, Engine, Flavor, ProductRef, ResultColumn, ResultRow, ServerInfo,
-  TableFacts, TableObject, TableRef, TlsMode,
+  DatabaseObject, DbSessionInfo, EffectiveCapabilities, Engine, Flavor, ProductRef, ResultColumn, ResultRow, RoutineObject, RoutineRef, RoutineSource,
+  ServerInfo, TableFacts, TableObject, TableRef, TlsMode,
 } from '../../shared/index.ts'
 
 /** Everything an adapter needs to open one connection; credentials are already resolved. */
@@ -19,6 +19,10 @@ export interface ResolvedConnection {
   readonly user: string
   readonly password?: string
   readonly database?: string
+  /** SQLite (M3): the database file the adapter opens — the record's `database`, whatever a picker chose. */
+  readonly path?: string
+  /** Oracle (M3): the service name the adapter dials — the record's `database`; the picker's choice is a schema, never the service. */
+  readonly service?: string
   readonly tls: TlsMode
   readonly readOnly: boolean
 }
@@ -77,7 +81,7 @@ export interface Connection {
   readonly tx?: TxControl
   /** Object metadata for the tree (design §7.1 `metadata`); adapter-internal queries, never user SQL. */
   readonly metadata?: MetadataReader
-  /** Server sessions (design §7.1 `sessions`): listing only for now; kill arrives with M3. */
+  /** Server sessions (design §7.1 `sessions`): listing and killing one of them (M3). */
   readonly sessions?: SessionAdmin
   /** Explain plans (design §7.1 `planner`); absent when the product cannot explain. */
   readonly planner?: Planner
@@ -90,10 +94,19 @@ export interface MetadataReader {
   describeTable?(ref: TableRef): Promise<TableFacts>
   /** The server's own DDL text (`SHOW CREATE TABLE` and the like); absent when the product cannot produce one. */
   getDdl?(ref: TableRef): Promise<string>
+  /** Stored procedures and functions of one database (M3); absent where the product has none (SQLite). */
+  listProcedures?(database: string): Promise<readonly RoutineObject[]>
+  /** The server's own source text of one routine (M3); absent with `listProcedures`. */
+  getRoutineSource?(ref: RoutineRef): Promise<RoutineSource>
 }
 
 export interface SessionAdmin {
   list(): Promise<readonly DbSessionInfo[]>
+  /**
+   * Ends another server session (M3). The adapter refuses the listing connection's own session; a
+   * missing session is reported as `database/object-not-found`, a missing privilege as the driver says.
+   */
+  kill(id: number): Promise<void>
 }
 
 /** What `Planner.explain` hands back: the server's plan text, in the product's richest structured format. */

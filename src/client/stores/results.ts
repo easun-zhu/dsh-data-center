@@ -3,7 +3,7 @@
  * Empty after a refresh; an expired result surfaces as `database/result-expired` on the next page read.
  */
 import type {
-  ErrorInfo, ResultColumn, ResultRow, RunEvent, RunRequest, RunState, RunStatus, StatementReport, TruncationReason,
+  ErrorInfo, ResultColumn, ResultRow, RunEvent, RunRequest, RunState, RunStatus, StatementReport, TruncationReason, WorkbenchExplainRequest, WorkbenchExplainResult,
 } from '../../shared/index.ts'
 import { unwrap, type DatabaseApi } from '../remote/index.ts'
 import { toErrorInfo } from './connections.ts'
@@ -11,6 +11,8 @@ import { createStore, type Store } from './snapshot.ts'
 
 export interface ResultTab {
   readonly key: string
+  /** `data` tabs page a result set; a `plan` tab (M3 计划树) holds one EXPLAIN outcome. */
+  readonly kind: 'data' | 'plan'
   readonly runId: string
   readonly resultId: string
   readonly statementIndex: number
@@ -23,6 +25,8 @@ export interface ResultTab {
   readonly truncationReason?: TruncationReason
   readonly loadingMore: boolean
   readonly error: ErrorInfo | null
+  /** The plan for a `plan` tab; absent for `data`. */
+  readonly plan?: WorkbenchExplainResult
 }
 
 export interface RunView {
@@ -44,6 +48,10 @@ export interface ResultsState {
 
 export interface ResultsStore extends Store<ResultsState> {
   startRun(req: RunRequest): Promise<void>
+  /** The toolbar's EXPLAIN (M3 计划树): a plan tab with the compact tree and the server's plan text. */
+  startExplain(req: WorkbenchExplainRequest): Promise<void>
+  /** Loads every page the Host still holds for a tab (an export wants the whole bounded result). */
+  fetchAll(key: string): Promise<ResultTab>
   /** Shows a failure that happened before a run could start (e.g. the connection could not be opened). */
   reportError(error: ErrorInfo): void
   cancel(): Promise<void>
@@ -60,6 +68,7 @@ export function createResultsStore(api: DatabaseApi): ResultsStore {
   const store = createStore<ResultsState>({ runs: {}, tabs: [], activeKey: null, running: false, error: null })
   let active: { controller: AbortController; runId: string | null } | null = null
   let tabCounter = 0
+  let planCounter = 0
 
   const withRun = (runId: string, fn: (run: RunView) => RunView): void => {
     store.update((s) => {
@@ -89,7 +98,7 @@ export function createResultsStore(api: DatabaseApi): ResultsStore {
         case 'result/created': {
           tabCounter += 1
           const tab: ResultTab = {
-            key: `${event.runId}:${event.resultId}`, runId: event.runId, resultId: event.resultId, statementIndex: event.statementIndex,
+            key: `${event.runId}:${event.resultId}`, kind: 'data', runId: event.runId, resultId: event.resultId, statementIndex: event.statementIndex,
             title: `结果 ${tabCounter}`, columns: event.columns, rows: [], nextCursor: null, bufferedRows: 0, truncated: false, loadingMore: false, error: null,
           }
           store.update((s) => ({ ...s, tabs: [...s.tabs.filter((t) => t.key !== tab.key), tab], activeKey: tab.key }))
@@ -133,6 +142,31 @@ export function createResultsStore(api: DatabaseApi): ResultsStore {
         active = null
         store.update((s) => ({ ...s, running: false }))
       }
+    },
+
+    async startExplain(req) {
+      planCounter += 1
+      const key = `plan:${planCounter}`
+      const draft: ResultTab = {
+        key, kind: 'plan', runId: '', resultId: '', statementIndex: 0, title: `EXPLAIN ${planCounter}`, columns: [], rows: [], nextCursor: null,
+        bufferedRows: 0, truncated: false, loadingMore: true, error: null,
+      }
+      store.update((s) => ({ ...s, tabs: [...s.tabs, draft], activeKey: key, error: null }))
+      try {
+        const plan = await unwrap(api.explain(req))
+        withTab(key, (tab) => ({ ...tab, title: `EXPLAIN · ${plan.durationMs} ms`, plan, loadingMore: false }))
+      } catch (error) {
+        withTab(key, (tab) => ({ ...tab, loadingMore: false, error: toErrorInfo(error) }))
+      }
+    },
+
+    async fetchAll(key) {
+      let tab = store.getSnapshot().tabs.find((t) => t.key === key)
+      while (tab !== undefined && tab.nextCursor !== null && !tab.loadingMore && tab.error === null) {
+        await this.loadMore(key)
+        tab = store.getSnapshot().tabs.find((t) => t.key === key)
+      }
+      return tab!
     },
 
     async cancel() {

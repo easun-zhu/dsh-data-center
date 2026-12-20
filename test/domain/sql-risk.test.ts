@@ -198,6 +198,16 @@ test('classifier: routine bodies stay one other statement ending at their last E
   const anonymous = analyzeSql('BEGIN DELETE FROM orders; END; SELECT 1', 'oracle')
   assert.deepEqual(anonymous.map((s) => s.categories), [['other'], ['read']])
 
+  // Oracle's SQL*Plus `/` terminates a block: it belongs to the block's terminator, not to the next
+  // statement (M3 round 7 — before this the next slice read "/\nSELECT 2 FROM dual" and failed).
+  const slashed = analyzeSql('BEGIN\n  NULL;\nEND;\n/\nSELECT 2 FROM dual', 'oracle')
+  assert.deepEqual(slashed.map((s) => s.rawSql), ['BEGIN\n  NULL;\nEND;', 'SELECT 2 FROM dual'])
+  const routineSlashed = analyzeSql('CREATE PROCEDURE p IS BEGIN NULL; END;\n/\nSELECT 3 FROM dual', 'oracle')
+  assert.deepEqual(routineSlashed.map((s) => s.rawSql), ['CREATE PROCEDURE p IS BEGIN NULL; END;', 'SELECT 3 FROM dual'])
+  // A `/` right after the block on the same line is not the SQL*Plus terminator; it stays with the next statement.
+  const inline = analyzeSql('BEGIN NULL; END; / SELECT 4 FROM dual', 'oracle')
+  assert.equal(inline[1]?.rawSql, '/ SELECT 4 FROM dual')
+
   assert.throws(
     () => analyzeSql("SELECT 'unterminated", 'postgres'),
     errorCode('database/split-error'),

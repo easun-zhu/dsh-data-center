@@ -45,7 +45,7 @@ test('candidates: connections while no database is typed (drillable, with their 
   assert.equal(all[0]?.drill, true)
   assert.equal(all[0]?.value, 'c1')
   assert.equal(all[0]?.label, '@local84')
-  assert.equal(all[0]?.description, 'mysql 127.0.0.1:3308 / mysql')
+  assert.equal(all[0]?.description, 'mysql 127.0.0.1:3308/mysql')
   assert.equal(all[0]?.hint, 'mention.role.primary')
   assert.equal(all[1]?.label, '@"uat pg')
   assert.equal(all[1]?.hint, undefined, 'an unbound connection carries no role hint')
