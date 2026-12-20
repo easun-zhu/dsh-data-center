@@ -336,6 +336,7 @@ export function ConnectionPanel(props: ConnectionPanelProps): ReactNode {
     try {
       await workbench.connections.remove(deleting.id)
       workbench.editor.closeConnectionTabs(deleting.id)
+      workbench.detailNav.forget(deleting.id)
       workbench.connections.clearRequests()
     } catch (error) {
       setDeleteError(errorText(toErrorInfo(error)))
@@ -373,14 +374,10 @@ export function ConnectionPanel(props: ConnectionPanelProps): ReactNode {
     const timer = setTimeout(() => { void workbench.browse.searchObjects(workingId, objectQuery) }, 300)
     return () => { clearTimeout(timer) }
   }, [workingId, objectQuery, workbench])
-  /** A hit opens in its connection's detail tab: plain = the structure, Alt / ⌘ = the data section (the request reaches a tab that may already be open). */
+  /** A hit opens in its connection's detail tab: plain = the structure, Alt / ⌘ = the data section. The position is store state (detail-nav), so it lands whether the tab is mounted or not. */
   const openHit = (hit: ObjectHit, event: { readonly altKey: boolean; readonly metaKey: boolean }): void => {
     if (workingId === undefined) return
-    workbench.detailRequests.request({
-      connectionId: workingId, database: hit.database, ...(hit.schema === undefined ? {} : { schema: hit.schema }),
-      ...(hit.kind === 'table' || hit.kind === 'view' ? { table: { name: hit.name, kind: hit.kind } } : { routine: { name: hit.name, kind: hit.kind } }),
-      section: event.altKey || event.metaKey ? 'data' : 'columns',
-    })
+    workbench.detailNav.showObject(workingId, hit, event.altKey || event.metaKey ? 'data' : 'columns')
     void workbench.openConnection(workingId)
   }
   /** ↑ on the first object hit comes back here; ↓ past the last connection row goes there. */

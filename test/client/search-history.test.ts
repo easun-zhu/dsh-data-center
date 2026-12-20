@@ -1,14 +1,14 @@
 /**
  * Object search and execution history on the browser side (M4 round 6, D28 / D29): the browse store's
  * search (short text clears, stale answers dropped, `maybeMore` at the limit, hits completing), the
- * history store (newest first, key cursor, remove / clear / switch), the detail-request relay, and the
- * pure helpers of the two panels.
+ * history store (newest first, key cursor, remove / clear / switch), and the pure helpers of the two
+ * panels. Where a hit lands is the nav store's (`detail-nav.test.ts`).
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { HistoryEntry, ObjectHit } from '../../src/shared/index.ts'
 import type { DatabaseApi } from '../../src/client/remote/index.ts'
-import { createBrowseStore, createDetailRequestStore, createHistoryStore, HISTORY_PAGE, sqlNamespaceOf } from '../../src/client/stores/index.ts'
+import { createBrowseStore, createHistoryStore, HISTORY_PAGE, sqlNamespaceOf } from '../../src/client/stores/index.ts'
 import { filterTables, firstLineOf, groupHits, TABLES_VIRTUAL_THRESHOLD } from '../../src/client/page/searchModel.ts'
 
 const ok = <T>(value: T) => ({ ok: true as const, value })
@@ -150,14 +150,4 @@ test('history: a failed load is the state\'s error, and a null switch before the
   await store.load(null)
   assert.equal(store.getSnapshot().error?.code, 'database/internal')
   assert.equal(store.getSnapshot().loading, false)
-})
-
-test('detail requests: one pending at a time, consumed by the detail that applies it', () => {
-  const store = createDetailRequestStore()
-  assert.equal(store.consume(), null)
-  store.request({ connectionId: 'c1', database: 'app', table: { name: 'orders', kind: 'table' }, section: 'columns' })
-  store.request({ connectionId: 'c1', database: 'app', table: { name: 'orders', kind: 'table' }, section: 'data' })
-  assert.deepEqual(store.consume(), { connectionId: 'c1', database: 'app', table: { name: 'orders', kind: 'table' }, section: 'data' }, 'the second request replaced the first')
-  assert.equal(store.getSnapshot().pending, null)
-  assert.equal(store.consume(), null)
 })

@@ -5,7 +5,7 @@
  * selected — the search runs against that connection. Grouped by database, a list box with its own
  * roaming: ↑ / ↓ move, ↑ on the first hit returns to the search box, Enter opens. A click opens the
  * object's detail in its connection's tab (plain = the structure, Alt / ⌘ = the data section); the
- * detail may already be open, so the request goes through the detail-request store. Hits count as
+ * position goes through the detail-nav store, so it lands whether that tab is mounted or not. Hits count as
  * listed tables for completion (`sqlNamespaceOf`), so a found table completes at once.
  */
 import { useEffect, useRef, type KeyboardEvent, type ReactNode } from 'react'

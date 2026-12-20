@@ -6,58 +6,42 @@
  * listTables / describeTable / getDdl / listProcedures / getRoutineSource / listDbSessions / killDbSession);
  * nothing here talks SQL. Lists load lazily, refresh on demand, and reload after a reconnect because
  * the cache is dropped with the connection.
+ *
+ * Where the user is — 库, list section, the table or routine open in place of the lists, its section, the
+ * table filter — is the connection's entry in `stores/detail-nav.ts` (review P1-2), not component state:
+ * only the active editor tab is mounted, so a tab switch unmounts this tree, and 「生成 SQL」 always
+ * jumps to a SQL tab. Coming back finds everything where it was, and an object-search hit (D28) lands
+ * here through the store whether or not the tab is mounted.
  */
 import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { connectionTarget, type DbSessionInfo, type ErrorInfo, type RoutineObject, type TableObject } from '../../shared/index.ts'
-import { EMPTY_BROWSE, errorText, routineKey, tableKey, useStore, type ConnectionBrowse } from '../stores/index.ts'
+import { EMPTY_BROWSE, EMPTY_NAV, errorText, routineKey, tableKey, useStore, type ConnectionBrowse, type DetailRoutineTarget, type DetailSection, type DetailTableTarget } from '../stores/index.ts'
 import { isPlainKey, rovingIndex, TabList, tabPanelProps, ui, VirtualTable, type Translate } from '../views/index.ts'
 import { filterTables, TABLES_VIRTUAL_THRESHOLD } from './searchModel.ts'
 import { ConfirmDialog, copyText } from '../views/index.ts'
-import { TableDetail, type TableSection } from './TableDetail.tsx'
+import { TableDetail } from './TableDetail.tsx'
 import { useWorkbench } from './context.tsx'
 
-type Section = 'tables' | 'routines' | 'sessions'
+type Section = DetailSection
 
 export function ConnectionDetail(props: { readonly t: Translate; readonly connectionId: string }): ReactNode {
   const { t, connectionId } = props
   const workbench = useWorkbench()
   const connections = useStore(workbench.connections)
   const browse = useStore(workbench.browse)
+  const nav = useStore(workbench.detailNav)[connectionId] ?? EMPTY_NAV
   const item = connections.items.find((candidate) => candidate.id === connectionId)
   const state = connections.browse[connectionId]?.state ?? 'disconnected'
   const info = connections.browse[connectionId]?.info
   const entry: ConnectionBrowse = browse[connectionId] ?? EMPTY_BROWSE
-  const [selectedDatabase, setSelectedDatabase] = useState<string | null>(null)
-  const [section, setSection] = useState<Section>('tables')
+  const selectedDatabase = nav.database
+  const section = nav.section
   /** The table whose detail replaces the lists on the right; null while the lists show. */
-  const [selectedTable, setSelectedTable] = useState<TableObject | null>(null)
+  const selectedTable = nav.target?.kind === 'table' ? nav.target : null
   /** The routine whose source replaces the lists on the right (M3). */
-  const [selectedRoutine, setSelectedRoutine] = useState<RoutineObject | null>(null)
+  const selectedRoutine = nav.target?.kind === 'routine' ? nav.target : null
   /** The session the 结束 confirmation is about (M3). */
   const [killing, setKilling] = useState<DbSessionInfo | null>(null)
-  /** The section a search hit asked the table detail to open on (D28); the detail's own default when undefined. */
-  const [tableSection, setTableSection] = useState<TableSection | undefined>(undefined)
-
-  // An object-search hit (M4 round 6, D28) names this connection's detail: apply it — whether the tab was just opened or has been open all along.
-  const pendingDetail = useStore(workbench.detailRequests).pending
-  useEffect(() => {
-    if (pendingDetail === null || pendingDetail.connectionId !== connectionId) return
-    workbench.detailRequests.consume()
-    setSelectedDatabase(pendingDetail.database)
-    if (pendingDetail.table !== undefined) {
-      setSelectedRoutine(null)
-      setSelectedTable({ name: pendingDetail.table.name, kind: pendingDetail.table.kind, ...(pendingDetail.schema === undefined ? {} : { schema: pendingDetail.schema }) })
-    } else if (pendingDetail.routine !== undefined) {
-      setSelectedTable(null)
-      setSelectedRoutine({ name: pendingDetail.routine.name, kind: pendingDetail.routine.kind, ...(pendingDetail.schema === undefined ? {} : { schema: pendingDetail.schema }) })
-    } else {
-      setSelectedTable(null)
-      setSelectedRoutine(null)
-    }
-    setTableSection(pendingDetail.section === undefined || (pendingDetail.section !== 'data' && pendingDetail.section !== 'columns' && pendingDetail.section !== 'indexes' && pendingDetail.section !== 'foreignKeys' && pendingDetail.section !== 'ddl') ? undefined : pendingDetail.section)
-    // Back from the detail lands on the list the object came from.
-    setSection(pendingDetail.routine !== undefined ? 'routines' : pendingDetail.table !== undefined || (pendingDetail.section !== 'routines' && pendingDetail.section !== 'sessions') ? 'tables' : pendingDetail.section)
-  }, [pendingDetail, connectionId, workbench])
 
   const connected = state === 'connected'
   useEffect(() => {
@@ -96,12 +80,7 @@ export function ConnectionDetail(props: { readonly t: Translate; readonly connec
   const toggle = (): void => {
     void (connected ? workbench.connections.disconnect(connectionId) : workbench.connections.connect(connectionId))
   }
-  const pickDatabase = (name: string): void => {
-    setSelectedDatabase(name)
-    setSelectedTable(null)
-    setSelectedRoutine(null)
-    setSection('tables')
-  }
+  const pickDatabase = (name: string): void => { workbench.detailNav.pickDatabase(connectionId, name) }
   /** Arrow keys roam the database list (vertical, wrapping); Enter / Space on a row picks it (M4 round 9). */
   const databaseListKeyDown = (event: KeyboardEvent<HTMLElement>): void => {
     if (!isPlainKey(event)) return
@@ -164,15 +143,15 @@ export function ConnectionDetail(props: { readonly t: Translate; readonly connec
           <section className="dc-panel" style={{ flex: 1 }}>
             {selectedTable !== null && selectedDatabase !== null && (
               <TableDetail key={tableKey({ database: selectedDatabase, schema: selectedTable.schema, table: selectedTable.name })} t={t} connectionId={connectionId}
-                database={selectedDatabase} schema={selectedTable.schema} table={selectedTable.name} initialSection={tableSection}
-                onBack={() => { setSelectedTable(null); setTableSection(undefined) }} />
+                database={selectedDatabase} schema={selectedTable.schema} table={selectedTable.name} section={nav.tableSection ?? 'data'}
+                onSection={(next) => workbench.detailNav.setTableSection(connectionId, next)} onBack={() => workbench.detailNav.closeTarget(connectionId)} />
             )}
             {selectedRoutine === null && selectedTable === null && (
               <>
             <TabList
               label={t('connections.sectionsLabel')}
               activeId={section}
-              onSelect={(id) => setSection(id as Section)}
+              onSelect={(id) => workbench.detailNav.setSection(connectionId, id as Section)}
               style={{ display: 'flex', gap: 2, padding: '2px 6px 0', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', flex: 'none' }}
               tabs={(['tables', 'routines', 'sessions'] as const).map((id) => ({
                 id, label: <>{t(`connections.section.${id}`)}{id !== 'sessions' && selectedDatabase !== null ? ` · ${selectedDatabase}` : ''}</>, extra: { 'data-dc-section': id },
@@ -186,7 +165,8 @@ export function ConnectionDetail(props: { readonly t: Translate; readonly connec
                     ? <div className="dc-muted" style={{ padding: 10 }}>{t('connections.loading')}</div>
                     : tablesError !== undefined
                       ? <div className="dc-error" style={{ padding: '4px 10px' }} data-dc-tables-error="">{errorText(tablesError)}</div>
-                      : <TablesView t={t} tables={tables ?? []} onOpen={(table) => setSelectedTable(table)} />
+                      : <TablesView t={t} tables={tables ?? []} query={nav.tableFilter} onQuery={(text) => workbench.detailNav.setTableFilter(connectionId, text)}
+                        onOpen={(table) => workbench.detailNav.openTable(connectionId, tableTarget(table))} />
               )}
               {section === 'routines' && (
                 selectedDatabase === null
@@ -195,7 +175,7 @@ export function ConnectionDetail(props: { readonly t: Translate; readonly connec
                     ? <div className="dc-muted" style={{ padding: 10 }}>{t('connections.loading')}</div>
                     : routinesError !== undefined
                       ? <div className="dc-error" style={{ padding: '4px 10px' }} data-dc-routines-error="">{errorText(routinesError)}</div>
-                      : <RoutinesView t={t} routines={routines ?? []} onOpen={(routine) => setSelectedRoutine(routine)} />
+                      : <RoutinesView t={t} routines={routines ?? []} onOpen={(routine) => workbench.detailNav.openRoutine(connectionId, routineTarget(routine))} />
               )}
               {section === 'sessions' && (
                 entry.loadingSessions && entry.sessions === null
@@ -208,8 +188,8 @@ export function ConnectionDetail(props: { readonly t: Translate; readonly connec
               </>
             )}
             {selectedRoutine !== null && selectedDatabase !== null && (
-              <RoutineDetail key={routineKey({ database: selectedDatabase, schema: selectedRoutine.schema, name: selectedRoutine.name, kind: selectedRoutine.kind })}
-                t={t} connectionId={connectionId} database={selectedDatabase} routine={selectedRoutine} onBack={() => setSelectedRoutine(null)} />
+              <RoutineDetail key={routineKey({ database: selectedDatabase, schema: selectedRoutine.schema, name: selectedRoutine.name, kind: selectedRoutine.routineKind })}
+                t={t} connectionId={connectionId} database={selectedDatabase} routine={selectedRoutine} onBack={() => workbench.detailNav.closeTarget(connectionId)} />
             )}
           </section>
         </div>
@@ -252,11 +232,14 @@ const ellipsis = { maxWidth: 420, overflow: 'hidden', textOverflow: 'ellipsis' }
 function TablesView(props: {
   readonly t: Translate
   readonly tables: readonly TableObject[]
+  /** The quick filter, held by the nav store so it survives a tab switch. */
+  readonly query: string
+  readonly onQuery: (text: string) => void
   /** Opens the table's detail (列 / 索引 / 外键 / DDL) in place of the list. */
   readonly onOpen: (table: TableObject) => void
 }): ReactNode {
   const { t } = props
-  const [query, setQuery] = useState('')
+  const query = props.query
   const shown = useMemo(() => filterTables(props.tables, query), [props.tables, query])
   if (props.tables.length === 0) return <div className="dc-muted" style={{ padding: 10 }}>{t('connections.noTables')}</div>
   const open = (table: TableObject): void => { props.onOpen(table) }
@@ -264,7 +247,7 @@ function TablesView(props: {
     <div style={{ display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1 }} data-dc-tables-wrap="">
       <div style={{ padding: '4px 10px', display: 'flex', alignItems: 'center', gap: 8, flex: 'none' }} data-dc-tables-filterbar="">
         <input className="dc-input" type="search" value={query} placeholder={t('connections.table.filterHint')} aria-label={t('connections.table.filterHint')} data-dc-tables-filter=""
-          onChange={(event) => { setQuery(event.target.value) }} style={{ width: 220 }} />
+          onChange={(event) => { props.onQuery(event.target.value) }} style={{ width: 220 }} />
         <span className="dc-muted" data-dc-tables-shown="">{query.trim() === '' ? t('connections.table.count', { n: props.tables.length }) : t('connections.table.shown', { shown: shown.length, total: props.tables.length })}</span>
       </div>
       {shown.length === 0 && <div className="dc-muted" style={{ padding: 10 }}>{t('connections.table.noMatch')}</div>}
@@ -338,18 +321,27 @@ function RoutinesView(props: {
   )
 }
 
+/** A listed table / routine as the nav store's target: name and schema, without the list's other columns. */
+function tableTarget(table: TableObject): DetailTableTarget {
+  return { kind: 'table', name: table.name, ...(table.schema === undefined ? {} : { schema: table.schema }) }
+}
+
+function routineTarget(routine: RoutineObject): DetailRoutineTarget {
+  return { kind: 'routine', name: routine.name, routineKind: routine.kind, ...(routine.schema === undefined ? {} : { schema: routine.schema }) }
+}
+
 /** One routine's source as the server prints it (M3 存储过程), with the same header / back / copy affordances as the DDL view. */
 function RoutineDetail(props: {
   readonly t: Translate
   readonly connectionId: string
   readonly database: string
-  readonly routine: RoutineObject
+  readonly routine: DetailRoutineTarget
   readonly onBack: () => void
 }): ReactNode {
   const { t, connectionId, database, routine } = props
   const workbench = useWorkbench()
   const browse = useStore(workbench.browse)
-  const ref = { database, schema: routine.schema, name: routine.name, kind: routine.kind }
+  const ref = { database, schema: routine.schema, name: routine.name, kind: routine.routineKind }
   const key = routineKey(ref)
   const entry: ConnectionBrowse = browse[connectionId] ?? EMPTY_BROWSE
   const source = entry.routineSources[key]
@@ -357,7 +349,7 @@ function RoutineDetail(props: {
   const loading = entry.loadingRoutineSource[key] === true
   useEffect(() => {
     if (source === undefined && error === undefined && !loading) void workbench.browse.loadRoutineSource(connectionId, ref)
-  }, [source, error, loading, workbench, connectionId, database, routine.schema, routine.name, routine.kind])
+  }, [source, error, loading, workbench, connectionId, database, routine.schema, routine.name, routine.routineKind])
   const [copied, setCopied] = useState(false)
   const copy = async (): Promise<void> => {
     if (source === undefined) return
@@ -371,7 +363,7 @@ function RoutineDetail(props: {
       <div className="dc-header" style={{ flex: 'none', gap: 6 }}>
         <button type="button" className="dc-btn dc-btn-ghost" onClick={props.onBack} data-dc-routine-back="">{t('connections.routine.back')}</button>
         <span className="dc-mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={title}>{title}</span>
-        <span className="dc-muted">{t(`connections.routine.${routine.kind}`)}{source?.language === undefined ? '' : ` · ${source.language}`}</span>
+        <span className="dc-muted">{t(`connections.routine.${routine.routineKind}`)}{source?.language === undefined ? '' : ` · ${source.language}`}</span>
         <span style={{ flex: 1 }} />
         {source !== undefined && <span className="dc-muted">{t('connections.table.ddlChars', { n: source.source.length })}</span>}
         <button type="button" className="dc-btn" onClick={() => { void copy() }} disabled={source === undefined} data-dc-routine-copy="">{copied ? t('connections.table.copied') : t('connections.table.copyDdl')}</button>

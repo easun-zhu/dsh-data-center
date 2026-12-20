@@ -4,17 +4,17 @@
  * itself: 「查看数据」 runs `SELECT * … LIMIT n` through the only road (workbench.runSql → Host runManual)
  * so it lands in a result tab like any query, and the grid's reads and edits go through the Host's
  * readTableRows / previewTableEdit / applyTableEdit (design D17). The parent mounts it with a `key` per
- * table, so switching tables resets the view.
+ * table, so switching tables resets the view; which section it shows is the connection's navigation
+ * state (stores/detail-nav.ts), so it survives a tab switch like the rest of the position.
  */
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { tableRowsSql, type ColumnObject, type TableDescription, type TableRef } from '../../shared/index.ts'
-import { EMPTY_BROWSE, errorText, tableKey, useStore, type ConnectionBrowse } from '../stores/index.ts'
+import { EMPTY_BROWSE, errorText, tableKey, useStore, type ConnectionBrowse, type TableSection } from '../stores/index.ts'
 import { copyText, TabList, tabPanelProps, ui, type Translate } from '../views/index.ts'
 import { useWorkbench } from './context.tsx'
 import { GENERATED_KINDS, generateSql, type GeneratedKind } from '../../shared/index.ts'
 import { TableDataView } from './TableDataView.tsx'
 
-export type TableSection = 'data' | 'columns' | 'indexes' | 'foreignKeys' | 'ddl'
 type Section = TableSection
 const TABLE_SECTIONS: readonly Section[] = ['data', 'columns', 'indexes', 'foreignKeys', 'ddl']
 const VIEW_SECTIONS: readonly Section[] = ['columns', 'ddl']
@@ -30,10 +30,11 @@ export function TableDetail(props: {
   readonly schema?: string
   readonly table: string
   readonly onBack: () => void
-  /** The section to open on (an object-search hit, D28): the structure for a plain click, 数据 for Alt / ⌘; the default is 数据. */
-  readonly initialSection?: Section
+  /** The section shown (数据 / 列 / 索引 / 外键 / DDL): the connection's navigation state, owned by the nav store. */
+  readonly section: Section
+  readonly onSection: (section: Section) => void
 }): ReactNode {
-  const { t, connectionId, database, schema, table, onBack, initialSection } = props
+  const { t, connectionId, database, schema, table, onBack, section, onSection } = props
   const ref = useMemo<TableRef>(() => ({ database, ...(schema === undefined ? {} : { schema }), table }), [database, schema, table])
   const workbench = useWorkbench()
   const connections = useStore(workbench.connections)
@@ -46,10 +47,7 @@ export function TableDetail(props: {
   const ddl = entry.ddls[key]
   const ddlError = entry.ddlErrors[key]
   const loadingDdl = entry.loadingDdl[key] === true
-  const [section, setSection] = useState<Section>(initialSection ?? 'data')
   const [copied, setCopied] = useState(false)
-  // A hit that names the table already open (same key, so no remount) moves the section explicitly.
-  useEffect(() => { if (initialSection !== undefined) setSection(initialSection) }, [initialSection])
 
   useEffect(() => {
     if (description === undefined && descriptionError === undefined && !loadingDescription) {
@@ -124,7 +122,7 @@ export function TableDetail(props: {
           <TabList
             label={t('connections.table.sectionsLabel', { table })}
             activeId={section}
-            onSelect={(id) => setSection(id as Section)}
+            onSelect={(id) => onSection(id as Section)}
             style={{ display: 'flex', gap: 2, padding: '2px 6px 0', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', flex: 'none' }}
             tabs={sections.map((id) => ({ id, label: <>{t(`connections.section.${id}`)}{count(id)}</>, extra: { 'data-dc-section': id } }))}
           />

@@ -8,7 +8,7 @@ import { createAiStore, AiSessions, type AiSessionServices, type AiStore } from 
 import { createPreferencesStore, type PreferencesStore } from './preferences.ts'
 import { createBrowseStore, type BrowseStore } from './browse.ts'
 import { createConnectionsStore, type ConnectionsStore } from './connections.ts'
-import { createDetailRequestStore, type DetailRequestStore } from './detail-request.ts'
+import { createDetailNavStore, type DetailNavStore } from './detail-nav.ts'
 import { createEditorStore, type EditorStore } from './editor.ts'
 import { attachEditorPersistence } from './editor-persistence.ts'
 import { createHistoryStore, type HistoryStore } from './history.ts'
@@ -22,7 +22,7 @@ export * from './ai.ts'
 export * from './preferences.ts'
 export * from './browse.ts'
 export * from './connections.ts'
-export * from './detail-request.ts'
+export * from './detail-nav.ts'
 export * from './editor.ts'
 export * from './editor-persistence.ts'
 export * from './history.ts'
@@ -42,8 +42,12 @@ export interface Workbench {
   readonly ai: AiStore
   /** Workbench preferences (M4 round 4): the formatter options. */
   readonly preferences: PreferencesStore
-  /** "Open this object" requests from the object search to a connection's detail tab (M4 round 6, D28). */
-  readonly detailRequests: DetailRequestStore
+  /**
+   * Where each connection's detail tab was left (库 / 列表分区 / 表或过程 / 表分区 / 表过滤, review P1-2):
+   * store state, so switching editor tabs and coming back — or generating SQL from a table and returning —
+   * finds the detail where it was; the object search (M4 round 6, D28) lands here directly.
+   */
+  readonly detailNav: DetailNavStore
   /** The execution history mirror and its switch (M4 round 6, D29). */
   readonly history: HistoryStore
   /** Table data editing sessions, one per open table (M3). */
@@ -106,7 +110,7 @@ export function createWorkbench(api: DatabaseApi, services?: AiSessionServices):
     settings: createSettingsStore(api),
     ai,
     preferences,
-    detailRequests: createDetailRequestStore(),
+    detailNav: createDetailNavStore(),
     history: createHistoryStore(api),
     tableEdit,
     transactions,

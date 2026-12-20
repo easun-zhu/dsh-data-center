@@ -21,7 +21,7 @@
 
 | DBeaver | 本插件 | 状态 | 落点 / 差异 |
 |---|---|---|---|
-| 数据库 → schema → 表 / 视图 → 列 / 索引 / 键 的树 | 连接详情 tab：左侧库（Oracle 是 schema、SQLite 是 `main`），右侧表 / 视图 / 过程 / 会话，点表进详情（列 / 索引 / 外键 / DDL / 数据） | ✅ | `page/ConnectionDetail.tsx`、`TableDetail.tsx` |
+| 数据库 → schema → 表 / 视图 → 列 / 索引 / 键 的树 | 连接详情 tab：左侧库（Oracle 是 schema、SQLite 是 `main`），右侧表 / 视图 / 过程 / 会话，点表进详情（列 / 索引 / 外键 / DDL / 数据）；位置（库 / 分区 / 打开的表或过程 / 表分区 / 表过滤）按连接记在 store，切换编辑器标签后回到原位（M4 第十二轮） | ✅ | `page/ConnectionDetail.tsx`、`TableDetail.tsx`、`stores/detail-nav.ts` |
 | 懒加载、手动刷新、断开清缓存 | 同 | ✅ | `stores/browse.ts` |
 | 行数 / 大小估算 | MySQL / OB / PostgreSQL / Oracle 来自统计信息；SQLite 不估算 | ✅ | 适配器 `listTables` |
 | 表结构：列 / 主键 / 索引 / 外键 / 注释 / 默认值 | 同；跨引擎多一条"行能否被稳定定位"的判定（`rowIdentity`） | ✅ | M1 第二轮、M3 第二轮 |
