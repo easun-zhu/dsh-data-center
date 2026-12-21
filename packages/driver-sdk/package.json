@@ -1,0 +1,34 @@
+{
+  "name": "@dsh-data-center/driver-sdk",
+  "version": "1.0.0",
+  "description": "Public Driver SDK for dsh-data-center: wire contracts, runtime interfaces and typed cell values.",
+  "type": "module",
+  "private": true,
+  "exports": {
+    "./wire": {
+      "types": "./src/wire.ts",
+      "import": "./lib/wire.js"
+    },
+    "./cells": {
+      "types": "./src/cells.ts",
+      "import": "./lib/cells.js"
+    },
+    "./runtime": {
+      "types": "./src/runtime.ts",
+      "import": "./lib/runtime.js"
+    },
+    "./contract": {
+      "types": "./src/contract.ts",
+      "import": "./lib/contract.js"
+    }
+  },
+  "files": [
+    "lib"
+  ],
+  "scripts": {
+    "build": "node ../../scripts/build-sdk.mjs"
+  },
+  "dependencies": {
+    "zod": "4.6.6"
+  }
+}

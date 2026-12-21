@@ -1,3 +1,5 @@
+> **历史文档（v1 / 0.2.0-m4）**：仅记录当时的架构、功能与验证，不是 v2 的规范或接口依据。v2 以 README.md 与 [架构改造方案](./dsh-data-center-架构改造方案.md) 为准。
+
 # 数据库（dsh-data-center）
 
 DSH 的数据库工作台：管理连接、在 SQL 编辑器里执行并查看结果（驱动在服务器端止读，首批 200 行、可「下一页」，整表可流式导出），右侧 AI 面板嵌入完整 DSH 会话（DBA 预设，M2 起提供 `db_inspect / db_read / db_explain / db_execute` 四个工具）。

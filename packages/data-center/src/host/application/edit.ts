@@ -1,0 +1,176 @@
+import { createHash, randomUUID } from 'node:crypto'
+import type { BuiltStatement, CellValue, ColumnMetadata, EditOperation, EditPlan, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
+import type {
+  OwnerRef, TableEditApplyRequest, TableEditApplyResult, TableEditBatchRequest, TableEditPreview, TableEditRequest,
+} from '../../shared/types.ts'
+import { DomainError, driverFailure } from '../errors.ts'
+import type { RuntimeConfig } from '../config.ts'
+import { generationIdFor, type ConnectionManager, type ResolvedConnection } from '../runtime/connection-manager.ts'
+import type { ExecutionSupervisor } from '../runtime/execution-supervisor.ts'
+import type { TransactionManager } from '../runtime/transactions.ts'
+import type { WorkspaceRepository } from '../storage/repositories.ts'
+import type { ConnectionResolver } from './connections.ts'
+import type { CapabilityService } from './capabilities.ts'
+
+interface StoredPreview {
+  readonly previewId: string
+  readonly expiresAt: number
+  readonly digest: string
+  readonly definition: ResolvedConnection
+  readonly generationId: string
+  readonly table: ObjectRef
+  readonly operations: readonly EditOperation[]
+  readonly built: EditPlan
+  readonly statementKinds: readonly EditOperation['kind'][]
+  used: boolean
+}
+
+export class EditService {
+  readonly #resolver: ConnectionResolver
+  readonly #capabilities: CapabilityService
+  readonly #connections: ConnectionManager
+  readonly #transactions: TransactionManager
+  readonly #supervisor: ExecutionSupervisor
+  readonly #workspace: WorkspaceRepository
+  readonly #config: () => RuntimeConfig
+  readonly #previews = new Map<string, StoredPreview>()
+
+  constructor(deps: { resolver: ConnectionResolver; capabilities: CapabilityService; connections: ConnectionManager; transactions: TransactionManager; supervisor: ExecutionSupervisor; workspace: WorkspaceRepository; config: () => RuntimeConfig }) {
+    this.#resolver = deps.resolver; this.#capabilities = deps.capabilities; this.#connections = deps.connections
+    this.#transactions = deps.transactions; this.#supervisor = deps.supervisor; this.#workspace = deps.workspace; this.#config = deps.config
+  }
+
+  async preview(request: TableEditRequest): Promise<TableEditPreview> {
+    return this.#preview(request.target, request.object, [request.operation])
+  }
+
+  async previewBatch(request: TableEditBatchRequest): Promise<TableEditPreview> {
+    if (request.operations.length === 0) throw new DomainError('database/bad-request', 'A batch edit needs at least one operation.')
+    if (request.operations.length > 1_000) throw new DomainError('database/bad-request', 'A batch edit is limited to 1000 operations; split the change into smaller previews.')
+    return this.#preview(request.target, request.object, request.operations)
+  }
+
+  async #preview(target: TableEditRequest['target'], object: ObjectRef, operations: readonly EditOperation[]): Promise<TableEditPreview> {
+    this.#sweep()
+    const definition = await this.#resolver.resolve(target)
+    const capabilities = await this.#capabilities.get(definition)
+    this.#capabilities.assertSupported(capabilities, 'data.edit')
+    this.#capabilities.assertSupported(capabilities, 'catalog.browse')
+    if (definition.scope.access !== 'read-write') throw new DomainError('database/permission-denied', 'This connection is read-only; data editing is unavailable.')
+    const lease = await this.#connections.acquire(definition, 'browse', { kind: 'user', id: 'data-edit' })
+    let columns: readonly ColumnMetadata[]
+    let rowIdentity: Awaited<ReturnType<NonNullable<ReturnType<ConnectionManager['catalogFacet']>>['describe']>>['rowIdentity']
+    const statements: BuiltStatement[] = []
+    const statementKinds: EditOperation['kind'][] = []
+    try {
+      const catalog = this.#connections.catalogFacet(lease)
+      const edit = this.#connections.editFacet(lease)
+      if (catalog === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide catalog metadata.', { featureId: 'catalog.browse', reason: 'unsupported' })
+      if (edit === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide data editing.', { featureId: 'data.edit', reason: 'unsupported' })
+      const described = await catalog.describe(object, AbortSignal.timeout(this.#config().query.statementTimeoutMs))
+      columns = described.columns
+      rowIdentity = described.rowIdentity
+      for (const operation of operations) {
+        validateOperation(operation, columns, rowIdentity)
+        const built = await edit.build({ table: object, operation, columns, rowIdentity })
+        if (!Array.isArray(built.statements) || built.statements.length === 0) throw new DomainError('database/driver', 'The driver returned an empty edit plan.')
+        statements.push(...built.statements)
+        for (let index = 0; index < built.statements.length; index += 1) statementKinds.push(operation.kind)
+      }
+    } catch (error) {
+      if (error instanceof DomainError) throw error
+      throw driverFailure(this.#connections.classifyError(lease, error))
+    } finally { await this.#connections.release(lease, 'released').catch(() => undefined) }
+    const scope = definition.scope
+    const generationId = generationIdFor(definition)
+    const built: EditPlan = { statements }
+    const digest = createHash('sha256').update(JSON.stringify({ scope, generationId, table: object, operations, statements: statements.map((statement) => statement.preview) })).digest('hex')
+    const previewId = `edit_${randomUUID()}`
+    const expiresAt = Date.now() + Math.max(60_000, Math.min(this.#config().transactions.idleMs, 300_000))
+    this.#previews.set(previewId, { previewId, expiresAt, digest, definition, generationId, table: object, operations, built, statementKinds, used: false })
+    return {
+      previewId, expiresAt, scope, generationId, digest,
+      statements: statements.map((statement) => ({ sql: statement.sql, preview: statement.preview, summary: statement.summary })),
+    }
+  }
+
+  async apply(request: TableEditApplyRequest): Promise<TableEditApplyResult> {
+    this.#sweep()
+    const preview = this.#previews.get(request.previewId)
+    if (preview === undefined) throw new DomainError('database/approval-required', 'The edit preview is missing, expired or already used; preview again.')
+    if (preview.used) throw new DomainError('database/approval-stale', 'This edit preview was already consumed.')
+    if (preview.digest !== request.digest) throw new DomainError('database/approval-stale', 'The edit preview digest does not match.')
+    const current = await this.#resolver.resolve({
+      connectionId: preview.definition.scope.connectionId, namespace: preview.definition.scope.namespace,
+      expectedRevision: preview.definition.scope.connectionRevision,
+    })
+    if (generationIdFor(current) !== preview.generationId) throw new DomainError('database/approval-stale', 'The target generation changed; preview the edit again.')
+    const capabilities = await this.#capabilities.get(current)
+    this.#capabilities.assertSupported(capabilities, 'data.edit')
+    preview.used = true
+    const owner: OwnerRef = { kind: 'tab', id: preview.previewId }
+    const tx = await this.#transactions.begin(current, owner)
+    try {
+      const preferences = this.#workspace.preferences().results
+      const cfg = this.#config()
+      const statements = preview.built.statements.map((statement: BuiltStatement, index) => ({
+        sql: statement.sql, params: statement.params, category: preview.statementKinds[index] ?? preview.operations[0]?.kind ?? 'update', risk: 'write' as const,
+      }))
+      const started = await this.#supervisor.startRun({
+        definition: current, owner, statements, transactionId: tx.id, approvalDigest: preview.digest,
+        options: {
+          maxRows: preferences.maxRows, fetchSize: preferences.fetchSize, maxBytes: Math.min(4_096, preferences.maxMb) * 1024 * 1024,
+          statementTimeoutMs: cfg.query.statementTimeoutMs, runTimeoutMs: cfg.query.runTimeoutMs, cancelGraceMs: cfg.query.cancelGraceMs, cancelOnDetach: false,
+        },
+      })
+      const terminal = await this.#supervisor.waitForTerminal(started.runId)
+      if (terminal.state !== 'completed') {
+        await this.#transactions.rollback(tx.id).catch(() => undefined)
+        const failure = terminal.terminal?.error
+        throw new DomainError(failure?.code ?? 'database/tx-lost', failure?.message ?? 'The edit failed and was rolled back.')
+      }
+      const settled = await this.#transactions.commit(tx.id)
+      if (settled.state !== 'disposed') throw new DomainError('database/tx-lost', settled.error?.message ?? 'The edit transaction could not be committed.')
+      const affectedRows = terminal.statements.reduce((sum, statement) => sum + (statement.affectedRows ?? 0), 0)
+      return { applied: true, affectedRows, replayed: false }
+    } catch (error) {
+      if (error instanceof DomainError) throw error
+      throw error
+    }
+  }
+
+  /** Remove previews for a connection / generation before they can be replayed. */
+  invalidateConnection(connectionId: string): void {
+    for (const [id, preview] of this.#previews) if (preview.definition.scope.connectionId === connectionId) this.#previews.delete(id)
+  }
+  invalidateAll(): void { this.#previews.clear() }
+  #sweep(): void { const now = Date.now(); for (const [id, preview] of this.#previews) if (preview.expiresAt <= now || preview.used) this.#previews.delete(id) }
+}
+
+function validateOperation(operation: EditOperation, columns: readonly ColumnMetadata[], rowIdentity: { readonly columns: readonly string[]; readonly kind: string }): void {
+  const byName = new Map(columns.map((column) => [column.name, column]))
+  const checkCell = (name: string, cell: CellValue, requireEditable: boolean): void => {
+    const column = byName.get(name)
+    if (column === undefined) throw new DomainError('database/bad-request', `Column "${name}" does not exist.`, { column: name })
+    if (requireEditable && !column.editable) throw new DomainError('database/bad-request', `Column "${name}" is generated, identity-only or otherwise not editable.`, { column: name })
+    if (cell.kind === 'opaque' || column.logicalType === 'unknown') throw new DomainError('database/bad-request', `Column "${name}" has an opaque type and is read-only.`, { column: name })
+  }
+  if (operation.kind === 'insert') {
+    if (Object.keys(operation.values).length === 0) throw new DomainError('database/bad-request', 'An insert needs at least one value.')
+    for (const [name, cell] of Object.entries(operation.values)) checkCell(name, cell, true)
+    return
+  }
+  if (rowIdentity.columns.length === 0) throw new DomainError('database/unsupported', 'This table has no stable row identity; it is read-only.')
+  const keyNames = Object.keys(operation.key)
+  if (keyNames.length !== rowIdentity.columns.length || !rowIdentity.columns.every((name) => operation.key[name] !== undefined)) {
+    throw new DomainError('database/bad-request', 'The edit key must exactly match the row identity columns.')
+  }
+  for (const [name, cell] of Object.entries(operation.key)) {
+    if (cell.kind === 'null') throw new DomainError('database/bad-request', `Row identity column "${name}" cannot be null.`)
+    checkCell(name, cell, false)
+  }
+  if (operation.kind === 'update') {
+    if (Object.keys(operation.values).length === 0) throw new DomainError('database/bad-request', 'An update needs at least one changed value.')
+    for (const [name, cell] of Object.entries(operation.values)) checkCell(name, cell, true)
+  }
+}

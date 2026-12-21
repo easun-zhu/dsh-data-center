@@ -1,0 +1,9 @@
+{
+  "meta": {
+    "title": "Database workbench",
+    "description": "DriverPack-based connections, bounded SQL execution, typed results, transactions and table editing, catalog browsing, export tasks and artifacts, plus a single-approval-gate db_* tool set for the DBA preset.",
+    "detail": "docs/DETAIL.md"
+  },
+  "app": { "title": "Database workbench" },
+  "settings": { "title": "Database workbench settings" }
+}

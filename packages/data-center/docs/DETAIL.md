@@ -1,0 +1,26 @@
+# Database workbench v2
+
+This bundle is the core of the DeepSeek Harness database workbench. It contains no database driver itself. Install one or more DriverPacks (`@dsh-data-center/driver-mysql`, `driver-postgres`, `driver-sqlite`, `driver-oracle`) to see their products and manifest-driven connection forms.
+
+## Features
+
+- The browser UI is the original workbench layout (connection pane, two-row toolbar, SQL/catalog tabs, result grid, status bar, embedded AI pane and settings sections) rebuilt on the v2 API. Its connection form is generated from each product's `FieldSpec`/`SecretSlotSpec`, and the AI pane uses v2 `SessionBinding` records. This is presentation only: no v1 RPC, store or storage-domain compatibility layer was reintroduced. Restored interactions include the shared `contextMenus` targets for connection rows and grid columns/rows/cells, roving keyboard navigation, server-side object search from the sidebar, transaction-aware tab closing, import preview and resizable/copyable result grids. The SQL editor is CodeMirror 6 again (manifest-selected dialect for highlighting, keyword + schema-aware completion, current-statement decoration, chords and the editor primitives from `basicSetup`). Local result exporters cover CSV/JSON/Markdown/INSERT/HTML/XML/XLSX for the current view or all fetched rows, and the read-only value viewer has text/JSON-tree/hex/image modes. Result grids render a bounded visible window; SQL and connection-detail tabs are both persisted; message details preserve full statement SQL/errors/lease disposition, task rows expose their event log, and plans expose raw data. v2 Host routes `listServerSessions` and `killServerSession` (feature-gated by `session.list`/`session.kill`, with a Host-side refusal to kill the current workbench session) back the restored connection-detail Sessions tab. The connection-detail Data section is an inline table editor again: it loads up to 200 rows, edits cells, opens a multi-line long-value editor, inserts rows and marks deletes, then combines them into one digest-bound `previewEditBatch` preview and applies all statements in one Host transaction. The `inputTriggers` source for `@connection[/namespace]` is registered again: candidates read v2 connections and `listNamespaces`, a pick binds through v2 `bindSession`, and the reference codec serializes the chosen target for the model. Explicit connect-disconnect (v2 uses per-operation leases), unique-key confirmation, rich tool cards, a normalized cross-driver plan tree and complete English localization remain unrestored.
+- Manifest-driven connection list and form. Passwords/secrets go only through the dedicated save call into DSH credential records, keyed from the stable connection id and secret slot. Explicit environment-variable references are supported; record bindings never fall back to guessed environment names.
+- SQL tabs keep an explicit `targetRef` (connection id, namespace, expected revision). Changing the toolbar selection affects only new tabs. A stale/deleted target keeps your text and asks for an explicit rebind.
+- Query runs are owned by the Host, survive a missing subscriber while active, and terminate only after the driver confirms cancellation or the session is destroyed. Results use canonical typed `CellValue`s; binary, precision integers, decimal, temporal, JSON, array and opaque values keep their meaning.
+- Typed results can be continued only for the final autocommit statement and within the result budget. Reading buffered rows never extends result TTL; idle sources release their pinned session while rows remain until TTL.
+- Managed transactions use a Host-pinned lease and FIFO mutex. Commit/rollback while busy return a clear error; lost transactions are never presented as active.
+- Catalog browsing, `EXPLAIN`, parameterised edit preview/apply, history, preferences, AI policy switches, deployment Config values and export tasks/artifacts are available from the workbench.
+- The `database-dba` preset tools (`db_inspect`, `db_read`, `db_explain`, `db_execute`) use Host-owned session bindings and one approval manifest gate. There is no second approval request inside a tool body.
+
+## Configuration
+
+The deployment `Config` has one volatile `runtime` object. Limits such as connect timeout, statement/run timeout, cancel grace, run/session concurrency, result TTL/source idle, catalog cache TTL and task/artifact quotas are validated against ranges and shown in Settings. Hot fields take effect at the next operation boundary.
+
+## Breaking change from 0.2
+
+v2 opens only `dsh_data_center_control`, `dsh_data_center_workspace`, `dsh_data_center_history` and `dsh_data_center_tasks`. It never reads the old `dsh_data_center` domain, old v1 connection exports or `DC_DB_*` credential references. Remove the old bundle/domain and retire known old credentials manually before installing this version; nothing here deletes profile data automatically.
+
+## Verification
+
+`npm run verify` runs the Host/Client build, strict TypeScript, runtime fault-injection tests with a fake driver, DriverPack unit/contract tests and architecture/manifest checks. SQLite tests use the real `node:sqlite` runner child process. Real MySQL/PostgreSQL/Oracle servers are opt-in provider integration checks and are not assumed to be available on every development machine.

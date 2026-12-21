@@ -1,0 +1,153 @@
+/**
+ * DriverCatalog: the only place DriverPacks register. Packs are loaded lazily by product; an
+ * unregister immediately removes a pack from new acquisitions, then waits for the runtime's
+ * eviction handler to cancel and close already-open generations before dropping it for real.
+ */
+import {
+  validateManifest, type DriverContribution, type DriverRegistrar, type FeatureRegistry, type ProductRuntime,
+  type DriverManifest, type ProductManifest,
+} from '@dsh-data-center/driver-sdk/runtime'
+import type { DriverCatalogView, DriverPackView } from '../shared/types.ts'
+import { DomainError } from './errors.ts'
+
+interface CatalogEntry {
+  readonly contribution: DriverContribution
+  readonly manifest: DriverManifest
+  readonly runtimes: Map<string, Promise<ProductRuntime>>
+  state: 'available' | 'draining'
+}
+
+export interface LoadedProduct {
+  readonly driverId: string
+  readonly driverVersion: string
+  readonly manifest: ProductManifest
+  readonly runtime: ProductRuntime
+  readonly entry: CatalogEntry
+}
+
+function isProductRuntime(value: unknown): value is ProductRuntime {
+  if (value === null || typeof value !== 'object') return false
+  const runtime = value as Partial<ProductRuntime>
+  return typeof runtime.validateConnection === 'function' && typeof runtime.connect === 'function'
+    && typeof runtime.classifyError === 'function' && typeof runtime.dialect?.quoteIdentifier === 'function'
+    && typeof runtime.dialect?.paginateRead === 'function' && typeof runtime.valueCodec?.decode === 'function'
+    && typeof runtime.valueCodec?.encode === 'function'
+}
+
+export class DriverCatalog implements DriverRegistrar {
+  readonly #entries = new Map<string, CatalogEntry>()
+  readonly #evictors = new Set<(driverId: string) => Promise<void>>()
+  readonly #features: FeatureRegistry
+  #closed = false
+
+  constructor(features: FeatureRegistry) { this.#features = features }
+
+  onEvict(handler: (driverId: string) => Promise<void>): () => void {
+    this.#evictors.add(handler)
+    return () => { this.#evictors.delete(handler) }
+  }
+
+  async register(contribution: DriverContribution): Promise<() => Promise<void>> {
+    if (this.#closed) throw new DomainError('database/shutdown', 'The DriverCatalog is shutting down.')
+    const manifest = contribution?.manifest
+    if (manifest?.apiVersion !== 1) {
+      throw new DomainError('database/driver-api-incompatible', `Driver "${manifest?.id ?? '<unknown>'}" uses unsupported API version ${String(manifest?.apiVersion)}; this core accepts apiVersion 1.`, { driverId: manifest?.id, apiVersion: manifest?.apiVersion })
+    }
+    if (typeof contribution.load !== 'function') throw new DomainError('database/driver-manifest-invalid', 'DriverContribution.load must be a function.')
+    if (this.#entries.has(manifest.id)) throw new DomainError('database/already-exists', `Driver "${manifest.id}" is already registered.`, { driverId: manifest.id })
+    const issues = validateManifest(manifest, this.#features.ids())
+    for (const product of manifest.products) {
+      for (const problem of this.#features.validateDeclaration(product)) issues.push({ path: `products.${product.id}.features`, message: problem })
+    }
+    for (const required of ['query.execute', 'query.cancel']) {
+      for (const product of manifest.products) if (product.features[required]?.available !== true) issues.push({ path: `products.${product.id}.features.${required}`, message: `Required feature "${required}" must be declared available.` })
+    }
+    if (issues.length > 0) {
+      throw new DomainError('database/driver-manifest-invalid', `Driver "${manifest.id}" has an invalid manifest: ${issues.map((issue) => `${issue.path}: ${issue.message}`).join('; ')}`, { driverId: manifest.id, issues })
+    }
+    const entry: CatalogEntry = { contribution, manifest, runtimes: new Map(), state: 'available' }
+    this.#entries.set(manifest.id, entry)
+    return () => this.unregister(manifest.id)
+  }
+
+  list(): DriverCatalogView {
+    const packs: DriverPackView[] = []
+    for (const entry of this.#entries.values()) {
+      if (entry.state !== 'available') continue
+      packs.push({
+        id: entry.manifest.id, version: entry.manifest.version, label: entry.manifest.label,
+        products: entry.manifest.products.map((manifest) => ({ manifest })),
+      })
+    }
+    packs.sort((a, b) => a.id.localeCompare(b.id))
+    return { apiVersion: 1, packs }
+  }
+
+  hasProduct(driverId: string, productId: string): boolean {
+    return this.#findEntry(driverId)?.manifest.products.some((product) => product.id === productId) === true
+  }
+
+  productManifest(driverId: string, productId: string): ProductManifest | undefined {
+    return this.#findEntry(driverId)?.manifest.products.find((product) => product.id === productId)
+  }
+
+  driverVersion(driverId: string): string | undefined { return this.#findEntry(driverId)?.manifest.version }
+
+  #findEntry(driverId: string): CatalogEntry | undefined {
+    const entry = this.#entries.get(driverId)
+    return entry?.state === 'available' ? entry : undefined
+  }
+
+  async load(driverId: string, productId: string): Promise<LoadedProduct> {
+    const entry = this.#findEntry(driverId)
+    if (entry === undefined) throw new DomainError('database/driver-unavailable', `Driver "${driverId}" is not installed or is shutting down.`, { driverId })
+    const manifest = entry.manifest.products.find((product) => product.id === productId)
+    if (manifest === undefined) throw new DomainError('database/product-not-found', `Driver "${driverId}" does not declare product "${productId}".`, { driverId, productId })
+    let pending = entry.runtimes.get(productId)
+    if (pending === undefined) {
+      pending = (async () => {
+        let loaded: unknown
+        try { loaded = await entry.contribution.load(productId) } catch (error) {
+          throw new DomainError('database/driver', `Driver "${driverId}" failed to load product "${productId}": ${error instanceof Error ? error.message : String(error)}`, { driverId, productId })
+        }
+        if (entry.state !== 'available') throw new DomainError('database/driver-unavailable', `Driver "${driverId}" was unregistered while loading.`, { driverId })
+        if (!isProductRuntime(loaded)) throw new DomainError('database/driver-api-incompatible', `Driver "${driverId}" product "${productId}" returned an invalid runtime.`, { driverId, productId })
+        return loaded
+      })()
+      entry.runtimes.set(productId, pending)
+      pending.catch(() => { entry.runtimes.delete(productId) })
+    }
+    const runtime = await pending
+    if (entry.state !== 'available') throw new DomainError('database/driver-unavailable', `Driver "${driverId}" is shutting down.`, { driverId })
+    return { driverId, driverVersion: entry.manifest.version, manifest, runtime, entry }
+  }
+
+  async unregister(driverId: string): Promise<void> {
+    const entry = this.#entries.get(driverId)
+    if (entry === undefined) return
+    if (entry.state === 'draining') return
+    entry.state = 'draining'
+    const failures: unknown[] = []
+    for (const evict of [...this.#evictors]) {
+      try { await evict(driverId) } catch (error) { failures.push(error) }
+    }
+    // Wait for loads already in flight to settle before releasing the manifest/runtime closures.
+    await Promise.allSettled([...entry.runtimes.values()])
+    entry.runtimes.clear()
+    this.#entries.delete(driverId)
+    if (failures.length > 0) throw failures[0]
+  }
+
+  async shutdown(): Promise<void> {
+    if (this.#closed) return
+    this.#closed = true
+    const ids = [...this.#entries.keys()]
+    const failures: unknown[] = []
+    for (const id of ids) { try { await this.unregister(id) } catch (error) { failures.push(error) } }
+    if (failures.length > 0) throw failures[0]
+  }
+}
+
+export function driverIdOfProduct(catalog: DriverCatalog, productId: string): string[] {
+  return catalog.list().packs.filter((pack) => pack.products.some((product) => product.manifest.id === productId)).map((pack) => pack.id)
+}

@@ -1,0 +1,67 @@
+{
+  "name": "dsh-data-center",
+  "version": "0.3.0-v2",
+  "description": "Database workbench for DeepSeek Harness: manifest-driven drivers, managed sessions and typed results.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./tools": "./lib/tools.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "locale",
+    "icon.svg",
+    "docs/DETAIL.md"
+  ],
+  "engines": {
+    "dsh": ">=0.3.0-rc.3",
+    "node": ">=24.0.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-api-workspace-controller",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-context-menu",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-input-trigger",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-tool",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  },
+  "dependencies": {
+    "@dsh-data-center/driver-sdk": "1.0.0",
+    "@deepseek-ai/schemastery": "~3.20.1"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.2.0",
+    "@deepseek-ai/dsh-storage-domain": ">=0.3.0-rc.3",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.3",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.3.0-rc.3",
+    "@deepseek-ai/dsh-user-approval": ">=0.3.0-rc.3",
+    "zod": "^4"
+  },
+  "devDependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "esbuild": "^0.25.12",
+    "typescript": "^5.9.0"
+  }
+}

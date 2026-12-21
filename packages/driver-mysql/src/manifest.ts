@@ -1,0 +1,122 @@
+/** Static DriverPack manifest: one pack, two products sharing SQL authoring facts and features. */
+import { driverId, productId, type DeclaredFeature, type DriverManifest, type FieldSpec, type JsonObject, type ProductManifest, type SqlAuthoringProfile, type StatementCategory } from '@dsh-data-center/driver-sdk/wire'
+import { MYSQL_PRODUCT_IDS, MYSQL_PROFILES } from './profiles.ts'
+
+export const MYSQL_DRIVER_ID = 'mysql2'
+export const MYSQL_DRIVER_VERSION = '1.0.0'
+
+const statementCategories: Readonly<Record<string, StatementCategory>> = Object.freeze({
+  SELECT: 'read', SHOW: 'read', DESCRIBE: 'read', DESC: 'read', TABLE: 'read', VALUES: 'read', HANDLER: 'read',
+  EXPLAIN: 'explain',
+  INSERT: 'insert', REPLACE: 'insert', LOAD: 'insert',
+  UPDATE: 'update',
+  DELETE: 'delete',
+  CREATE: 'create',
+  ALTER: 'alter', RENAME: 'alter',
+  DROP: 'drop', TRUNCATE: 'drop',
+  GRANT: 'grant', REVOKE: 'grant',
+  CALL: 'call', DO: 'call',
+  SET: 'maintain', USE: 'maintain', ANALYZE: 'maintain', OPTIMIZE: 'maintain', REPAIR: 'maintain', CHECK: 'maintain',
+  FLUSH: 'maintain', KILL: 'maintain', LOCK: 'maintain', UNLOCK: 'maintain', CACHE: 'maintain', RESET: 'maintain',
+  INSTALL: 'maintain', UNINSTALL: 'maintain', SHUTDOWN: 'maintain', PURGE: 'maintain', CHANGE: 'maintain',
+  BEGIN: 'transaction', START: 'transaction', COMMIT: 'transaction', ROLLBACK: 'transaction',
+  SAVEPOINT: 'transaction', RELEASE: 'transaction', XA: 'transaction',
+  WITH: 'unknown', PREPARE: 'unknown', EXECUTE: 'unknown', DEALLOCATE: 'unknown',
+})
+
+const keywords: readonly string[] = Object.freeze([
+  'SELECT', 'FROM', 'WHERE', 'JOIN', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'OUTER', 'CROSS', 'NATURAL', 'USING', 'ON', 'AS',
+  'AND', 'OR', 'NOT', 'XOR', 'NULL', 'IS', 'IN', 'LIKE', 'REGEXP', 'RLIKE', 'BETWEEN', 'EXISTS', 'ANY', 'SOME', 'ALL',
+  'GROUP', 'BY', 'ORDER', 'ASC', 'DESC', 'HAVING', 'LIMIT', 'OFFSET', 'UNION', 'INTERSECT', 'EXCEPT', 'DISTINCT', 'DISTINCTROW',
+  'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'CAST', 'CONVERT', 'COLLATE', 'OVER', 'PARTITION', 'WINDOW', 'RECURSIVE', 'LATERAL',
+  'TRUE', 'FALSE', 'UNKNOWN', 'INTERVAL', 'DEFAULT', 'AUTO_INCREMENT', 'PRIMARY', 'UNIQUE', 'FOREIGN', 'REFERENCES', 'KEY',
+  'INDEX', 'CONSTRAINT', 'CHECK', 'ENGINE', 'CHARSET', 'COLLATION', 'COMMENT', 'TEMPORARY', 'IF', 'EXISTS', 'VIEW',
+  'OR REPLACE', 'ALGORITHM', 'DEFINER', 'SQL SECURITY', 'INVOKER', 'RETURNS', 'DETERMINISTIC', 'READS SQL DATA', 'NO SQL',
+  'BINARY', 'UNSIGNED', 'SIGNED', 'ZEROFILL', 'CHARACTER SET', 'VARCHAR', 'CHAR', 'TEXT', 'BLOB', 'INT', 'INTEGER', 'BIGINT',
+  'SMALLINT', 'TINYINT', 'MEDIUMINT', 'DECIMAL', 'NUMERIC', 'FLOAT', 'DOUBLE', 'REAL', 'DATE', 'TIME', 'DATETIME', 'TIMESTAMP',
+  'YEAR', 'BOOLEAN', 'BOOL', 'JSON', 'ENUM', 'SET', 'BIT', 'DB', 'DATABASE', 'TABLE', 'TABLES', 'SCHEMA', 'PROCEDURE', 'FUNCTION',
+  'TRIGGER', 'EVENT', 'USER', 'GRANT', 'REVOKE', 'IDENTIFIED', 'PASSWORD', 'FOR', 'TO', 'SHOW', 'DATABASES', 'TABLES', 'COLUMNS',
+  'STATUS', 'VARIABLES', 'PROCESSLIST', 'CREATE', 'DROP', 'ALTER', 'RENAME', 'TRUNCATE', 'INSERT', 'UPDATE', 'DELETE', 'REPLACE',
+  'INTO', 'VALUES', 'VALUE', 'IGNORE', 'LOW_PRIORITY', 'HIGH_PRIORITY', 'DELAYED', 'QUICK', 'EXPLAIN', 'ANALYZE', 'FORMAT',
+  'USE', 'BEGIN', 'START', 'TRANSACTION', 'COMMIT', 'ROLLBACK', 'SAVEPOINT', 'RELEASE', 'LOCK', 'UNLOCK', 'CALL', 'DO',
+  'COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'IFNULL', 'COALESCE', 'NULLIF', 'NOW', 'CURRENT_TIMESTAMP', 'CURRENT_DATE', 'CURRENT_TIME',
+  'CONCAT', 'SUBSTRING', 'TRIM', 'UPPER', 'LOWER', 'LENGTH', 'CHAR_LENGTH', 'ROUND', 'FLOOR', 'CEIL', 'ABS', 'MOD', 'RAND',
+  'DATE_FORMAT', 'STR_TO_DATE', 'UNIX_TIMESTAMP', 'FROM_UNIXTIME', 'JSON_EXTRACT', 'JSON_OBJECT', 'JSON_ARRAY', 'ROW_NUMBER',
+  'RANK', 'DENSE_RANK', 'LAG', 'LEAD', 'FIRST_VALUE', 'LAST_VALUE', 'NTILE', 'GROUP_CONCAT', 'FOUND_ROWS', 'LAST_INSERT_ID',
+  'DUPLICATE', 'CONFLICT', 'LOW_PRIORITY', 'SHARE', 'NOWAIT', 'SKIP', 'LOCKED', 'OF', 'MODE', 'ONLY', 'WRITE', 'READ',
+])
+
+export const mysqlAuthoring: SqlAuthoringProfile = {
+  version: 1,
+  editorLanguageId: 'mysql',
+  identifierQuote: '`',
+  stringQuote: "'",
+  stringEscape: 'backslash',
+  lineComments: ['--', '#'],
+  blockComments: [{ start: '/*', end: '*/' }],
+  supportsDollarQuote: false,
+  statementCategories: { ...statementCategories },
+  keywords: keywords.filter((word, index) => !word.includes(' ') && keywords.indexOf(word) === index),
+}
+
+export function declaredFeatures(): Readonly<Record<string, DeclaredFeature>> {
+  return {
+    'query.execute': { available: true },
+    'query.cancel': { available: true, limits: { mode: 'protocol' } },
+    'result.continue': { available: true, limits: { mode: 'offset' } },
+    'transaction.managed': { available: true },
+    'catalog.browse': { available: true },
+    'catalog.ddl': { available: true },
+    'catalog.routines': { available: true },
+    'catalog.search': { available: true },
+    'planner.estimated': { available: true },
+    'planner.analyze': { available: true },
+    'session.list': { available: true },
+    'session.kill': { available: true },
+    'data.edit': { available: true },
+  }
+}
+
+function connectionFields(): FieldSpec[] {
+  return [
+    { key: 'host', label: '主机', kind: 'text', required: true, default: 'localhost', placeholder: 'localhost' },
+    { key: 'port', label: '端口', kind: 'integer', default: 3306, min: 1, max: 65535 },
+    { key: 'user', label: '用户', kind: 'text', required: true },
+    { key: 'database', label: '数据库', kind: 'text', required: false, help: '可留空；连接后仍可在 SQL 中限定库名。' },
+    {
+      key: 'tls', label: 'TLS', kind: 'enum', default: 'prefer',
+      options: [
+        { value: 'disabled', label: '禁用' },
+        { value: 'prefer', label: '优先 TLS（不校验证书）' },
+        { value: 'require', label: '要求 TLS（校验证书）' },
+      ],
+    },
+  ]
+}
+
+function productManifest(id: 'mysql' | 'oceanbase-mysql'): ProductManifest {
+  const profile = MYSQL_PROFILES[id]
+  return {
+    id: productId(id),
+    label: profile.label,
+    description: profile.description,
+    namespaces: [{ key: 'database', label: '数据库' }],
+    fields: connectionFields(),
+    secretSlots: [{ key: 'password', label: '密码', required: false }],
+    authoring: {
+      ...mysqlAuthoring,
+      statementCategories: { ...mysqlAuthoring.statementCategories },
+      keywords: [...mysqlAuthoring.keywords],
+    },
+    defaultOptions: { ...(profile.defaultOptions as JsonObject) },
+    features: declaredFeatures(),
+  }
+}
+
+export const manifest: DriverManifest = {
+  apiVersion: 1,
+  id: driverId(MYSQL_DRIVER_ID),
+  version: MYSQL_DRIVER_VERSION,
+  label: 'MySQL / OceanBase（MySQL 模式）',
+  products: MYSQL_PRODUCT_IDS.map((id) => productManifest(id)),
+}

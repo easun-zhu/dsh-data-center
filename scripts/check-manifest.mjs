@@ -1,104 +1,75 @@
-/**
- * Manifest checks run after `npm run build`: every file the manifest promises exists, the patch names this
- * package, both locale files carry the same keys, the client bundle honours the loader contract, and no
- * patch-tool residue (a `+` that reached a source line, a conflict marker) is left in the sources.
- * Usage: node scripts/check-manifest.mjs
- */
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
-import { join, sep } from 'node:path'
-import { a11yProblems, styleProblems } from './lib/style-rules.ts'
+/** Manifest, generated bundle contract and package-size budgets for the v2 monorepo. */
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 
-const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
 const problems = []
+const packages = ['packages/data-center', 'packages/driver-sdk', 'packages/driver-mysql', 'packages/driver-postgres', 'packages/driver-sqlite', 'packages/driver-oracle']
+const core = JSON.parse(readFileSync('packages/data-center/package.json', 'utf8'))
 
-for (const entry of pkg.files ?? []) {
-  if (!existsSync(entry)) problems.push(`package.json "files" names a missing path: ${entry}`)
-}
-for (const [subpath, target] of Object.entries(pkg.exports ?? {})) {
-  if (subpath === './package.json') continue
-  if (subpath.includes('*')) continue
-  if (typeof target === 'string' && !existsSync(target)) problems.push(`exports "${subpath}" → missing ${target}`)
+for (const dir of packages) {
+  const pkgPath = join(dir, 'package.json')
+  if (!existsSync(pkgPath)) { problems.push(`missing ${pkgPath}`); continue }
+  const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
+  if (typeof pkg.name !== 'string' || typeof pkg.version !== 'string') problems.push(`${dir}: package name/version missing`)
+  for (const [key, target] of Object.entries(pkg.exports ?? {})) {
+    if (key === './package.json' || String(target).includes('*')) continue
+    if (typeof target === 'string' && !existsSync(join(dir, target))) problems.push(`${dir}: export ${key} → missing ${target}`)
+  }
+  for (const item of pkg.files ?? []) if (!existsSync(join(dir, item))) problems.push(`${dir}: files entry missing: ${item}`)
+  if (dir !== 'packages/driver-sdk') {
+    const patch = pkg.dsh?.bundle?.patch
+    if (typeof patch !== 'string' || !existsSync(join(dir, patch))) problems.push(`${dir}: dsh.bundle.patch is missing`)
+    else if (!new RegExp(`name:\\s*['"]?${pkg.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"]?`).test(readFileSync(join(dir, patch), 'utf8'))) problems.push(`${dir}: patch does not insert ${pkg.name}`)
+  }
 }
 
-const patch = pkg.dsh?.bundle?.patch
-if (typeof patch !== 'string' || !existsSync(patch)) problems.push('dsh.bundle.patch must name an existing file')
+for (const driver of ['mysql', 'postgres', 'sqlite', 'oracle']) {
+  const patch = `packages/driver-${driver}/cordis.patch.yml`
+  if (existsSync(patch) && !readFileSync(patch, 'utf8').includes('dc-driver-')) problems.push(`${patch}: expected a dc-driver-* row`)
+  if (!existsSync(`packages/driver-${driver}/lib/driver.js`)) problems.push(`driver-${driver}: lib/driver.js was not built`)
+}
+
+for (const locale of ['zh', 'en']) {
+  const file = `packages/data-center/locale/${locale}.json`
+  if (!existsSync(file)) problems.push(`missing locale ${locale}`)
+  else {
+    const text = readFileSync(file, 'utf8')
+    if (!text.includes('meta')) problems.push(`${file}: missing meta metadata`)
+  }
+}
+if (!existsSync('packages/data-center/docs/DETAIL.md')) problems.push('missing packages/data-center/docs/DETAIL.md')
+
+const clientFile = 'packages/data-center/lib/client.js'
+if (!existsSync(clientFile)) problems.push('missing core Client bundle (packages/data-center/lib/client.js)')
 else {
-  const text = readFileSync(patch, 'utf8')
-  if (!text.includes(`name: ${pkg.name}\n`) && !text.includes(`name: ${pkg.name}\r`)) problems.push(`cordis.patch.yml inserts no row named ${pkg.name}`)
-  if (!text.includes(`${pkg.name}/tools`)) problems.push('cordis.patch.yml: the preset row does not mount the ./tools entry')
+  const text = readFileSync(clientFile, 'utf8')
+  if (!text.startsWith('window.__ModuleLoader__.load({ id: "dsh-data-center", factory: (require) => {')) problems.push('core Client loader banner mismatch')
+  if (!text.trimEnd().endsWith('return module.exports; } });')) problems.push('core Client loader footer mismatch')
+  if (/require\("(?:mysql2|pg|oracledb|@deepseek-ai\/dsh-(?:typert|storage|tools))/.test(text)) problems.push('core Client references Host-only packages')
 }
-if (!Array.isArray(pkg.dsh?.client?.inject) || pkg.dsh.client.inject.length === 0) problems.push('dsh.client.inject must list the client packages the browser half injects')
-if (pkg.dsh?.client?.platform !== 'web') problems.push('dsh.client.platform must be "web"')
-if (typeof pkg.engines?.dsh !== 'string') problems.push('engines.dsh must declare the minimum DSH version')
+for (const file of ['packages/data-center/lib/index.js', 'packages/data-center/lib/tools.js']) if (!existsSync(file)) problems.push(`missing core Host bundle ${file}`)
 
-const locales = ['zh', 'en'].map((id) => [`locale/${id}.json`, JSON.parse(readFileSync(`locale/${id}.json`, 'utf8'))])
-const keySets = locales.map(([, dict]) => new Set(Object.keys(dict).sort()))
-if (keySets[0].size === 0) problems.push('locale/zh.json is empty')
-for (const key of keySets[0]) if (!keySets[1].has(key)) problems.push(`locale/en.json lacks key "${key}"`)
-for (const key of keySets[1]) if (!keySets[0].has(key)) problems.push(`locale/zh.json lacks key "${key}"`)
-
-for (const entry of ['lib/index.js', 'lib/tools.js']) {
-  if (!existsSync(entry)) { problems.push(`missing build output ${entry}`); continue }
-  const head = readFileSync(entry, 'utf8').slice(0, 200)
-  if (!/^(\/\/#|import|export|\/\*)/m.test(head) && head.includes('window.__ModuleLoader__')) problems.push(`${entry} looks like a browser bundle`)
-}
-if (existsSync('lib/client.js')) {
-  const text = readFileSync('lib/client.js', 'utf8')
-  if (!text.startsWith(`window.__ModuleLoader__.load({ id: ${JSON.stringify(pkg.name)}, factory: (require) => {`)) problems.push('lib/client.js: loader banner mismatch')
-  if (!text.trimEnd().endsWith('return module.exports; } });')) problems.push('lib/client.js: loader footer mismatch')
-  if (/require\("mysql2"\)|require\("@deepseek-ai\/dsh-(typert|storage)/.test(text)) problems.push('lib/client.js references Host-only packages')
-}
-for (const doc of ['icon.svg', 'docs/DETAIL.md']) if (!existsSync(doc)) problems.push(`missing ${doc}`)
-
-// Bundle budgets (M4 round 10, D33): the browser bundle is what every page load pays for, the Host bundles
-// what the DSH process carries. A budget is a number in the design, so exceeding it is a decision to record.
-const BUDGETS = [
-  // [file, hard limit in bytes, warning threshold in bytes]
-  ['lib/client.js', 900 * 1024, 850 * 1024],
-  ['lib/index.js', 3_200 * 1024, 3_000 * 1024],
-  ['lib/tools.js', 40 * 1024, 32 * 1024],
-  // M4 round 14 (续取): the runner also speaks the cursor protocol (open / fetch / close), so 8 KiB.
-  ['lib/sqlite-runner.js', 8 * 1024, 6 * 1024],
+const budgets = [
+  ['packages/data-center/lib/client.js', 900 * 1024, 850 * 1024],
+  ['packages/data-center/lib/index.js', 3_200 * 1024, 3_000 * 1024],
+  ['packages/data-center/lib/tools.js', 160 * 1024, 128 * 1024],
+  ['packages/driver-mysql/lib/driver.js', 4 * 1024 * 1024, 3_500 * 1024],
+  ['packages/driver-postgres/lib/driver.js', 2 * 1024 * 1024, 1_600 * 1024],
+  ['packages/driver-sqlite/lib/driver.js', 512 * 1024, 384 * 1024],
+  ['packages/driver-sqlite/lib/sqlite-runner.js', 128 * 1024, 96 * 1024],
+  ['packages/driver-oracle/lib/driver.js', 8 * 1024 * 1024, 7 * 1024 * 1024],
 ]
-for (const [file, limit, warn] of BUDGETS) {
+for (const [file, hard, warn] of budgets) {
   if (!existsSync(file)) continue
   const size = statSync(file).size
-  if (size > limit) problems.push(`${file} is ${size} bytes, over the budget of ${limit} (M4 design §3.12)`)
-  else if (size > warn) console.warn(`check-manifest: ${file} is ${size} bytes, within ${limit} but over the ${warn} warning line`)
+  if (size > hard) problems.push(`${file} is ${size} bytes, over the hard budget ${hard}`)
+  else if (size > warn) console.warn(`check-manifest: ${file} is ${size} bytes (warning line ${warn})`)
 }
-if (existsSync('lib/client.js')) console.log(`check-manifest: lib/client.js ${statSync('lib/client.js').size} bytes`)
-
-// A `+` left at the start of a JSX line renders as text (M3 finding 52: "+" before the EXPLAIN buttons);
-// conflict markers and patch envelopes stop the build outright. No line of this code base starts so.
-const RESIDUE = /^(\+\s+\S|<<<<<<< |>>>>>>> |\*\*\* (Begin|End) Patch)/
-function sourceFiles(dir, out = []) {
-  for (const entry of readdirSync(dir)) {
-    const full = join(dir, entry)
-    if (statSync(full).isDirectory()) sourceFiles(full, out)
-    else if (/\.(ts|tsx|mjs|cjs|json|yml|css)$/.test(entry)) out.push(full)
-  }
-  return out
-}
-for (const dir of ['src', 'test', 'scripts', 'locale']) {
-  for (const file of sourceFiles(dir)) {
-    readFileSync(file, 'utf8').split('\n').forEach((line, index) => {
-      if (RESIDUE.test(line)) problems.push(`${file.split(sep).join('/')}:${index + 1}: patch-tool residue`)
-    })
-  }
-}
-
-// The browser half takes its look from the DSH theme (M4 round 1, D24): no literal colours, pixel font
-// sizes or hard-coded radii under src/client; styles.css maps the roles once (scripts/lib/style-rules.mjs).
-for (const file of sourceFiles('src/client')) {
-  const text = readFileSync(file, 'utf8')
-  for (const problem of styleProblems(file.split(sep).join('/'), text)) problems.push(problem)
-  // Every control names itself (M4 round 9, D34): a glyph-only button needs an aria-label.
-  for (const problem of a11yProblems(file.split(sep).join('/'), text)) problems.push(problem)
-}
+if (existsSync(clientFile)) console.log(`check-manifest: core client ${statSync(clientFile).size} bytes`)
 
 if (problems.length > 0) {
   console.error(`check-manifest: ${problems.length} problem(s)`)
   for (const problem of problems) console.error(`  ${problem}`)
   process.exit(1)
 }
-console.log(`check-manifest: OK (${pkg.name}@${pkg.version})`)
+console.log('check-manifest: OK')

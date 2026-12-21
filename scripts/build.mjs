@@ -1,68 +1,50 @@
 /**
- * Build both halves of the plugin.
- *
- * Host (lib/index.js, lib/tools.js): ESM for the DSH Host. `@deepseek-ai/*` and `zod` stay external so
- * they resolve to the running profile's copies at runtime (one zod instance, the one storage-domain
- * validates with). `mysql2` is bundled because the profile has no copy of it.
- *
- * Client (lib/client.js): the browser module-loader registration contract
- *   window.__ModuleLoader__.load({ id: "<pkg>", factory: (require) => { var module = {exports:{}}; ... } });
- * with platform-shared modules (react) external, served from the browser module table.
- *
- * SQLite runner (lib/sqlite-runner.js): the child process the SQLite adapter spawns (design §7.2: a
- * process, because node:sqlite cannot be interrupted inside a C++ step loop). Plain ESM, node:sqlite
- * built in, nothing external — it runs under the Host's Node or Electron-as-Node (ELECTRON_RUN_AS_NODE).
+ * Build every package independently:
+ *   driver-sdk → core Host/Client/tools → four DriverPacks (each with its own native deps).
+ * Core Host never bundles a database library; DriverPacks bundle only their own.
  */
-import { readFileSync } from 'node:fs'
+import { readFileSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import esbuild from 'esbuild'
 
-const PKG = 'dsh-data-center'
+await import('./build-sdk.mjs')
 
+// Generated RPC bindings are committed; a stale generated source is a build failure.
+const generate = spawnSync(process.execPath, ['scripts/generate-api.mjs', '--check'], { encoding: 'utf8' })
+if (generate.status !== 0) { console.error(generate.stderr || generate.stdout); process.exit(1) }
+
+for (const name of ['mysql', 'postgres', 'sqlite', 'oracle']) {
+  const result = spawnSync(process.execPath, ['scripts/build-driver.mjs', name], { stdio: 'inherit' })
+  if (result.status !== 0) process.exit(result.status ?? 1)
+}
+
+const CORE = 'packages/data-center'
+rmSync(`${CORE}/lib`, { recursive: true, force: true })
+mkdirSync(`${CORE}/lib`, { recursive: true })
 await esbuild.build({
-  entryPoints: { index: 'src/host/index.ts', tools: 'src/host/tools.ts' },
-  outdir: 'lib',
-  bundle: true,
-  format: 'esm',
-  platform: 'node',
-  target: 'node20',
-  external: ['@deepseek-ai/*', 'zod'],
-  sourcemap: true,
-  // mysql2 is CommonJS: bundled into ESM it reaches node builtins through esbuild's `__require`
-  // shim, which needs a real `require` in scope (profile Host, M0 install finding).
+  entryPoints: { index: `${CORE}/src/host/index.ts`, tools: `${CORE}/src/host/tools.ts` },
+  outdir: `${CORE}/lib`, bundle: true, format: 'esm', platform: 'node', target: 'node20',
+  external: ['@deepseek-ai/*', 'zod'], sourcemap: true, logLevel: 'warning',
   banner: { js: "import { createRequire as __dshDcCreateRequire } from 'node:module'; const require = __dshDcCreateRequire(import.meta.url);" },
-  logLevel: 'info',
 })
-
 await esbuild.build({
-  entryPoints: { client: 'src/client/index.ts' },
-  outdir: 'lib',
-  bundle: true,
-  format: 'cjs',
-  platform: 'browser',
-  target: 'es2022',
-  minify: true,
-  external: ['react', 'react/jsx-runtime', 'react-dom'],
-  // styles.css rides inside the bundle as text; client/index.ts injects it (M4 round 1, D24).
-  loader: { '.css': 'text' },
-  banner: {
-    js: `window.__ModuleLoader__.load({ id: ${JSON.stringify(PKG)}, factory: (require) => {\nvar module = { exports: {} }; var exports = module.exports;`,
-  },
+  entryPoints: { client: `${CORE}/src/client/index.tsx` },
+  outdir: `${CORE}/lib`, bundle: true, format: 'cjs', platform: 'browser', target: 'es2022', minify: true,
+  external: ['react', 'react/jsx-runtime', 'react-dom'], loader: { '.css': 'text' }, sourcemap: false, logLevel: 'warning',
+  banner: { js: `window.__ModuleLoader__.load({ id: "dsh-data-center", factory: (require) => {\nvar module = { exports: {} }; var exports = module.exports;` },
   footer: { js: 'return module.exports; } });' },
-  logLevel: 'info',
 })
+const client = readFileSync(`${CORE}/lib/client.js`, 'utf8')
+if (!client.startsWith('window.__ModuleLoader__.load({ id: "dsh-data-center", factory: (require) => {')) throw new Error('client bundle contract: banner mismatch')
+if (!client.trimEnd().endsWith('return module.exports; } });')) throw new Error('client bundle contract: footer mismatch')
+console.log(`build: core client ${client.length} bytes`)
 
-await esbuild.build({
-  entryPoints: { 'sqlite-runner': 'src/host/adapters/sqlite/runner.ts' },
-  outdir: 'lib',
-  bundle: true,
-  format: 'esm',
-  platform: 'node',
-  target: 'node22',
-  logLevel: 'info',
-})
-
-const text = readFileSync('lib/client.js', 'utf8')
-const head = `window.__ModuleLoader__.load({ id: ${JSON.stringify(PKG)}, factory: (require) => {`
-if (!text.startsWith(head)) throw new Error('client bundle contract: banner mismatch')
-if (!text.trimEnd().endsWith('return module.exports; } });')) throw new Error('client bundle contract: footer mismatch')
-console.log(`client bundle contract OK: lib/client.js (${text.length} bytes)`)
+// A tiny build report is consumed by budgets and documentation; it never affects runtime.
+const report = {}
+for (const file of [`${CORE}/lib/index.js`, `${CORE}/lib/tools.js`, `${CORE}/lib/client.js`,
+  ...['mysql', 'postgres', 'sqlite', 'oracle'].flatMap((name) => [
+    `packages/driver-${name}/lib/driver.js`, ...(name === 'sqlite' ? [`packages/driver-${name}/lib/sqlite-runner.js`] : []),
+  ])]) {
+  try { report[file] = readFileSync(file).length } catch { /* optional */ }
+}
+writeFileSync('build-report.json', JSON.stringify(report, null, 2) + '\n')

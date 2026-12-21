@@ -1,0 +1,41 @@
+import type {
+  ArtifactChunk, DownloadArtifactRequest, ExportTaskRequest, OwnerRef, TaskArtifact, TaskId, TaskList, TaskState,
+  TaskStatusView, TaskView,
+} from '../../shared/types.ts'
+import { DomainError } from '../errors.ts'
+import type { TaskCenter } from '../runtime/task-center.ts'
+import type { CapabilityService } from './capabilities.ts'
+import type { ConnectionResolver } from './connections.ts'
+import { splitSql } from './query-rules.ts'
+
+export class TaskService {
+  readonly #resolver: ConnectionResolver
+  readonly #capabilities: CapabilityService
+  readonly #tasks: TaskCenter
+  constructor(resolver: ConnectionResolver, capabilities: CapabilityService, tasks: TaskCenter) {
+    this.#resolver = resolver; this.#capabilities = capabilities; this.#tasks = tasks
+  }
+  async startExport(request: ExportTaskRequest, actor: OwnerRef = { kind: 'user', id: 'local' }): Promise<TaskView> {
+    const definition = await this.#resolver.resolve(request.target)
+    const capabilities = await this.#capabilities.get(definition)
+    this.#capabilities.assertSupported(capabilities, 'query.execute')
+    const slices = splitSql(request.sql, definition.manifest.authoring)
+    if (slices.length !== 1) throw new DomainError('database/bad-request', 'An export accepts exactly one read statement.')
+    if (slices[0]!.risk !== 'read') throw new DomainError('database/permission-denied', 'Only read statements can be exported.')
+    return this.#tasks.startExport({
+      definition, owner: actor, sql: slices[0]!.sql, format: request.format,
+      ...(request.filename === undefined ? {} : { filename: request.filename }),
+      ...(request.maxRows === undefined ? {} : { maxRows: request.maxRows }),
+      title: `Export ${request.format.toUpperCase()}`,
+    })
+  }
+  list(): TaskList { return this.#tasks.list() }
+  get(taskId: TaskId): TaskStatusView { return this.#tasks.get(taskId) }
+  watch(taskId: TaskId, afterSeq: number, signal: AbortSignal): AsyncIterable<import('../../shared/types.ts').TaskEvent> { return this.#tasks.watch(taskId, afterSeq, signal) }
+  cancel(taskId: TaskId): Promise<TaskView> { return this.#tasks.cancel(taskId) }
+  artifacts(taskId: TaskId): readonly TaskArtifact[] { return this.#tasks.artifacts(taskId) }
+  deleteArtifact(artifactId: string): Promise<void> { return this.#tasks.deleteArtifact(artifactId) }
+  download(request: DownloadArtifactRequest, signal: AbortSignal): AsyncIterable<ArtifactChunk> { return this.#tasks.downloadArtifact(request, signal) }
+  restore(): Promise<void> { return this.#tasks.restore() }
+  async shutdown(): Promise<void> { await this.#tasks.shutdown() }
+}

@@ -1,0 +1,181 @@
+/**
+ * CellValues — the one value operation layer for the whole workbench.
+ *
+ * Grid display, comparison, sorting, filtering, copy/export and edit input conversion all call
+ * these functions. No layer guesses binary from `hex:` prefixes or turns an opaque native value
+ * into text by accident.
+ */
+import type { CellValue, ColumnMetadata, JsonValue, LogicalType } from './wire.ts'
+
+export const NULL_CELL: CellValue = Object.freeze({ kind: 'null' })
+
+function base64Bytes(base64: string): Uint8Array {
+  const binary = atob(base64)
+  const bytes = new Uint8Array(binary.length)
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
+  return bytes
+}
+
+function bytesBase64(bytes: Uint8Array): string {
+  let binary = ''
+  const chunk = 0x8000
+  for (let offset = 0; offset < bytes.length; offset += chunk) binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk))
+  return btoa(binary)
+}
+
+function normalizeDecimal(value: string): { digits: string; scale: number } | undefined {
+  const match = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(value.trim())
+  if (match === null) return undefined
+  const sign = match[1] === '-' ? '-' : ''
+  const fraction = match[3] ?? ''
+  let digits = `${match[2]}${fraction}`.replace(/^0+(?=\d)/, '')
+  let scale = fraction.length - Number(match[4] ?? 0)
+  if (scale < 0) { digits += '0'.repeat(-scale); scale = 0 }
+  return { digits: `${sign}${digits}`, scale }
+}
+
+/** Compare two arbitrary-precision decimals without converting them to IEEE numbers. */
+export function compareDecimals(left: string, right: string): number {
+  const a = normalizeDecimal(left)
+  const b = normalizeDecimal(right)
+  if (a === undefined || b === undefined) return left < right ? -1 : left > right ? 1 : 0
+  if (a.digits === '0' && b.digits === '0') return 0
+  const negativeA = a.digits.startsWith('-')
+  const negativeB = b.digits.startsWith('-')
+  if (negativeA !== negativeB) return negativeA ? -1 : 1
+  const scale = Math.max(a.scale, b.scale)
+  const sign = negativeA ? -1 : 1
+  let av = `${a.digits.replace('-', '')}${'0'.repeat(scale - a.scale)}`.replace(/^0+/, '') || '0'
+  let bv = `${b.digits.replace('-', '')}${'0'.repeat(scale - b.scale)}`.replace(/^0+/, '') || '0'
+  if (av.length !== bv.length) return sign * (av.length < bv.length ? -1 : 1)
+  if (av === bv) return 0
+  return sign * (av < bv ? -1 : 1)
+}
+
+function temporalComparable(cell: Extract<CellValue, { kind: 'temporal' }>): string {
+  if (cell.subtype === 'time') return `1970-01-01T${cell.value}`
+  if (cell.subtype === 'interval') return cell.value
+  return cell.value.replace(' ', 'T')
+}
+
+export function compareCells(left: CellValue, right: CellValue): number {
+  if (left.kind === 'null' || right.kind === 'null') return left.kind === right.kind ? 0 : left.kind === 'null' ? -1 : 1
+  if ((left.kind === 'number' || left.kind === 'int64' || left.kind === 'decimal') && (right.kind === 'number' || right.kind === 'int64' || right.kind === 'decimal')) {
+    if (left.kind === 'number' && right.kind === 'number') return left.value < right.value ? -1 : left.value > right.value ? 1 : 0
+    return compareDecimals(left.kind === 'number' ? String(left.value) : left.value, right.kind === 'number' ? String(right.value) : right.value)
+  }
+  if (left.kind === 'bool' && right.kind === 'bool') return Number(left.value) - Number(right.value)
+  if (left.kind === 'text' && right.kind === 'text') return left.value < right.value ? -1 : left.value > right.value ? 1 : 0
+  if (left.kind === 'bytes' && right.kind === 'bytes') {
+    const a = base64Bytes(left.base64)
+    const b = base64Bytes(right.base64)
+    const length = Math.min(a.length, b.length)
+    for (let index = 0; index < length; index += 1) if (a[index] !== b[index]) return (a[index] ?? 0) - (b[index] ?? 0)
+    return a.length - b.length
+  }
+  if (left.kind === 'temporal' && right.kind === 'temporal' && left.subtype === right.subtype) {
+    const a = temporalComparable(left)
+    const b = temporalComparable(right)
+    return a < b ? -1 : a > b ? 1 : 0
+  }
+  if (left.kind === 'json' && right.kind === 'json') {
+    const a = JSON.stringify(left.value)
+    const b = JSON.stringify(right.value)
+    return a < b ? -1 : a > b ? 1 : 0
+  }
+  const a = displayValue(left)
+  const b = displayValue(right)
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+export function isNullCell(cell: CellValue): boolean { return cell.kind === 'null' }
+
+export function displayValue(cell: CellValue): string {
+  switch (cell.kind) {
+    case 'null': return 'NULL'
+    case 'bool': return cell.value ? 'true' : 'false'
+    case 'number': return String(cell.value)
+    case 'int64': case 'decimal': case 'text': return cell.value
+    case 'bytes': return `bytes[${cell.length}]`
+    case 'temporal': return cell.value
+    case 'json': return JSON.stringify(cell.value)
+    case 'array': return `[${cell.value.map(displayValue).join(', ')}]`
+    case 'opaque': return cell.display
+  }
+}
+
+/** Text placed on the clipboard / in a text export. */
+export function clipboardValue(cell: CellValue): string {
+  if (cell.kind === 'bytes') return [...base64Bytes(cell.base64)].map((byte) => byte.toString(16).padStart(2, '0')).join('')
+  if (cell.kind === 'null') return ''
+  return displayValue(cell)
+}
+
+export function utf8Bytes(text: string): number { return new TextEncoder().encode(text).length }
+
+/** Encoded-size accounting. Bytes count their decoded length; every other value counts its JSON wire form. */
+export function encodedBytes(cell: CellValue): number {
+  if (cell.kind === 'bytes') return cell.length
+  return utf8Bytes(JSON.stringify(cell))
+}
+
+export function rowBytes(row: readonly CellValue[]): number {
+  let total = 2
+  for (const cell of row) total += encodedBytes(cell) + 1
+  return total
+}
+
+/** A stable-key sort over a view; nulls sort last in both directions. */
+export function sortRows<T extends readonly CellValue[]>(rows: readonly T[], column: number, direction: 'asc' | 'desc'): T[] {
+  const sign = direction === 'asc' ? 1 : -1
+  return [...rows].sort((left, right) => {
+    const a = left[column] ?? NULL_CELL
+    const b = right[column] ?? NULL_CELL
+    if (a.kind === 'null' || b.kind === 'null') return a.kind === b.kind ? 0 : a.kind === 'null' ? 1 : -1
+    return sign * compareCells(a, b)
+  })
+}
+
+/** A display filter. Coercion is deliberately explicit: numeric and boolean text is parsed by type. */
+export function cellMatches(cell: CellValue, query: string, logicalType?: LogicalType): boolean {
+  if (query === '') return true
+  const needle = query.toLowerCase()
+  if (logicalType === 'bool' && /^(true|false|1|0)$/i.test(query)) return displayValue(cell).toLowerCase() === (/^(true|1)$/i.test(query) ? 'true' : 'false')
+  if ((logicalType === 'integer' || logicalType === 'number' || logicalType === 'decimal') && /^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(query)) {
+    const comparable = cell.kind === 'number' || cell.kind === 'int64' || cell.kind === 'decimal'
+    return comparable && compareDecimals(cell.kind === 'number' ? String(cell.value) : cell.value, query) === 0
+  }
+  return displayValue(cell).toLowerCase().includes(needle)
+}
+
+export function cellToJson(cell: CellValue): JsonValue { return cell as unknown as JsonValue }
+
+/** Parse user text for editing into a typed value; null/opaque/unknown types are never coerced. */
+export function parseEditText(text: string, column: Pick<ColumnMetadata, 'logicalType'>): CellValue | undefined {
+  if (column.logicalType === 'unknown') return undefined
+  if (text === '') return { kind: 'text', value: '' }
+  if (text === 'NULL' || text === 'null') return NULL_CELL
+  switch (column.logicalType) {
+    case 'bool': {
+      if (/^(true|1)$/i.test(text)) return { kind: 'bool', value: true }
+      if (/^(false|0)$/i.test(text)) return { kind: 'bool', value: false }
+      return undefined
+    }
+    case 'integer': return /^-?\d+$/.test(text) ? { kind: 'int64', value: text } : undefined
+    case 'number': case 'decimal': return /^-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(text) ? { kind: 'decimal', value: text } : undefined
+    case 'json': { try { return { kind: 'json', value: JSON.parse(text) as JsonValue } } catch { return undefined } }
+    case 'date': return { kind: 'temporal', subtype: 'date', value: text }
+    case 'time': return { kind: 'temporal', subtype: 'time', value: text }
+    case 'timestamp': return { kind: 'temporal', subtype: 'timestamp', value: text }
+    case 'timestamptz': return { kind: 'temporal', subtype: 'timestamptz', value: text }
+    case 'interval': return { kind: 'temporal', subtype: 'interval', value: text }
+    default: return { kind: 'text', value: text }
+  }
+}
+
+export function bytesCell(data: Uint8Array): CellValue {
+  return { kind: 'bytes', base64: bytesBase64(data), length: data.length }
+}
+
+export function bytesToBase64(data: Uint8Array): string { return bytesBase64(data) }
+export function base64ToBytes(base64: string): Uint8Array { return base64Bytes(base64) }

@@ -1,0 +1,3 @@
+- insert:
+    - id: dc-driver-oracle
+      name: '@dsh-data-center/driver-oracle'

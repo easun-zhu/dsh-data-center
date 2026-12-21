@@ -1,0 +1,90 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import type { EditOperation } from '@dsh-data-center/driver-sdk/wire'
+import { createTestKernel } from './helpers/kernel.ts'
+
+test('edit preview is digest-bound, applies parameterised DML in one transaction, and cannot replay', async () => {
+  const env = await createTestKernel()
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '编辑库', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const target = { connectionId: saved.id, expectedRevision: 1 }
+    const operation = {
+      kind: 'update' as const, key: { id: { kind: 'int64' as const, value: '1' } }, values: { name: { kind: 'text' as const, value: "O'Reilly" } },
+    }
+    const preview = await env.kernel.edit.preview({ target, object: { namespace: ['main'], name: 'items' }, operation })
+    assert.equal(preview.statements.length, 1)
+    assert.match(preview.statements[0]!.sql, /UPDATE "main"\."items" SET "name" = \$1 WHERE "id" = \$2/)
+    assert.equal(preview.digest.length, 64)
+
+    const applied = await env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest })
+    assert.equal(applied.applied, true)
+    assert.equal(applied.affectedRows, 1)
+    const session = env.driver.runtime.opened.find((candidate) => candidate.executed.some((request) => request.params?.length === 2))!
+    const executed = session.executed.find((request) => request.params?.length === 2)!
+    assert.deepEqual(executed.params?.map((cell) => cell.kind), ['text', 'int64'])
+    assert.equal(env.kernel.connections.metrics().openSessions, 0)
+    await assert.rejects(() => env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest }), (error: { code?: string }) => error.code === 'database/approval-required')
+  } finally { await env.close() }
+})
+
+test('edit preview rejects an opaque column and tables without row identity', async () => {
+  const env = await createTestKernel()
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '编辑库', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const target = { connectionId: saved.id }
+    await assert.rejects(() => env.kernel.edit.preview({
+      target, object: { namespace: ['main'], name: 'items' },
+      operation: { kind: 'insert', values: { name: { kind: 'opaque', typeName: 'X', display: 'x' } } },
+    }), (error: { code?: string }) => error.code === 'database/bad-request')
+    await assert.rejects(() => env.kernel.edit.preview({
+      target, object: { namespace: ['main'], name: 'items' },
+      operation: { kind: 'delete', key: { id: { kind: 'null' } } },
+    }), (error: { code?: string }) => error.code === 'database/bad-request')
+  } finally { await env.close() }
+})
+
+test('batch edit preview binds multiple operations to one digest and applies them in one transaction', async () => {
+  const env = await createTestKernel()
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '批量编辑', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const target = { connectionId: saved.id, expectedRevision: 1 }
+    const operations: EditOperation[] = [
+      { kind: 'update', key: { id: { kind: 'int64', value: '1' } }, values: { name: { kind: 'text', value: 'one' } } },
+      { kind: 'insert', values: { name: { kind: 'text', value: 'three' } } },
+      { kind: 'delete', key: { id: { kind: 'int64', value: '2' } } },
+    ]
+    const preview = await env.kernel.edit.previewBatch({ target, object: { namespace: ['main'], name: 'items' }, operations })
+    assert.equal(preview.statements.length, 3)
+    assert.match(preview.statements[0]!.sql, /^UPDATE /)
+    assert.match(preview.statements[1]!.sql, /^INSERT /)
+    assert.match(preview.statements[2]!.sql, /^DELETE /)
+    const applied = await env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest })
+    assert.deepEqual(applied, { applied: true, affectedRows: 3, replayed: false })
+    const session = env.driver.runtime.opened.find((candidate) => candidate.executed.length === 3)!
+    assert.deepEqual(session.executed.map((request) => request.sql.split(' ')[0]), ['UPDATE', 'INSERT', 'DELETE'])
+    assert.equal(session.commitCalls, 1)
+    assert.equal(session.rollbackCalls, 0)
+    assert.equal(env.kernel.connections.metrics().openSessions, 0)
+    await assert.rejects(() => env.kernel.edit.previewBatch({ target, object: { namespace: ['main'], name: 'items' }, operations: [] }), (error: { code?: string }) => error.code === 'database/bad-request')
+  } finally { await env.close() }
+})
+
+test('batch edit failure rolls back the whole transaction and a failed preview cannot be replayed', async () => {
+  const env = await createTestKernel({ behavior: { failOnExecuteCall: 2 } })
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '批量回滚', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const target = { connectionId: saved.id, expectedRevision: 1 }
+    const preview = await env.kernel.edit.previewBatch({
+      target, object: { namespace: ['main'], name: 'items' }, operations: [
+        { kind: 'update', key: { id: { kind: 'int64', value: '1' } }, values: { name: { kind: 'text', value: 'one' } } },
+        { kind: 'delete', key: { id: { kind: 'int64', value: '2' } } },
+      ],
+    })
+    await assert.rejects(() => env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest }), /fake execute failed/)
+    const session = env.driver.runtime.opened.find((candidate) => candidate.executed.length === 2)!
+    assert.equal(session.commitCalls, 0)
+    assert.equal(session.rollbackCalls, 1)
+    await assert.rejects(() => env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest }), (error: { code?: string }) => error.code === 'database/approval-required')
+    assert.equal(env.kernel.connections.metrics().openSessions, 0)
+  } finally { await env.close() }
+})

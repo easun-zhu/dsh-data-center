@@ -1,0 +1,174 @@
+/**
+ * Narrow credential port and the DSH rc.4 adapter. Secret values never enter connection records,
+ * options, logs or audit; record keys derive from the immutable connection id and slot only.
+ */
+import { createHash } from 'node:crypto'
+import type { Context } from '@deepseek-ai/cordis'
+import type { JsonObject } from '@dsh-data-center/driver-sdk/wire'
+import type { SecretBinding, SecretStatus } from '../../shared/types.ts'
+import { DomainError } from '../errors.ts'
+
+export interface StoredCredentialRecord {
+  readonly kind: 'api-key' | 'grant'
+  readonly key?: string
+  readonly payload?: unknown
+}
+
+export interface CredentialStorePort {
+  readRecord(key: string): Promise<StoredCredentialRecord | undefined>
+  modifyRecord(key: string, mutate: (current: StoredCredentialRecord | undefined) => Promise<StoredCredentialRecord | undefined>): Promise<void>
+  deleteRecord(key: string): Promise<void>
+  readReference(ref: string): Promise<string | undefined>
+  onRecordUpdated(listener: (key: string) => void): () => void
+  onReferenceUpdated(listener: (ref: string) => void): () => void
+}
+
+/** DSH credentialKey grammar is `<scope>/<id>`; both segments lowercase hyphenated. */
+export function credentialRecordKey(connectionId: string, slot: string): string {
+  const connection = createHash('sha256').update(connectionId).digest('hex').slice(0, 32)
+  const slotPart = slot.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '')
+  return `dsh-data-center/c${connection}-${slotPart || 'secret'}`
+}
+
+function isRecordApi(service: unknown): service is {
+  readRecord(key: string): Promise<StoredCredentialRecord | undefined>
+  modifyRecord(key: string, mutate: (current: StoredCredentialRecord | undefined) => Promise<StoredCredentialRecord | undefined>): Promise<unknown>
+  deleteRecord(key: string): Promise<void>
+} {
+  if (service === null || typeof service !== 'object') return false
+  const candidate = service as Record<string, unknown>
+  return typeof candidate.readRecord === 'function' && typeof candidate.modifyRecord === 'function' && typeof candidate.deleteRecord === 'function'
+}
+
+/** Production adapter for the rc.4 credentials service. Missing APIs fail closed, never rename refs. */
+export class DshCredentialStoreAdapter implements CredentialStorePort {
+  readonly #service: unknown
+  readonly #ctx: Context
+  constructor(ctx: Context) {
+    this.#ctx = ctx
+    this.#service = ctx.get('credentials' as never)
+  }
+
+  #api() {
+    if (!isRecordApi(this.#service)) throw new DomainError('database/credentials-api-incompatible', 'The mounted credential service lacks durable record APIs (readRecord/modifyRecord/deleteRecord).')
+    return this.#service
+  }
+  async readRecord(key: string): Promise<StoredCredentialRecord | undefined> { return await this.#api().readRecord(key) }
+  async modifyRecord(key: string, mutate: (current: StoredCredentialRecord | undefined) => Promise<StoredCredentialRecord | undefined>): Promise<void> {
+    await this.#api().modifyRecord(key, mutate)
+  }
+  async deleteRecord(key: string): Promise<void> { await this.#api().deleteRecord(key) }
+  async readReference(ref: string): Promise<string | undefined> {
+    const service = this.#service as { resolve?: (ref: string) => Promise<{ value: string; source: string } | undefined> } | undefined
+    if (service !== undefined && typeof service.resolve === 'function') return (await service.resolve(ref))?.value
+    // No mounted credential provider: an explicitly named environment reference still resolves from
+    // the launch environment. This is not a fallback for a record binding.
+    return process.env[ref] || undefined
+  }
+  onRecordUpdated(listener: (key: string) => void): () => void {
+    return this.#ctx.on('credentials/record-updated' as never, listener as never) as unknown as () => void
+  }
+  onReferenceUpdated(listener: (ref: string) => void): () => void {
+    return this.#ctx.on('credentials/reference-updated' as never, listener as never) as unknown as () => void
+  }
+}
+
+/** Used only in tests and embedded composition; behaves like a writable record store. */
+export class MemoryCredentialStore implements CredentialStorePort {
+  readonly records = new Map<string, StoredCredentialRecord>()
+  readonly references = new Map<string, string>()
+  #recordListeners = new Set<(key: string) => void>()
+  #referenceListeners = new Set<(ref: string) => void>()
+  async readRecord(key: string): Promise<StoredCredentialRecord | undefined> { return this.records.get(key) }
+  async modifyRecord(key: string, mutate: (current: StoredCredentialRecord | undefined) => Promise<StoredCredentialRecord | undefined>): Promise<void> {
+    const next = await mutate(this.records.get(key))
+    if (next === undefined) return
+    this.records.set(key, next)
+    for (const listener of this.#recordListeners) listener(key)
+  }
+  async deleteRecord(key: string): Promise<void> {
+    if (this.records.delete(key)) for (const listener of this.#recordListeners) listener(key)
+  }
+  async readReference(ref: string): Promise<string | undefined> { return this.references.get(ref) }
+  onRecordUpdated(listener: (key: string) => void): () => void { this.#recordListeners.add(listener); return () => this.#recordListeners.delete(listener) }
+  onReferenceUpdated(listener: (ref: string) => void): () => void { this.#referenceListeners.add(listener); return () => this.#referenceListeners.delete(listener) }
+  touchReference(ref: string): void { for (const listener of this.#referenceListeners) listener(ref) }
+}
+
+export interface ResolvedSecrets {
+  readonly values: Readonly<Record<string, string>>
+  readonly fingerprint: string
+}
+
+/**
+ * Resolves all declared slots. `requiredSlots` decides whether an absent value fails the operation.
+ * The fingerprint is a SHA-256 of presented slot/value pairs; it is safe to keep in memory.
+ */
+export async function resolveSecrets(
+  port: CredentialStorePort,
+  connection: { readonly id: string; readonly secretBindings: Readonly<Record<string, SecretBinding>> },
+  slots: readonly { readonly key: string; readonly required: boolean }[],
+  options: { readonly allowMissing?: boolean } = {},
+): Promise<ResolvedSecrets> {
+  const values: Record<string, string> = {}
+  const hash = createHash('sha256')
+  for (const slot of slots) {
+    const binding = connection.secretBindings[slot.key]
+    let value: string | undefined
+    let source = 'missing'
+    if (binding?.kind === 'record') {
+      const record = await port.readRecord(credentialRecordKey(connection.id, slot.key))
+      if (record?.kind === 'api-key' && typeof record.key === 'string' && record.key.length > 0) { value = record.key; source = 'record' }
+    } else if (binding?.kind === 'env') {
+      value = await port.readReference(binding.ref)
+      if (value !== undefined && value.length > 0) source = `env:${binding.ref}`
+      else value = undefined
+    }
+    if (value === undefined) {
+      if (slot.required && options.allowMissing !== true) {
+        throw new DomainError('database/secret-missing', `Secret slot "${slot.key}" is not configured.`, { slot: slot.key })
+      }
+      hash.update(`${slot.key}\0<missing>\0${source}\0`)
+      continue
+    }
+    values[slot.key] = value
+    hash.update(`${slot.key}\0${value}\0${source}\0`)
+  }
+  return { values, fingerprint: hash.digest('hex') }
+}
+
+export async function secretStatuses(
+  port: CredentialStorePort,
+  connection: { readonly id: string; readonly secretBindings: Readonly<Record<string, SecretBinding>> },
+  slots: readonly { readonly key: string; readonly required: boolean }[],
+): Promise<SecretStatus[]> {
+  const statuses: SecretStatus[] = []
+  for (const slot of slots) {
+    const binding = connection.secretBindings[slot.key]
+    try {
+      if (binding?.kind === 'record') {
+        const record = await port.readRecord(credentialRecordKey(connection.id, slot.key))
+        const configured = record?.kind === 'api-key' && typeof record.key === 'string' && record.key.length > 0
+        statuses.push({ slot: slot.key, configured, source: configured ? 'record' : 'missing', writable: true })
+      } else if (binding?.kind === 'env') {
+        const value = await port.readReference(binding.ref)
+        const configured = value !== undefined && value.length > 0
+        statuses.push({ slot: slot.key, configured, source: configured ? 'env' : 'missing', writable: false })
+      } else {
+        statuses.push({ slot: slot.key, configured: false, source: 'missing', writable: true })
+      }
+    } catch {
+      statuses.push({ slot: slot.key, configured: false, source: 'missing', writable: false })
+    }
+  }
+  return statuses
+}
+
+export async function setSecretRecord(port: CredentialStorePort, connectionId: string, slot: string, value: string): Promise<void> {
+  if (value.length === 0) throw new DomainError('database/bad-request', 'A secret value cannot be empty.')
+  await port.modifyRecord(credentialRecordKey(connectionId, slot), async () => ({ kind: 'api-key', key: value }))
+}
+
+export async function deleteSecretRecord(port: CredentialStorePort, connectionId: string, slot: string): Promise<void> {
+  await port.deleteRecord(credentialRecordKey(connectionId, slot))
+}

@@ -1,0 +1,549 @@
+/**
+ * Workbench DTOs. Wire contracts are made of SDK value/object types and these
+ * per-feature request/response records. Every type here has a zod schema in
+ * `schemas.ts`; `api.ts` is the single RPC source of truth.
+ */
+import type {
+  CellValue, ColumnMetadata, ConnectionId, DriverManifest, EditOperation, EffectiveCapabilities, JsonObject, JsonValue,
+  ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, RoutineInfo, RoutineSource, RunId, ResultId,
+  ServerSession, StatementCategory, TaskId, TransactionId, ArtifactId, ColumnMetadata as Column,
+} from '@dsh-data-center/driver-sdk/wire'
+
+export type {
+  ArtifactId, CellValue, ColumnMetadata, ConnectionId, DriverManifest, EditOperation, EffectiveCapabilities, JsonObject, JsonValue,
+  ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, ResultId, RoutineInfo, RoutineSource, RunId, ServerSession, StatementCategory,
+  TaskId, TransactionId,
+}
+
+/* ------------------------------ connections ------------------------------ */
+
+export type ConnectionColor = 'business' | 'success' | 'warn' | 'error' | 'neutral'
+export type SecretBinding = { readonly kind: 'record' } | { readonly kind: 'env'; readonly ref: string }
+
+export interface ConnectionRecord {
+  readonly schemaVersion: 1
+  readonly id: ConnectionId
+  readonly name: string
+  readonly driverId: string
+  readonly productId: string
+  readonly options: JsonObject
+  readonly secretBindings: Readonly<Record<string, SecretBinding>>
+  readonly readOnly: boolean
+  readonly environment?: string
+  readonly color: ConnectionColor
+  readonly revision: number
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
+export interface SecretStatus {
+  readonly slot: string
+  readonly configured: boolean
+  readonly source: 'record' | 'env' | 'missing'
+  readonly writable: boolean
+}
+
+export interface ConnectionView {
+  readonly id: ConnectionId
+  readonly name: string
+  readonly driverId: string
+  readonly productId: string
+  readonly productLabel?: string
+  readonly options: JsonObject
+  readonly secretStatus: readonly SecretStatus[]
+  readonly readOnly: boolean
+  readonly environment?: string
+  readonly color: ConnectionColor
+  readonly revision: number
+  readonly createdAt: number
+  readonly updatedAt: number
+  readonly driverInstalled: boolean
+}
+
+export interface ConnectionSaveInput {
+  readonly id?: ConnectionId
+  readonly name: string
+  readonly driverId: string
+  readonly productId: string
+  readonly options: JsonObject
+  readonly readOnly: boolean
+  readonly environment?: string
+  readonly color?: ConnectionColor
+  /** Plain values are accepted only by this dedicated save call and immediately sent to credentials. */
+  readonly secrets?: Readonly<Record<string, string>>
+  readonly clearSecrets?: readonly string[]
+  readonly secretBindings?: Readonly<Record<string, SecretBinding>>
+}
+
+export interface ConnectionTestInput {
+  readonly id?: ConnectionId
+  readonly driverId: string
+  readonly productId: string
+  readonly options: JsonObject
+  readonly secrets?: Readonly<Record<string, string>>
+  readonly readOnly?: boolean
+}
+
+export interface ConnectionTestResult {
+  readonly serverVersion: string
+  readonly effective: Omit<EffectiveCapabilities, 'driverId' | 'productId' | 'productLabel' | 'driverVersion'>
+  readonly probeMs: number
+}
+
+export interface DriverProductView {
+  readonly manifest: DriverManifest['products'][number]
+}
+export interface DriverPackView {
+  readonly id: string
+  readonly version: string
+  readonly label: DriverManifest['label']
+  readonly products: readonly DriverProductView[]
+}
+export interface DriverCatalogView {
+  readonly packs: readonly DriverPackView[]
+  readonly apiVersion: 1
+}
+
+export interface ConnectionsExport {
+  readonly format: 'dsh-data-center/connections'
+  readonly version: 2
+  readonly exportedAt: number
+  readonly connections: readonly ConnectionExportItem[]
+}
+export interface ConnectionExportItem {
+  readonly name: string
+  readonly driverId: string
+  readonly productId: string
+  readonly options: JsonObject
+  readonly secretBindings: Readonly<Record<string, SecretBinding>>
+  readonly readOnly: boolean
+  readonly environment?: string
+  readonly color: ConnectionColor
+}
+
+/* -------------------------------- targets -------------------------------- */
+
+export interface TargetRequest {
+  readonly connectionId: string
+  readonly namespace?: readonly string[]
+  readonly expectedRevision?: number
+}
+
+export interface TargetScope {
+  readonly connectionId: string
+  readonly connectionRevision: number
+  readonly driverId: string
+  readonly productId: string
+  readonly driverVersion: string
+  readonly namespace: readonly string[]
+  readonly access: 'read-write' | 'read-only'
+  readonly bindingRole?: 'primary' | 'comparison'
+}
+
+export interface TargetSnapshot {
+  readonly scope: TargetScope
+  readonly generationId: string
+  readonly connectionName: string
+  readonly environment?: string
+  readonly capabilities: EffectiveCapabilities
+  readonly catalogEpoch: number
+}
+
+/* --------------------------------- query --------------------------------- */
+
+export interface QueryRunRequest {
+  readonly target: TargetRequest
+  readonly sql: string
+  /** An existing managed transaction. Its pinned lease is used; the run never commits it. */
+  readonly transactionId?: TransactionId
+  readonly maxRows?: number
+  readonly fetchSize?: number
+  readonly maxMb?: number
+  /** UI subscriptions disconnect -> cancel. Tools/tasks can explicitly choose background. */
+  readonly cancelOnDetach?: boolean
+}
+
+export interface QueryRunOptions {
+  readonly maxRows: number
+  readonly fetchSize: number
+  readonly maxBytes: number
+  readonly statementTimeoutMs: number
+  readonly runTimeoutMs: number
+  readonly cancelGraceMs: number
+  readonly cancelOnDetach: boolean
+}
+
+export type RunState = 'queued' | 'running' | 'stopping' | 'completed' | 'failed' | 'cancelled'
+
+export type RunFailureKind = 'database' | 'permission-denied' | 'cancelled' | 'timeout' | 'busy' | 'stale' | 'policy'
+export interface RunFailure {
+  readonly code: string
+  readonly message: string
+  readonly kind?: string
+  readonly driverCode?: string
+  readonly sqlState?: string
+  readonly retryable?: boolean
+}
+
+export type TruncatedReason = 'row-limit' | 'byte-limit' | 'total-bytes' | 'statement-limit' | 'not-continuable' | 'projection'
+export type LeaseDisposition = 'released' | 'rolled-back' | 'destroyed' | 'held-for-result-feed'
+export type CancelReason = 'user' | 'timeout' | 'target-invalidated' | 'shutdown' | 'client-disconnected'
+export type StatementStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped'
+
+export interface StatementSummary {
+  readonly index: number
+  readonly sql: string
+  readonly category: StatementCategory
+  readonly risk: RiskLevel
+  readonly status: StatementStatus
+  readonly resultId?: ResultId
+  readonly affectedRows?: number
+  readonly rowCount?: number
+  readonly durationMs?: number
+  readonly error?: RunFailure
+}
+
+export interface RunEventBase { readonly seq: number; readonly runId: RunId; readonly at: number }
+export interface RunQueuedEvent extends RunEventBase { readonly type: 'run/queued' }
+export interface RunStartedEvent extends RunEventBase { readonly type: 'run/started'; readonly generationId: string }
+export interface StatementStartedEvent extends RunEventBase { readonly type: 'statement/started'; readonly index: number }
+export interface ResultCreatedEvent extends RunEventBase { readonly type: 'result/created'; readonly index: number; readonly resultId: ResultId }
+export interface StatementCompletedEvent extends RunEventBase {
+  readonly type: 'statement/completed'; readonly index: number; readonly status: 'completed'; readonly affectedRows?: number
+  readonly rowCount: number; readonly hasMore: boolean; readonly truncated: readonly TruncatedReason[]
+}
+export interface StatementFailedEvent extends RunEventBase { readonly type: 'statement/failed'; readonly index: number; readonly error: RunFailure }
+export interface RunStoppingEvent extends RunEventBase { readonly type: 'run/stopping'; readonly reason: CancelReason }
+export interface RunTerminalEvent extends RunEventBase {
+  readonly type: 'run/terminal'; readonly state: 'completed' | 'failed' | 'cancelled'; readonly leaseDisposition: LeaseDisposition
+  readonly resultIds: readonly ResultId[]; readonly error?: RunFailure; readonly statements: readonly StatementSummary[]
+}
+export type RunEvent =
+  | RunQueuedEvent | RunStartedEvent | StatementStartedEvent | ResultCreatedEvent | StatementCompletedEvent
+  | StatementFailedEvent | RunStoppingEvent | RunTerminalEvent
+
+export interface RunStart {
+  readonly runId: RunId
+  readonly state: 'queued' | 'running'
+}
+export interface RunSnapshot {
+  readonly runId: RunId
+  readonly state: RunState
+  readonly target: TargetScope
+  readonly generationId: string
+  readonly createdAt: number
+  readonly startedAt?: number
+  readonly finishedAt?: number
+  readonly resultIds: readonly ResultId[]
+  readonly statements: readonly StatementSummary[]
+  readonly terminal?: RunTerminalEvent
+  readonly transactionId?: TransactionId
+  readonly owner: OwnerRef
+  readonly approvalDigest?: string
+}
+export interface RunStatusView {
+  readonly run: RunSnapshot
+  readonly events: readonly RunEvent[]
+  readonly minSeq: number
+  readonly nextSeq: number
+  readonly resyncRequired?: boolean
+}
+export interface RunCancelResult { readonly accepted: boolean; readonly state: RunState }
+
+/* ------------------------------- results --------------------------------- */
+
+export interface ResultSetInfo {
+  readonly resultId: ResultId
+  readonly runId: RunId
+  readonly statementIndex: number
+  readonly columns: readonly ColumnMetadata[]
+  readonly scope: TargetScope
+  readonly generationId: string
+  readonly affectedRows?: number
+  readonly rowCount: number
+  readonly byteCount: number
+  readonly hasMore: boolean
+  readonly sourceClosed: boolean
+  readonly sourceState: 'open' | 'closed' | 'expired' | 'detached'
+  readonly truncated: readonly TruncatedReason[]
+  readonly createdAt: number
+  readonly expiresAt: number
+  readonly continuationMode?: 'cursor' | 'offset'
+  readonly activeFetch: boolean
+}
+export interface ResultPage {
+  readonly result: ResultSetInfo
+  readonly rows: readonly (readonly CellValue[])[]
+  readonly offset: number
+}
+export interface ResultPageRequest { readonly resultId: ResultId; readonly offset: number; readonly limit: number }
+export interface ResultFetchRequest { readonly resultId: ResultId; readonly count?: number }
+export interface ResultReleaseRequest { readonly resultId: ResultId }
+
+/* ----------------------------- transactions ------------------------------ */
+
+export type TransactionState = 'active' | 'settling' | 'disposed' | 'lost'
+export interface TransactionView {
+  readonly id: TransactionId
+  readonly owner: OwnerRef
+  readonly target: TargetScope
+  readonly generationId: string
+  readonly state: TransactionState
+  readonly inTransaction: boolean
+  readonly statementCount: number
+  readonly busy: boolean
+  readonly createdAt: number
+  readonly lastUsedAt: number
+  readonly idleExpiresAt: number
+  readonly error?: RunFailure
+}
+export interface TransactionBeginRequest { readonly target: TargetRequest; readonly owner: OwnerRef; readonly label?: string }
+export interface TransactionRef { readonly transactionId: TransactionId }
+
+/* -------------------------------- catalog -------------------------------- */
+
+export interface CatalogListRequest { readonly target: TargetRequest }
+export interface CatalogObjectsRequest extends CatalogListRequest { readonly namespace?: readonly string[]; readonly limit?: number }
+export interface CatalogDescribeRequest extends CatalogListRequest { readonly object: ObjectRef }
+export interface CatalogRoutineSourceRequest extends CatalogListRequest { readonly object: ObjectRef }
+export interface CatalogSearchRequest extends CatalogListRequest { readonly text: string; readonly namespace?: readonly string[]; readonly limit?: number }
+export interface CatalogList { readonly items: readonly string[] }
+export interface CatalogObjects { readonly items: readonly ObjectInfo[]; readonly truncated?: boolean }
+export interface CatalogDescription { readonly object: ObjectDescription; readonly ddlAvailable: boolean }
+export interface CatalogDdl { readonly ddl: string }
+export interface CatalogRoutines { readonly items: readonly RoutineInfo[] }
+export interface CatalogSearchHits { readonly items: readonly ObjectInfo[]; readonly maybeMore: boolean }
+export interface CatalogSessions { readonly items: readonly ServerSession[] }
+export interface ServerSessionKillRequest extends CatalogListRequest { readonly sessionId: string | number }
+
+/* -------------------------------- explain -------------------------------- */
+
+export interface ExplainRequest { readonly target: TargetRequest; readonly sql: string; readonly analyze?: boolean }
+export interface ExplainResult extends PlanOutcome { readonly analyze: boolean; readonly scope: TargetScope; readonly generationId: string }
+
+/* -------------------------------- editing -------------------------------- */
+
+export interface EditColumnTrait { readonly name: string; readonly logicalType: Column['logicalType']; readonly editable: boolean; readonly generated: boolean; readonly identity: boolean; readonly nullable: boolean }
+export interface TableEditRequest { readonly target: TargetRequest; readonly object: ObjectRef; readonly operation: EditOperation }
+export interface TableEditBatchRequest { readonly target: TargetRequest; readonly object: ObjectRef; readonly operations: readonly EditOperation[] }
+export interface TableEditPreview {
+  readonly previewId: string
+  readonly expiresAt: number
+  readonly statements: readonly { readonly sql: string; readonly preview: string; readonly summary: string }[]
+  readonly scope: TargetScope
+  readonly generationId: string
+  readonly digest: string
+}
+export interface TableEditApplyRequest { readonly previewId: string; readonly digest: string }
+export interface TableEditApplyResult { readonly applied: boolean; readonly affectedRows: number; readonly replayed: boolean }
+
+/* ---------------------------- history/preferences ------------------------ */
+
+export type HistoryOutcome = 'completed' | 'failed' | 'cancelled'
+export interface HistoryRecord {
+  readonly schemaVersion: 1
+  readonly id: string
+  readonly at: number
+  readonly connectionId: string
+  readonly connectionName: string
+  readonly sql: string
+  readonly durationMs: number
+  readonly outcome: HistoryOutcome
+  readonly errorKind?: string
+  readonly truncated?: boolean
+}
+export interface HistoryListRequest { readonly connectionId?: string; readonly before?: string; readonly limit?: number }
+export interface HistoryList { readonly items: readonly HistoryRecord[]; readonly nextBefore?: string }
+
+export interface FormatPreferences { readonly keywordCase: 'upper' | 'lower' | 'preserve'; readonly indent: 2 | 4 | 'tab' }
+export interface ResultsPreferences { readonly fetchSize: number; readonly maxRows: number; readonly maxMb: number }
+export interface EditorTabRecord {
+  readonly id: string
+  readonly title: string
+  readonly text: string
+  readonly targetRef?: TargetRequest
+  readonly createdAt: number
+}
+export interface DetailTabRecord {
+  readonly id: string
+  readonly connectionId: string
+  readonly title: string
+}
+export interface WorkspaceDocument {
+  readonly schemaVersion: 1
+  readonly tabs: readonly EditorTabRecord[]
+  readonly activeTabId: string | null
+  readonly detailTabs?: readonly DetailTabRecord[]
+  readonly activeDetailId?: string | null
+}
+export interface WorkspacePreferences {
+  readonly schemaVersion: 1
+  readonly format: FormatPreferences
+  readonly results: ResultsPreferences
+  readonly historyEnabled: boolean
+  readonly language: 'zh' | 'en'
+  readonly layout: Readonly<Record<string, string>>
+}
+export interface PreferencesView {
+  readonly workspace: WorkspaceDocument
+  readonly preferences: WorkspacePreferences
+  readonly runtime: RuntimeLimitsView
+}
+export interface PreferencesPatch {
+  readonly workspace?: WorkspaceDocument
+  readonly format?: Partial<FormatPreferences>
+  readonly results?: Partial<ResultsPreferences>
+  readonly historyEnabled?: boolean
+  readonly language?: 'zh' | 'en'
+  readonly layout?: Readonly<Record<string, string>>
+}
+export interface RuntimeLimitsView {
+  readonly limits: Readonly<Record<string, number>>
+  readonly ranges: Readonly<Record<string, { readonly min: number; readonly max: number; readonly defaultValue: number }>>
+  readonly source: 'config'
+}
+
+/* --------------------------------- policy -------------------------------- */
+
+export type RiskLevel = 'read' | 'write' | 'danger' | 'maintain' | 'unknown'
+export interface AiPolicySettings {
+  readonly allowInsert: boolean
+  readonly allowUpdate: boolean
+  readonly allowDelete: boolean
+  readonly allowCreate: boolean
+  readonly allowAlter: boolean
+  readonly allowDrop: boolean
+  readonly allowGrant: boolean
+  readonly allowCall: boolean
+  readonly allowMaintain: boolean
+  readonly allowOther: boolean
+  readonly confirmBeforeRun: boolean
+  readonly confirmNoWhere: boolean
+}
+export interface AiPolicy extends AiPolicySettings {
+  readonly schemaVersion: 1
+  readonly revision: number
+  readonly updatedAt: number
+}
+
+/* ----------------------------- session bindings -------------------------- */
+
+export interface SessionBindingRecord {
+  readonly schemaVersion: 1
+  readonly sessionId: string
+  readonly connectionId: string
+  readonly namespace: readonly string[]
+  readonly role: 'primary' | 'comparison'
+  readonly boundAt: number
+}
+export interface SessionBindingInput { readonly sessionId: string; readonly connectionId: string; readonly namespace?: readonly string[]; readonly role?: 'primary' | 'comparison' }
+
+/* ---------------------------------- tasks -------------------------------- */
+
+export type OwnerRef =
+  | { readonly kind: 'user'; readonly id: string }
+  | { readonly kind: 'agent'; readonly id: string; readonly sessionId: string }
+  | { readonly kind: 'task'; readonly id: string }
+  | { readonly kind: 'tab'; readonly id: string }
+
+export type TaskKind = 'export'
+export type TaskState = 'queued' | 'running' | 'stopping' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
+export interface TaskArtifact {
+  readonly id: ArtifactId
+  readonly taskId: TaskId
+  readonly kind: 'export'
+  readonly filename: string
+  readonly mime: string
+  readonly bytes: number
+  readonly createdAt: number
+  readonly expiresAt: number
+  readonly state: 'ready'
+}
+export interface TaskCounters { readonly rows?: number; readonly bytes?: number }
+export interface TaskView {
+  readonly id: TaskId
+  readonly kind: TaskKind
+  readonly title: string
+  readonly owner: OwnerRef
+  readonly scope: TargetScope
+  readonly generationId: string
+  readonly createdAt: number
+  readonly startedAt?: number
+  readonly finishedAt?: number
+  readonly state: TaskState
+  readonly progress: number
+  readonly message: string
+  readonly error?: RunFailure
+  readonly counters: TaskCounters
+  readonly artifacts: readonly TaskArtifact[]
+}
+export interface PersistedTaskRecord extends TaskView { readonly schemaVersion: 1 }
+export type TaskEvent =
+  | { readonly seq: number; readonly taskId: TaskId; readonly at: number; readonly type: 'task/state'; readonly state: TaskState; readonly message: string; readonly progress: number }
+  | { readonly seq: number; readonly taskId: TaskId; readonly at: number; readonly type: 'task/log'; readonly level: 'info' | 'warn' | 'error'; readonly text: string; readonly lossy?: boolean }
+  | { readonly seq: number; readonly taskId: TaskId; readonly at: number; readonly type: 'task/artifact'; readonly artifact: TaskArtifact }
+  | { readonly seq: number; readonly taskId: TaskId; readonly at: number; readonly type: 'task/terminal'; readonly state: Exclude<TaskState, 'queued' | 'running' | 'stopping'>; readonly error?: RunFailure; readonly artifacts: readonly TaskArtifact[] }
+export interface TaskStatusView {
+  readonly task: TaskView
+  readonly events: readonly TaskEvent[]
+  readonly nextSeq: number
+  readonly minSeq: number
+  readonly resyncRequired?: boolean
+}
+export interface ExportTaskRequest {
+  readonly target: TargetRequest
+  readonly sql: string
+  readonly format: 'csv' | 'jsonl'
+  readonly filename?: string
+  readonly maxRows?: number
+}
+export interface TaskRequest { readonly taskId: TaskId }
+export interface TaskList { readonly tasks: readonly TaskView[] }
+export interface TaskArtifactList { readonly items: readonly TaskArtifact[] }
+export interface TaskArtifactDeleteRequest { readonly artifactId: ArtifactId }
+export interface DownloadArtifactRequest { readonly artifactId: ArtifactId; readonly offset?: number }
+export interface ArtifactChunk {
+  readonly artifact: TaskArtifact
+  readonly offset: number
+  readonly nextOffset: number
+  readonly done: boolean
+  readonly base64: string
+}
+export interface TaskWatchRequest { readonly taskId: TaskId; readonly afterSeq: number }
+export interface RunWatchRequest { readonly runId: RunId; readonly afterSeq: number }
+
+/* ------------------------------- observability --------------------------- */
+
+export interface MetricsSnapshot {
+  readonly at: number
+  readonly openSessions: number
+  readonly busySessions: number
+  readonly idleSessions: number
+  readonly activeRuns: number
+  readonly queuedRuns: number
+  readonly resultSources: number
+  readonly activeTransactions: number
+  readonly taskQueue: number
+  readonly generations: readonly { readonly id: string; readonly connectionId: string; readonly state: string; readonly leases: number }[]
+  readonly counters: Readonly<Record<string, number>>
+}
+export interface DiagnosticsView {
+  readonly metrics: MetricsSnapshot
+  readonly config: RuntimeLimitsView
+  readonly drivers: DriverCatalogView
+  readonly version: string
+}
+
+/* -------------------------------- bootstrap ------------------------------ */
+
+export interface BootstrapView {
+  readonly version: string
+  readonly connections: readonly ConnectionView[]
+  readonly drivers: DriverCatalogView
+  readonly preferences: PreferencesView
+  readonly policy: AiPolicy
+  readonly diagnostics: DiagnosticsView
+}
+
+export interface EmptyRequest {}
+export type { JsonObject as JsonObjectType }

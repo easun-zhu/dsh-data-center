@@ -1,0 +1,4 @@
+# First-party SQLite DriverPack. Registers one product (`sqlite`) with the Host's driver catalog.
+- insert:
+    - id: dc-driver-sqlite
+      name: '@dsh-data-center/driver-sqlite'
