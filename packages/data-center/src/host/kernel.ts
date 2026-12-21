@@ -12,6 +12,8 @@ import { openDataCenterDomains, type DataCenterStores } from './storage/spec.ts'
 import { BindingRepository, ConnectionRepository, HistoryRepository, PolicyRepository, TaskRepository, WorkspaceRepository } from './storage/repositories.ts'
 import { DshCredentialStoreAdapter, credentialRecordKey, type CredentialStorePort } from './storage/credentials.ts'
 import { ConnectionManager, type RuntimeLogger } from './runtime/connection-manager.ts'
+import { ConnectionSessions } from './runtime/connection-sessions.ts'
+import { DomainError } from './errors.ts'
 import { CapabilityService } from './application/capabilities.ts'
 import { ConnectionResolver, ConnectionService } from './application/connections.ts'
 import { QueryService } from './application/query.ts'
@@ -59,6 +61,7 @@ export class RuntimeKernel {
   readonly credentials: CredentialStorePort
   readonly catalog: DriverCatalog
   readonly connections: ConnectionManager
+  readonly connectionSessions: ConnectionSessions
   readonly capabilities: CapabilityService
   readonly resolver: ConnectionResolver
   readonly connectionService: ConnectionService
@@ -101,6 +104,7 @@ export class RuntimeKernel {
     this.connections = new ConnectionManager(runtimeConfig, logger)
     this.capabilities = new CapabilityService(this.connections, runtimeConfig)
     this.resolver = new ConnectionResolver(this.records, credentials, catalog)
+    this.connectionSessions = new ConnectionSessions(this.resolver, this.connections, runtimeConfig, logger)
     this.connectionService = new ConnectionService(this.records, credentials, catalog, this.resolver, this.connections, this.capabilities, runtimeConfig, logger)
     let sources: ResultSourceManager | undefined
     this.resultStore = new ResultStore(runtimeConfig, (ids) => { void sources?.invalidateResults(ids, 'expired') }, Date.now)
@@ -109,7 +113,7 @@ export class RuntimeKernel {
     sources = this.sources
     this.transactionsManager = new TransactionManager(this.connections, runtimeConfig, logger, Date.now)
     this.supervisor = new ExecutionSupervisor(this.connections, this.resultStore, this.sources, this.transactionsManager, runtimeConfig, logger, Date.now)
-    this.catalogService = new CatalogService(this.resolver, this.capabilities, this.connections, runtimeConfig)
+    this.catalogService = new CatalogService(this.resolver, this.capabilities, this.connections, this.connectionSessions, runtimeConfig)
     this.query = new QueryService({
       resolver: this.resolver, capabilities: this.capabilities, supervisor: this.supervisor, store: this.resultStore,
       sources: this.sources, transactions: this.transactionsManager, records: this.records, policy: this.policyRepo,
@@ -185,12 +189,27 @@ export class RuntimeKernel {
     this.capabilities.invalidateConnection(connectionId)
     this.catalogService.invalidateConnection(connectionId)
     this.edit.invalidateConnection(connectionId)
+    const pin = this.connectionSessions.invalidateConnection(connectionId, reason === 'shutdown' ? 'shutdown' : 'target-invalidated')
     const runCancel = this.supervisor.cancelRunsForConnection(connectionId, reason === 'shutdown' ? 'shutdown' : 'target-invalidated')
     const taskCancel = this.taskCenter.cancelForConnection(connectionId)
     const tx = this.transactionsManager.invalidateConnection(connectionId)
     const src = this.sources.invalidateConnection(connectionId)
     const conn = this.connections.beginInvalidateConnection(connectionId, 'target-invalidated')
-    await Promise.allSettled([runCancel, taskCancel, tx, src, conn])
+    await Promise.allSettled([pin, runCancel, taskCancel, tx, src, conn])
+  }
+
+  /** Explicit disconnect: close the warm session and settle every operation-owned lease, but keep the saved record and runtime available for a fresh on-demand connect. */
+  async disconnectConnection(connectionId: string): Promise<void> {
+    if (this.records.get(connectionId) === undefined) throw new DomainError('database/connection-not-found', `Connection "${connectionId}" was not found.`, { connectionId })
+    this.capabilities.invalidateConnection(connectionId)
+    this.catalogService.invalidateConnection(connectionId)
+    this.edit.invalidateConnection(connectionId)
+    const pin = this.connectionSessions.disconnect(connectionId)
+    const runCancel = this.supervisor.cancelRunsForConnection(connectionId, 'user')
+    const taskCancel = this.taskCenter.cancelForConnection(connectionId)
+    const tx = this.transactionsManager.invalidateConnection(connectionId)
+    const src = this.sources.invalidateConnection(connectionId)
+    await Promise.allSettled([pin, runCancel, taskCancel, tx, src])
   }
 
   async invalidateDriver(driverId: string): Promise<void> {
@@ -225,6 +244,7 @@ export class RuntimeKernel {
   }
 
   async sweep(now = Date.now()): Promise<void> {
+    await this.connectionSessions.sweep(now)
     this.resultStore.sweep(now)
     await this.sources.sweep(now)
     await this.transactionsManager.sweep(now)
@@ -244,6 +264,7 @@ export class RuntimeKernel {
     await Promise.allSettled([this.supervisor.shutdown(), this.taskCenter.shutdown()])
     await this.sources.shutdown().catch(() => undefined)
     await this.transactionsManager.shutdown().catch(() => undefined)
+    await this.connectionSessions.shutdown().catch(() => undefined)
     await this.connections.shutdown().catch(() => undefined)
     await this.preferences.flush().catch(() => undefined)
     for (const unsubscribe of this.#unsubscribe.splice(0)) { try { await Promise.resolve(unsubscribe()) } catch { /* best effort during shutdown */ } }

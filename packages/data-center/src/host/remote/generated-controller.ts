@@ -29,6 +29,21 @@ export class DatabaseController extends DatabaseRemoteBase {
   }
 
   @Remote
+  listConnectionSessions(): ReturnType<ApiFunctions['listConnectionSessions']> {
+    return this.unaryRoute('listConnectionSessions', []) as ReturnType<ApiFunctions['listConnectionSessions']>
+  }
+
+  @Remote
+  connectConnection(connectionId: Parameters<ApiFunctions['connectConnection']>[0], expectedRevision: Parameters<ApiFunctions['connectConnection']>[1]): ReturnType<ApiFunctions['connectConnection']> {
+    return this.unaryRoute('connectConnection', [connectionId, expectedRevision]) as ReturnType<ApiFunctions['connectConnection']>
+  }
+
+  @Remote
+  disconnectConnection(connectionId: Parameters<ApiFunctions['disconnectConnection']>[0]): ReturnType<ApiFunctions['disconnectConnection']> {
+    return this.unaryRoute('disconnectConnection', [connectionId]) as ReturnType<ApiFunctions['disconnectConnection']>
+  }
+
+  @Remote
   saveConnection(input: Parameters<ApiFunctions['saveConnection']>[0]): ReturnType<ApiFunctions['saveConnection']> {
     return this.unaryRoute('saveConnection', [input]) as ReturnType<ApiFunctions['saveConnection']>
   }

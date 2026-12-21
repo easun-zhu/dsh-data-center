@@ -1,8 +1,8 @@
 /** Shared view model for the restored workbench. State lives in Workbench.tsx; this module only types it. */
 import { createContext, useContext } from 'react'
-import type { CellValue, ObjectInfo } from '@dsh-data-center/driver-sdk/wire'
+import type { CellValue, ObjectInfo, PlanTree } from '@dsh-data-center/driver-sdk/wire'
 import type {
-  AiPolicy, AiPolicySettings, ConnectionView, DriverCatalogView, EditorTabRecord, ExportTaskRequest, HistoryList, HistoryListRequest,
+  AiPolicy, AiPolicySettings, ConnectionSessionView, ConnectionView, DriverCatalogView, EditorTabRecord, ExportTaskRequest, HistoryList, HistoryListRequest,
   PreferencesPatch, PreferencesView, ResultSetInfo, RunEvent, RunId, RunSnapshot, RunState, TargetRequest, TargetSnapshot,
   TaskArtifact, TaskView, TransactionView,
 } from '../../shared/types.ts'
@@ -32,6 +32,7 @@ export interface RunView {
 export interface PlanView {
   readonly text: string
   readonly summary?: string
+  readonly tree?: PlanTree
   readonly analyze: boolean
   readonly at: number
   readonly raw?: unknown
@@ -55,6 +56,9 @@ export interface WorkbenchContextValue {
   readonly mode: WorkbenchMode
   readonly drivers: DriverCatalogView
   readonly connections: readonly ConnectionView[]
+  readonly connectionSessions: Readonly<Record<string, ConnectionSessionView>>
+  readonly connectionConnecting: Readonly<Record<string, boolean>>
+  readonly connectionErrors: Readonly<Record<string, UiError>>
   readonly prefs: PreferencesView
   readonly policy: AiPolicy
   readonly selectedConnectionId: string
@@ -84,6 +88,8 @@ export interface WorkbenchContextValue {
   readonly contextMenu: ContextMenuBindingsLike
 
   selectConnection(id: string): void
+  connectConnection(id: string): Promise<boolean>
+  disconnectConnection(id: string): Promise<void>
   reloadConnections(): Promise<void>
   notify(message: string): void
   dismissNotice(): void

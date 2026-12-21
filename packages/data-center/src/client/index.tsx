@@ -12,6 +12,7 @@ import {
 } from './workbench/context-menu.ts'
 import { SqlFenceLayer } from './workbench/SqlFenceLayer.tsx'
 import { createConnectionMentionSource } from './workbench/mentions.ts'
+import { DbExplainToolCard, DbRunToolCard } from './workbench/DbToolCard.tsx'
 
 export const NS = 'database'
 export const inject = ['slots', 'locale', 'remote', 'remoteAccess']
@@ -197,6 +198,9 @@ export async function apply(ctx: Context): Promise<void> {
       yield slots.inject('sidebar.panellist', () => slots.register({ name: 'sidebar.panellist', id: 'database', order: 1, locale: NS, label: () => '数据库' }, PanelIcon))
       yield slots.inject('settings.section', () => slots.register({ name: 'settings.section', id: 'database', order: 80, locale: NS, label: () => '数据库工作台', inject: entry }, SettingsEntry as (props: never) => ReactNode))
       yield slots.inject(CONVERSATION_SLOT, () => slots.register({ name: CONVERSATION_SLOT, locale: NS, inject: entry }, ConversationEntry as (props: never) => ReactNode))
+      yield slots.inject('tool.call.toolview', () => slots.register({ name: 'tool.call.toolview', key: 'db_read', id: 'dsh-data-center/toolview/db_read', locale: NS, inject: entry }, DbRunToolCard as (props: never) => ReactNode))
+      yield slots.inject('tool.call.toolview', () => slots.register({ name: 'tool.call.toolview', key: 'db_execute', id: 'dsh-data-center/toolview/db_execute', locale: NS, inject: entry }, DbRunToolCard as (props: never) => ReactNode))
+      yield slots.inject('tool.call.toolview', () => slots.register({ name: 'tool.call.toolview', key: 'db_explain', id: 'dsh-data-center/toolview/db_explain', locale: NS, inject: entry }, DbExplainToolCard as (props: never) => ReactNode))
       yield slots.inject('conversation.chat.markdown.fence', () => slots.register({
         name: 'conversation.chat.markdown.fence', key: 'sql', id: 'dsh-data-center/fence/sql', locale: NS,
         inject: () => ({

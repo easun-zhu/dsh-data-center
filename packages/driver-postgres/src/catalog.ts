@@ -2,7 +2,7 @@
 import type { CatalogFacet, DialectRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import type {
   ColumnMetadata, DriverError, ForeignKeyInfo, IndexInfo, NamespaceInfo, ObjectDescription, ObjectInfo, ObjectKind, ObjectRef,
-  RoutineInfo, RoutineSource, RowIdentity,
+  RoutineInfo, RoutineSource, RowIdentity, UniqueKeyCandidate,
 } from '@dsh-data-center/driver-sdk/wire'
 import type { QueryRunner } from './client.ts'
 import { logicalTypeForUdtName } from './codec.ts'
@@ -124,13 +124,13 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
       columns: [...group.columns], ...(group.partial ? { partial: true } : {}), ...(group.method === '' ? {} : { method: group.method }),
     }))
     let rowIdentity: RowIdentity = { columns: [], kind: 'none' }
+    const rowIdentityCandidates: UniqueKeyCandidate[] = groups
+      .filter((group) => group.unique && !group.primary && group.valid && !group.partial && !group.expressional && group.allNotNull && group.columns.length > 0)
+      .map((group) => ({ index: group.name, columns: [...group.columns] }))
     const primary = groups.find((group) => group.primary && group.valid && group.columns.length > 0)
     if (primary !== undefined) {
       rowIdentity = { columns: [...primary.columns], kind: 'primary-key' }
-    } else {
-      const unique = groups.find((group) => group.unique && !group.primary && group.valid && !group.partial && !group.expressional && group.allNotNull && group.columns.length > 0)
-      if (unique !== undefined) rowIdentity = { columns: [...unique.columns], kind: 'unique-key' }
-    }
+    } else if (rowIdentityCandidates[0] !== undefined) rowIdentity = { columns: [...rowIdentityCandidates[0].columns], kind: 'unique-key' }
 
     const fkRows = (await run.query(
       'SELECT con.conname, src.attname, tn.nspname, tgt.relname, tatt.attname, k.ord '
@@ -170,6 +170,7 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
     const namespace = [head.schema]
     const result: ObjectDescription = {
       ref: { namespace, name: head.name, kind }, kind, columns, indexes, foreignKeys, rowIdentity,
+      ...(rowIdentityCandidates.length === 0 ? {} : { rowIdentityCandidates }),
       ...(head.comment === '' ? {} : { comment: head.comment }),
     }
     return result

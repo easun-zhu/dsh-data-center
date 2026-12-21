@@ -36,6 +36,10 @@ export const connectionViewSchema = z.object({
   environment: z.string().optional(), color: connectionColorSchema, revision: z.number(), createdAt: z.number(),
   updatedAt: z.number(), driverInstalled: z.boolean(),
 }) as unknown as z.ZodType<T.ConnectionView>
+export const connectionSessionViewSchema = z.object({
+  connectionId: z.string(), state: z.literal('connected'), generationId: z.string(), connectedAt: z.number(),
+  lastUsedAt: z.number(), expiresAt: z.number(), busy: z.boolean(),
+}) as unknown as z.ZodType<T.ConnectionSessionView>
 export const connectionSaveInputSchema = z.object({
   id: z.string().min(1).optional(), name: z.string().trim().min(1).max(120), driverId: z.string().min(1),
   productId: z.string().min(1), options: jsonObjectSchema, readOnly: z.boolean(), environment: z.string().max(60).optional(),
@@ -180,6 +184,13 @@ export const explainRequestSchema = z.object({ target: targetRequestSchema, sql:
 export const explainResultSchema = z.object({
   format: z.enum(['text', 'json']), text: z.string(),
   summary: z.object({ totalCost: z.number().optional(), estimatedRows: z.number().optional(), actualRows: z.number().optional(), actualTimeMs: z.number().optional(), text: z.string() }).optional(),
+  tree: z.object({
+    nodes: z.array(z.object({
+      depth: z.number().int().nonnegative(), operation: z.string(), table: z.string().optional(), index: z.string().optional(),
+      estimatedRows: z.number().optional(), actualRows: z.number().optional(), cost: z.number().optional(), actualTimeMs: z.number().optional(),
+    })),
+    tables: z.array(z.object({ name: z.string(), index: z.string().optional(), estimatedRows: z.number().optional(), actualRows: z.number().optional() })),
+  }).optional(),
   raw: jsonValueSchema.optional(), analyze: z.boolean(), scope: targetScopeSchema, generationId: z.string(),
 }) as unknown as z.ZodType<T.ExplainResult>
 
@@ -189,8 +200,9 @@ export const editOperationSchema = z.union([
   z.object({ kind: z.literal('update'), key: z.record(z.string(), cellSchema), values: z.record(z.string(), cellSchema) }),
   z.object({ kind: z.literal('delete'), key: z.record(z.string(), cellSchema) }),
 ]) as unknown as z.ZodType<T.EditOperation>
-export const tableEditRequestSchema = z.object({ target: targetRequestSchema, object: z.object({ namespace: z.array(z.string()), name: z.string(), kind: z.string().optional() }), operation: editOperationSchema }) as unknown as z.ZodType<T.TableEditRequest>
-export const tableEditBatchRequestSchema = z.object({ target: targetRequestSchema, object: z.object({ namespace: z.array(z.string()), name: z.string(), kind: z.string().optional() }), operations: z.array(editOperationSchema).min(1).max(1000) }) as unknown as z.ZodType<T.TableEditBatchRequest>
+const confirmedKeySchema = z.array(z.string().min(1)).min(1).max(64).optional()
+export const tableEditRequestSchema = z.object({ target: targetRequestSchema, object: z.object({ namespace: z.array(z.string()), name: z.string(), kind: z.string().optional() }), operation: editOperationSchema, confirmedKey: confirmedKeySchema }) as unknown as z.ZodType<T.TableEditRequest>
+export const tableEditBatchRequestSchema = z.object({ target: targetRequestSchema, object: z.object({ namespace: z.array(z.string()), name: z.string(), kind: z.string().optional() }), operations: z.array(editOperationSchema).min(1).max(1000), confirmedKey: confirmedKeySchema }) as unknown as z.ZodType<T.TableEditBatchRequest>
 export const tableEditPreviewSchema = z.object({
   previewId: z.string(), expiresAt: z.number(), statements: z.array(z.object({ sql: z.string(), preview: z.string(), summary: z.string() })),
   scope: targetScopeSchema, generationId: z.string(), digest: z.string(),

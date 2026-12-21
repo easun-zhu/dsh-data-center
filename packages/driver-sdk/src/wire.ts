@@ -238,6 +238,18 @@ export interface RowIdentity {
 export const rowIdentitySchema: z.ZodType<RowIdentity> = z.object({
   columns: z.array(z.string()), kind: z.enum(['primary-key', 'unique-key', 'rowid', 'none']),
 }) as z.ZodType<RowIdentity>
+/**
+ * A non-primary, enforced UNIQUE index whose columns are all NOT NULL. These are safe as a row
+ * locator only after the owner explicitly chooses one; `rowIdentity` may suggest the first one for
+ * the editor, but Host mutations never accept that suggestion without confirmation.
+ */
+export interface UniqueKeyCandidate {
+  readonly index: string
+  readonly columns: readonly string[]
+}
+export const uniqueKeyCandidateSchema: z.ZodType<UniqueKeyCandidate> = z.object({
+  index: z.string().min(1), columns: z.array(z.string().min(1)).min(1),
+})
 
 export interface ObjectDescription {
   readonly ref: ObjectRef
@@ -246,13 +258,15 @@ export interface ObjectDescription {
   readonly indexes: readonly IndexInfo[]
   readonly foreignKeys: readonly ForeignKeyInfo[]
   readonly rowIdentity: RowIdentity
+  /** Keys the owner may choose when there is no primary key / trusted rowid. */
+  readonly rowIdentityCandidates?: readonly UniqueKeyCandidate[]
   readonly comment?: string
 }
 export const objectDescriptionSchema: z.ZodType<ObjectDescription> = z.object({
   ref: objectRefSchema, kind: z.string() as z.ZodType<ObjectKind>, columns: z.array(columnMetadataSchema),
   indexes: z.array(z.object({ name: z.string(), kind: z.string() as z.ZodType<IndexInfo['kind']>, columns: z.array(z.string()), partial: z.boolean().optional(), method: z.string().optional() })),
   foreignKeys: z.array(z.object({ name: z.string(), columns: z.array(z.string()), references: z.object({ namespace: z.array(z.string()), table: z.string(), columns: z.array(z.string()) }) })) as z.ZodType<readonly ForeignKeyInfo[]>,
-  rowIdentity: rowIdentitySchema, comment: z.string().optional(),
+  rowIdentity: rowIdentitySchema, rowIdentityCandidates: z.array(uniqueKeyCandidateSchema).optional(), comment: z.string().optional(),
 }) as z.ZodType<ObjectDescription>
 
 export interface RoutineInfo { readonly namespace: readonly string[]; readonly name: string; readonly kind: 'procedure' | 'function'; readonly signature?: string }
@@ -265,15 +279,49 @@ export interface PlanSummary {
   readonly actualTimeMs?: number
   readonly text: string
 }
+/**
+ * One node in a driver-neutral, depth-first execution plan. `operation` stays in the server's own
+ * terminology; a driver never invents a generic operator that changes its meaning. Optional fields
+ * are genuinely unknown for some engines / modes.
+ */
+export interface PlanNode {
+  readonly depth: number
+  readonly operation: string
+  readonly table?: string
+  readonly index?: string
+  readonly estimatedRows?: number
+  readonly actualRows?: number
+  readonly cost?: number
+  readonly actualTimeMs?: number
+}
+export interface PlanTable {
+  readonly name: string
+  readonly index?: string
+  readonly estimatedRows?: number
+  readonly actualRows?: number
+}
+export interface PlanTree {
+  readonly nodes: readonly PlanNode[]
+  readonly tables: readonly PlanTable[]
+}
 export interface PlanOutcome {
   readonly format: 'text' | 'json'
   readonly text: string
   readonly summary?: PlanSummary
+  /** Driver-owned normalization of its raw plan; absent when the shape is not understood. */
+  readonly tree?: PlanTree
   readonly raw?: JsonValue
 }
 export const planOutcomeSchema: z.ZodType<PlanOutcome> = z.object({
   format: z.enum(['text', 'json']), text: z.string(),
   summary: z.object({ totalCost: z.number().optional(), estimatedRows: z.number().optional(), actualRows: z.number().optional(), actualTimeMs: z.number().optional(), text: z.string() }).optional(),
+  tree: z.object({
+    nodes: z.array(z.object({
+      depth: z.number().int().nonnegative(), operation: z.string(), table: z.string().optional(), index: z.string().optional(),
+      estimatedRows: z.number().optional(), actualRows: z.number().optional(), cost: z.number().optional(), actualTimeMs: z.number().optional(),
+    })),
+    tables: z.array(z.object({ name: z.string(), index: z.string().optional(), estimatedRows: z.number().optional(), actualRows: z.number().optional() })),
+  }).optional(),
   raw: jsonValueSchema.optional(),
 })
 

@@ -20,6 +20,8 @@ export interface FakeBehavior {
   readonly serverSessions?: readonly ServerSession[]
   readonly killSessionError?: Error
   readonly failOnExecuteCall?: number
+  readonly describe?: Partial<ObjectDescription>
+  readonly plan?: PlanOutcome
 }
 
 const AUTHORING = {
@@ -153,7 +155,7 @@ export class FakeSession implements DriverSession {
     this.catalog = {
       namespaces: async () => [{ name: 'main', isDefault: true }],
       objects: async (namespace) => [{ name: 'items', kind: 'table', schema: namespace[0] ?? 'main' }],
-      describe: async (ref) => fakeDescription(ref),
+      describe: async (ref) => ({ ...fakeDescription(ref), ...(this.behavior.describe ?? {}) }),
       ddl: async (ref) => `CREATE TABLE ${ref.namespace.join('.')}.${ref.name} (id INTEGER PRIMARY KEY, name TEXT)`,
       search: async (text) => text.toLowerCase().includes('item') ? [{ name: 'items', kind: 'table' }] : [],
     }
@@ -171,7 +173,7 @@ export class FakeSession implements DriverSession {
       close: async () => { this.#cursor = undefined },
     }
     this.planner = {
-      explain: async (sql: string, opts: { analyze: boolean }): Promise<PlanOutcome> => ({ format: 'text', text: `plan(${opts.analyze ? 'analyze' : 'estimate'}): ${sql}`, summary: { text: 'fake plan', estimatedRows: 1 } }),
+      explain: async (sql: string, opts: { analyze: boolean }): Promise<PlanOutcome> => this.behavior.plan ?? ({ format: 'text', text: `plan(${opts.analyze ? 'analyze' : 'estimate'}): ${sql}`, summary: { text: 'fake plan', estimatedRows: 1 } }),
     }
     this.edit = {
       build: async (build: EditBuildRequest): Promise<EditPlan> => buildFakeEdit(build, undefined as never, this.dialect()),

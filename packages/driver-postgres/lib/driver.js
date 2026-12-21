@@ -20447,7 +20447,7 @@ var init_zod = __esm({
 });
 
 // packages/driver-sdk/lib/wire.js
-var id, driverId, productId, jsonValueSchema, jsonObjectSchema, localizedTextSchema, supportedFeatureSchema, unavailableFeatureSchema, featureStateSchema, declaredFeatureSchema, effectiveCapabilitiesSchema, probeResultSchema, nullCellSchema, boolCellSchema, numberCellSchema, int64CellSchema, decimalCellSchema, textCellSchema, bytesCellSchema, temporalCellSchema, jsonCellSchema, arrayCellSchema, opaqueCellSchema, cellValueSchema, columnMetadataSchema, objectRefSchema, namespaceInfoSchema, objectInfoSchema, rowIdentitySchema, objectDescriptionSchema, planOutcomeSchema, sqlAuthoringProfileSchema, fieldSpecSchema, namespaceLevelSchema, secretSlotSchema, productManifestSchema, driverManifestSchema;
+var id, driverId, productId, jsonValueSchema, jsonObjectSchema, localizedTextSchema, supportedFeatureSchema, unavailableFeatureSchema, featureStateSchema, declaredFeatureSchema, effectiveCapabilitiesSchema, probeResultSchema, nullCellSchema, boolCellSchema, numberCellSchema, int64CellSchema, decimalCellSchema, textCellSchema, bytesCellSchema, temporalCellSchema, jsonCellSchema, arrayCellSchema, opaqueCellSchema, cellValueSchema, columnMetadataSchema, objectRefSchema, namespaceInfoSchema, objectInfoSchema, rowIdentitySchema, uniqueKeyCandidateSchema, objectDescriptionSchema, planOutcomeSchema, sqlAuthoringProfileSchema, fieldSpecSchema, namespaceLevelSchema, secretSlotSchema, productManifestSchema, driverManifestSchema;
 var init_wire = __esm({
   "packages/driver-sdk/lib/wire.js"() {
     "use strict";
@@ -20563,6 +20563,10 @@ var init_wire = __esm({
       columns: external_exports.array(external_exports.string()),
       kind: external_exports.enum(["primary-key", "unique-key", "rowid", "none"])
     });
+    uniqueKeyCandidateSchema = external_exports.object({
+      index: external_exports.string().min(1),
+      columns: external_exports.array(external_exports.string().min(1)).min(1)
+    });
     objectDescriptionSchema = external_exports.object({
       ref: objectRefSchema,
       kind: external_exports.string(),
@@ -20570,12 +20574,26 @@ var init_wire = __esm({
       indexes: external_exports.array(external_exports.object({ name: external_exports.string(), kind: external_exports.string(), columns: external_exports.array(external_exports.string()), partial: external_exports.boolean().optional(), method: external_exports.string().optional() })),
       foreignKeys: external_exports.array(external_exports.object({ name: external_exports.string(), columns: external_exports.array(external_exports.string()), references: external_exports.object({ namespace: external_exports.array(external_exports.string()), table: external_exports.string(), columns: external_exports.array(external_exports.string()) }) })),
       rowIdentity: rowIdentitySchema,
+      rowIdentityCandidates: external_exports.array(uniqueKeyCandidateSchema).optional(),
       comment: external_exports.string().optional()
     });
     planOutcomeSchema = external_exports.object({
       format: external_exports.enum(["text", "json"]),
       text: external_exports.string(),
       summary: external_exports.object({ totalCost: external_exports.number().optional(), estimatedRows: external_exports.number().optional(), actualRows: external_exports.number().optional(), actualTimeMs: external_exports.number().optional(), text: external_exports.string() }).optional(),
+      tree: external_exports.object({
+        nodes: external_exports.array(external_exports.object({
+          depth: external_exports.number().int().nonnegative(),
+          operation: external_exports.string(),
+          table: external_exports.string().optional(),
+          index: external_exports.string().optional(),
+          estimatedRows: external_exports.number().optional(),
+          actualRows: external_exports.number().optional(),
+          cost: external_exports.number().optional(),
+          actualTimeMs: external_exports.number().optional()
+        })),
+        tables: external_exports.array(external_exports.object({ name: external_exports.string(), index: external_exports.string().optional(), estimatedRows: external_exports.number().optional(), actualRows: external_exports.number().optional() }))
+      }).optional(),
       raw: jsonValueSchema.optional()
     });
     sqlAuthoringProfileSchema = external_exports.object({
@@ -27210,13 +27228,11 @@ function createCatalogFacet(run, dialect, options = {}) {
       ...group.method === "" ? {} : { method: group.method }
     }));
     let rowIdentity = { columns: [], kind: "none" };
+    const rowIdentityCandidates = groups.filter((group) => group.unique && !group.primary && group.valid && !group.partial && !group.expressional && group.allNotNull && group.columns.length > 0).map((group) => ({ index: group.name, columns: [...group.columns] }));
     const primary = groups.find((group) => group.primary && group.valid && group.columns.length > 0);
     if (primary !== void 0) {
       rowIdentity = { columns: [...primary.columns], kind: "primary-key" };
-    } else {
-      const unique = groups.find((group) => group.unique && !group.primary && group.valid && !group.partial && !group.expressional && group.allNotNull && group.columns.length > 0);
-      if (unique !== void 0) rowIdentity = { columns: [...unique.columns], kind: "unique-key" };
-    }
+    } else if (rowIdentityCandidates[0] !== void 0) rowIdentity = { columns: [...rowIdentityCandidates[0].columns], kind: "unique-key" };
     const fkRows = (await run.query(
       "SELECT con.conname, src.attname, tn.nspname, tgt.relname, tatt.attname, k.ord FROM pg_constraint con JOIN pg_class tgt ON tgt.oid = con.confrelid JOIN pg_namespace tn ON tn.oid = tgt.relnamespace CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(src_attnum, tgt_attnum, ord) JOIN pg_attribute src ON src.attrelid = con.conrelid AND src.attnum = k.src_attnum JOIN pg_attribute tatt ON tatt.attrelid = tgt.oid AND tatt.attnum = k.tgt_attnum WHERE con.contype = 'f' AND con.conrelid = $1 ORDER BY con.conname, k.ord",
       [head.oid],
@@ -27259,6 +27275,7 @@ function createCatalogFacet(run, dialect, options = {}) {
       indexes,
       foreignKeys,
       rowIdentity,
+      ...rowIdentityCandidates.length === 0 ? {} : { rowIdentityCandidates },
       ...head.comment === "" ? {} : { comment: head.comment }
     };
     return result;
@@ -27534,6 +27551,45 @@ function parseCell(raw) {
   if (raw !== null && typeof raw === "object") return { ok: true, value: raw };
   return { ok: false };
 }
+function rounded(value, places = 2) {
+  if (value === void 0) return void 0;
+  const factor = 10 ** places;
+  return Math.round(value * factor) / factor;
+}
+function normalizePostgresPlan(parsed) {
+  const nodes = [];
+  const tables = [];
+  const seen = /* @__PURE__ */ new Set();
+  const visit2 = (value, depth) => {
+    if (nodes.length >= MAX_NODES || !isRecord(value)) return;
+    if (typeof value["Node Type"] !== "string") return;
+    const table = typeof value["Relation Name"] === "string" && value["Relation Name"] !== "" ? value["Relation Name"] : void 0;
+    const index = typeof value["Index Name"] === "string" && value["Index Name"] !== "" ? value["Index Name"] : void 0;
+    const estimatedRows = numberish(value["Plan Rows"]);
+    const actualRows = numberish(value["Actual Rows"]);
+    const cost = rounded(numberish(value["Total Cost"]));
+    const actualTimeMs = rounded(numberish(value["Actual Total Time"]), 3);
+    nodes.push({
+      depth,
+      operation: value["Node Type"],
+      ...table === void 0 ? {} : { table },
+      ...index === void 0 ? {} : { index },
+      ...estimatedRows === void 0 ? {} : { estimatedRows },
+      ...actualRows === void 0 ? {} : { actualRows },
+      ...cost === void 0 ? {} : { cost },
+      ...actualTimeMs === void 0 ? {} : { actualTimeMs }
+    });
+    if (table !== void 0 && !seen.has(table) && tables.length < MAX_TABLES) {
+      seen.add(table);
+      tables.push({ name: table, ...index === void 0 ? {} : { index }, ...estimatedRows === void 0 ? {} : { estimatedRows }, ...actualRows === void 0 ? {} : { actualRows } });
+    }
+    const children = value.Plans;
+    if (Array.isArray(children)) for (const child of children) visit2(child, depth + 1);
+  };
+  const roots = Array.isArray(parsed) ? parsed : [parsed];
+  for (const root of roots) if (isRecord(root) && isRecord(root.Plan)) visit2(root.Plan, 0);
+  return nodes.length === 0 ? void 0 : { nodes, tables };
+}
 function summarizePostgresPlan(parsed) {
   const first = Array.isArray(parsed) ? parsed[0] : parsed;
   const plan = isRecord(first) && isRecord(first.Plan) ? first.Plan : void 0;
@@ -27583,14 +27639,18 @@ function createPlannerFacet(run) {
         text3 = String(raw);
       }
       const summary = summarizePostgresPlan(raw);
-      return { format: "json", text: text3, ...summary === void 0 ? {} : { summary }, raw };
+      const tree = normalizePostgresPlan(raw);
+      return { format: "json", text: text3, ...summary === void 0 ? {} : { summary }, ...tree === void 0 ? {} : { tree }, raw };
     }
   };
 }
+var MAX_NODES, MAX_TABLES;
 var init_planner = __esm({
   "packages/driver-postgres/src/planner.ts"() {
     "use strict";
     init_errors3();
+    MAX_NODES = 60;
+    MAX_TABLES = 30;
   }
 });
 

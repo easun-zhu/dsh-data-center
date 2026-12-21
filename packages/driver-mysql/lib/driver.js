@@ -47,12 +47,12 @@ var require_lib = __commonJS({
       return { toSqlString: () => sql };
     };
     var hasOwnProperty = Object.prototype.hasOwnProperty;
-    var isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value) && !(value instanceof Set) && !(value instanceof Map);
+    var isRecord2 = (value) => typeof value === "object" && value !== null && !Array.isArray(value) && !(value instanceof Set) && !(value instanceof Map);
     var isDate = (value) => Object.prototype.toString.call(value) === "[object Date]";
     var isTemporal = (value) => Object.prototype.toString.call(value).startsWith("[object Temporal.");
     var hasSqlString = (value) => typeof value === "object" && value !== null && "toSqlString" in value && typeof value.toSqlString === "function";
     var isOwn = (value, key) => hasOwnProperty.call(value, key);
-    var isExpandable = (value) => !(Array.isArray(value) || value instanceof Uint8Array || value instanceof Date || hasSqlString(value) || isDate(value)) && (isRecord(value) || value instanceof Map);
+    var isExpandable = (value) => !(Array.isArray(value) || value instanceof Uint8Array || value instanceof Date || hasSqlString(value) || isDate(value)) && (isRecord2(value) || value instanceof Map);
     var isMarkable = (value) => typeof value === "object" && value !== null && isExpandable(value) && !hasOwnProperty.call(value, EXPAND_SYMBOL);
     var isMark = (value) => isOwn(value, EXPAND_SYMBOL) && value[EXPAND_SYMBOL] === true && isOwn(value, "value") && isMarkable(value.value);
     var isColumnList = (columns) => {
@@ -1036,7 +1036,7 @@ var require_lib = __commonJS({
         return String(value.toSqlString(sqlModeByFlags[modeFlags]));
       }
       if (topLevel && isMark(value)) return writeNonEmptyAssignments(value.value, timezone, modeFlags);
-      if ((stringifyObjects === void 0 || stringifyObjects === null) && (isRecord(value) || value instanceof Map)) return writeNonEmptyAssignments(value, timezone, modeFlags);
+      if ((stringifyObjects === void 0 || stringifyObjects === null) && (isRecord2(value) || value instanceof Map)) return writeNonEmptyAssignments(value, timezone, modeFlags);
       return escapeText(String(value), modeFlags);
     };
     var escapeValue = (value, stringifyObjects, timezone, topLevel, modeFlags) => {
@@ -43478,6 +43478,10 @@ var rowIdentitySchema = external_exports.object({
   columns: external_exports.array(external_exports.string()),
   kind: external_exports.enum(["primary-key", "unique-key", "rowid", "none"])
 });
+var uniqueKeyCandidateSchema = external_exports.object({
+  index: external_exports.string().min(1),
+  columns: external_exports.array(external_exports.string().min(1)).min(1)
+});
 var objectDescriptionSchema = external_exports.object({
   ref: objectRefSchema,
   kind: external_exports.string(),
@@ -43485,12 +43489,26 @@ var objectDescriptionSchema = external_exports.object({
   indexes: external_exports.array(external_exports.object({ name: external_exports.string(), kind: external_exports.string(), columns: external_exports.array(external_exports.string()), partial: external_exports.boolean().optional(), method: external_exports.string().optional() })),
   foreignKeys: external_exports.array(external_exports.object({ name: external_exports.string(), columns: external_exports.array(external_exports.string()), references: external_exports.object({ namespace: external_exports.array(external_exports.string()), table: external_exports.string(), columns: external_exports.array(external_exports.string()) }) })),
   rowIdentity: rowIdentitySchema,
+  rowIdentityCandidates: external_exports.array(uniqueKeyCandidateSchema).optional(),
   comment: external_exports.string().optional()
 });
 var planOutcomeSchema = external_exports.object({
   format: external_exports.enum(["text", "json"]),
   text: external_exports.string(),
   summary: external_exports.object({ totalCost: external_exports.number().optional(), estimatedRows: external_exports.number().optional(), actualRows: external_exports.number().optional(), actualTimeMs: external_exports.number().optional(), text: external_exports.string() }).optional(),
+  tree: external_exports.object({
+    nodes: external_exports.array(external_exports.object({
+      depth: external_exports.number().int().nonnegative(),
+      operation: external_exports.string(),
+      table: external_exports.string().optional(),
+      index: external_exports.string().optional(),
+      estimatedRows: external_exports.number().optional(),
+      actualRows: external_exports.number().optional(),
+      cost: external_exports.number().optional(),
+      actualTimeMs: external_exports.number().optional()
+    })),
+    tables: external_exports.array(external_exports.object({ name: external_exports.string(), index: external_exports.string().optional(), estimatedRows: external_exports.number().optional(), actualRows: external_exports.number().optional() }))
+  }).optional(),
   raw: jsonValueSchema.optional()
 });
 var sqlAuthoringProfileSchema = external_exports.object({
@@ -43929,6 +43947,122 @@ var manifest = {
 
 // packages/driver-mysql/src/session.ts
 var import_promise = __toESM(require_promise(), 1);
+
+// packages/driver-mysql/src/planner.ts
+var MAX_NODES = 60;
+var MAX_TABLES = 30;
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function numberish(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : void 0;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : void 0;
+  }
+  return void 0;
+}
+function normalizeMysqlPlan(parsed) {
+  const nodes = [];
+  const tables = [];
+  const seen = /* @__PURE__ */ new Set();
+  if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((entry) => isRecord(entry) && entry.OPERATOR !== void 0)) {
+    for (const entry of parsed) {
+      if (nodes.length >= MAX_NODES) break;
+      const table = typeof entry.NAME === "string" && entry.NAME !== "" ? entry.NAME : void 0;
+      const estimatedRows = numberish(entry["EST.ROWS"]);
+      nodes.push({ depth: 0, operation: String(entry.OPERATOR), ...table === void 0 ? {} : { table }, ...estimatedRows === void 0 ? {} : { estimatedRows } });
+      if (table !== void 0 && !seen.has(table) && tables.length < MAX_TABLES) {
+        seen.add(table);
+        tables.push({ name: table, ...estimatedRows === void 0 ? {} : { estimatedRows } });
+      }
+    }
+    return nodes.length === 0 ? void 0 : { nodes, tables };
+  }
+  const BLOCKS = /* @__PURE__ */ new Set([
+    "query_block",
+    "ordering_operation",
+    "grouping_operation",
+    "duplicates_removal",
+    "materialized_from_subquery",
+    "union_result",
+    "table_scan",
+    "index_scan",
+    "sort_operation",
+    "windowing",
+    "derived",
+    "subquery",
+    "cache"
+  ]);
+  const visit2 = (value, nodesDepth, name2) => {
+    if (nodes.length >= MAX_NODES) return;
+    if (Array.isArray(value)) {
+      for (const item of value) visit2(item, nodesDepth, name2);
+      return;
+    }
+    if (!isRecord(value)) return;
+    const isBlock = !("table_name" in value) && (value.select_id !== void 0 || isRecord(value.cost_info));
+    const leaf = isBlock ? void 0 : isRecord(value.table) ? value.table : typeof value.table_name === "string" ? value : void 0;
+    if (leaf !== void 0) {
+      const tableName = typeof leaf.table_name === "string" ? leaf.table_name : "";
+      const access = typeof leaf.access_type === "string" ? leaf.access_type : void 0;
+      const key = typeof leaf.key === "string" && leaf.key !== "" ? leaf.key : access;
+      const estimatedRows = numberish(leaf.rows_examined_per_scan);
+      nodes.push({
+        depth: nodesDepth,
+        operation: access ?? "unknown",
+        ...tableName === "" ? {} : { table: tableName },
+        ...key === void 0 ? {} : { index: key },
+        ...estimatedRows === void 0 ? {} : { estimatedRows }
+      });
+      if (tableName !== "" && !seen.has(tableName) && tables.length < MAX_TABLES) {
+        seen.add(tableName);
+        tables.push({ name: tableName, ...key === void 0 ? {} : { index: key }, ...estimatedRows === void 0 ? {} : { estimatedRows } });
+      }
+      return;
+    }
+    const costInfo = isRecord(value.cost_info) ? value.cost_info : void 0;
+    const cost = costInfo === void 0 ? void 0 : numberish(costInfo.query_cost);
+    const blocks = Object.keys(value).filter((key) => BLOCKS.has(key) || key === "table" || key === "nested_loop");
+    if (blocks.length === 0) return;
+    if (name2 !== "nested_loop") nodes.push({ depth: nodesDepth, operation: name2, ...cost === void 0 ? {} : { cost } });
+    const childDepth = name2 === "nested_loop" ? nodesDepth : nodesDepth + 1;
+    for (const key of blocks) visit2(value[key], childDepth, key);
+  };
+  if (isRecord(parsed) && isRecord(parsed.query_block)) visit2(parsed.query_block, 0, "query_block");
+  else visit2(parsed, 0, "query_block");
+  return nodes.length === 0 ? void 0 : { nodes, tables };
+}
+function planSummaryFromJson(raw) {
+  const root = isRecord(raw) ? raw : void 0;
+  const queryBlock = root === void 0 ? void 0 : isRecord(root.query_block) ? root.query_block : void 0;
+  const costInfo = queryBlock === void 0 ? void 0 : isRecord(queryBlock.cost_info) ? queryBlock.cost_info : void 0;
+  if (costInfo === void 0) return void 0;
+  const cost = numberish(costInfo.query_cost);
+  if (cost === void 0) return void 0;
+  return { totalCost: cost, text: `Estimated query cost: ${cost}` };
+}
+function planOutcomeFromText(text) {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const raw = JSON.parse(trimmed);
+      const summary = planSummaryFromJson(raw);
+      const tree = normalizeMysqlPlan(raw);
+      return {
+        format: "json",
+        text,
+        raw,
+        ...summary === void 0 ? {} : { summary },
+        ...tree === void 0 ? {} : { tree }
+      };
+    } catch {
+    }
+  }
+  return { format: "text", text };
+}
+
+// packages/driver-mysql/src/session.ts
 function plainRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value : void 0;
 }
@@ -44026,26 +44160,15 @@ function rowIdentityOf(indexes, columns) {
   }
   return { columns: [], kind: "none" };
 }
-function planSummaryFromJson(raw) {
-  const root = plainRecord(raw);
-  const queryBlock = root === void 0 ? void 0 : plainRecord(root.query_block);
-  const costInfo = queryBlock === void 0 ? void 0 : plainRecord(queryBlock.cost_info);
-  if (costInfo === void 0) return void 0;
-  const cost = numberOf(costInfo.query_cost);
-  if (cost === void 0) return void 0;
-  return { totalCost: cost, text: `Estimated query cost: ${cost}` };
-}
-function planOutcomeFromText(text) {
-  const trimmed = text.trim();
-  if (trimmed.startsWith("{")) {
-    try {
-      const raw = JSON.parse(trimmed);
-      const summary = planSummaryFromJson(raw);
-      return { format: "json", text, raw, ...summary === void 0 ? {} : { summary } };
-    } catch {
-    }
+function uniqueKeyCandidatesOf(indexes, columns) {
+  const nullable2 = new Map(columns.map((column) => [column.name, column.nullable]));
+  const out = [];
+  for (const index of indexes) {
+    if (index.kind !== "unique" || index.partial === true || index.columns.length === 0) continue;
+    if (!index.columns.every((name2) => nullable2.get(name2) === false)) continue;
+    out.push({ index: index.name, columns: [...index.columns] });
   }
-  return { format: "text", text };
+  return out;
 }
 function pickCreateSql(row) {
   if (row === void 0) return void 0;
@@ -44706,6 +44829,7 @@ var MysqlSession = class {
     );
     const foreignKeys = foldForeignKeys(foreignRows);
     const rowIdentity = rowIdentityOf(indexes, columns);
+    const rowIdentityCandidates = uniqueKeyCandidatesOf(indexes, columns);
     const comment = kind === "table" ? textField(head.comment) : void 0;
     return {
       ref: { namespace: [database], name: name2, kind },
@@ -44714,6 +44838,7 @@ var MysqlSession = class {
       indexes,
       foreignKeys,
       rowIdentity,
+      ...rowIdentityCandidates.length === 0 ? {} : { rowIdentityCandidates },
       ...comment === void 0 ? {} : { comment }
     };
   }

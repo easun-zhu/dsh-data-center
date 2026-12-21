@@ -11,6 +11,8 @@ import type { RuntimeKernel } from './kernel.ts'
 import type { ConnectionView, OwnerRef, RunSnapshot, SessionBindingRecord, StatementCategory, TargetRequest } from '../shared/types.ts'
 import { generationIdFor, type ResolvedConnection } from './runtime/connection-manager.ts'
 import { policyDecision, splitSql, summarizeSql, type SqlSlice } from './application/query-rules.ts'
+import { presentationMetaFor, type CanonicalExplainResult, type CanonicalRunResult } from './tool-presentation.ts'
+import type { ToolConnectionMeta } from '../shared/tool-presentation.ts'
 
 const TOOL_NAMES = ['db_inspect', 'db_read', 'db_explain', 'db_execute'] as const
 export type ToolName = (typeof TOOL_NAMES)[number]
@@ -33,6 +35,7 @@ interface PreparedManifest {
   readonly definition: ResolvedConnection
   readonly slices: readonly SqlSlice[]
   readonly analyze: boolean
+  readonly decision: 'allow' | 'ask'
   readonly digest: string
   readonly policyRevision: number
   readonly displayReason: { readonly en: string; readonly zh: string }
@@ -67,6 +70,7 @@ const OUTPUT_SCHEMA = { type: 'object', additionalProperties: true } as const
 const OUTPUT: ToolDefinition['output'] = {
   schema: OUTPUT_SCHEMA as never,
   render: (_args, value) => [{ type: 'text', text: JSON.stringify(value ?? null, null, 2) }] as never,
+  presentationMeta: (_args, value) => presentationMetaFor(value),
 }
 
 function toolError(code: string, message: string): Error { return Object.assign(new Error(message), { code }) }
@@ -216,7 +220,7 @@ export class AgentToolSet {
     const where = `${found.connection.name}${definition.scope.namespace.length > 0 ? `/${definition.scope.namespace.join('/')}` : ''}`
     const en = `[${tool}] ${where} · ${slices.length} statement(s) · ${firstSql}`
     const zh = `[${tool}] ${where} · ${slices.length} 条语句 · ${firstSql}`
-    const manifest: PreparedManifest = { ...core, id: `manifest_${randomUUID()}`, digest, displayReason: { en, zh }, createdAt: now, expiresAt: now + this.#ttl }
+    const manifest: PreparedManifest = { ...core, decision, id: `manifest_${randomUUID()}`, digest, displayReason: { en, zh }, createdAt: now, expiresAt: now + this.#ttl }
     return { decision, manifest, ...(reason === undefined ? {} : { reason }) }
   }
 
@@ -242,19 +246,27 @@ export class AgentToolSet {
     const sql = stringArg(args, 'sql') ?? ''
     const started = await kernel.query.startRun({ target: manifest.target, sql, cancelOnDetach: false }, manifest.actor, { bindingRole: manifest.binding.role, approvalDigest: manifest.digest })
     const snapshot = await kernel.supervisor.waitForTerminal(started.runId)
-    return this.#runResult(kernel, snapshot)
+    return this.#runResult(kernel, snapshot, manifest)
   }
 
-  async #runResult(kernel: RuntimeKernel, snapshot: RunSnapshot): Promise<unknown> {
-    const results = []
+  async #runResult(kernel: RuntimeKernel, snapshot: RunSnapshot, manifest: PreparedManifest): Promise<CanonicalRunResult> {
+    const results: CanonicalRunResult['results'][number][] = []
     for (const resultId of snapshot.resultIds) {
       const info = kernel.resultStore.info(resultId)
       const page = kernel.resultStore.page(resultId, 0, 5_000)
       results.push({ resultId, columns: page.result.columns, rows: page.rows, rowCount: info.rowCount, hasMore: info.hasMore, truncated: info.truncated, affectedRows: info.affectedRows })
     }
+    const connection = connectionMetaFor(kernel, manifest)
     return {
+      kind: 'dsh-data-center/run', decision: manifest.decision, ...(connection === undefined ? {} : { connection }),
       runId: snapshot.runId, state: snapshot.state, error: snapshot.terminal?.error ?? null,
-      statements: snapshot.statements.map((statement) => ({ index: statement.index, category: statement.category, status: statement.status, affectedRows: statement.affectedRows, rowCount: statement.rowCount, error: statement.error ?? null })),
+      statements: snapshot.statements.map((statement) => ({
+        index: statement.index, sql: statement.sql, category: statement.category, risk: statement.risk, status: statement.status,
+        ...(statement.affectedRows === undefined ? {} : { affectedRows: statement.affectedRows }),
+        ...(statement.rowCount === undefined ? {} : { rowCount: statement.rowCount }),
+        ...(statement.durationMs === undefined ? {} : { durationMs: statement.durationMs }),
+        ...(statement.error === undefined ? {} : { error: statement.error }),
+      })),
       results,
     }
   }
@@ -289,9 +301,24 @@ export class AgentToolSet {
     const manifest = await this.#consume(exec, 'db_explain')
     const kernel = await this.#kernel()
     const args = argsOf(rawArgs)
-    return kernel.explain.explain({
+    const result = await kernel.explain.explain({
       target: manifest.target, sql: stringArg(args, 'sql') ?? '', analyze: boolArg(args, 'analyze'),
     })
+    const connection = connectionMetaFor(kernel, manifest)
+    const value: CanonicalExplainResult = {
+      ...result, kind: 'dsh-data-center/explain', ...(connection === undefined ? {} : { connection }),
+    }
+    return value
+  }
+}
+
+function connectionMetaFor(kernel: RuntimeKernel, manifest: PreparedManifest): ToolConnectionMeta | undefined {
+  const record = kernel.records.get(manifest.target.connectionId)
+  if (record === undefined) return undefined
+  return {
+    name: record.name,
+    ...(record.environment === undefined || record.environment === '' ? {} : { environment: record.environment }),
+    color: record.color,
   }
 }
 

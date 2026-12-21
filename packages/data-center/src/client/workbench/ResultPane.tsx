@@ -6,6 +6,7 @@ import { formatDuration } from './helpers.ts'
 import { HistoryPanel } from './HistoryPanel.tsx'
 import { ResultGrid } from './ResultGrid.tsx'
 import { TasksPanel } from './TasksPanel.tsx'
+import { PlanTreeTable } from './PlanTreeTable.tsx'
 import { errorText, panelProps, SPLITTER_STEP, Splitter, TabList, type TabItem } from './ui.tsx'
 
 function shareOf(raw: string | undefined): number { const n = Number(raw); return raw !== undefined && raw !== '' && Number.isFinite(n) ? Math.min(0.85, Math.max(0.15, n)) : 0.45 }
@@ -20,6 +21,7 @@ export function ResultPane(): ReactNode {
   const activeKeyState = useState<string>()
   const activeKey = activeKeyState[0]; const setActiveKey = activeKeyState[1]
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set())
+  const [showPlanRaw, setShowPlanRaw] = useState(false)
   const paneRef = useRef<HTMLDivElement>(null)
   const geometry = useRef({ pane: 0, column: 0 })
   const runId = run?.runId
@@ -39,6 +41,7 @@ export function ResultPane(): ReactNode {
   useEffect(() => { setActiveKey(derivedKey); setDismissed(new Set()) }, [tabId, runId])
   useEffect(() => { setActiveKey(derivedKey) }, [resultsKey, plan?.at])
   useEffect(() => { setActiveKey(derivedKey); setDismissed(new Set()) }, [tabId])
+  useEffect(() => { setShowPlanRaw(false) }, [tabId, plan?.at])
 
   // Keep the result bar (history/tasks/export) reachable on a fresh or empty SQL tab, as the old page did.
   if (tabId === '') return null
@@ -98,9 +101,15 @@ export function ResultPane(): ReactNode {
       )}
       {visibleKey !== undefined && visibleKey.startsWith('plan:') && plan !== undefined && (
         <div {...panelProps(visibleKey)} style={{ flex: 1, minHeight: 0, flexDirection: 'column', display: 'flex', overflow: 'auto', padding: 10 }} data-dc-plan-view="">
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 }}><strong>{plan.analyze ? '实际执行计划' : '估计执行计划'}</strong><span className="dc-muted">生成于 {new Date(plan.at).toLocaleTimeString()}</span></div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' }}>
+            <strong>{plan.analyze ? '实际执行计划' : '估计执行计划'}</strong><span className="dc-muted">生成于 {new Date(plan.at).toLocaleTimeString()}</span>
+            {plan.tree !== undefined && <button type="button" className="dc-btn" onClick={() => setShowPlanRaw((value) => !value)} data-dc-plan-toggle-raw="">{showPlanRaw ? '查看计划树' : '查看原始计划'}</button>}
+          </div>
           {plan.summary !== undefined && <pre className="dc-ddl">{plan.summary}</pre>}
-          <pre className="dc-ddl" style={{ flex: 1 }}>{plan.text}</pre>
+          {plan.tree !== undefined && !showPlanRaw
+            ? <PlanTreeTable tree={plan.tree} analyze={plan.analyze} />
+            : <pre className="dc-ddl" style={{ flex: 1 }} data-dc-plan-text="">{plan.text}</pre>}
+          {plan.tree === undefined && <div className="dc-muted" style={{ marginTop: 6 }} data-dc-plan-fallback="">此驱动返回了文本计划，未提供可归一化的算子节点；已显示服务器原文。</div>}
           {plan.raw !== undefined && <details style={{ marginTop: 8 }} data-dc-plan-raw=""><summary className="dc-muted">原始执行计划数据</summary><pre className="dc-ddl">{JSON.stringify(plan.raw, null, 2)}</pre></details>}
         </div>
       )}

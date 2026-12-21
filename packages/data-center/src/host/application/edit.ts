@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import type { BuiltStatement, CellValue, ColumnMetadata, EditOperation, EditPlan, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
+import type { BuiltStatement, CellValue, ColumnMetadata, EditOperation, EditPlan, ObjectDescription, ObjectRef, RowIdentity, UniqueKeyCandidate } from '@dsh-data-center/driver-sdk/wire'
 import type {
   OwnerRef, TableEditApplyRequest, TableEditApplyResult, TableEditBatchRequest, TableEditPreview, TableEditRequest,
 } from '../../shared/types.ts'
@@ -20,6 +20,8 @@ interface StoredPreview {
   readonly generationId: string
   readonly table: ObjectRef
   readonly operations: readonly EditOperation[]
+  readonly confirmedKey?: readonly string[]
+  readonly rowIdentity: RowIdentity
   readonly built: EditPlan
   readonly statementKinds: readonly EditOperation['kind'][]
   used: boolean
@@ -41,16 +43,16 @@ export class EditService {
   }
 
   async preview(request: TableEditRequest): Promise<TableEditPreview> {
-    return this.#preview(request.target, request.object, [request.operation])
+    return this.#preview(request.target, request.object, [request.operation], request.confirmedKey)
   }
 
   async previewBatch(request: TableEditBatchRequest): Promise<TableEditPreview> {
     if (request.operations.length === 0) throw new DomainError('database/bad-request', 'A batch edit needs at least one operation.')
     if (request.operations.length > 1_000) throw new DomainError('database/bad-request', 'A batch edit is limited to 1000 operations; split the change into smaller previews.')
-    return this.#preview(request.target, request.object, request.operations)
+    return this.#preview(request.target, request.object, request.operations, request.confirmedKey)
   }
 
-  async #preview(target: TableEditRequest['target'], object: ObjectRef, operations: readonly EditOperation[]): Promise<TableEditPreview> {
+  async #preview(target: TableEditRequest['target'], object: ObjectRef, operations: readonly EditOperation[], confirmedKey?: readonly string[]): Promise<TableEditPreview> {
     this.#sweep()
     const definition = await this.#resolver.resolve(target)
     const capabilities = await this.#capabilities.get(definition)
@@ -59,7 +61,7 @@ export class EditService {
     if (definition.scope.access !== 'read-write') throw new DomainError('database/permission-denied', 'This connection is read-only; data editing is unavailable.')
     const lease = await this.#connections.acquire(definition, 'browse', { kind: 'user', id: 'data-edit' })
     let columns: readonly ColumnMetadata[]
-    let rowIdentity: Awaited<ReturnType<NonNullable<ReturnType<ConnectionManager['catalogFacet']>>['describe']>>['rowIdentity']
+    let rowIdentity: RowIdentity
     const statements: BuiltStatement[] = []
     const statementKinds: EditOperation['kind'][] = []
     try {
@@ -69,7 +71,7 @@ export class EditService {
       if (edit === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide data editing.', { featureId: 'data.edit', reason: 'unsupported' })
       const described = await catalog.describe(object, AbortSignal.timeout(this.#config().query.statementTimeoutMs))
       columns = described.columns
-      rowIdentity = described.rowIdentity
+      rowIdentity = confirmedRowIdentity(described, confirmedKey)
       for (const operation of operations) {
         validateOperation(operation, columns, rowIdentity)
         const built = await edit.build({ table: object, operation, columns, rowIdentity })
@@ -84,10 +86,10 @@ export class EditService {
     const scope = definition.scope
     const generationId = generationIdFor(definition)
     const built: EditPlan = { statements }
-    const digest = createHash('sha256').update(JSON.stringify({ scope, generationId, table: object, operations, statements: statements.map((statement) => statement.preview) })).digest('hex')
+    const digest = createHash('sha256').update(JSON.stringify({ scope, generationId, table: object, operations, rowIdentity, statements: statements.map((statement) => statement.preview) })).digest('hex')
     const previewId = `edit_${randomUUID()}`
     const expiresAt = Date.now() + Math.max(60_000, Math.min(this.#config().transactions.idleMs, 300_000))
-    this.#previews.set(previewId, { previewId, expiresAt, digest, definition, generationId, table: object, operations, built, statementKinds, used: false })
+    this.#previews.set(previewId, { previewId, expiresAt, digest, definition, generationId, table: object, operations, ...(confirmedKey === undefined ? {} : { confirmedKey: [...confirmedKey] }), rowIdentity, built, statementKinds, used: false })
     return {
       previewId, expiresAt, scope, generationId, digest,
       statements: statements.map((statement) => ({ sql: statement.sql, preview: statement.preview, summary: statement.summary })),
@@ -107,6 +109,22 @@ export class EditService {
     if (generationIdFor(current) !== preview.generationId) throw new DomainError('database/approval-stale', 'The target generation changed; preview the edit again.')
     const capabilities = await this.#capabilities.get(current)
     this.#capabilities.assertSupported(capabilities, 'data.edit')
+    // The key was valid at preview time. Schema changes can invalidate it without touching the
+    // connection record, so re-describe immediately before the transaction and fence the preview if
+    // the owner's chosen identity is no longer eligible.
+    const verifyLease = await this.#connections.acquire(current, 'browse', { kind: 'user', id: 'data-edit-verify' })
+    try {
+      const catalog = this.#connections.catalogFacet(verifyLease)
+      if (catalog === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide catalog metadata.', { featureId: 'catalog.browse', reason: 'unsupported' })
+      const described = await catalog.describe(preview.table, AbortSignal.timeout(this.#config().query.statementTimeoutMs))
+      const fresh = confirmedRowIdentity(described, preview.confirmedKey)
+      if (fresh.kind !== preview.rowIdentity.kind || fresh.columns.length !== preview.rowIdentity.columns.length || !fresh.columns.every((name, index) => name === preview.rowIdentity.columns[index])) {
+        throw new DomainError('database/approval-stale', 'The row identity changed after preview; preview the edit again.')
+      }
+    } catch (error) {
+      if (error instanceof DomainError) throw error
+      throw driverFailure(this.#connections.classifyError(verifyLease, error))
+    } finally { await this.#connections.release(verifyLease, 'released').catch(() => undefined) }
     preview.used = true
     const owner: OwnerRef = { kind: 'tab', id: preview.previewId }
     const tx = await this.#transactions.begin(current, owner)
@@ -145,6 +163,29 @@ export class EditService {
   }
   invalidateAll(): void { this.#previews.clear() }
   #sweep(): void { const now = Date.now(); for (const [id, preview] of this.#previews) if (preview.expiresAt <= now || preview.used) this.#previews.delete(id) }
+}
+
+/** Only a primary key or driver-reported rowid is implicitly trusted. Every non-primary unique key needs the owner's choice. */
+export function confirmedRowIdentity(described: ObjectDescription, confirmedKey?: readonly string[]): RowIdentity {
+  const current = described.rowIdentity
+  if (current.kind === 'primary-key' || current.kind === 'rowid') return { kind: current.kind, columns: [...current.columns] }
+  const candidates: readonly UniqueKeyCandidate[] = described.rowIdentityCandidates
+    ?? (current.kind === 'unique-key' && current.columns.length > 0 ? [{ index: 'unique-key', columns: current.columns }] : [])
+  if (confirmedKey === undefined) {
+    if (candidates.length > 0 || current.kind === 'unique-key') {
+      throw new DomainError('database/row-key-required', 'This table has no primary key. Confirm one of its unique keys before editing.', {
+        candidates: candidates.map((candidate) => ({ index: candidate.index, columns: [...candidate.columns] })),
+      })
+    }
+    throw new DomainError('database/row-key-invalid', 'This table has no stable row identity and is read-only.')
+  }
+  const chosen = candidates.find((candidate) => candidate.columns.length === confirmedKey.length && candidate.columns.every((name, index) => name === confirmedKey[index]))
+  if (chosen === undefined) {
+    throw new DomainError('database/row-key-invalid', 'The confirmed unique key is not an eligible row identity for this table. Choose one of the current candidates.', {
+      candidates: candidates.map((candidate) => ({ index: candidate.index, columns: [...candidate.columns] })),
+    })
+  }
+  return { kind: 'unique-key', columns: [...chosen.columns] }
 }
 
 function validateOperation(operation: EditOperation, columns: readonly ColumnMetadata[], rowIdentity: { readonly columns: readonly string[]; readonly kind: string }): void {

@@ -1,0 +1,101 @@
+/**
+ * Host-side projection of canonical tool results into the bounded, persisted tool-card payload.
+ * The browser never reads canonical result buffers from a session log; it only receives this view.
+ */
+import type { CellValue, ColumnMetadata, JsonValue, PlanSummary, PlanTree } from '@dsh-data-center/driver-sdk/wire'
+import { displayValue } from '@dsh-data-center/driver-sdk/cells'
+import {
+  CARD_MAX_CELL_CHARS, CARD_MAX_PLAN_CHARS, CARD_MAX_ROWS, clipCardText,
+  type DbExplainMeta, type DbRunMeta, type ToolConnectionMeta,
+} from '../shared/tool-presentation.ts'
+
+export interface CanonicalRunResult {
+  readonly kind: 'dsh-data-center/run'
+  readonly decision?: 'allow' | 'ask'
+  readonly connection?: ToolConnectionMeta
+  readonly runId: string
+  readonly state: string
+  readonly error: unknown | null
+  readonly statements: readonly {
+    readonly index: number; readonly sql: string; readonly category: string; readonly risk?: string; readonly status: string
+    readonly affectedRows?: number; readonly rowCount?: number; readonly durationMs?: number; readonly error?: unknown
+  }[]
+  readonly results: readonly {
+    readonly resultId: string; readonly columns: readonly ColumnMetadata[]; readonly rows: readonly (readonly CellValue[])[]
+    readonly rowCount: number; readonly hasMore: boolean; readonly truncated: readonly string[]; readonly affectedRows?: number
+  }[]
+}
+
+export interface CanonicalExplainResult {
+  readonly kind: 'dsh-data-center/explain'
+  readonly connection?: ToolConnectionMeta
+  readonly format: 'json' | 'text'
+  readonly text: string
+  readonly summary?: PlanSummary
+  readonly tree?: PlanTree
+  readonly analyze: boolean
+}
+
+export function runPresentationMeta(value: unknown): DbRunMeta {
+  const result = value as CanonicalRunResult
+  return {
+    kind: 'dsh-data-center/run',
+    ...(result.decision === undefined ? {} : { decision: result.decision }),
+    state: result.state,
+    ...(result.connection === undefined ? {} : { connection: result.connection }),
+    statements: (result.statements ?? []).map((statement) => ({
+      index: statement.index, sql: statement.sql, categories: [statement.category], status: statement.status,
+      ...(statement.affectedRows === undefined ? {} : { affectedRows: statement.affectedRows }),
+      ...(statement.rowCount === undefined ? {} : { rowCount: statement.rowCount }),
+      ...(statement.durationMs === undefined ? {} : { durationMs: statement.durationMs }),
+    })),
+    results: (result.results ?? []).map((set) => ({
+      columns: set.columns.map((column) => ({ name: column.name, type: column.logicalType })),
+      rows: set.rows.slice(0, CARD_MAX_ROWS).map((row) => row.map((cell) => clipCardText(displayValue(cell), CARD_MAX_CELL_CHARS))),
+      rowCount: set.rowCount, truncated: set.truncated.length > 0, hasMore: set.hasMore,
+    })),
+    ...(result.error == null ? {} : {
+      error: errorText(result.error),
+    }),
+  }
+}
+
+export function explainPresentationMeta(value: unknown): DbExplainMeta {
+  const result = value as CanonicalExplainResult
+  return {
+    kind: 'dsh-data-center/explain', analyze: result.analyze === true, format: result.format ?? 'text',
+    plan: result.text.length > CARD_MAX_PLAN_CHARS ? `${result.text.slice(0, CARD_MAX_PLAN_CHARS)}\n…` : result.text,
+    ...(result.tree === undefined ? {} : { tree: boundedTree(result.tree) }),
+    tables: (result.tree?.tables ?? []).map((table) => table.name),
+    ...(result.connection === undefined ? {} : { connection: result.connection }),
+  }
+}
+
+function boundedTree(tree: PlanTree): PlanTree {
+  return {
+    nodes: tree.nodes.slice(0, 60).map((node) => ({
+      ...node, operation: clipCardText(node.operation, 160),
+      ...(node.table === undefined ? {} : { table: clipCardText(node.table, 160) }),
+      ...(node.index === undefined ? {} : { index: clipCardText(node.index, 160) }),
+    })),
+    tables: tree.tables.slice(0, 30).map((table) => ({ ...table, name: clipCardText(table.name, 160), ...(table.index === undefined ? {} : { index: clipCardText(table.index, 160) }) })),
+  }
+}
+
+function errorText(error: unknown): string {
+  if (typeof error === 'string') return clipCardText(error, 500)
+  if (typeof error === 'object' && error !== null) {
+    const candidate = error as { message?: unknown; code?: unknown }
+    return clipCardText(typeof candidate.message === 'string' ? candidate.message : String(candidate.code ?? 'failed'), 500)
+  }
+  return clipCardText(String(error), 500)
+}
+
+/** `output.presentationMeta` for all four tools; non-card tools deliberately store JSON null. */
+export function presentationMetaFor(value: unknown): JsonValue {
+  if (typeof value !== 'object' || value === null) return null
+  const kind = (value as { kind?: unknown }).kind
+  if (kind === 'dsh-data-center/run') return runPresentationMeta(value) as unknown as JsonValue
+  if (kind === 'dsh-data-center/explain') return explainPresentationMeta(value) as unknown as JsonValue
+  return null
+}

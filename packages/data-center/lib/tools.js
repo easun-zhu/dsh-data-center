@@ -224,6 +224,111 @@ function summarizeSql(sql, max = 180) {
   return compact.length <= max ? compact : `${compact.slice(0, max - 1)}\u2026`;
 }
 
+// packages/driver-sdk/src/cells.ts
+var NULL_CELL = Object.freeze({ kind: "null" });
+function displayValue(cell) {
+  switch (cell.kind) {
+    case "null":
+      return "NULL";
+    case "bool":
+      return cell.value ? "true" : "false";
+    case "number":
+      return String(cell.value);
+    case "int64":
+    case "decimal":
+    case "text":
+      return cell.value;
+    case "bytes":
+      return `bytes[${cell.length}]`;
+    case "temporal":
+      return cell.value;
+    case "json":
+      return JSON.stringify(cell.value);
+    case "array":
+      return `[${cell.value.map(displayValue).join(", ")}]`;
+    case "opaque":
+      return cell.display;
+  }
+}
+
+// packages/data-center/src/shared/tool-presentation.ts
+var CARD_MAX_ROWS = 100;
+var CARD_MAX_CELL_CHARS = 200;
+var CARD_MAX_PLAN_CHARS = 2e4;
+function clipCardText(text, max = CARD_MAX_CELL_CHARS) {
+  const compact = text.replace(/\s+/g, " ").trim();
+  return compact.length > max ? `${compact.slice(0, Math.max(0, max - 1))}\u2026` : compact;
+}
+
+// packages/data-center/src/host/tool-presentation.ts
+function runPresentationMeta(value) {
+  const result = value;
+  return {
+    kind: "dsh-data-center/run",
+    ...result.decision === void 0 ? {} : { decision: result.decision },
+    state: result.state,
+    ...result.connection === void 0 ? {} : { connection: result.connection },
+    statements: (result.statements ?? []).map((statement) => ({
+      index: statement.index,
+      sql: statement.sql,
+      categories: [statement.category],
+      status: statement.status,
+      ...statement.affectedRows === void 0 ? {} : { affectedRows: statement.affectedRows },
+      ...statement.rowCount === void 0 ? {} : { rowCount: statement.rowCount },
+      ...statement.durationMs === void 0 ? {} : { durationMs: statement.durationMs }
+    })),
+    results: (result.results ?? []).map((set) => ({
+      columns: set.columns.map((column) => ({ name: column.name, type: column.logicalType })),
+      rows: set.rows.slice(0, CARD_MAX_ROWS).map((row) => row.map((cell) => clipCardText(displayValue(cell), CARD_MAX_CELL_CHARS))),
+      rowCount: set.rowCount,
+      truncated: set.truncated.length > 0,
+      hasMore: set.hasMore
+    })),
+    ...result.error == null ? {} : {
+      error: errorText(result.error)
+    }
+  };
+}
+function explainPresentationMeta(value) {
+  const result = value;
+  return {
+    kind: "dsh-data-center/explain",
+    analyze: result.analyze === true,
+    format: result.format ?? "text",
+    plan: result.text.length > CARD_MAX_PLAN_CHARS ? `${result.text.slice(0, CARD_MAX_PLAN_CHARS)}
+\u2026` : result.text,
+    ...result.tree === void 0 ? {} : { tree: boundedTree(result.tree) },
+    tables: (result.tree?.tables ?? []).map((table) => table.name),
+    ...result.connection === void 0 ? {} : { connection: result.connection }
+  };
+}
+function boundedTree(tree) {
+  return {
+    nodes: tree.nodes.slice(0, 60).map((node) => ({
+      ...node,
+      operation: clipCardText(node.operation, 160),
+      ...node.table === void 0 ? {} : { table: clipCardText(node.table, 160) },
+      ...node.index === void 0 ? {} : { index: clipCardText(node.index, 160) }
+    })),
+    tables: tree.tables.slice(0, 30).map((table) => ({ ...table, name: clipCardText(table.name, 160), ...table.index === void 0 ? {} : { index: clipCardText(table.index, 160) } }))
+  };
+}
+function errorText(error) {
+  if (typeof error === "string") return clipCardText(error, 500);
+  if (typeof error === "object" && error !== null) {
+    const candidate = error;
+    return clipCardText(typeof candidate.message === "string" ? candidate.message : String(candidate.code ?? "failed"), 500);
+  }
+  return clipCardText(String(error), 500);
+}
+function presentationMetaFor(value) {
+  if (typeof value !== "object" || value === null) return null;
+  const kind = value.kind;
+  if (kind === "dsh-data-center/run") return runPresentationMeta(value);
+  if (kind === "dsh-data-center/explain") return explainPresentationMeta(value);
+  return null;
+}
+
 // packages/data-center/src/host/agent-tools.ts
 var TOOL_NAMES = ["db_inspect", "db_read", "db_explain", "db_execute"];
 function isAgentToolName(name2) {
@@ -252,7 +357,8 @@ var PARAMETERS = {
 var OUTPUT_SCHEMA = { type: "object", additionalProperties: true };
 var OUTPUT = {
   schema: OUTPUT_SCHEMA,
-  render: (_args, value) => [{ type: "text", text: JSON.stringify(value ?? null, null, 2) }]
+  render: (_args, value) => [{ type: "text", text: JSON.stringify(value ?? null, null, 2) }],
+  presentationMeta: (_args, value) => presentationMetaFor(value)
 };
 function toolError(code, message) {
   return Object.assign(new Error(message), { code });
@@ -426,7 +532,7 @@ var AgentToolSet = class {
     const where = `${found.connection.name}${definition.scope.namespace.length > 0 ? `/${definition.scope.namespace.join("/")}` : ""}`;
     const en = `[${tool}] ${where} \xB7 ${slices.length} statement(s) \xB7 ${firstSql}`;
     const zh = `[${tool}] ${where} \xB7 ${slices.length} \u6761\u8BED\u53E5 \xB7 ${firstSql}`;
-    const manifest = { ...core, id: `manifest_${randomUUID2()}`, digest, displayReason: { en, zh }, createdAt: now, expiresAt: now + this.#ttl };
+    const manifest = { ...core, decision, id: `manifest_${randomUUID2()}`, digest, displayReason: { en, zh }, createdAt: now, expiresAt: now + this.#ttl };
     return { decision, manifest, ...reason === void 0 ? {} : { reason } };
   }
   async #consume(exec, tool) {
@@ -452,20 +558,34 @@ var AgentToolSet = class {
     const sql = stringArg(args, "sql") ?? "";
     const started = await kernel.query.startRun({ target: manifest.target, sql, cancelOnDetach: false }, manifest.actor, { bindingRole: manifest.binding.role, approvalDigest: manifest.digest });
     const snapshot = await kernel.supervisor.waitForTerminal(started.runId);
-    return this.#runResult(kernel, snapshot);
+    return this.#runResult(kernel, snapshot, manifest);
   }
-  async #runResult(kernel, snapshot) {
+  async #runResult(kernel, snapshot, manifest) {
     const results = [];
     for (const resultId of snapshot.resultIds) {
       const info = kernel.resultStore.info(resultId);
       const page = kernel.resultStore.page(resultId, 0, 5e3);
       results.push({ resultId, columns: page.result.columns, rows: page.rows, rowCount: info.rowCount, hasMore: info.hasMore, truncated: info.truncated, affectedRows: info.affectedRows });
     }
+    const connection = connectionMetaFor(kernel, manifest);
     return {
+      kind: "dsh-data-center/run",
+      decision: manifest.decision,
+      ...connection === void 0 ? {} : { connection },
       runId: snapshot.runId,
       state: snapshot.state,
       error: snapshot.terminal?.error ?? null,
-      statements: snapshot.statements.map((statement) => ({ index: statement.index, category: statement.category, status: statement.status, affectedRows: statement.affectedRows, rowCount: statement.rowCount, error: statement.error ?? null })),
+      statements: snapshot.statements.map((statement) => ({
+        index: statement.index,
+        sql: statement.sql,
+        category: statement.category,
+        risk: statement.risk,
+        status: statement.status,
+        ...statement.affectedRows === void 0 ? {} : { affectedRows: statement.affectedRows },
+        ...statement.rowCount === void 0 ? {} : { rowCount: statement.rowCount },
+        ...statement.durationMs === void 0 ? {} : { durationMs: statement.durationMs },
+        ...statement.error === void 0 ? {} : { error: statement.error }
+      })),
       results
     };
   }
@@ -502,13 +622,29 @@ var AgentToolSet = class {
     const manifest = await this.#consume(exec, "db_explain");
     const kernel = await this.#kernel();
     const args = argsOf(rawArgs);
-    return kernel.explain.explain({
+    const result = await kernel.explain.explain({
       target: manifest.target,
       sql: stringArg(args, "sql") ?? "",
       analyze: boolArg(args, "analyze")
     });
+    const connection = connectionMetaFor(kernel, manifest);
+    const value = {
+      ...result,
+      kind: "dsh-data-center/explain",
+      ...connection === void 0 ? {} : { connection }
+    };
+    return value;
   }
 };
+function connectionMetaFor(kernel, manifest) {
+  const record = kernel.records.get(manifest.target.connectionId);
+  if (record === void 0) return void 0;
+  return {
+    name: record.name,
+    ...record.environment === void 0 || record.environment === "" ? {} : { environment: record.environment },
+    color: record.color
+  };
+}
 function toolExecOf(exec) {
   return exec;
 }

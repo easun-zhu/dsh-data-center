@@ -1,6 +1,6 @@
-/** EXPLAIN (FORMAT JSON) parsing and top-level Plan summary. */
+/** EXPLAIN (FORMAT JSON) parsing: top-level summary plus a driver-neutral operator tree. */
 import type { PlannerFacet } from '@dsh-data-center/driver-sdk/runtime'
-import type { JsonValue, PlanOutcome, PlanSummary } from '@dsh-data-center/driver-sdk/wire'
+import type { JsonValue, PlanNode, PlanOutcome, PlanSummary, PlanTable, PlanTree } from '@dsh-data-center/driver-sdk/wire'
 import type { QueryRunner } from './client.ts'
 import { makeDriverError } from './errors.ts'
 
@@ -23,6 +23,47 @@ function parseCell(raw: unknown): { ok: true; value: unknown } | { ok: false } {
   }
   if (raw !== null && typeof raw === 'object') return { ok: true, value: raw }
   return { ok: false }
+}
+
+const MAX_NODES = 60
+const MAX_TABLES = 30
+
+function rounded(value: number | undefined, places = 2): number | undefined {
+  if (value === undefined) return undefined
+  const factor = 10 ** places
+  return Math.round(value * factor) / factor
+}
+
+/** PostgreSQL owns the meaning of `Plan` / `Plans` / `Node Type` / `Relation Name`. */
+export function normalizePostgresPlan(parsed: unknown): PlanTree | undefined {
+  const nodes: PlanNode[] = []
+  const tables: PlanTable[] = []
+  const seen = new Set<string>()
+  const visit = (value: unknown, depth: number): void => {
+    if (nodes.length >= MAX_NODES || !isRecord(value)) return
+    if (typeof value['Node Type'] !== 'string') return
+    const table = typeof value['Relation Name'] === 'string' && value['Relation Name'] !== '' ? value['Relation Name'] as string : undefined
+    const index = typeof value['Index Name'] === 'string' && value['Index Name'] !== '' ? value['Index Name'] as string : undefined
+    const estimatedRows = numberish(value['Plan Rows'])
+    const actualRows = numberish(value['Actual Rows'])
+    const cost = rounded(numberish(value['Total Cost']))
+    const actualTimeMs = rounded(numberish(value['Actual Total Time']), 3)
+    nodes.push({
+      depth, operation: value['Node Type'],
+      ...(table === undefined ? {} : { table }), ...(index === undefined ? {} : { index }),
+      ...(estimatedRows === undefined ? {} : { estimatedRows }), ...(actualRows === undefined ? {} : { actualRows }),
+      ...(cost === undefined ? {} : { cost }), ...(actualTimeMs === undefined ? {} : { actualTimeMs }),
+    })
+    if (table !== undefined && !seen.has(table) && tables.length < MAX_TABLES) {
+      seen.add(table)
+      tables.push({ name: table, ...(index === undefined ? {} : { index }), ...(estimatedRows === undefined ? {} : { estimatedRows }), ...(actualRows === undefined ? {} : { actualRows }) })
+    }
+    const children = value.Plans
+    if (Array.isArray(children)) for (const child of children) visit(child, depth + 1)
+  }
+  const roots = Array.isArray(parsed) ? parsed : [parsed]
+  for (const root of roots) if (isRecord(root) && isRecord(root.Plan)) visit(root.Plan, 0)
+  return nodes.length === 0 ? undefined : { nodes, tables }
 }
 
 export function summarizePostgresPlan(parsed: unknown): PlanSummary | undefined {
@@ -71,7 +112,8 @@ export function createPlannerFacet(run: QueryRunner): PlannerFacet {
       let text: string
       try { text = JSON.stringify(raw, null, 2) } catch { text = String(raw) }
       const summary = summarizePostgresPlan(raw)
-      return { format: 'json', text, ...(summary === undefined ? {} : { summary }), raw }
+      const tree = normalizePostgresPlan(raw)
+      return { format: 'json', text, ...(summary === undefined ? {} : { summary }), ...(tree === undefined ? {} : { tree }), raw }
     },
   }
 }

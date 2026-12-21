@@ -470,9 +470,12 @@ test('postgres catalog: row identity falls back to a non-null unique key or none
   assert.deepEqual((await nullableOnly.describe({ namespace: ['public'], name: 'people' }, SIGNAL)).rowIdentity, { columns: [], kind: 'none' })
   const withNotNullUnique = [...withoutPk, ['people_seq_key', false, true, 'btree', false, true, 1, 4, 'seq', 'seq']]
   const uniqueKey = createCatalogFacet(catalogRunner({ indexes: withNotNullUnique }), postgresDialect)
-  assert.deepEqual((await uniqueKey.describe({ namespace: ['public'], name: 'people' }, SIGNAL)).rowIdentity, { columns: ['seq'], kind: 'unique-key' })
+  const uniqueDescription = await uniqueKey.describe({ namespace: ['public'], name: 'people' }, SIGNAL)
+  assert.deepEqual(uniqueDescription.rowIdentity, { columns: ['seq'], kind: 'unique-key' })
+  assert.deepEqual(uniqueDescription.rowIdentityCandidates, [{ index: 'people_seq_key', columns: ['seq'] }])
   const partial = createCatalogFacet(catalogRunner({ indexes: [...withoutPk, ['people_seq_key', false, true, 'btree', true, true, 1, 4, 'seq', 'seq']] }), postgresDialect)
   assert.deepEqual((await partial.describe({ namespace: ['public'], name: 'people' }, SIGNAL)).rowIdentity, { columns: [], kind: 'none' })
+  assert.equal((await partial.describe({ namespace: ['public'], name: 'people' }, SIGNAL)).rowIdentityCandidates, undefined)
 })
 
 test('postgres catalog: DDL uses pg_get_viewdef for views and quoted column definitions for tables', async () => {

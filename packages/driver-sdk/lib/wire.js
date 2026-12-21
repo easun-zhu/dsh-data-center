@@ -122,6 +122,10 @@ var rowIdentitySchema = z.object({
   columns: z.array(z.string()),
   kind: z.enum(["primary-key", "unique-key", "rowid", "none"])
 });
+var uniqueKeyCandidateSchema = z.object({
+  index: z.string().min(1),
+  columns: z.array(z.string().min(1)).min(1)
+});
 var objectDescriptionSchema = z.object({
   ref: objectRefSchema,
   kind: z.string(),
@@ -129,12 +133,26 @@ var objectDescriptionSchema = z.object({
   indexes: z.array(z.object({ name: z.string(), kind: z.string(), columns: z.array(z.string()), partial: z.boolean().optional(), method: z.string().optional() })),
   foreignKeys: z.array(z.object({ name: z.string(), columns: z.array(z.string()), references: z.object({ namespace: z.array(z.string()), table: z.string(), columns: z.array(z.string()) }) })),
   rowIdentity: rowIdentitySchema,
+  rowIdentityCandidates: z.array(uniqueKeyCandidateSchema).optional(),
   comment: z.string().optional()
 });
 var planOutcomeSchema = z.object({
   format: z.enum(["text", "json"]),
   text: z.string(),
   summary: z.object({ totalCost: z.number().optional(), estimatedRows: z.number().optional(), actualRows: z.number().optional(), actualTimeMs: z.number().optional(), text: z.string() }).optional(),
+  tree: z.object({
+    nodes: z.array(z.object({
+      depth: z.number().int().nonnegative(),
+      operation: z.string(),
+      table: z.string().optional(),
+      index: z.string().optional(),
+      estimatedRows: z.number().optional(),
+      actualRows: z.number().optional(),
+      cost: z.number().optional(),
+      actualTimeMs: z.number().optional()
+    })),
+    tables: z.array(z.object({ name: z.string(), index: z.string().optional(), estimatedRows: z.number().optional(), actualRows: z.number().optional() }))
+  }).optional(),
   raw: jsonValueSchema.optional()
 });
 var sqlAuthoringProfileSchema = z.object({
@@ -228,6 +246,7 @@ export {
   secretSlotSchema,
   sqlAuthoringProfileSchema,
   taskId,
-  transactionId
+  transactionId,
+  uniqueKeyCandidateSchema
 };
 //# sourceMappingURL=wire.js.map

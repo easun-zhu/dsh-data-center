@@ -25,6 +25,7 @@ export const ERROR_CODES = [
   'database/result-source-closed', 'database/result-busy', 'database/result-not-found', 'database/run-not-found',
   'database/task-not-found', 'database/artifact-not-found', 'database/artifact-expired', 'database/artifact-quota',
   'database/invalid-connection', 'database/already-exists', 'database/shutdown',
+  'database/row-key-required', 'database/row-key-invalid',
 ] as const
 export type ErrorCode = (typeof ERROR_CODES)[number]
 
@@ -36,6 +37,9 @@ export interface ApiFunctions {
   bootstrap(): Promise<T.BootstrapView>
   listDrivers(): Promise<T.DriverCatalogView>
   listConnections(): Promise<readonly T.ConnectionView[]>
+  listConnectionSessions(): Promise<readonly T.ConnectionSessionView[]>
+  connectConnection(connectionId: T.ConnectionRecord['id'], expectedRevision?: number): Promise<T.ConnectionSessionView>
+  disconnectConnection(connectionId: T.ConnectionRecord['id']): Promise<void>
   saveConnection(input: T.ConnectionSaveInput): Promise<T.ConnectionView>
   deleteConnection(connectionId: T.ConnectionRecord['id']): Promise<void>
   testConnection(input: T.ConnectionTestInput): Promise<T.ConnectionTestResult>
@@ -123,6 +127,9 @@ export const ROUTES = [
   { key: 'bootstrap', method: 'bootstrap', params: [], result: s.bootstrapViewSchema },
   { key: 'listDrivers', method: 'listDrivers', params: [], result: s.driverCatalogViewSchema },
   { key: 'listConnections', method: 'listConnections', params: [], result: z.array(s.connectionViewSchema) },
+  { key: 'listConnectionSessions', method: 'listConnectionSessions', params: [], result: z.array(s.connectionSessionViewSchema) },
+  { key: 'connectConnection', method: 'connectConnection', params: [{ name: 'connectionId', schema: idSchema() }, { name: 'expectedRevision', schema: z.number().int().nonnegative().optional() }], result: s.connectionSessionViewSchema },
+  { key: 'disconnectConnection', method: 'disconnectConnection', params: [{ name: 'connectionId', schema: idSchema() }], result: z.undefined() },
   { key: 'saveConnection', method: 'saveConnection', params: [{ name: 'input', schema: s.connectionSaveInputSchema }], result: s.connectionViewSchema },
   { key: 'deleteConnection', method: 'deleteConnection', params: [{ name: 'connectionId', schema: idSchema() }], result: z.undefined() },
   { key: 'testConnection', method: 'testConnection', params: [{ name: 'input', schema: s.connectionTestInputSchema }], result: s.connectionTestResultSchema },

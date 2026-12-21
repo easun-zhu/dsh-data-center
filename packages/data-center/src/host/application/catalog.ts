@@ -13,6 +13,7 @@ import type { RuntimeConfig } from '../config.ts'
 import type { ConnectionResolver } from './connections.ts'
 import type { CapabilityService } from './capabilities.ts'
 import { generationIdFor, type ConnectionManager } from '../runtime/connection-manager.ts'
+import type { ConnectionSessions } from '../runtime/connection-sessions.ts'
 
 interface CacheEntry { readonly expiresAt: number; readonly connectionId: string; readonly value: unknown }
 
@@ -20,12 +21,13 @@ export class CatalogService {
   readonly #resolver: ConnectionResolver
   readonly #capabilities: CapabilityService
   readonly #connections: ConnectionManager
+  readonly #sessions: ConnectionSessions
   readonly #config: () => RuntimeConfig
   readonly #cache = new Map<string, CacheEntry>()
   readonly #epochs = new Map<string, number>()
 
-  constructor(resolver: ConnectionResolver, capabilities: CapabilityService, connections: ConnectionManager, config: () => RuntimeConfig) {
-    this.#resolver = resolver; this.#capabilities = capabilities; this.#connections = connections; this.#config = config
+  constructor(resolver: ConnectionResolver, capabilities: CapabilityService, connections: ConnectionManager, sessions: ConnectionSessions, config: () => RuntimeConfig) {
+    this.#resolver = resolver; this.#capabilities = capabilities; this.#connections = connections; this.#sessions = sessions; this.#config = config
   }
 
   epochFor(connectionId: string): number { return this.#epochs.get(connectionId) ?? 0 }
@@ -44,17 +46,20 @@ export class CatalogService {
     const definition = await this.#resolver.resolve(target, bindingRole === undefined ? {} : { bindingRole })
     const capabilities = await this.#capabilities.get(definition)
     this.#capabilities.assertSupported(capabilities, feature)
-    const lease = await this.#connections.acquire(definition, 'browse', { kind: 'user', id: 'catalog' })
+    const checkout = await this.#sessions.checkout(definition)
+    const lease = checkout.lease
+    let failure: unknown
     try {
       const facet = this.#connections.catalogFacet(lease)
       if (facet === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide a catalog facet.', { featureId: feature, reason: 'unsupported' })
       try { return await work(facet, definition) }
       catch (error) {
+        failure = error
         if (error instanceof DomainError) throw error
         throw driverFailure(this.#connections.classifyError(lease, error))
       }
     } finally {
-      await this.#connections.release(lease, 'released').catch(() => undefined)
+      await checkout.release(failure).catch(() => undefined)
     }
   }
 

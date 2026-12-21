@@ -20,7 +20,7 @@ export interface RuntimeConfig {
     readonly eventLogEntries: number
     readonly eventLogTtlMs: number
   }
-  readonly browse: { readonly idleMs: number }
+  readonly browse: { readonly idleMs: number; readonly maxPinned: number }
   readonly transactions: { readonly idleMs: number }
   readonly results: { readonly ttlMs: number; readonly sourceIdleMs: number; readonly maxTotalMb: number }
   readonly catalog: { readonly listCacheTtlMs: number }
@@ -48,6 +48,7 @@ export const CONFIG_RANGES = {
   'query.eventLogEntries': [128, 16_384, 2_048],
   'query.eventLogTtlMs': [60_000, 86_400_000, 1_800_000],
   'browse.idleMs': [60_000, 86_400_000, 900_000],
+  'browse.maxPinned': [1, 16, 4],
   'transactions.idleMs': [30_000, 3_600_000, 300_000],
   'results.ttlMs': [60_000, 86_400_000, 1_800_000],
   'results.sourceIdleMs': [30_000, 3_600_000, 300_000],
@@ -78,7 +79,7 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = Object.freeze({
     maxSessionsPerConnection: CONFIG_RANGES['query.maxSessionsPerConnection'][2], maxOpenSessions: CONFIG_RANGES['query.maxOpenSessions'][2],
     eventLogEntries: CONFIG_RANGES['query.eventLogEntries'][2], eventLogTtlMs: CONFIG_RANGES['query.eventLogTtlMs'][2],
   }),
-  browse: Object.freeze({ idleMs: CONFIG_RANGES['browse.idleMs'][2] }),
+  browse: Object.freeze({ idleMs: CONFIG_RANGES['browse.idleMs'][2], maxPinned: CONFIG_RANGES['browse.maxPinned'][2] }),
   transactions: Object.freeze({ idleMs: CONFIG_RANGES['transactions.idleMs'][2] }),
   results: Object.freeze({
     ttlMs: CONFIG_RANGES['results.ttlMs'][2], sourceIdleMs: CONFIG_RANGES['results.sourceIdleMs'][2],
@@ -101,7 +102,7 @@ export const RuntimeConfigSchema = Schema.object({
     maxSessionsPerConnection: n('query.maxSessionsPerConnection'), maxOpenSessions: n('query.maxOpenSessions'),
     eventLogEntries: n('query.eventLogEntries'), eventLogTtlMs: n('query.eventLogTtlMs'),
   }),
-  browse: Schema.object({ idleMs: n('browse.idleMs') }),
+  browse: Schema.object({ idleMs: n('browse.idleMs'), maxPinned: n('browse.maxPinned') }),
   transactions: Schema.object({ idleMs: n('transactions.idleMs') }),
   results: Schema.object({ ttlMs: n('results.ttlMs'), sourceIdleMs: n('results.sourceIdleMs'), maxTotalMb: n('results.maxTotalMb') }),
   catalog: Schema.object({ listCacheTtlMs: n('catalog.listCacheTtlMs') }),

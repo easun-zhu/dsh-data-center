@@ -31,7 +31,7 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
   const kernel = await RuntimeKernel.open(ctx, config, catalog)
   const {
     connectionService, query, transactions, catalogService, explain, edit, preferences, policy, bindings, tasks,
-    supervisor, resultStore, sources, transactionsManager, taskCenter, connections, capabilities: _capabilities,
+    supervisor, resultStore, sources, transactionsManager, taskCenter, connections, connectionSessions, capabilities: _capabilities,
   } = kernel
 
   const diagnostics = async () => {
@@ -62,6 +62,11 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
     },
     listDrivers() { return connectionService.catalogView() },
     listConnections() { return connectionService.list() },
+    listConnectionSessions() { return connectionSessions.list() },
+    connectConnection(_caller, connectionId, expectedRevision) {
+      return connectionSessions.connect(connectionId as string, expectedRevision as number | undefined)
+    },
+    disconnectConnection(_caller, connectionId) { return kernel.disconnectConnection(connectionId as string) },
     async saveConnection(caller, input) {
       const view = await connectionService.save(input as never)
       await kernel.audit.append({ at: Date.now(), actor: actor(caller), action: 'connection.save', outcome: 'ok', detail: { connectionId: view.id } }).catch(() => undefined)

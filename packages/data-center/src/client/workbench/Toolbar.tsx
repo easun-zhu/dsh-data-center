@@ -11,7 +11,8 @@ export function Toolbar(): ReactNode {
   const workbench = useWorkbench()
   const {
     api, drivers, connections, selectedConnectionId, selectConnection, bindTab, activeSqlTab, activeDetail, updateTab, execute, cancel,
-    explain, format, sendToAi, toggleManual, commit, rollback, snapshots, snapshotErrors, snapshotLoading, runs, manualTabs, transactions, layout, notify,
+    explain, format, sendToAi, toggleManual, commit, rollback, connectionSessions, connectionConnecting, connectionErrors,
+    snapshots, snapshotErrors, snapshotLoading, runs, manualTabs, transactions, layout, notify,
   } = workbench
   const sqlTab = activeDetail === undefined ? activeSqlTab : undefined
   const target = sqlTab?.targetRef
@@ -22,6 +23,9 @@ export function Toolbar(): ReactNode {
   const snapshot = key === '' ? undefined : snapshots[key]
   const snapshotError = key === '' ? undefined : snapshotErrors[key]
   const loading = key !== '' && snapshotLoading[key] === true
+  const session = activeConnection === undefined ? undefined : connectionSessions[activeConnection.id]
+  const connecting = activeConnection !== undefined && session === undefined && connectionConnecting[activeConnection.id] === true
+  const sessionError = activeConnection === undefined ? undefined : connectionErrors[activeConnection.id]
   const activeRun = sqlTab === undefined ? undefined : runs[sqlTab.id]
   const running = activeRun !== undefined && ['queued', 'running', 'stopping'].includes(activeRun.state)
   const tx = sqlTab === undefined ? undefined : transactions.find((candidate) => candidate.owner.kind === 'tab' && candidate.owner.id === sqlTab.id && candidate.state === 'active')
@@ -42,8 +46,8 @@ export function Toolbar(): ReactNode {
   const defaultNamespace = defaultTarget?.namespace?.[0] ?? ''
   const currentNamespace = target?.namespace?.[0] ?? ''
   const namespaceOptions = [...new Set([defaultNamespace, currentNamespace, ...namespaces].filter((name) => name !== ''))]
-  const linkError = snapshotError === undefined ? null : errorText(snapshotError)
-  const targetProblem = snapshotError !== undefined && (snapshotError.code.endsWith('target-stale') || snapshotError.code.endsWith('connection-not-found'))
+  const linkError = sessionError !== undefined ? errorText(sessionError) : session !== undefined && snapshotError !== undefined ? errorText(snapshotError) : null
+  const targetProblem = session !== undefined && snapshotError !== undefined && (snapshotError.code.endsWith('target-stale') || snapshotError.code.endsWith('connection-not-found'))
   const needsRebind = sqlTab !== undefined && target !== undefined && workingConnection !== undefined
     && (targetConnection === undefined || targetConnection.id !== workingConnection.id || targetConnection.revision !== target.expectedRevision)
   const showRebind = sqlTab !== undefined && target !== undefined && workingConnection !== undefined && (needsRebind || targetProblem)
@@ -52,8 +56,8 @@ export function Toolbar(): ReactNode {
   const canAnalyze = sqlTab !== undefined && target !== undefined && sqlTab.text.trim() !== '' && isSupported(snapshot?.capabilities, 'planner.analyze') && !targetProblem
   const queryBlocked = snapshot !== undefined && !isSupported(snapshot.capabilities, 'query.execute')
   const queryReason = queryBlocked ? featureReason(snapshot?.capabilities.features['query.execute']) : undefined
-  const status = running ? '执行中' : activeConnection === undefined ? '未选择连接' : loading ? '正在连接…' : linkError !== null ? linkError : targetProblem ? '目标已失效' : snapshot !== undefined || sqlTab === undefined ? '就绪' : '未连接'
-  const linkState = snapshotError !== undefined ? 'error' : loading ? 'connecting' : snapshot !== undefined ? 'connected' : 'disconnected'
+  const status = running ? '执行中' : activeConnection === undefined ? '未选择连接' : connecting ? '正在连接…' : linkError !== null ? linkError : targetProblem ? '目标已失效' : session === undefined ? '未连接' : loading || snapshot === undefined ? '正在读取能力…' : '就绪'
+  const linkState = sessionError !== undefined ? 'error' : connecting ? 'connecting' : session !== undefined && snapshotError !== undefined ? 'error' : session !== undefined ? 'connected' : 'disconnected'
 
   const pickConnection = (id: string): void => {
     const next = connections.find((candidate) => candidate.id === id)

@@ -6,7 +6,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { CellValue, ObjectInfo, SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
 import type {
-  AiPolicy, AiPolicySettings, BootstrapView, ConnectionView, DriverCatalogView, EditorTabRecord, ExportTaskRequest,
+  AiPolicy, AiPolicySettings, BootstrapView, ConnectionSessionView, ConnectionView, DriverCatalogView, EditorTabRecord, ExportTaskRequest,
   HistoryList, HistoryListRequest, PreferencesPatch, PreferencesView, ResultSetInfo, RunEvent, RunFailure, RunId,
   RunSnapshot, RunState, TargetRequest, TargetSnapshot, TaskArtifact, TaskView, TransactionView, WorkspaceDocument,
 } from '../../shared/types.ts'
@@ -78,6 +78,10 @@ export function Workbench({ api, initialView = 'workbench', report = () => undef
   const [fatal, setFatal] = useState<UiError>()
   const [drivers, setDrivers] = useState<DriverCatalogView>(EMPTY_DRIVERS)
   const [connections, setConnections] = useState<readonly ConnectionView[]>([])
+  const [connectionSessions, setConnectionSessions] = useState<Readonly<Record<string, ConnectionSessionView>>>({})
+  const [connectionConnecting, setConnectionConnecting] = useState<Readonly<Record<string, boolean>>>({})
+  const [connectionErrors, setConnectionErrors] = useState<Readonly<Record<string, UiError>>>({})
+  const connectInflight = useRef(new Map<string, Promise<boolean>>())
   const [prefs, setPrefs] = useState<PreferencesView>()
   const [policy, setPolicy] = useState<AiPolicy>()
   const [selectedConnectionId, setSelectedConnectionId] = useState('')
@@ -115,8 +119,63 @@ export function Workbench({ api, initialView = 'workbench', report = () => undef
   const selectedConnection = connections.find((connection) => connection.id === selectedConnectionId) ?? connections[0]
   const activeTarget = activeSqlTab?.targetRef
   const activeTargetKey = activeTarget === undefined ? '' : targetKey(activeTarget)
+  const selectedSessionGeneration = selectedConnection === undefined ? undefined : connectionSessions[selectedConnection.id]?.generationId
+  const activeTargetSessionGeneration = activeTarget === undefined ? undefined : connectionSessions[activeTarget.connectionId]?.generationId
 
   const notify = (message: string): void => { setNotice(message) }
+  const applyConnectionSessions = (items: readonly ConnectionSessionView[]): void => {
+    setConnectionSessions(Object.fromEntries(items.map((item) => [item.connectionId, item])))
+    setConnectionErrors((current) => {
+      const next = { ...current }
+      for (const item of items) delete next[item.connectionId]
+      return next
+    })
+  }
+  const refreshConnectionSessions = async (): Promise<void> => {
+    try { applyConnectionSessions(await api.listConnectionSessions()) } catch { /* the next explicit action reports connectivity errors */ }
+  }
+  const connectConnection = (connectionId: string, expectedRevision?: number): Promise<boolean> => {
+    const known = connections.find((candidate) => candidate.id === connectionId)
+    if (known === undefined || known.driverInstalled === false) return Promise.resolve(false)
+    const running = connectInflight.current.get(connectionId)
+    if (running !== undefined) return running
+    const revision = expectedRevision ?? known.revision
+    setConnectionConnecting((current) => ({ ...current, [connectionId]: true }))
+    const task = (async (): Promise<boolean> => {
+      try {
+        const view = await api.connectConnection(connectionId as never, revision)
+        setConnectionSessions((current) => ({ ...current, [view.connectionId]: view }))
+        setConnectionErrors((current) => { const next = { ...current }; delete next[connectionId]; return next })
+        return true
+      } catch (cause) {
+        const error = toUiError(cause)
+        if (!error.code.endsWith('cancelled') && !error.code.endsWith('shutdown')) setConnectionErrors((current) => ({ ...current, [connectionId]: error }))
+        return false
+      } finally {
+        setConnectionConnecting((current) => { const next = { ...current }; delete next[connectionId]; return next })
+        connectInflight.current.delete(connectionId)
+      }
+    })()
+    connectInflight.current.set(connectionId, task)
+    return task
+  }
+  const disconnectConnection = async (connectionId: string): Promise<void> => {
+    const known = connections.find((candidate) => candidate.id === connectionId)
+    if (known === undefined) return
+    if (!window.confirm(`断开连接「${known.name}」？\n\n将关闭保留的浏览连接，并取消运行中的查询、回滚未提交事务、结束未取完的结果与导出任务。保存的连接配置和凭据不会被删除，之后仍可重新连接。`)) return
+    try {
+      await api.disconnectConnection(connectionId as never)
+      setConnectionSessions((current) => { const next = { ...current }; delete next[connectionId]; return next })
+      setConnectionErrors((current) => { const next = { ...current }; delete next[connectionId]; return next })
+      const belongs = (key: string): boolean => { try { return (JSON.parse(key) as unknown[])[0] !== connectionId } catch { return true } }
+      setSnapshots((current) => Object.fromEntries(Object.entries(current).filter(([key]) => belongs(key))))
+      setSnapshotErrors((current) => Object.fromEntries(Object.entries(current).filter(([key]) => belongs(key))))
+      setSnapshotLoading((current) => Object.fromEntries(Object.entries(current).filter(([key]) => belongs(key))))
+      notify(`已断开连接「${known.name}」。保存的连接配置仍然保留。`)
+    } catch (cause) {
+      setConnectionErrors((current) => ({ ...current, [connectionId]: toUiError(cause) }))
+    }
+  }
   const setTabError = (tabId: string, error: UiError | undefined): void => {
     setRunErrors((current) => {
       const next = { ...current }
@@ -141,7 +200,10 @@ export function Workbench({ api, initialView = 'workbench', report = () => undef
   }
   const loadAll = async (): Promise<void> => {
     setBooting(true); setFatal(undefined)
-    try { applyBootstrap(await api.bootstrap()) } catch (cause) { setFatal(toUiError(cause)) } finally { setBooting(false) }
+    try {
+      applyBootstrap(await api.bootstrap())
+      await refreshConnectionSessions()
+    } catch (cause) { setFatal(toUiError(cause)) } finally { setBooting(false) }
   }
   const reloadConnections = async (): Promise<void> => {
     const items = await api.listConnections()
@@ -156,6 +218,9 @@ export function Workbench({ api, initialView = 'workbench', report = () => undef
     }
     const prune = <T,>(record: Record<string, T>): Record<string, T> => Object.fromEntries(Object.entries(record).filter(([key]) => keepKey(key)))
     setSnapshots(prune); setSnapshotErrors(prune); setSnapshotLoading(prune); snapshotInflight.current.clear()
+    setConnectionSessions((current) => Object.fromEntries(Object.entries(current).filter(([id]) => items.some((item) => item.id === id))))
+    setConnectionErrors((current) => Object.fromEntries(Object.entries(current).filter(([id]) => items.some((item) => item.id === id))))
+    setConnectionConnecting((current) => Object.fromEntries(Object.entries(current).filter(([id]) => items.some((item) => item.id === id))))
     // A deleted connection cannot leave live SQL targets behind: abort its runs and drop those tabs.
     const removedTabs = tabs.filter((tab) => tab.targetRef !== undefined && !items.some((item) => item.id === tab.targetRef?.connectionId))
     if (removedTabs.length > 0) {
@@ -181,6 +246,11 @@ export function Workbench({ api, initialView = 'workbench', report = () => undef
   }
   useEffect(() => { void loadAll() }, [])
   useEffect(() => () => { for (const controller of controllers.current.values()) controller.abort() }, [])
+  useEffect(() => {
+    if (!hydrated) return
+    const timer = setInterval(() => { void refreshConnectionSessions() }, 10_000)
+    return () => clearInterval(timer)
+  }, [hydrated])
 
   // Workspace writes are debounced and serialized by the Host; failures never masquerade as saved.
   useEffect(() => {
@@ -223,14 +293,15 @@ export function Workbench({ api, initialView = 'workbench', report = () => undef
   const refreshSnapshot = async (connectionId: string): Promise<void> => {
     const connection = connections.find((candidate) => candidate.id === connectionId)
     if (connection === undefined) return
+    if (!(await connectConnection(connectionId, connection.revision))) return
     await loadSnapshot(targetFromConnection(connection, drivers))
   }
 
   useEffect(() => {
     if (!hydrated) return
-    if (selectedConnection !== undefined) loadSnapshot(targetFromConnection(selectedConnection, drivers))
-    if (activeTarget !== undefined) loadSnapshot(activeTarget)
-  }, [hydrated, selectedConnectionId, activeTargetKey, connections, drivers])
+    if (selectedConnection !== undefined && selectedSessionGeneration !== undefined) loadSnapshot(targetFromConnection(selectedConnection, drivers))
+    if (activeTarget !== undefined && activeTargetSessionGeneration !== undefined) loadSnapshot(activeTarget)
+  }, [hydrated, selectedConnectionId, activeTargetKey, connections, drivers, selectedSessionGeneration, activeTargetSessionGeneration])
 
   useEffect(() => {
     if (!booting && hydrated) void reloadTransactions()
@@ -243,19 +314,22 @@ export function Workbench({ api, initialView = 'workbench', report = () => undef
     return () => clearInterval(timer)
   }, [overlay])
 
-  const selectConnection = (id: string): void => { setSelectedConnectionId(id) }
+  const selectConnection = (id: string): void => {
+    setSelectedConnectionId(id)
+    void connectConnection(id)
+  }
   const selectTab = (id: string): void => {
     setActiveDetailId(undefined); setActiveTabId(id); setOverlay(undefined); setDetailFocus(undefined)
     const tab = tabs.find((candidate) => candidate.id === id)
     const targetConnection = tab?.targetRef?.connectionId
-    if (targetConnection !== undefined && connections.some((connection) => connection.id === targetConnection)) setSelectedConnectionId(targetConnection)
+    if (targetConnection !== undefined && connections.some((connection) => connection.id === targetConnection)) { setSelectedConnectionId(targetConnection); void connectConnection(targetConnection) }
   }
   const selectDetail = (id: string | undefined): void => {
     setActiveDetailId(id)
     setDetailFocus(undefined)
     if (id !== undefined) {
       const detail = detailTabs.find((candidate) => candidate.id === id)
-      if (detail !== undefined) setSelectedConnectionId(detail.connectionId)
+      if (detail !== undefined) { setSelectedConnectionId(detail.connectionId); void connectConnection(detail.connectionId) }
       setOverlay(undefined)
     }
   }
@@ -264,6 +338,7 @@ export function Workbench({ api, initialView = 'workbench', report = () => undef
     const id = newId('tab')
     const tab: EditorTabRecord = { id, title: `SQL ${tabs.length + 1}`, text: '', ...(ref === undefined ? {} : { targetRef: ref }), createdAt: Date.now() }
     setTabs((current) => [...current, tab]); setActiveTabId(id); setActiveDetailId(undefined); setOverlay(undefined); setNotice('')
+    if (connection !== undefined) void connectConnection(connection.id)
   }
   const createTab = (): void => { createTabFor(selectedConnection) }
   const updateTab = (id: string, patch: Partial<EditorTabRecord>): void => {
@@ -278,12 +353,14 @@ export function Workbench({ api, initialView = 'workbench', report = () => undef
     if (connection === undefined) { updateTab(id, { targetRef: undefined }); return }
     updateTab(id, { targetRef: targetFromConnection(connection, drivers) })
     notify(`标签已显式重绑到「${connection.name}」rev ${connection.revision}。`)
+    void connectConnection(connection.id, connection.revision)
   }
   const openDetail = (connectionId: string): void => {
     const connection = connections.find((candidate) => candidate.id === connectionId)
     if (connection === undefined) return
     setDetailFocus(undefined)
     setSelectedConnectionId(connectionId)
+    void connectConnection(connectionId)
     const existing = detailTabs.find((tab) => tab.connectionId === connectionId)
     if (existing !== undefined) { setActiveDetailId(existing.id); setOverlay(undefined); return }
     const detail: DetailTab = { id: newId('detail'), connectionId, title: connection.name }
@@ -293,6 +370,7 @@ export function Workbench({ api, initialView = 'workbench', report = () => undef
     const connection = connections.find((candidate) => candidate.id === connectionId)
     if (connection === undefined) return
     setSelectedConnectionId(connectionId)
+    void connectConnection(connectionId)
     const existing = detailTabs.find((tab) => tab.connectionId === connectionId)
     if (existing === undefined) {
       const detail: DetailTab = { id: newId('detail'), connectionId, title: connection.name }
@@ -327,7 +405,7 @@ export function Workbench({ api, initialView = 'workbench', report = () => undef
     const id = newId('tab')
     const tab: EditorTabRecord = { id, title: title ?? titleOf(sql, `SQL ${tabs.length + 1}`), text: sql, ...(ref === undefined ? {} : { targetRef: ref }), createdAt: Date.now() }
     setTabs((current) => [...current, tab]); setActiveTabId(id); setActiveDetailId(undefined); setOverlay(undefined)
-    if (connection !== undefined) setSelectedConnectionId(connection.id)
+    if (connection !== undefined) { setSelectedConnectionId(connection.id); void connectConnection(connection.id) }
   }
   // The SQL fence may be clicked while another panel is active: showWorkbench mounts this page, which
   // consumes the pending SQL here. While already mounted the runtime calls the latest openSqlInTab.
@@ -343,7 +421,7 @@ export function Workbench({ api, initialView = 'workbench', report = () => undef
     if (connection === undefined) { notify('这条历史所属的连接已经不存在。'); return }
     const id = newId('tab')
     const tab: EditorTabRecord = { id, title: titleOf(sql, `SQL ${tabs.length + 1}`), text: sql, targetRef: targetFromConnection(connection, drivers), createdAt: Date.now() }
-    setTabs((current) => [...current, tab]); setActiveTabId(id); setActiveDetailId(undefined); setOverlay(undefined); setSelectedConnectionId(connection.id)
+    setTabs((current) => [...current, tab]); setActiveTabId(id); setActiveDetailId(undefined); setOverlay(undefined); setSelectedConnectionId(connection.id); void connectConnection(connection.id)
     setPendingRun({ tabId: id })
   }
   const clearResults = (tabId: string): void => {
@@ -361,12 +439,15 @@ export function Workbench({ api, initialView = 'workbench', report = () => undef
     actions: (value) => {
       const connection = connections.find((candidate) => candidate.id === value.connectionId)
       if (connection === undefined) return []
-      const target = targetFromConnection(connection, drivers)
-      const loaded = snapshots[targetKey(target)] !== undefined
+      const connected = connectionSessions[connection.id] !== undefined
+      const connecting = connectionConnecting[connection.id] === true
       return [
+        connected
+          ? { id: 'disconnect', label: '断开连接', run: () => disconnectConnection(connection.id) }
+          : { id: 'connect', label: connecting ? '正在连接…' : '连接', disabled: connecting, run: () => { selectConnection(connection.id) } },
+        ...(connected ? [{ id: 'refresh', label: '刷新连接状态', run: () => refreshSnapshot(connection.id) }] : []),
         { id: 'open', label: '打开对象浏览', run: () => { selectConnection(connection.id); openDetail(connection.id) } },
         { id: 'new-sql', label: '新建 SQL 标签', run: () => { selectConnection(connection.id); createTabFor(connection) } },
-        { id: 'refresh', label: loaded ? '刷新连接状态' : '连接并读取能力', run: () => { selectConnection(connection.id); loadSnapshot(target) } },
         { id: 'edit', label: '编辑', run: () => { selectConnection(connection.id); requestConnectionDialog('edit', connection.id) } },
         { id: 'delete', label: '删除', danger: true, separatorBefore: true, run: () => requestConnectionDialog('delete', connection.id) },
       ]
@@ -469,6 +550,10 @@ export function Workbench({ api, initialView = 'workbench', report = () => undef
     }
     if (sql.trim() === '') return
     setTabError(tabId, undefined); setNotice(''); setOverlay(undefined)
+    if (!(await connectConnection(tab.targetRef.connectionId, tab.targetRef.expectedRevision))) {
+      setTabError(tabId, { code: 'client/connection-failed', message: '无法建立数据库连接；请查看连接列表里的状态与错误，修正后重试。' })
+      return
+    }
     if (current !== undefined) void api.releaseRunResults(current.runId).catch(() => undefined)
     try {
       let tx = activeTxForTab(tabId)
@@ -516,9 +601,13 @@ export function Workbench({ api, initialView = 'workbench', report = () => undef
     const selection: EditorSelection = editorSelection.current.tabId === tabId ? { from: editorSelection.current.from, to: editorSelection.current.to } : { from: 0, to: 0 }
     const sql = profile === undefined ? tab.text : resolveScope(tab.text, selection, profile).sql
     if (sql.trim() === '') return
+    if (!(await connectConnection(tab.targetRef.connectionId, tab.targetRef.expectedRevision))) {
+      setTabError(tabId, { code: 'client/connection-failed', message: '无法建立数据库连接；请查看连接列表里的状态与错误，修正后重试。' })
+      return
+    }
     try {
       const result = await api.explain({ target: tab.targetRef, sql, analyze })
-      setPlans((current) => ({ ...current, [tabId]: { text: result.text, ...(planSummary(result) === undefined ? {} : { summary: planSummary(result) }), analyze, at: Date.now(), ...(result.raw === undefined ? {} : { raw: result.raw }) } }))
+      setPlans((current) => ({ ...current, [tabId]: { text: result.text, ...(planSummary(result) === undefined ? {} : { summary: planSummary(result) }), ...(result.tree === undefined ? {} : { tree: result.tree }), analyze, at: Date.now(), ...(result.raw === undefined ? {} : { raw: result.raw }) } }))
       setTabError(tabId, undefined); setOverlay(undefined)
     } catch (cause) { setTabError(tabId, toUiError(cause)) }
   }
@@ -694,10 +783,10 @@ export function Workbench({ api, initialView = 'workbench', report = () => undef
   }
 
   const context: WorkbenchContextValue = {
-    api, mode, drivers, connections, prefs, policy, selectedConnectionId, selectedConnection, snapshots, snapshotErrors, snapshotLoading,
+    api, mode, drivers, connections, connectionSessions, connectionConnecting, connectionErrors, prefs, policy, selectedConnectionId, selectedConnection, snapshots, snapshotErrors, snapshotLoading,
     tabs, detailTabs, detailFocus, activeTabId, activeDetailId, activeSqlTab, activeDetail, transactions, manualTabs, runs, runErrors, plans,
     notice, configError, overlay, historyTick, tasks, tasksError, layout, contextMenu,
-    selectConnection, reloadConnections, notify, dismissNotice: () => setNotice(''), createTab, selectTab, selectDetail, updateTab, closeTab,
+    selectConnection, connectConnection: (id) => connectConnection(id), disconnectConnection, reloadConnections, notify, dismissNotice: () => setNotice(''), createTab, selectTab, selectDetail, updateTab, closeTab,
     openDetail, openObjectDetail, refreshSnapshot, closeDetail, openSqlInTab, rerunSql, clearResults, bindTab, updateSelection, execute, cancel, explain, format, sendToAi, toggleManual, commit, rollback,
     fetchMore, fetchAll, releaseResult, startExport, reloadTasks, cancelTask, deleteArtifact, downloadArtifact, setOverlay, savePolicy, savePrefs,
     loadHistory, clearHistory, setLayoutValue,

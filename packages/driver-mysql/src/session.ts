@@ -3,8 +3,8 @@ import mysql from 'mysql2/promise'
 import type { Connection as MysqlConnection, ConnectionOptions } from 'mysql2/promise'
 import type {
   ColumnMetadata, ContinueRequest, FeatureState, ForeignKeyInfo, IndexInfo, JsonValue,
-  NamespaceInfo, ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, PlanSummary, ProbeResult, RowsChunk,
-  RoutineInfo, RoutineSource, RowIdentity, ServerSession, StatementOutcome,
+  NamespaceInfo, ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, ProbeResult, RowsChunk,
+  RoutineInfo, RoutineSource, RowIdentity, ServerSession, StatementOutcome, UniqueKeyCandidate,
 } from '@dsh-data-center/driver-sdk/wire'
 import type {
   CatalogFacet, ConnectRequest, ContinuationFacet, EditFacet, ExecuteRequest, PlannerFacet, SessionAdminFacet,
@@ -19,6 +19,7 @@ import {
 import type { MysqlConnectConfig } from './config.ts'
 import type { MysqlProductProfile } from './profiles.ts'
 import { isPaginateCandidate, isTruthyFlag, leadingKeyword, nextManualTransaction, paginateRead } from './sql.ts'
+import { planOutcomeFromText } from './planner.ts'
 
 type ObjectRow = Record<string, unknown>
 type RawResult = readonly [unknown, readonly FieldLike[] | undefined]
@@ -137,26 +138,16 @@ export function rowIdentityOf(indexes: readonly IndexInfo[], columns: readonly C
   return { columns: [], kind: 'none' }
 }
 
-export function planSummaryFromJson(raw: JsonValue): PlanSummary | undefined {
-  const root = plainRecord(raw)
-  const queryBlock = root === undefined ? undefined : plainRecord(root.query_block)
-  const costInfo = queryBlock === undefined ? undefined : plainRecord(queryBlock.cost_info)
-  if (costInfo === undefined) return undefined
-  const cost = numberOf(costInfo.query_cost)
-  if (cost === undefined) return undefined
-  return { totalCost: cost, text: `Estimated query cost: ${cost}` }
-}
-
-export function planOutcomeFromText(text: string): PlanOutcome {
-  const trimmed = text.trim()
-  if (trimmed.startsWith('{')) {
-    try {
-      const raw = JSON.parse(trimmed) as JsonValue
-      const summary = planSummaryFromJson(raw)
-      return { format: 'json', text, raw, ...(summary === undefined ? {} : { summary }) }
-    } catch { /* plain text that happens to start with a brace */ }
+/** Non-primary UNIQUE indexes that are complete, NOT NULL and therefore valid row-locator candidates. */
+export function uniqueKeyCandidatesOf(indexes: readonly IndexInfo[], columns: readonly ColumnMetadata[]): UniqueKeyCandidate[] {
+  const nullable = new Map(columns.map((column) => [column.name, column.nullable]))
+  const out: UniqueKeyCandidate[] = []
+  for (const index of indexes) {
+    if (index.kind !== 'unique' || index.partial === true || index.columns.length === 0) continue
+    if (!index.columns.every((name) => nullable.get(name) === false)) continue
+    out.push({ index: index.name, columns: [...index.columns] })
   }
-  return { format: 'text', text }
+  return out
 }
 
 function pickCreateSql(row: ObjectRow | undefined): string | undefined {
@@ -783,10 +774,12 @@ export class MysqlSession {
     )
     const foreignKeys = foldForeignKeys(foreignRows)
     const rowIdentity = rowIdentityOf(indexes, columns)
+    const rowIdentityCandidates = uniqueKeyCandidatesOf(indexes, columns)
     const comment = kind === 'table' ? textField(head.comment) : undefined
     return {
       ref: { namespace: [database], name, kind },
       kind, columns, indexes, foreignKeys, rowIdentity,
+      ...(rowIdentityCandidates.length === 0 ? {} : { rowIdentityCandidates }),
       ...(comment === undefined ? {} : { comment }),
     }
   }

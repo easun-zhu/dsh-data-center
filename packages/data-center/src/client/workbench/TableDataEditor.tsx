@@ -37,21 +37,34 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
   const [editor, setEditor] = useState<CellEditor>()
   const [longEditor, setLongEditor] = useState<CellEditor>()
   const [preview, setPreview] = useState<TableEditPreview>()
+  const [confirmedKey, setConfirmedKey] = useState<readonly string[]>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<UiError>()
   const [notice, setNotice] = useState('')
   const nextInsert = useRef(0)
   const supported = isSupported(snapshot.capabilities, 'data.edit')
-  const hasIdentity = description.rowIdentity.columns.length > 0
   const targetId = targetKey(target)
   const refKey = JSON.stringify(description.ref)
-  const identity = useMemo(() => new Set(description.rowIdentity.columns), [description])
+  const implicitIdentity = description.rowIdentity.kind === 'primary-key' || description.rowIdentity.kind === 'rowid'
+  const candidates = useMemo(() => description.rowIdentityCandidates
+    ?? (description.rowIdentity.kind === 'unique-key' && description.rowIdentity.columns.length > 0 ? [{ index: 'unique-key', columns: description.rowIdentity.columns }] : []), [description])
+  const candidateSignature = JSON.stringify(candidates)
+  const confirmedCandidate = confirmedKey === undefined ? undefined
+    : candidates.find((candidate) => candidate.columns.length === confirmedKey.length && candidate.columns.every((name, index) => name === confirmedKey[index]))
+  const identityColumns = implicitIdentity ? description.rowIdentity.columns : confirmedCandidate?.columns ?? []
+  const identity = useMemo(() => new Set(identityColumns), [identityColumns.join('\u0000')])
+  const hasIdentity = implicitIdentity || confirmedCandidate !== undefined
+  const hasAnyIdentity = implicitIdentity || candidates.length > 0
   const indexes = useMemo(() => new Map(description.columns.map((column, index) => [column.name, index] as const)), [description])
   const editableIndexes = useMemo(() => description.columns.map((column, index) => ({ column, index }))
     .filter(({ column }) => column.editable && !column.generated && !column.identity && !identity.has(column.name) && column.logicalType !== 'unknown' && EDITABLE_TYPES.has(column.logicalType)), [description, identity])
 
   useEffect(() => {
-    if (!supported || !hasIdentity || authoring === undefined) return
+    setConfirmedKey(undefined); setPreview(undefined); setEditor(undefined); setError(undefined); setNotice('')
+  }, [refKey, candidateSignature])
+
+  useEffect(() => {
+    if (!supported || !hasAnyIdentity || authoring === undefined) return
     let cancelled = false
     let controller: AbortController | undefined
     let runId: RunId | undefined
@@ -88,11 +101,11 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
       }
     })()
     return () => { cancelled = true; if (!finished) { controller?.abort(); if (runId !== undefined) void api.cancelRun(runId).catch(() => undefined) } }
-  }, [targetId, refKey, reload, supported, hasIdentity, authoring])
+  }, [targetId, refKey, reload, supported, hasAnyIdentity, authoring])
 
   if (!supported) return <div className="dc-muted" style={{ padding: 10 }}>数据编辑不可用：{featureReason(snapshot.capabilities.features['data.edit']) ?? '未声明 data.edit'}</div>
-  if (!hasIdentity) return <div className="dc-muted" style={{ padding: 10 }}>该对象没有稳定行身份，Host 已将其视为只读。</div>
   if (authoring === undefined) return <div className="dc-muted" style={{ padding: 10 }}>缺少 SQL 方言信息，无法读取表数据。</div>
+  if (!hasAnyIdentity) return <div className="dc-muted" style={{ padding: 10 }} data-dc-edit-no-key="">该对象没有主键、rowid 或非空唯一键，Host 已将其视为只读。表数据不会载入编辑网格。</div>
 
   const changedCells = rows.reduce((count, row) => row.original === undefined || row.deleted ? count : count + editableIndexes.filter(({ index }) => !cellEq(row.original![index], row.values[index])).length, 0)
   const deletedCount = rows.filter((row) => row.deleted).length
@@ -104,7 +117,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
   }
   const keyOf = (original: readonly CellValue[]): Record<string, CellValue> | undefined => {
     const key: Record<string, CellValue> = {}
-    for (const name of description.rowIdentity.columns) {
+    for (const name of identityColumns) {
       const index = indexes.get(name); const cell = index === undefined ? undefined : original[index]
       if (cell === undefined || cell.kind === 'null') return undefined
       key[name] = cell
@@ -135,8 +148,15 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
     const list = operations(); if (list === undefined) return
     if (list.length === 0) { setError({ code: 'client/validation', message: '还没有任何更改。' }); return }
     setBusy(true)
-    try { setPreview(await api.previewEditBatch({ target, object: description.ref, operations: list })) }
-    catch (cause) { setError(toUiError(cause)) } finally { setBusy(false) }
+    try {
+      const batch = { target, object: description.ref, operations: list, ...(implicitIdentity ? {} : { confirmedKey: identityColumns }) }
+      setPreview(await api.previewEditBatch(batch))
+    }
+    catch (cause) {
+      const uiError = toUiError(cause)
+      setError(uiError)
+      if (uiError.code.endsWith('row-key-required') || uiError.code.endsWith('row-key-invalid')) { setConfirmedKey(undefined); setPreview(undefined) }
+    } finally { setBusy(false) }
   }
   const applyChanges = async (): Promise<void> => {
     if (preview === undefined) return
@@ -149,6 +169,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
     } catch (cause) {
       const uiError = toUiError(cause); setError(uiError)
       if (uiError.code.endsWith('approval-stale') || uiError.code.endsWith('approval-required')) setPreview(undefined)
+      if (uiError.code.endsWith('row-key-required') || uiError.code.endsWith('row-key-invalid')) { setConfirmedKey(undefined); setPreview(undefined) }
     } finally { setBusy(false) }
   }
   const discard = (): void => {
@@ -195,11 +216,27 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
   return (
     <div style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 6 }} data-dc-object-edit="">
       <div className="dc-muted">每页最多载入 {EDIT_ROWS} 行。双击可编辑单元格，修改 / 新增 / 删除会合并为一次预览，并在同一个 Host 事务中原子应用；无稳定行身份的列与生成列不会被当作可更新值。</div>
+      {!implicitIdentity && confirmedCandidate === undefined && (
+        <div data-dc-edit-key-required="" role="region" aria-label="确认行定位唯一键" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', padding: '6px 8px', border: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-state-warn-primary, var(--dsw-alias-border-l3))', borderRadius: 6 }}>
+          <span>该表没有主键或 rowid。请先选择用于定位要修改 / 删除行的非空唯一键；确认前编辑网格只读：</span>
+          {candidates.map((candidate) => (
+            <button key={candidate.index} type="button" className="dc-btn" disabled={busy}
+              onClick={() => { setConfirmedKey([...candidate.columns]); setPreview(undefined); setEditor(undefined); setError(undefined); setNotice('') }}
+              data-dc-edit-confirm-key={candidate.columns.join(',')}>{`使用唯一键 ${candidate.index}（${candidate.columns.join(', ')}）`}</button>
+          ))}
+        </div>
+      )}
+      {!implicitIdentity && confirmedCandidate !== undefined && (
+        <div data-dc-edit-key-confirmed="" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <span className="dc-muted">当前行定位键：{confirmedCandidate.index}（{confirmedCandidate.columns.join(', ')}）</span>
+          <button type="button" className="dc-btn dc-btn-ghost" disabled={busy} onClick={() => { setConfirmedKey(undefined); setPreview(undefined); setEditor(undefined) }} data-dc-edit-change-key="">更换定位键</button>
+        </div>
+      )}
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
         <button type="button" className="dc-btn" disabled={busy || loading} onClick={() => setReload((value) => value + 1)} data-dc-edit-refresh="">刷新数据</button>
-        <button type="button" className="dc-btn" disabled={busy || loading} onClick={addRow} data-dc-edit-insert="">新增行</button>
-        <button type="button" className="dc-btn" disabled={busy || loading || !modified} onClick={discard} data-dc-edit-discard="">放弃更改</button>
-        <button type="button" className="dc-btn" disabled={busy || loading || !modified || editor !== undefined} onClick={() => void previewChanges()} data-dc-edit-preview="">生成预览（不执行）</button>
+        <button type="button" className="dc-btn" disabled={busy || loading || !hasIdentity} onClick={addRow} data-dc-edit-insert="">新增行</button>
+        <button type="button" className="dc-btn" disabled={busy || loading || !hasIdentity || !modified} onClick={discard} data-dc-edit-discard="">放弃更改</button>
+        <button type="button" className="dc-btn" disabled={busy || loading || !hasIdentity || !modified || editor !== undefined} onClick={() => void previewChanges()} data-dc-edit-preview="">生成预览（不执行）</button>
         <span className="dc-muted" data-dc-edit-summary="">{loading ? `正在读取前 ${EDIT_ROWS} 行…` : `已载入 ${rows.length} 行 · 修改单元格 ${changedCells} · 删除 ${deletedCount} · 新增 ${insertedCount}`}</span>
       </div>
       {error !== undefined && <div className="dc-error" role="alert" data-dc-edit-error="">{errorText(error)}</div>}
@@ -215,14 +252,14 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
                 return (
                   <tr key={row.key} data-dc-edit-row={row.key} data-dc-edit-row-state={state} style={row.deleted ? { color: 'var(--dsw-alias-label-tertiary)', textDecoration: 'line-through' } : inserted ? { background: 'color-mix(in srgb, var(--dsw-alias-state-success-primary) 8%, transparent)' } : undefined}>
                     <td className="dc-td" style={{ whiteSpace: 'nowrap' }}>
-                      <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 4px', color: row.deleted ? 'var(--dsw-alias-state-error-primary)' : undefined }} disabled={busy}
+                      <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 4px', color: row.deleted ? 'var(--dsw-alias-state-error-primary)' : undefined }} disabled={busy || !hasIdentity}
                         title={row.deleted ? '撤销删除' : inserted ? '移除待插入行' : '标记为删除'} aria-label={row.deleted ? `撤销删除第 ${rowIndex + 1} 行` : inserted ? `移除待插入的第 ${rowIndex + 1} 行` : `标记删除第 ${rowIndex + 1} 行`}
                         onClick={() => mutate((current) => inserted ? current.filter((candidate) => candidate.key !== row.key) : current.map((candidate) => candidate.key === row.key ? { ...candidate, deleted: !candidate.deleted } : candidate))}
                         data-dc-edit-delete-toggle="">{row.deleted ? '撤销' : inserted ? '移除' : '删除'}</button>
                     </td>
                     {description.columns.map((column, columnIndex) => {
                       const cell = row.values[columnIndex]
-                      const canEdit = editableIndexes.some((candidate) => candidate.index === columnIndex) && !row.deleted
+                      const canEdit = hasIdentity && editableIndexes.some((candidate) => candidate.index === columnIndex) && !row.deleted
                       const editing = editor?.rowKey === row.key && editor.column === columnIndex
                       const changed = !inserted && !cellEq(row.original?.[columnIndex], cell)
                       return (

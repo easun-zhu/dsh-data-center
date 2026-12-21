@@ -227,6 +227,7 @@ test('session catalog: describe builds columns, indexes, foreign keys and row id
     name: 'fk_parent', columns: ['id'], references: { namespace: ['shop'], table: 'parents', columns: ['id'] },
   }])
   assert.deepEqual(described.rowIdentity, { columns: ['id'], kind: 'primary-key' })
+  assert.deepEqual(described.rowIdentityCandidates, [{ index: 'uq_code', columns: ['code'] }])
 })
 
 test('session sessions admin lists PROCESSLIST, marks self and refuses to kill its own thread', async () => {

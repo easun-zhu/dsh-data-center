@@ -207,13 +207,17 @@ function RoutinesView({ target, namespace, snapshot }: { readonly target: Target
 
 export function ConnectionDetail({ tab }: { readonly tab: DetailTab }): ReactNode {
   const workbench = useWorkbench()
-  const { api, connections, drivers, snapshots, snapshotErrors, snapshotLoading, openSqlInTab, selectConnection, refreshSnapshot, detailFocus, notify } = workbench
+  const { api, connections, drivers, connectionSessions, connectionConnecting, connectionErrors, connectConnection, disconnectConnection, snapshots, snapshotErrors, snapshotLoading, openSqlInTab, selectConnection, refreshSnapshot, detailFocus, notify } = workbench
   const connection = connections.find((candidate) => candidate.id === tab.connectionId)
   const target = connection === undefined ? undefined : targetFromConnection(connection, drivers)
   const key = target === undefined ? '' : targetKey(target)
   const snapshot = key === '' ? undefined : snapshots[key]
   const snapshotError = key === '' ? undefined : snapshotErrors[key]
   const loadingSnapshot = key !== '' && snapshotLoading[key] === true
+  const session = connection === undefined ? undefined : connectionSessions[connection.id]
+  const connecting = connection !== undefined && session === undefined && connectionConnecting[connection.id] === true
+  const sessionError = connection === undefined ? undefined : connectionErrors[connection.id]
+  const shownError = sessionError ?? snapshotError
   const manifest = connection === undefined ? undefined : manifestFor(drivers, connection.driverId, connection.productId)
   const [namespaces, setNamespaces] = useState<readonly string[]>([])
   const [pickedNamespace, setPickedNamespace] = useState<string | null>(null)
@@ -294,15 +298,19 @@ export function ConnectionDetail({ tab }: { readonly tab: DetailTab }): ReactNod
   ]
 
   return (
-    <div className="dc-panel" style={{ flex: 1 }} data-dc-connection-detail={connection.id} data-dc-connection-state={snapshot !== undefined ? 'connected' : snapshotError !== undefined ? 'error' : 'connecting'}>
+    <div className="dc-panel" style={{ flex: 1 }} data-dc-connection-detail={connection.id} data-dc-connection-state={connecting ? 'connecting' : session !== undefined ? 'connected' : shownError !== undefined ? 'error' : 'disconnected'}>
       <div className="dc-header" style={{ flex: 'none' }}>
         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={`${connection.name} · ${connectionSummary(connection, drivers)}`}>{connection.name} · {connectionSummary(connection, drivers)}</span>
         {snapshot !== undefined && <span className="dc-muted">{snapshot.capabilities.serverVersion}</span>}
         <span style={{ flex: 1 }} />
-        <span className={snapshotError !== undefined ? 'dc-error' : 'dc-muted'} data-dc-connection-state-label="">{snapshotError !== undefined ? '连接失败' : snapshot !== undefined ? '已连接' : '连接中…'}</span>
-        <button type="button" className="dc-btn" onClick={() => { setReload((value) => value + 1); void refreshSnapshot(connection.id) }} disabled={loadingSnapshot} title="刷新连接状态与对象目录" aria-label="刷新对象目录">⟳</button>
+        <span className={shownError !== undefined ? 'dc-error' : 'dc-muted'} data-dc-connection-state-label="">{shownError !== undefined ? '连接失败' : connecting ? '连接中…' : session !== undefined ? '已连接' : '未连接'}</span>
+        {session !== undefined
+          ? <button type="button" className="dc-btn" onClick={() => void disconnectConnection(connection.id)} data-dc-connection-disconnect="">断开</button>
+          : <button type="button" className="dc-btn" onClick={() => void connectConnection(connection.id)} disabled={connecting} data-dc-connection-connect="">{connecting ? '连接中…' : '连接'}</button>}
+        <button type="button" className="dc-btn" onClick={() => { setReload((value) => value + 1); void refreshSnapshot(connection.id) }} disabled={loadingSnapshot || connecting} title="刷新连接状态与对象目录" aria-label="刷新对象目录">⟳</button>
       </div>
-      {snapshotError !== undefined && <div className="dc-error" role="alert" style={{ padding: '4px 10px' }} data-dc-connection-error="">{errorText(snapshotError)}</div>}
+      {shownError !== undefined && <div className="dc-error" role="alert" style={{ padding: '4px 10px' }} data-dc-connection-error="">{errorText(shownError)}</div>}
+      {session === undefined && !connecting && <div className="dc-muted" style={{ padding: '6px 10px', flex: 'none' }} data-dc-connection-disconnected="">当前未连接。空闲保留的浏览会话会自动释放；点「连接」或运行 SQL 时再按需建立新连接。</div>}
       {loadingSnapshot && snapshot === undefined && <div style={{ ...ui.scroll, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--dsw-alias-label-tertiary)' }}>正在读取连接能力…</div>}
       {snapshot !== undefined && !supported && <div className="dc-muted" style={{ padding: 12 }}>当前驱动不提供对象目录：{featureReason(snapshot.capabilities.features['catalog.browse']) ?? '未声明 catalog.browse'}</div>}
       {snapshot !== undefined && supported && (

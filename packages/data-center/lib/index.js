@@ -162,6 +162,10 @@ var rowIdentitySchema = z.object({
   columns: z.array(z.string()),
   kind: z.enum(["primary-key", "unique-key", "rowid", "none"])
 });
+var uniqueKeyCandidateSchema = z.object({
+  index: z.string().min(1),
+  columns: z.array(z.string().min(1)).min(1)
+});
 var objectDescriptionSchema = z.object({
   ref: objectRefSchema,
   kind: z.string(),
@@ -169,12 +173,26 @@ var objectDescriptionSchema = z.object({
   indexes: z.array(z.object({ name: z.string(), kind: z.string(), columns: z.array(z.string()), partial: z.boolean().optional(), method: z.string().optional() })),
   foreignKeys: z.array(z.object({ name: z.string(), columns: z.array(z.string()), references: z.object({ namespace: z.array(z.string()), table: z.string(), columns: z.array(z.string()) }) })),
   rowIdentity: rowIdentitySchema,
+  rowIdentityCandidates: z.array(uniqueKeyCandidateSchema).optional(),
   comment: z.string().optional()
 });
 var planOutcomeSchema = z.object({
   format: z.enum(["text", "json"]),
   text: z.string(),
   summary: z.object({ totalCost: z.number().optional(), estimatedRows: z.number().optional(), actualRows: z.number().optional(), actualTimeMs: z.number().optional(), text: z.string() }).optional(),
+  tree: z.object({
+    nodes: z.array(z.object({
+      depth: z.number().int().nonnegative(),
+      operation: z.string(),
+      table: z.string().optional(),
+      index: z.string().optional(),
+      estimatedRows: z.number().optional(),
+      actualRows: z.number().optional(),
+      cost: z.number().optional(),
+      actualTimeMs: z.number().optional()
+    })),
+    tables: z.array(z.object({ name: z.string(), index: z.string().optional(), estimatedRows: z.number().optional(), actualRows: z.number().optional() }))
+  }).optional(),
   raw: jsonValueSchema.optional()
 });
 var sqlAuthoringProfileSchema = z.object({
@@ -519,6 +537,7 @@ var CONFIG_RANGES = {
   "query.eventLogEntries": [128, 16384, 2048],
   "query.eventLogTtlMs": [6e4, 864e5, 18e5],
   "browse.idleMs": [6e4, 864e5, 9e5],
+  "browse.maxPinned": [1, 16, 4],
   "transactions.idleMs": [3e4, 36e5, 3e5],
   "results.ttlMs": [6e4, 864e5, 18e5],
   "results.sourceIdleMs": [3e4, 36e5, 3e5],
@@ -550,7 +569,7 @@ var DEFAULT_RUNTIME_CONFIG = Object.freeze({
     eventLogEntries: CONFIG_RANGES["query.eventLogEntries"][2],
     eventLogTtlMs: CONFIG_RANGES["query.eventLogTtlMs"][2]
   }),
-  browse: Object.freeze({ idleMs: CONFIG_RANGES["browse.idleMs"][2] }),
+  browse: Object.freeze({ idleMs: CONFIG_RANGES["browse.idleMs"][2], maxPinned: CONFIG_RANGES["browse.maxPinned"][2] }),
   transactions: Object.freeze({ idleMs: CONFIG_RANGES["transactions.idleMs"][2] }),
   results: Object.freeze({
     ttlMs: CONFIG_RANGES["results.ttlMs"][2],
@@ -582,7 +601,7 @@ var RuntimeConfigSchema = Schema.object({
     eventLogEntries: n("query.eventLogEntries"),
     eventLogTtlMs: n("query.eventLogTtlMs")
   }),
-  browse: Schema.object({ idleMs: n("browse.idleMs") }),
+  browse: Schema.object({ idleMs: n("browse.idleMs"), maxPinned: n("browse.maxPinned") }),
   transactions: Schema.object({ idleMs: n("transactions.idleMs") }),
   results: Schema.object({ ttlMs: n("results.ttlMs"), sourceIdleMs: n("results.sourceIdleMs"), maxTotalMb: n("results.maxTotalMb") }),
   catalog: Schema.object({ listCacheTtlMs: n("catalog.listCacheTtlMs") }),
@@ -672,6 +691,15 @@ var connectionViewSchema = z2.object({
   createdAt: z2.number(),
   updatedAt: z2.number(),
   driverInstalled: z2.boolean()
+});
+var connectionSessionViewSchema = z2.object({
+  connectionId: z2.string(),
+  state: z2.literal("connected"),
+  generationId: z2.string(),
+  connectedAt: z2.number(),
+  lastUsedAt: z2.number(),
+  expiresAt: z2.number(),
+  busy: z2.boolean()
 });
 var connectionSaveInputSchema = z2.object({
   id: z2.string().min(1).optional(),
@@ -901,6 +929,19 @@ var explainResultSchema = z2.object({
   format: z2.enum(["text", "json"]),
   text: z2.string(),
   summary: z2.object({ totalCost: z2.number().optional(), estimatedRows: z2.number().optional(), actualRows: z2.number().optional(), actualTimeMs: z2.number().optional(), text: z2.string() }).optional(),
+  tree: z2.object({
+    nodes: z2.array(z2.object({
+      depth: z2.number().int().nonnegative(),
+      operation: z2.string(),
+      table: z2.string().optional(),
+      index: z2.string().optional(),
+      estimatedRows: z2.number().optional(),
+      actualRows: z2.number().optional(),
+      cost: z2.number().optional(),
+      actualTimeMs: z2.number().optional()
+    })),
+    tables: z2.array(z2.object({ name: z2.string(), index: z2.string().optional(), estimatedRows: z2.number().optional(), actualRows: z2.number().optional() }))
+  }).optional(),
   raw: jsonValueSchema.optional(),
   analyze: z2.boolean(),
   scope: targetScopeSchema,
@@ -911,8 +952,9 @@ var editOperationSchema = z2.union([
   z2.object({ kind: z2.literal("update"), key: z2.record(z2.string(), cellValueSchema), values: z2.record(z2.string(), cellValueSchema) }),
   z2.object({ kind: z2.literal("delete"), key: z2.record(z2.string(), cellValueSchema) })
 ]);
-var tableEditRequestSchema = z2.object({ target: targetRequestSchema, object: z2.object({ namespace: z2.array(z2.string()), name: z2.string(), kind: z2.string().optional() }), operation: editOperationSchema });
-var tableEditBatchRequestSchema = z2.object({ target: targetRequestSchema, object: z2.object({ namespace: z2.array(z2.string()), name: z2.string(), kind: z2.string().optional() }), operations: z2.array(editOperationSchema).min(1).max(1e3) });
+var confirmedKeySchema = z2.array(z2.string().min(1)).min(1).max(64).optional();
+var tableEditRequestSchema = z2.object({ target: targetRequestSchema, object: z2.object({ namespace: z2.array(z2.string()), name: z2.string(), kind: z2.string().optional() }), operation: editOperationSchema, confirmedKey: confirmedKeySchema });
+var tableEditBatchRequestSchema = z2.object({ target: targetRequestSchema, object: z2.object({ namespace: z2.array(z2.string()), name: z2.string(), kind: z2.string().optional() }), operations: z2.array(editOperationSchema).min(1).max(1e3), confirmedKey: confirmedKeySchema });
 var tableEditPreviewSchema = z2.object({
   previewId: z2.string(),
   expiresAt: z2.number(),
@@ -1104,6 +1146,9 @@ var ROUTES = [
   { key: "bootstrap", method: "bootstrap", params: [], result: bootstrapViewSchema },
   { key: "listDrivers", method: "listDrivers", params: [], result: driverCatalogViewSchema },
   { key: "listConnections", method: "listConnections", params: [], result: z3.array(connectionViewSchema) },
+  { key: "listConnectionSessions", method: "listConnectionSessions", params: [], result: z3.array(connectionSessionViewSchema) },
+  { key: "connectConnection", method: "connectConnection", params: [{ name: "connectionId", schema: idSchema() }, { name: "expectedRevision", schema: z3.number().int().nonnegative().optional() }], result: connectionSessionViewSchema },
+  { key: "disconnectConnection", method: "disconnectConnection", params: [{ name: "connectionId", schema: idSchema() }], result: z3.undefined() },
   { key: "saveConnection", method: "saveConnection", params: [{ name: "input", schema: connectionSaveInputSchema }], result: connectionViewSchema },
   { key: "deleteConnection", method: "deleteConnection", params: [{ name: "connectionId", schema: idSchema() }], result: z3.undefined() },
   { key: "testConnection", method: "testConnection", params: [{ name: "input", schema: connectionTestInputSchema }], result: connectionTestResultSchema },
@@ -2003,6 +2048,12 @@ var ConnectionManager = class {
       counters: { ...this.#metrics }
     };
   }
+  /** Used by the idle sweeper: a warm browse pin must not expire while another operation holds a lease on the connection. */
+  leaseCountForConnection(connectionId) {
+    let count = 0;
+    for (const generation of this.#generations.values()) if (generation.connectionId === connectionId && generation.state !== "closed") count += generation.leases.size;
+    return count;
+  }
   async shutdown() {
     if (this.#closed) return;
     this.#closed = true;
@@ -2024,6 +2075,195 @@ var ConnectionManager = class {
     for (const generation of this.#generations.values()) generation.state = "closed";
     this.#generations.clear();
     this.#activeByConnection.clear();
+  }
+};
+
+// packages/data-center/src/host/runtime/connection-sessions.ts
+var ConnectionSessions = class {
+  #resolver;
+  #connections;
+  #config;
+  #logger;
+  #pins = /* @__PURE__ */ new Map();
+  #connecting = /* @__PURE__ */ new Map();
+  #epochs = /* @__PURE__ */ new Map();
+  #closed = false;
+  constructor(resolver, connections, config, logger = {}) {
+    this.#resolver = resolver;
+    this.#connections = connections;
+    this.#config = config;
+    this.#logger = logger;
+  }
+  list() {
+    return [...this.#pins.values()].map((pin) => this.#view(pin));
+  }
+  #view(pin) {
+    return {
+      connectionId: pin.connectionId,
+      state: "connected",
+      generationId: pin.generationId,
+      connectedAt: pin.connectedAt,
+      lastUsedAt: pin.lastUsedAt,
+      expiresAt: pin.lastUsedAt + this.#config().browse.idleMs,
+      busy: pin.busy > 0
+    };
+  }
+  async connect(connectionId, expectedRevision) {
+    if (this.#closed) throw new DomainError("database/shutdown", "The database runtime is shutting down.");
+    const epoch = this.#epoch(connectionId);
+    const existingAttempt = this.#connecting.get(connectionId);
+    if (existingAttempt !== void 0 && existingAttempt.epoch === epoch) return existingAttempt.promise;
+    const attempt = (async () => {
+      const definition = await this.#resolver.resolve(expectedRevision === void 0 ? { connectionId } : { connectionId, expectedRevision });
+      if (this.#closed || epoch !== this.#epoch(connectionId)) throw new DomainError("database/cancelled", "The connection was disconnected while it was opening.");
+      const generationId = generationIdFor(definition);
+      const existing = this.#pins.get(connectionId);
+      if (existing !== void 0 && existing.retiring === void 0 && existing.generationId === generationId) {
+        existing.lastUsedAt = Date.now();
+        return this.#view(existing);
+      }
+      if (existing !== void 0) await this.#retire(existing, true, "target-invalidated");
+      return this.#startConnect(definition, connectionId, epoch, generationId);
+    })();
+    this.#connecting.set(connectionId, { epoch, promise: attempt });
+    void attempt.finally(() => {
+      if (this.#connecting.get(connectionId)?.promise === attempt) this.#connecting.delete(connectionId);
+    }).catch(() => void 0);
+    return attempt;
+  }
+  async #startConnect(definition, connectionId, epoch, generationId) {
+    let lease;
+    try {
+      lease = await this.#connections.acquire(definition, "pinned-browse", { kind: "user", id: "connection-session" });
+      if (this.#closed || epoch !== this.#epoch(connectionId)) {
+        await this.#connections.release(lease, "released").catch(() => void 0);
+        throw new DomainError("database/cancelled", "The connection was disconnected while it was opening.");
+      }
+      const raced = this.#pins.get(connectionId);
+      if (raced !== void 0 && raced.retiring === void 0) {
+        if (raced.generationId === generationId) {
+          await this.#connections.release(lease, "released").catch(() => void 0);
+          raced.lastUsedAt = Date.now();
+          return this.#view(raced);
+        }
+        await this.#retire(raced, true, "target-invalidated");
+      }
+      await this.#makeRoom();
+      const now = Date.now();
+      const pin = { connectionId, definition, lease, generationId, connectedAt: now, lastUsedAt: now, busy: 0 };
+      this.#pins.set(connectionId, pin);
+      return this.#view(pin);
+    } catch (error) {
+      if (lease !== void 0 && this.#pins.get(connectionId)?.lease !== lease) await this.#connections.release(lease, "released").catch(() => void 0);
+      throw error;
+    }
+  }
+  async #makeRoom() {
+    const max = this.#config().browse.maxPinned;
+    if (this.#pins.size < max) return;
+    const idle = [...this.#pins.values()].filter((pin) => pin.busy === 0 && pin.retiring === void 0).sort((left, right) => left.lastUsedAt - right.lastUsedAt);
+    while (this.#pins.size >= max && idle.length > 0) {
+      const victim = idle.shift();
+      if (victim !== void 0) await this.#retire(victim, false);
+    }
+    if (this.#pins.size >= max) throw new DomainError("database/busy", "The maximum number of idle retained connections is already in use.");
+  }
+  /** Use the warm session for a short browse operation when it is idle; otherwise use a dedicated ephemeral lease. */
+  async checkout(definition) {
+    const pin = this.#pins.get(definition.connectionId);
+    if (pin !== void 0 && pin.retiring === void 0 && pin.busy === 0 && pin.generationId === generationIdFor(definition)) {
+      pin.busy += 1;
+      pin.lastUsedAt = Date.now();
+      this.#connections.setBusy(pin.lease, true);
+      let done2 = false;
+      return {
+        lease: pin.lease,
+        pinned: true,
+        release: async (error) => {
+          if (done2) return;
+          done2 = true;
+          this.#connections.setBusy(pin.lease, false);
+          pin.busy = Math.max(0, pin.busy - 1);
+          pin.lastUsedAt = Date.now();
+          if (error !== void 0 && this.#shouldRetire(pin, error)) await this.#retire(pin, true, "target-invalidated");
+          else if (pin.retiring !== void 0) await pin.retiring;
+        }
+      };
+    }
+    const lease = await this.#connections.acquire(definition, "browse", { kind: "user", id: "catalog" });
+    let done = false;
+    return {
+      lease,
+      pinned: false,
+      release: async (error) => {
+        if (done) return;
+        done = true;
+        if (error !== void 0 && this.#shouldRetireLease(lease, error)) await this.#connections.release(lease, "destroyed").catch(() => void 0);
+        else await this.#connections.release(lease, "released").catch(() => void 0);
+      }
+    };
+  }
+  #shouldRetire(pin, error) {
+    return this.#shouldRetireLease(pin.lease, error);
+  }
+  #shouldRetireLease(lease, error) {
+    if (error instanceof DomainError) return false;
+    try {
+      const kind = this.#connections.classifyError(lease, error).kind;
+      return kind === "disconnect" || kind === "protocol" || kind === "unknown";
+    } catch {
+      return true;
+    }
+  }
+  #epoch(connectionId) {
+    return this.#epochs.get(connectionId) ?? 0;
+  }
+  async #retire(pin, force, reason = "user") {
+    if (pin.retiring !== void 0) return pin.retiring;
+    if (this.#pins.get(pin.connectionId) === pin) this.#pins.delete(pin.connectionId);
+    const closing = (async () => {
+      if (force) await this.#connections.destroy(pin.lease, reason).catch((error) => {
+        this.#logger.warn?.(`db.session.retire-failed: ${String(error)}`);
+      });
+      else await this.#connections.release(pin.lease, "released").catch((error) => {
+        this.#logger.warn?.(`db.session.release-failed: ${String(error)}`);
+      });
+    })();
+    pin.retiring = closing;
+    await closing;
+  }
+  /** A real metadata use or another active lease renews the idle deadline; polling status does not. */
+  touch(connectionId) {
+    const pin = this.#pins.get(connectionId);
+    if (pin !== void 0 && pin.retiring === void 0) pin.lastUsedAt = Date.now();
+  }
+  async sweep(now = Date.now()) {
+    for (const pin of [...this.#pins.values()]) {
+      if (pin.retiring !== void 0) continue;
+      if (pin.busy > 0 || this.#connections.leaseCountForConnection(pin.connectionId) > 1) {
+        pin.lastUsedAt = now;
+        continue;
+      }
+      if (now - pin.lastUsedAt >= this.#config().browse.idleMs) await this.#retire(pin, false);
+    }
+  }
+  /** Invalidation (connection edited/deleted, credentials changed, driver unload) always fences the warm session. */
+  async invalidateConnection(connectionId, reason = "target-invalidated") {
+    this.#epochs.set(connectionId, this.#epoch(connectionId) + 1);
+    this.#connecting.delete(connectionId);
+    const pin = this.#pins.get(connectionId);
+    if (pin !== void 0) await this.#retire(pin, true, reason);
+  }
+  /** Explicit disconnect: only the warm session belongs here; Kernel cancels operation-owned resources separately. */
+  async disconnect(connectionId) {
+    await this.invalidateConnection(connectionId, "user");
+  }
+  async shutdown() {
+    if (this.#closed) return;
+    this.#closed = true;
+    const pins = [...this.#pins.values()];
+    this.#connecting.clear();
+    for (const pin of pins) await this.#retire(pin, true, "shutdown");
   }
 };
 
@@ -2843,13 +3083,15 @@ var CatalogService = class {
   #resolver;
   #capabilities;
   #connections;
+  #sessions;
   #config;
   #cache = /* @__PURE__ */ new Map();
   #epochs = /* @__PURE__ */ new Map();
-  constructor(resolver, capabilities, connections, config) {
+  constructor(resolver, capabilities, connections, sessions, config) {
     this.#resolver = resolver;
     this.#capabilities = capabilities;
     this.#connections = connections;
+    this.#sessions = sessions;
     this.#config = config;
   }
   epochFor(connectionId) {
@@ -2869,18 +3111,21 @@ var CatalogService = class {
     const definition = await this.#resolver.resolve(target, bindingRole === void 0 ? {} : { bindingRole });
     const capabilities = await this.#capabilities.get(definition);
     this.#capabilities.assertSupported(capabilities, feature);
-    const lease = await this.#connections.acquire(definition, "browse", { kind: "user", id: "catalog" });
+    const checkout = await this.#sessions.checkout(definition);
+    const lease = checkout.lease;
+    let failure;
     try {
       const facet = this.#connections.catalogFacet(lease);
       if (facet === void 0) throw new DomainError("database/feature-unavailable", "The driver does not provide a catalog facet.", { featureId: feature, reason: "unsupported" });
       try {
         return await work(facet, definition);
       } catch (error) {
+        failure = error;
         if (error instanceof DomainError) throw error;
         throw driverFailure(this.#connections.classifyError(lease, error));
       }
     } finally {
-      await this.#connections.release(lease, "released").catch(() => void 0);
+      await checkout.release(failure).catch(() => void 0);
     }
   }
   #signal() {
@@ -3064,14 +3309,14 @@ var EditService = class {
     this.#config = deps.config;
   }
   async preview(request) {
-    return this.#preview(request.target, request.object, [request.operation]);
+    return this.#preview(request.target, request.object, [request.operation], request.confirmedKey);
   }
   async previewBatch(request) {
     if (request.operations.length === 0) throw new DomainError("database/bad-request", "A batch edit needs at least one operation.");
     if (request.operations.length > 1e3) throw new DomainError("database/bad-request", "A batch edit is limited to 1000 operations; split the change into smaller previews.");
-    return this.#preview(request.target, request.object, request.operations);
+    return this.#preview(request.target, request.object, request.operations, request.confirmedKey);
   }
-  async #preview(target, object, operations) {
+  async #preview(target, object, operations, confirmedKey) {
     this.#sweep();
     const definition = await this.#resolver.resolve(target);
     const capabilities = await this.#capabilities.get(definition);
@@ -3090,7 +3335,7 @@ var EditService = class {
       if (edit === void 0) throw new DomainError("database/feature-unavailable", "The driver does not provide data editing.", { featureId: "data.edit", reason: "unsupported" });
       const described = await catalog.describe(object, AbortSignal.timeout(this.#config().query.statementTimeoutMs));
       columns = described.columns;
-      rowIdentity = described.rowIdentity;
+      rowIdentity = confirmedRowIdentity(described, confirmedKey);
       for (const operation of operations) {
         validateOperation(operation, columns, rowIdentity);
         const built2 = await edit.build({ table: object, operation, columns, rowIdentity });
@@ -3107,10 +3352,10 @@ var EditService = class {
     const scope = definition.scope;
     const generationId = generationIdFor(definition);
     const built = { statements };
-    const digest = createHash5("sha256").update(JSON.stringify({ scope, generationId, table: object, operations, statements: statements.map((statement) => statement.preview) })).digest("hex");
+    const digest = createHash5("sha256").update(JSON.stringify({ scope, generationId, table: object, operations, rowIdentity, statements: statements.map((statement) => statement.preview) })).digest("hex");
     const previewId = `edit_${randomUUID2()}`;
     const expiresAt = Date.now() + Math.max(6e4, Math.min(this.#config().transactions.idleMs, 3e5));
-    this.#previews.set(previewId, { previewId, expiresAt, digest, definition, generationId, table: object, operations, built, statementKinds, used: false });
+    this.#previews.set(previewId, { previewId, expiresAt, digest, definition, generationId, table: object, operations, ...confirmedKey === void 0 ? {} : { confirmedKey: [...confirmedKey] }, rowIdentity, built, statementKinds, used: false });
     return {
       previewId,
       expiresAt,
@@ -3134,6 +3379,21 @@ var EditService = class {
     if (generationIdFor(current) !== preview.generationId) throw new DomainError("database/approval-stale", "The target generation changed; preview the edit again.");
     const capabilities = await this.#capabilities.get(current);
     this.#capabilities.assertSupported(capabilities, "data.edit");
+    const verifyLease = await this.#connections.acquire(current, "browse", { kind: "user", id: "data-edit-verify" });
+    try {
+      const catalog = this.#connections.catalogFacet(verifyLease);
+      if (catalog === void 0) throw new DomainError("database/feature-unavailable", "The driver does not provide catalog metadata.", { featureId: "catalog.browse", reason: "unsupported" });
+      const described = await catalog.describe(preview.table, AbortSignal.timeout(this.#config().query.statementTimeoutMs));
+      const fresh = confirmedRowIdentity(described, preview.confirmedKey);
+      if (fresh.kind !== preview.rowIdentity.kind || fresh.columns.length !== preview.rowIdentity.columns.length || !fresh.columns.every((name2, index) => name2 === preview.rowIdentity.columns[index])) {
+        throw new DomainError("database/approval-stale", "The row identity changed after preview; preview the edit again.");
+      }
+    } catch (error) {
+      if (error instanceof DomainError) throw error;
+      throw driverFailure(this.#connections.classifyError(verifyLease, error));
+    } finally {
+      await this.#connections.release(verifyLease, "released").catch(() => void 0);
+    }
     preview.used = true;
     const owner = { kind: "tab", id: preview.previewId };
     const tx = await this.#transactions.begin(current, owner);
@@ -3189,6 +3449,26 @@ var EditService = class {
     for (const [id, preview] of this.#previews) if (preview.expiresAt <= now || preview.used) this.#previews.delete(id);
   }
 };
+function confirmedRowIdentity(described, confirmedKey) {
+  const current = described.rowIdentity;
+  if (current.kind === "primary-key" || current.kind === "rowid") return { kind: current.kind, columns: [...current.columns] };
+  const candidates = described.rowIdentityCandidates ?? (current.kind === "unique-key" && current.columns.length > 0 ? [{ index: "unique-key", columns: current.columns }] : []);
+  if (confirmedKey === void 0) {
+    if (candidates.length > 0 || current.kind === "unique-key") {
+      throw new DomainError("database/row-key-required", "This table has no primary key. Confirm one of its unique keys before editing.", {
+        candidates: candidates.map((candidate) => ({ index: candidate.index, columns: [...candidate.columns] }))
+      });
+    }
+    throw new DomainError("database/row-key-invalid", "This table has no stable row identity and is read-only.");
+  }
+  const chosen = candidates.find((candidate) => candidate.columns.length === confirmedKey.length && candidate.columns.every((name2, index) => name2 === confirmedKey[index]));
+  if (chosen === void 0) {
+    throw new DomainError("database/row-key-invalid", "The confirmed unique key is not an eligible row identity for this table. Choose one of the current candidates.", {
+      candidates: candidates.map((candidate) => ({ index: candidate.index, columns: [...candidate.columns] }))
+    });
+  }
+  return { kind: "unique-key", columns: [...chosen.columns] };
+}
 function validateOperation(operation, columns, rowIdentity) {
   const byName = new Map(columns.map((column) => [column.name, column]));
   const checkCell = (name2, cell, requireEditable) => {
@@ -5189,6 +5469,7 @@ var RuntimeKernel = class _RuntimeKernel {
   credentials;
   catalog;
   connections;
+  connectionSessions;
   capabilities;
   resolver;
   connectionService;
@@ -5230,6 +5511,7 @@ var RuntimeKernel = class _RuntimeKernel {
     this.connections = new ConnectionManager(runtimeConfig, logger);
     this.capabilities = new CapabilityService(this.connections, runtimeConfig);
     this.resolver = new ConnectionResolver(this.records, credentials, catalog);
+    this.connectionSessions = new ConnectionSessions(this.resolver, this.connections, runtimeConfig, logger);
     this.connectionService = new ConnectionService(this.records, credentials, catalog, this.resolver, this.connections, this.capabilities, runtimeConfig, logger);
     let sources;
     this.resultStore = new ResultStore(runtimeConfig, (ids) => {
@@ -5239,7 +5521,7 @@ var RuntimeKernel = class _RuntimeKernel {
     sources = this.sources;
     this.transactionsManager = new TransactionManager(this.connections, runtimeConfig, logger, Date.now);
     this.supervisor = new ExecutionSupervisor(this.connections, this.resultStore, this.sources, this.transactionsManager, runtimeConfig, logger, Date.now);
-    this.catalogService = new CatalogService(this.resolver, this.capabilities, this.connections, runtimeConfig);
+    this.catalogService = new CatalogService(this.resolver, this.capabilities, this.connections, this.connectionSessions, runtimeConfig);
     this.query = new QueryService({
       resolver: this.resolver,
       capabilities: this.capabilities,
@@ -5335,12 +5617,26 @@ var RuntimeKernel = class _RuntimeKernel {
     this.capabilities.invalidateConnection(connectionId);
     this.catalogService.invalidateConnection(connectionId);
     this.edit.invalidateConnection(connectionId);
+    const pin = this.connectionSessions.invalidateConnection(connectionId, reason === "shutdown" ? "shutdown" : "target-invalidated");
     const runCancel = this.supervisor.cancelRunsForConnection(connectionId, reason === "shutdown" ? "shutdown" : "target-invalidated");
     const taskCancel = this.taskCenter.cancelForConnection(connectionId);
     const tx = this.transactionsManager.invalidateConnection(connectionId);
     const src = this.sources.invalidateConnection(connectionId);
     const conn = this.connections.beginInvalidateConnection(connectionId, "target-invalidated");
-    await Promise.allSettled([runCancel, taskCancel, tx, src, conn]);
+    await Promise.allSettled([pin, runCancel, taskCancel, tx, src, conn]);
+  }
+  /** Explicit disconnect: close the warm session and settle every operation-owned lease, but keep the saved record and runtime available for a fresh on-demand connect. */
+  async disconnectConnection(connectionId) {
+    if (this.records.get(connectionId) === void 0) throw new DomainError("database/connection-not-found", `Connection "${connectionId}" was not found.`, { connectionId });
+    this.capabilities.invalidateConnection(connectionId);
+    this.catalogService.invalidateConnection(connectionId);
+    this.edit.invalidateConnection(connectionId);
+    const pin = this.connectionSessions.disconnect(connectionId);
+    const runCancel = this.supervisor.cancelRunsForConnection(connectionId, "user");
+    const taskCancel = this.taskCenter.cancelForConnection(connectionId);
+    const tx = this.transactionsManager.invalidateConnection(connectionId);
+    const src = this.sources.invalidateConnection(connectionId);
+    await Promise.allSettled([pin, runCancel, taskCancel, tx, src]);
   }
   async invalidateDriver(driverId) {
     this.capabilities.invalidateDriver(driverId);
@@ -5376,6 +5672,7 @@ var RuntimeKernel = class _RuntimeKernel {
     }
   }
   async sweep(now = Date.now()) {
+    await this.connectionSessions.sweep(now);
     this.resultStore.sweep(now);
     await this.sources.sweep(now);
     await this.transactionsManager.sweep(now);
@@ -5393,6 +5690,7 @@ var RuntimeKernel = class _RuntimeKernel {
     await Promise.allSettled([this.supervisor.shutdown(), this.taskCenter.shutdown()]);
     await this.sources.shutdown().catch(() => void 0);
     await this.transactionsManager.shutdown().catch(() => void 0);
+    await this.connectionSessions.shutdown().catch(() => void 0);
     await this.connections.shutdown().catch(() => void 0);
     await this.preferences.flush().catch(() => void 0);
     for (const unsubscribe of this.#unsubscribe.splice(0)) {
@@ -5432,6 +5730,7 @@ async function openRemoteRoutes(ctx, config) {
     transactionsManager,
     taskCenter,
     connections,
+    connectionSessions,
     capabilities: _capabilities
   } = kernel;
   const diagnostics = async () => {
@@ -5478,6 +5777,15 @@ async function openRemoteRoutes(ctx, config) {
     },
     listConnections() {
       return connectionService.list();
+    },
+    listConnectionSessions() {
+      return connectionSessions.list();
+    },
+    connectConnection(_caller, connectionId, expectedRevision) {
+      return connectionSessions.connect(connectionId, expectedRevision);
+    },
+    disconnectConnection(_caller, connectionId) {
+      return kernel.disconnectConnection(connectionId);
     },
     async saveConnection(caller, input) {
       const view = await connectionService.save(input);
@@ -5748,8 +6056,8 @@ var DatabaseRemoteBase = class extends TypertRemoteService {
 };
 
 // packages/data-center/src/host/remote/generated-controller.ts
-var _diagnostics_dec, _downloadArtifact_dec, _deleteArtifact_dec, _listTaskArtifacts_dec, _cancelTask_dec, _watchTask_dec, _getTask_dec, _listTasks_dec, _startExport_dec, _removeSessionBinding_dec, _bindSession_dec, _listSessionBindings_dec, _updateAiPolicy_dec, _aiPolicy_dec, _clearHistory_dec, _listHistory_dec, _savePreferences_dec, _getPreferences_dec, _applyEdit_dec, _previewEditBatch_dec, _previewEdit_dec, _explain_dec, _listTransactions_dec, _rollbackTransaction_dec, _commitTransaction_dec, _beginTransaction_dec, _releaseRunResults_dec, _releaseResult_dec, _fetchMore_dec, _resultPage_dec, _cancelRun_dec, _runStatus_dec, _watchRun_dec, _startRun_dec, _killServerSession_dec, _listServerSessions_dec, _searchObjects_dec, _getRoutineSource_dec, _listRoutines_dec, _getDdl_dec, _describeObject_dec, _listObjects_dec, _listNamespaces_dec, _getTargetSnapshot_dec, _getCapabilities_dec, _importConnections_dec, _exportConnections_dec, _testConnection_dec, _deleteConnection_dec, _saveConnection_dec, _listConnections_dec, _listDrivers_dec, _bootstrap_dec, _a, _init;
-var DatabaseController = class extends (_a = DatabaseRemoteBase, _bootstrap_dec = [Remote], _listDrivers_dec = [Remote], _listConnections_dec = [Remote], _saveConnection_dec = [Remote], _deleteConnection_dec = [Remote], _testConnection_dec = [Remote], _exportConnections_dec = [Remote], _importConnections_dec = [Remote], _getCapabilities_dec = [Remote], _getTargetSnapshot_dec = [Remote], _listNamespaces_dec = [Remote], _listObjects_dec = [Remote], _describeObject_dec = [Remote], _getDdl_dec = [Remote], _listRoutines_dec = [Remote], _getRoutineSource_dec = [Remote], _searchObjects_dec = [Remote], _listServerSessions_dec = [Remote], _killServerSession_dec = [Remote], _startRun_dec = [Remote], _watchRun_dec = [Remote({ mode: "stream" })], _runStatus_dec = [Remote], _cancelRun_dec = [Remote], _resultPage_dec = [Remote], _fetchMore_dec = [Remote], _releaseResult_dec = [Remote], _releaseRunResults_dec = [Remote], _beginTransaction_dec = [Remote], _commitTransaction_dec = [Remote], _rollbackTransaction_dec = [Remote], _listTransactions_dec = [Remote], _explain_dec = [Remote], _previewEdit_dec = [Remote], _previewEditBatch_dec = [Remote], _applyEdit_dec = [Remote], _getPreferences_dec = [Remote], _savePreferences_dec = [Remote], _listHistory_dec = [Remote], _clearHistory_dec = [Remote], _aiPolicy_dec = [Remote], _updateAiPolicy_dec = [Remote], _listSessionBindings_dec = [Remote], _bindSession_dec = [Remote], _removeSessionBinding_dec = [Remote], _startExport_dec = [Remote], _listTasks_dec = [Remote], _getTask_dec = [Remote], _watchTask_dec = [Remote({ mode: "stream" })], _cancelTask_dec = [Remote], _listTaskArtifacts_dec = [Remote], _deleteArtifact_dec = [Remote], _downloadArtifact_dec = [Remote({ mode: "stream" })], _diagnostics_dec = [Remote], _a) {
+var _diagnostics_dec, _downloadArtifact_dec, _deleteArtifact_dec, _listTaskArtifacts_dec, _cancelTask_dec, _watchTask_dec, _getTask_dec, _listTasks_dec, _startExport_dec, _removeSessionBinding_dec, _bindSession_dec, _listSessionBindings_dec, _updateAiPolicy_dec, _aiPolicy_dec, _clearHistory_dec, _listHistory_dec, _savePreferences_dec, _getPreferences_dec, _applyEdit_dec, _previewEditBatch_dec, _previewEdit_dec, _explain_dec, _listTransactions_dec, _rollbackTransaction_dec, _commitTransaction_dec, _beginTransaction_dec, _releaseRunResults_dec, _releaseResult_dec, _fetchMore_dec, _resultPage_dec, _cancelRun_dec, _runStatus_dec, _watchRun_dec, _startRun_dec, _killServerSession_dec, _listServerSessions_dec, _searchObjects_dec, _getRoutineSource_dec, _listRoutines_dec, _getDdl_dec, _describeObject_dec, _listObjects_dec, _listNamespaces_dec, _getTargetSnapshot_dec, _getCapabilities_dec, _importConnections_dec, _exportConnections_dec, _testConnection_dec, _deleteConnection_dec, _saveConnection_dec, _disconnectConnection_dec, _connectConnection_dec, _listConnectionSessions_dec, _listConnections_dec, _listDrivers_dec, _bootstrap_dec, _a, _init;
+var DatabaseController = class extends (_a = DatabaseRemoteBase, _bootstrap_dec = [Remote], _listDrivers_dec = [Remote], _listConnections_dec = [Remote], _listConnectionSessions_dec = [Remote], _connectConnection_dec = [Remote], _disconnectConnection_dec = [Remote], _saveConnection_dec = [Remote], _deleteConnection_dec = [Remote], _testConnection_dec = [Remote], _exportConnections_dec = [Remote], _importConnections_dec = [Remote], _getCapabilities_dec = [Remote], _getTargetSnapshot_dec = [Remote], _listNamespaces_dec = [Remote], _listObjects_dec = [Remote], _describeObject_dec = [Remote], _getDdl_dec = [Remote], _listRoutines_dec = [Remote], _getRoutineSource_dec = [Remote], _searchObjects_dec = [Remote], _listServerSessions_dec = [Remote], _killServerSession_dec = [Remote], _startRun_dec = [Remote], _watchRun_dec = [Remote({ mode: "stream" })], _runStatus_dec = [Remote], _cancelRun_dec = [Remote], _resultPage_dec = [Remote], _fetchMore_dec = [Remote], _releaseResult_dec = [Remote], _releaseRunResults_dec = [Remote], _beginTransaction_dec = [Remote], _commitTransaction_dec = [Remote], _rollbackTransaction_dec = [Remote], _listTransactions_dec = [Remote], _explain_dec = [Remote], _previewEdit_dec = [Remote], _previewEditBatch_dec = [Remote], _applyEdit_dec = [Remote], _getPreferences_dec = [Remote], _savePreferences_dec = [Remote], _listHistory_dec = [Remote], _clearHistory_dec = [Remote], _aiPolicy_dec = [Remote], _updateAiPolicy_dec = [Remote], _listSessionBindings_dec = [Remote], _bindSession_dec = [Remote], _removeSessionBinding_dec = [Remote], _startExport_dec = [Remote], _listTasks_dec = [Remote], _getTask_dec = [Remote], _watchTask_dec = [Remote({ mode: "stream" })], _cancelTask_dec = [Remote], _listTaskArtifacts_dec = [Remote], _deleteArtifact_dec = [Remote], _downloadArtifact_dec = [Remote({ mode: "stream" })], _diagnostics_dec = [Remote], _a) {
   constructor(ctx, config) {
     super(ctx, config);
     __runInitializers(_init, 5, this);
@@ -5762,6 +6070,15 @@ var DatabaseController = class extends (_a = DatabaseRemoteBase, _bootstrap_dec 
   }
   listConnections() {
     return this.unaryRoute("listConnections", []);
+  }
+  listConnectionSessions() {
+    return this.unaryRoute("listConnectionSessions", []);
+  }
+  connectConnection(connectionId, expectedRevision) {
+    return this.unaryRoute("connectConnection", [connectionId, expectedRevision]);
+  }
+  disconnectConnection(connectionId) {
+    return this.unaryRoute("disconnectConnection", [connectionId]);
   }
   saveConnection(input) {
     return this.unaryRoute("saveConnection", [input]);
@@ -5918,6 +6235,9 @@ _init = __decoratorStart(_a);
 __decorateElement(_init, 1, "bootstrap", _bootstrap_dec, DatabaseController);
 __decorateElement(_init, 1, "listDrivers", _listDrivers_dec, DatabaseController);
 __decorateElement(_init, 1, "listConnections", _listConnections_dec, DatabaseController);
+__decorateElement(_init, 1, "listConnectionSessions", _listConnectionSessions_dec, DatabaseController);
+__decorateElement(_init, 1, "connectConnection", _connectConnection_dec, DatabaseController);
+__decorateElement(_init, 1, "disconnectConnection", _disconnectConnection_dec, DatabaseController);
 __decorateElement(_init, 1, "saveConnection", _saveConnection_dec, DatabaseController);
 __decorateElement(_init, 1, "deleteConnection", _deleteConnection_dec, DatabaseController);
 __decorateElement(_init, 1, "testConnection", _testConnection_dec, DatabaseController);

@@ -260,7 +260,7 @@ function ConnectionForm({ editing, drivers, onClose, onSaved }: {
 
 export function ConnectionSidebar(): ReactNode {
   const workbench = useWorkbench()
-  const { api, drivers, connections, selectedConnectionId, selectConnection, reloadConnections, notify, openDetail, openObjectDetail, layout, setLayoutValue, snapshots, snapshotErrors, snapshotLoading, contextMenu } = workbench
+  const { api, drivers, connections, connectionSessions, connectionConnecting, connectionErrors, selectedConnectionId, selectConnection, reloadConnections, notify, openDetail, openObjectDetail, layout, setLayoutValue, snapshots, snapshotErrors, contextMenu } = workbench
   const [query, setQuery] = useState('')
   const [cursorId, setCursorId] = useState('')
   const [editing, setEditing] = useState<ConnectionView | 'new' | undefined>(undefined)
@@ -288,7 +288,7 @@ export function ConnectionSidebar(): ReactNode {
   const searchTargetKey = searchTarget === undefined ? '' : targetKey(searchTarget)
   const searchSnapshot = searchTargetKey === '' ? undefined : snapshots[searchTargetKey]
   const objectQuery = query.trim()
-  const canSearchObjects = objectQuery.length >= 2 && selectedForSearch !== undefined && searchSnapshot !== undefined && isSupported(searchSnapshot.capabilities, 'catalog.search')
+  const canSearchObjects = objectQuery.length >= 2 && selectedForSearch !== undefined && connectionSessions[selectedForSearch.id] !== undefined && searchSnapshot !== undefined && isSupported(searchSnapshot.capabilities, 'catalog.search')
   useEffect(() => {
     setObjectHits([]); setObjectHitInfo({ loading: false })
     if (!canSearchObjects || searchTarget === undefined) return
@@ -335,11 +335,12 @@ export function ConnectionSidebar(): ReactNode {
 
   const stateOf = (item: ConnectionView): 'connected' | 'connecting' | 'error' | 'disconnected' => {
     if (item.driverInstalled === false) return 'disconnected'
-    const target = targetFromConnection(item, drivers)
-    const key = targetKey(target)
-    if (snapshots[key] !== undefined) return 'connected'
-    if (snapshotErrors[key] !== undefined) return 'error'
-    if (snapshotLoading[key] === true) return 'connecting'
+    if (connectionSessions[item.id] !== undefined) {
+      const target = targetFromConnection(item, drivers)
+      return snapshotErrors[targetKey(target)] !== undefined ? 'error' : 'connected'
+    }
+    if (connectionConnecting[item.id] === true) return 'connecting'
+    if (connectionErrors[item.id] !== undefined) return 'error'
     return 'disconnected'
   }
   const stateWord = (state: string): string => state === 'connected' ? '已连接' : state === 'connecting' ? '连接中…' : state === 'error' ? '连接失败' : '未连接'

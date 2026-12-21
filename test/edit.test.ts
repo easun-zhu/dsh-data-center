@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { EditOperation } from '@dsh-data-center/driver-sdk/wire'
 import { createTestKernel } from './helpers/kernel.ts'
+import type { FakeBehavior } from './helpers/fake-driver.ts'
 
 test('edit preview is digest-bound, applies parameterised DML in one transaction, and cannot replay', async () => {
   const env = await createTestKernel()
@@ -85,6 +86,56 @@ test('batch edit failure rolls back the whole transaction and a failed preview c
     assert.equal(session.commitCalls, 0)
     assert.equal(session.rollbackCalls, 1)
     await assert.rejects(() => env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest }), (error: { code?: string }) => error.code === 'database/approval-required')
+    assert.equal(env.kernel.connections.metrics().openSessions, 0)
+  } finally { await env.close() }
+})
+
+test('a non-primary unique key needs explicit owner confirmation and is revalidated before apply', async () => {
+  const behavior: FakeBehavior = {
+    describe: {
+      columns: [
+        { name: 'seq', ordinal: 0, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false },
+        { name: 'name', ordinal: 1, nativeType: 'TEXT', logicalType: 'text', nullable: true, editable: true, generated: false, identity: false },
+      ],
+      indexes: [{ name: 'ux_items_seq', kind: 'unique', columns: ['seq'] }],
+      rowIdentity: { kind: 'unique-key', columns: ['seq'] },
+      rowIdentityCandidates: [{ index: 'ux_items_seq', columns: ['seq'] }],
+    },
+  }
+  const env = await createTestKernel({ behavior })
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '唯一键确认', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const target = { connectionId: saved.id, expectedRevision: saved.revision }
+    const operation: EditOperation = {
+      kind: 'update', key: { seq: { kind: 'int64', value: '7' } }, values: { name: { kind: 'text', value: 'changed' } },
+    }
+    const request = { target, object: { namespace: ['main'], name: 'items' }, operation }
+    await assert.rejects(() => env.kernel.edit.preview(request), (error: { code?: string }) => error.code === 'database/row-key-required')
+    await assert.rejects(() => env.kernel.edit.preview({ ...request, confirmedKey: ['name'] }), (error: { code?: string }) => error.code === 'database/row-key-invalid')
+    const preview = await env.kernel.edit.preview({ ...request, confirmedKey: ['seq'] })
+    assert.match(preview.statements[0]!.sql, /WHERE "seq" = \$2/)
+
+    const mutable = behavior.describe as { rowIdentity?: unknown; rowIdentityCandidates?: unknown }
+    mutable.rowIdentity = { kind: 'none', columns: [] }
+    mutable.rowIdentityCandidates = []
+    await assert.rejects(() => env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest }), (error: { code?: string }) => error.code === 'database/row-key-invalid')
+    assert.equal(env.driver.runtime.opened.some((session) => session.commitCalls > 0), false)
+
+    mutable.rowIdentity = { kind: 'unique-key', columns: ['seq'] }
+    mutable.rowIdentityCandidates = [{ index: 'ux_items_seq', columns: ['seq'] }]
+    const applied = await env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest })
+    assert.equal(applied.applied, true)
+  } finally { await env.close() }
+})
+
+test('tables without a primary key, rowid or eligible unique key stay read-only and need no confirmation', async () => {
+  const env = await createTestKernel({ behavior: { describe: { rowIdentity: { kind: 'none', columns: [] }, rowIdentityCandidates: [] } } })
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '无键只读', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    await assert.rejects(() => env.kernel.edit.preview({
+      target: { connectionId: saved.id }, object: { namespace: ['main'], name: 'items' },
+      operation: { kind: 'insert', values: { name: { kind: 'text', value: 'x' } } },
+    }), (error: { code?: string }) => error.code === 'database/row-key-invalid')
     assert.equal(env.kernel.connections.metrics().openSessions, 0)
   } finally { await env.close() }
 })

@@ -28574,6 +28574,62 @@ function createCatalogFacet(ctx) {
 function quoteName(name2) {
   return `"${name2.replaceAll('"', '""')}"`;
 }
+function planNumber(cell) {
+  if (cell === void 0) return void 0;
+  const match = /[-+]?(?:\d[\d,]*(?:\.\d+)?|\.\d+)/.exec(cell);
+  if (match === null) return void 0;
+  const value = Number(match[0].replaceAll(",", ""));
+  return Number.isFinite(value) ? value : void 0;
+}
+function normalizeOraclePlan(text) {
+  const lines = text.split(/\r?\n/);
+  const headerLine = lines.find((line) => line.includes("|") && /\|\s*Id\s*\|/.test(line) && /\bOperation\b/.test(line));
+  if (headerLine === void 0) return void 0;
+  const header = headerLine.split("|").map((cell) => cell.trim());
+  const idAt = header.findIndex((cell) => cell === "Id");
+  const operationAt = header.findIndex((cell) => cell === "Operation");
+  const nameAt = header.findIndex((cell) => cell === "Name");
+  const rowsAt = header.findIndex((cell) => cell === "Rows");
+  const costAt = header.findIndex((cell) => cell.startsWith("Cost"));
+  if (idAt < 0 || operationAt < 0) return void 0;
+  const nodes = [];
+  const tables = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const line of lines) {
+    if (nodes.length >= 60) break;
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("|")) continue;
+    const cells = trimmed.split("|").map((cell) => cell.trimEnd());
+    const id = (cells[idAt] ?? "").replaceAll("*", "").trim();
+    if (!/^\d+$/.test(id)) continue;
+    const rawOperation = cells[operationAt] ?? "";
+    const operation = rawOperation.trim();
+    if (operation === "") continue;
+    const leading = rawOperation.length - rawOperation.trimStart().length;
+    const depth = Math.max(0, leading - 1);
+    const name2 = nameAt >= 0 ? (cells[nameAt] ?? "").trim() : "";
+    const upper = operation.toUpperCase();
+    const isTable = name2 !== "" && (upper.includes("TABLE ACCESS") || upper.startsWith("TABLE"));
+    const isIndex = name2 !== "" && !isTable && upper.includes("INDEX");
+    const table = isTable ? name2 : void 0;
+    const index = isIndex ? name2 : void 0;
+    const estimatedRows = rowsAt >= 0 ? planNumber(cells[rowsAt]) : void 0;
+    const cost = costAt >= 0 ? planNumber(cells[costAt]) : void 0;
+    nodes.push({
+      depth,
+      operation,
+      ...table === void 0 ? {} : { table },
+      ...index === void 0 ? {} : { index },
+      ...estimatedRows === void 0 ? {} : { estimatedRows },
+      ...cost === void 0 ? {} : { cost }
+    });
+    if (table !== void 0 && !seen.has(table) && tables.length < 30) {
+      seen.add(table);
+      tables.push({ name: table, ...estimatedRows === void 0 ? {} : { estimatedRows }, ...index === void 0 ? {} : { index } });
+    }
+  }
+  return nodes.length === 0 ? void 0 : { nodes, tables };
+}
 function createPlannerFacet(ctx) {
   return {
     async explain(sql, options) {
@@ -28596,7 +28652,8 @@ function createPlannerFacet(ctx) {
         );
         const text = rows.map((row) => String(rowValue(row, "P") ?? "")).join("\n").replace(/\s+$/, "");
         if (text === "") throw fault("unknown", "DC-PLAN-EMPTY", "The server returned an empty execution plan.");
-        return { format: "text", text };
+        const tree = normalizeOraclePlan(text);
+        return { format: "text", text, ...tree === void 0 ? {} : { tree } };
       } catch (error) {
         primaryError = error;
         throw error;

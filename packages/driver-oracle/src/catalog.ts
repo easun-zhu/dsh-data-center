@@ -2,7 +2,7 @@ import type {
   CatalogFacet, ColumnMetadata, ObjectDescription, ObjectInfo, ObjectKind,
   ObjectRef, PlanOutcome, PlannerFacet, RoutineInfo, RoutineSource, ServerSession, SessionAdminFacet,
 } from '@dsh-data-center/driver-sdk/runtime'
-import type { ForeignKeyInfo, IndexInfo, NamespaceInfo } from '@dsh-data-center/driver-sdk/wire'
+import type { ForeignKeyInfo, IndexInfo, NamespaceInfo, PlanNode, PlanTable, PlanTree } from '@dsh-data-center/driver-sdk/wire'
 import type { OracleProfile } from './profile.ts'
 import { fault, isUnknownIdentifierError, notFoundFault } from './errors.ts'
 import { logicalTypeForNativeType } from './values.ts'
@@ -365,6 +365,65 @@ function quoteName(name: string): string {
 
 let planSequence = 0
 
+function planNumber(cell: string | undefined): number | undefined {
+  if (cell === undefined) return undefined
+  const match = /[-+]?(?:\d[\d,]*(?:\.\d+)?|\.\d+)/.exec(cell)
+  if (match === null) return undefined
+  const value = Number(match[0].replaceAll(',', ''))
+  return Number.isFinite(value) ? value : undefined
+}
+
+/**
+ * BASIC +ROWS +COST text is still a tree via indentation. Normalize only the facts that are present;
+ * a Predicate Information section, notes or an unfamiliar table simply yield no extra nodes.
+ */
+export function normalizeOraclePlan(text: string): PlanTree | undefined {
+  const lines = text.split(/\r?\n/)
+  const headerLine = lines.find((line) => line.includes('|') && /\|\s*Id\s*\|/.test(line) && /\bOperation\b/.test(line))
+  if (headerLine === undefined) return undefined
+  const header = headerLine.split('|').map((cell) => cell.trim())
+  const idAt = header.findIndex((cell) => cell === 'Id')
+  const operationAt = header.findIndex((cell) => cell === 'Operation')
+  const nameAt = header.findIndex((cell) => cell === 'Name')
+  const rowsAt = header.findIndex((cell) => cell === 'Rows')
+  const costAt = header.findIndex((cell) => cell.startsWith('Cost'))
+  if (idAt < 0 || operationAt < 0) return undefined
+  const nodes: PlanNode[] = []
+  const tables: PlanTable[] = []
+  const seen = new Set<string>()
+  for (const line of lines) {
+    if (nodes.length >= 60) break
+    const trimmed = line.trim()
+    if (!trimmed.startsWith('|')) continue
+    const cells = trimmed.split('|').map((cell) => cell.trimEnd())
+    const id = (cells[idAt] ?? '').replaceAll('*', '').trim()
+    if (!/^\d+$/.test(id)) continue
+    const rawOperation = cells[operationAt] ?? ''
+    const operation = rawOperation.trim()
+    if (operation === '') continue
+    const leading = rawOperation.length - rawOperation.trimStart().length
+    const depth = Math.max(0, leading - 1)
+    const name = nameAt >= 0 ? (cells[nameAt] ?? '').trim() : ''
+    const upper = operation.toUpperCase()
+    const isTable = name !== '' && (upper.includes('TABLE ACCESS') || upper.startsWith('TABLE'))
+    const isIndex = name !== '' && !isTable && upper.includes('INDEX')
+    const table = isTable ? name : undefined
+    const index = isIndex ? name : undefined
+    const estimatedRows = rowsAt >= 0 ? planNumber(cells[rowsAt]) : undefined
+    const cost = costAt >= 0 ? planNumber(cells[costAt]) : undefined
+    nodes.push({
+      depth, operation,
+      ...(table === undefined ? {} : { table }), ...(index === undefined ? {} : { index }),
+      ...(estimatedRows === undefined ? {} : { estimatedRows }), ...(cost === undefined ? {} : { cost }),
+    })
+    if (table !== undefined && !seen.has(table) && tables.length < 30) {
+      seen.add(table)
+      tables.push({ name: table, ...(estimatedRows === undefined ? {} : { estimatedRows }), ...(index === undefined ? {} : { index }) })
+    }
+  }
+  return nodes.length === 0 ? undefined : { nodes, tables }
+}
+
 export function createPlannerFacet(ctx: OracleQueryContext): PlannerFacet {
   return {
     async explain(sql: string, options: { analyze: boolean; signal: AbortSignal }): Promise<PlanOutcome> {
@@ -386,7 +445,8 @@ export function createPlannerFacet(ctx: OracleQueryContext): PlannerFacet {
         )
         const text = rows.map((row) => String(rowValue(row, 'P') ?? '')).join('\n').replace(/\s+$/, '')
         if (text === '') throw fault('unknown', 'DC-PLAN-EMPTY', 'The server returned an empty execution plan.')
-        return { format: 'text', text }
+        const tree = normalizeOraclePlan(text)
+        return { format: 'text', text, ...(tree === undefined ? {} : { tree }) }
       } catch (error) {
         primaryError = error
         throw error

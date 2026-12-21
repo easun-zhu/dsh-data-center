@@ -6,7 +6,7 @@ DeepSeek Harness 的数据库工作台插件。v2 按 [架构改造方案](<docs
 
 > 界面已恢复为原工作台布局：连接侧栏 · 两行工具栏 · SQL / 对象浏览标签 · 结果区与状态栏 · 右侧 AI 面板；设置页也回到原分区样式。页面只读取 v2 DTO，表单按 `FieldSpec` 渲染，运行目标仍是每个 SQL 标签的显式 `targetRef`——连接选择器只决定新建标签继承哪个连接，不改已有标签；目标失效时界面要求显式重绑。旧版的 DSH 共享右键菜单（连接行，以及结果网格的列 / 行 / 单元格）已接回 v2 操作；连接列表的方向键 / Home / End / 菜单键、侧栏对象搜索与命中直达、关闭事务标签前的提交 / 回滚确认、导入预览、结果列宽拖动 / 多种复制格式也已恢复。SQL 编辑区重新使用 CodeMirror 6（语法高亮、keyword / 表名补全、当前语句高亮、括号匹配、搜索与历史、Ctrl/Cmd/Alt+Enter）；本地结果导出恢复 CSV / JSON / Markdown / INSERT / HTML / XML / XLSX（当前视图或全部已取回行）；值查看器恢复文本行号 / 换行、JSON 树与路径复制、十六进制和图片预览。结果网格恢复按可视窗口渲染，SQL 与连接详情标签一起持久化；消息详情显示完整 SQL / 错误 / 租约处置，任务面板可读取事件日志，计划显示原始数据。v2 Host 新增 `listServerSessions` / `killServerSession` 路由，连接详情可按权限查看并结束其它服务器会话（拒绝结束当前工作台会话）。对象“数据”页恢复内联表格编辑：最多读取前 200 行，双击改值、新增行、标记删除，多个修改合并为一次 `previewEditBatch` 预览，并由 `applyEdit` 在同一个 Host 事务中原子执行。AI 输入框重新支持 `@连接名[/命名空间]`：候选来自 v2 连接列表与 `listNamespaces`，选择后通过 `bindSession` 加入会话目标，并保留引用序列化与命名空间下钻。
 >
-> 仍未恢复的旧前端能力：显式连接 / 断开（v2 使用按需租约，没有持久连接）；富工具卡片；英文界面；按驱动原始格式归一化的计划树也仍精简。表格编辑已补回多行长值编辑弹窗，但旧版唯一键选择确认尚未重做。
+> 本轮按 v2 边界补回了四项旧能力：AI 的 `db_read / db_execute / db_explain` 富工具卡片（有界展示投影，不另存完整结果）；各 DriverPack 归一化的计划树（MySQL / OceanBase-MySQL、PostgreSQL、Oracle 可用，文本回退）；无主键表的唯一键显式选择确认与提交前重核；显式连接 / 断开的可保留浏览会话（默认 15 分钟空闲释放、全局最多 4 条、SQL/事务/游标/导出仍各自持有租约，不做通用连接池）。设计、边界与验证点见 [v2 四项能力恢复设计](<docs/v2-四项能力恢复设计.md>)。旧前端能力中仍留有英文界面未补。
 
 ## 包
 
@@ -42,6 +42,7 @@ driver-{mysql,postgres,sqlite,oracle}  (independent bundles)
 - **规范值**：结果/编辑/导出统一使用 `CellValue` 判别联合和 SDK `CellValues`；二进制、精度整数、decimal、时间、JSON、数组、opaque 不再靠字符串前缀猜。
 - **权威目标**：Client 只发 `TargetRequest`。Host 由当前连接记录、凭据和绑定重建 `TargetScope` 与 generation；改连接/凭据/驱动/策略会 fence 旧 generation，使审批、表编辑预览和结果续取失效。
 - **受管运行时**：一次租约对应一条专用物理会话；v2 不做通用连接池。执行 worker 与 RPC 流、工具调用解耦，事件有 seq 的有界 journal；取消必须等驱动确认或超过宽限后销毁会话才终态。
+- **可保留的浏览会话**：显式连接只保留一条 `pinned-browse` 给短元数据读取，默认空闲 15 分钟释放、全局上限 4 条，计入现有会话配额；运行、事务、游标、导出仍各自按需开关。断开是连接级取消，不删除保存的连接，也不改变它的 generation id。
 - **结果所有权**：只有自动提交 run 的最后一条语句可以保留游标；终态前把租约交给 `ResultSourceManager`，事件标 `held-for-result-feed`。结果 TTL 固定，读缓冲页不续期；结果源空闲只关闭源并释放连接。
 - **持久化**：`dsh_data_center_control`、`_workspace`、`_history`、`_tasks` 四个新域；域 version 1，每条记录 `schemaVersion: 1`，用户导入导出格式 version 2。旧 `dsh_data_center` 域不被打开或读取。
 - **凭据**：只通过 `CredentialStorePort` 访问 DSH rc.4 record API；记录键由稳定连接 id + slot 派生（如 `dsh-data-center/c<sha256>-password`），不按连接名。记录能力缺失 fail closed；显式 env 引用才读环境。
@@ -106,7 +107,8 @@ npm run stage         # 输出可安装 folder：stage/dsh-data-center 及四个
 | 取消确认宽限 | 5 s |
 | 最大活动 runs / 排队 runs / 队列等待 | 8 / 16 / 10 s |
 | 每连接会话 / 全局会话 | 4 / 32 |
-| browse idle / transaction idle | 15 min / 5 min |
+| browse idle / 最多保留浏览连接 | 15 min / 4 条 |
+| transaction idle | 5 min |
 | 结果 TTL / 结果源 idle | 30 min / 5 min |
 | 结果总预算 | 16,384 MiB（受部署上限） |
 | catalog 列表缓存 TTL | 30 s |
@@ -128,6 +130,7 @@ npm run stage         # 输出可安装 folder：stage/dsh-data-center 及四个
 ## 测试与限制
 
 - `test/runtime-*.test.ts` 使用假驱动/内存存储验证：提前退流、取消确认宽限、超时、generation 失效、事务 FIFO 与 busy、结果续取/释放、表编辑 digest 重放、凭据轮换/中文连接名、导出任务/产物等。
+- 四项恢复能力另有纯模型与 Host 测试：连接 pin 的去重/复用/idle/断开/配额，MySQL/OceanBase、PostgreSQL、Oracle 计划归一化，唯一键确认与 apply 重核，工具元数据有界投影和卡片降级。
 - 四个 DriverPack 各自有契约/单元测试；SQLite 的测试直接用真实 `node:sqlite` 子进程验证执行、取消、游标、事务、catalog 与编辑 DDL。
 - 真实 MySQL/PostgreSQL/Oracle 服务器矩阵不在默认 CI 中强依赖；没有真实库凭证时，这些驱动的单元测试用 mock/纯算法覆盖 manifest、SQL、类型与错误分类。部署到真实库前应按各包 README/测试运行对应集成测试。
 - 已明确不在 v2：通用连接池、第三方不受信 DriverPack、DSH `ctx.jobs` 式持久重放、自动兼容旧 profile 数据或旧 import。数据编辑仅对驱动给出稳定 row identity 且列可编辑的对象开放；未知/opaque 类型只读。

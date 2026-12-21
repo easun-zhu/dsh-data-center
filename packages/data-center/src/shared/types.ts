@@ -60,6 +60,17 @@ export interface ConnectionView {
   readonly driverInstalled: boolean
 }
 
+/** Host-owned warm browse session. It never represents a transaction, cursor or task lease. */
+export interface ConnectionSessionView {
+  readonly connectionId: ConnectionId
+  readonly state: 'connected'
+  readonly generationId: string
+  readonly connectedAt: number
+  readonly lastUsedAt: number
+  readonly expiresAt: number
+  readonly busy: boolean
+}
+
 export interface ConnectionSaveInput {
   readonly id?: ConnectionId
   readonly name: string
@@ -324,8 +335,13 @@ export interface ExplainResult extends PlanOutcome { readonly analyze: boolean; 
 /* -------------------------------- editing -------------------------------- */
 
 export interface EditColumnTrait { readonly name: string; readonly logicalType: Column['logicalType']; readonly editable: boolean; readonly generated: boolean; readonly identity: boolean; readonly nullable: boolean }
-export interface TableEditRequest { readonly target: TargetRequest; readonly object: ObjectRef; readonly operation: EditOperation }
-export interface TableEditBatchRequest { readonly target: TargetRequest; readonly object: ObjectRef; readonly operations: readonly EditOperation[] }
+/**
+ * `confirmedKey` is the owner's explicit choice among `rowIdentityCandidates` when the object has no
+ * primary key / trusted rowid. Host re-describes the object and rejects an omitted, stale or
+ * unqualified key; a client-supplied key can never widen what the database considers unique.
+ */
+export interface TableEditRequest { readonly target: TargetRequest; readonly object: ObjectRef; readonly operation: EditOperation; readonly confirmedKey?: readonly string[] }
+export interface TableEditBatchRequest { readonly target: TargetRequest; readonly object: ObjectRef; readonly operations: readonly EditOperation[]; readonly confirmedKey?: readonly string[] }
 export interface TableEditPreview {
   readonly previewId: string
   readonly expiresAt: number

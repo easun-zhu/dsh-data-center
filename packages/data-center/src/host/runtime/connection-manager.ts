@@ -17,7 +17,7 @@ import { DomainError, driverFailure, errorMessage } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
 import { withDeadline } from './deadline.ts'
 
-export type LeaseKind = 'ephemeral-run' | 'transaction' | 'result-feed' | 'browse' | 'probe' | 'task-run'
+export type LeaseKind = 'ephemeral-run' | 'transaction' | 'result-feed' | 'browse' | 'pinned-browse' | 'probe' | 'task-run'
 export type LeasePhase = 'opening' | 'idle' | 'busy' | 'releasing' | 'closed'
 type FenceReason = 'user' | 'timeout' | 'target-invalidated' | 'shutdown' | 'client-disconnected'
 
@@ -490,6 +490,13 @@ export class ConnectionManager {
       })),
       counters: { ...this.#metrics },
     }
+  }
+
+  /** Used by the idle sweeper: a warm browse pin must not expire while another operation holds a lease on the connection. */
+  leaseCountForConnection(connectionId: string): number {
+    let count = 0
+    for (const generation of this.#generations.values()) if (generation.connectionId === connectionId && generation.state !== 'closed') count += generation.leases.size
+    return count
   }
 
   async shutdown(): Promise<void> {
