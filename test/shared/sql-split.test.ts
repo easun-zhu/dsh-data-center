@@ -13,6 +13,31 @@ import { DomainError, splitStatements } from '../../src/shared/index.ts'
 import { analyzeSql } from '../../src/host/domain/sql-risk.ts'
 import { CORPUS, type Dialect } from './sql-corpus.ts'
 
+test('splitter: a full-width semicolon (U+FF1B) terminates like `;`; other full-width punctuation outside literals and quoted names fails closed with the character', () => {
+  // The reported case: the `；` sat right after the name and MySQL looked for a table called `dc_s5_probe；`.
+  assert.deepEqual(splitStatements('select * from dc_s5_probe；', 'mysql').map((r) => r.rawSql), ['select * from dc_s5_probe'])
+  assert.deepEqual(splitStatements('select 1；\nselect 2 ；', 'mysql').map((r) => r.rawSql), ['select 1', 'select 2'])
+  assert.deepEqual(splitStatements('select 1；', 'mysql').map((r) => r.end), [8], 'the range stops before the terminator')
+  // Inside a literal, a quoted identifier or a comment it is text; names in any script stay names.
+  assert.deepEqual(splitStatements("select 'a；b，c' from t", 'mysql').map((r) => r.rawSql), ["select 'a；b，c' from t"])
+  assert.deepEqual(splitStatements('select `a；b`, "c，d" from 订单表； -- 注释，里的，；\n', 'mysql').map((r) => r.rawSql), ['select `a；b`, "c，d" from 订单表'])
+  // Elsewhere it is an input method slip: refused, naming the character and where it is.
+  const refused = (sql: string, char: string, at: number): void => {
+    assert.throws(() => splitStatements(sql, 'mysql'), (error: unknown) => {
+      assert.ok(error instanceof DomainError && error.code === 'database/split-error', String(error))
+      assert.ok(error.message.includes(`"${char}"`), error.message)
+      assert.equal(error.details.position, at)
+      return true
+    }, JSON.stringify(sql))
+  }
+  refused('select 1，2', '，', 8)
+  refused('select * from t where a ＝ 1', '＝', 24)
+  refused('select * from t where name = ‘abc’', '‘', 29)
+  refused('update t set note＝x', '＝', 17)
+  // analyzeSql shares the lexer, so the Host refuses the same text before anything reaches the driver.
+  assert.throws(() => analyzeSql('select 1，2', 'mysql'), (error: unknown) => error instanceof DomainError && error.code === 'database/split-error')
+})
+
 /** Plain, key-ordered rows: the snapshot must not depend on how the objects were frozen. */
 function rows(sql: string, dialect: Dialect, escapes?: 'standard' | 'backslash'): unknown {
   return analyzeSql(sql, dialect, escapes === undefined ? {} : { stringEscapes: escapes }).map((s) => ({

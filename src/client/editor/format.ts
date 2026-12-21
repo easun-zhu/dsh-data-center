@@ -106,6 +106,8 @@ function mergeOperators(tokens: readonly SqlToken[]): SqlToken[] {
 }
 
 function caseOf(token: SqlToken, keywordCase: KeywordCase): string {
+  // A terminator prints as `;` whatever the source wrote: U+FF1B `；` is a terminator to the lexer as well.
+  if (token.kind === 'semicolon') return ';'
   if (token.kind !== 'word' || !(KEYWORDS.has(token.upper) || FUNCTIONS.has(token.upper)) || keywordCase === 'preserve') return token.text
   return keywordCase === 'upper' ? token.upper : token.text.toLowerCase()
 }
@@ -118,7 +120,7 @@ function separator(previous: SqlToken | undefined, token: SqlToken, merged: bool
   if (previous === undefined) return ''
   // PostgreSQL E'…' / MySQL N'…': the prefix must stay glued to the literal.
   if (token.kind === 'string' && previous.kind === 'word' && (previous.upper === 'E' || previous.upper === 'N') && previous.end === token.start) return ''
-  if (token.text === ',' || token.text === ')' || token.text === ';' || token.text === '.') return ''
+  if (token.text === ',' || token.text === ')' || token.kind === 'semicolon' || token.text === '.') return ''
   if (token.text === '(') {
     // `INSERT INTO t (a, b)`: a word in object position is a name, not a function.
     if (before !== undefined && before.kind === 'word' && OBJECT_POSITION_WORDS.has(before.upper)) return ' '
@@ -208,10 +210,11 @@ function render(tokens: readonly SqlToken[], level: number, baseDepth: number, o
       if (token.upper === 'CASE') openCases++
       else if (token.upper === 'END' && openCases > 0) openCases--
     }
-    if (token.text === ';' && token.depth === baseDepth) {
+    // `;` is printed whatever the source wrote: a full-width `；` (U+FF1B) is a terminator to the lexer too.
+    if (token.kind === 'semicolon' && token.depth === baseDepth) {
       current += ';'
       flush()
-    } else if (token.text === '/' && token.depth === baseDepth && (previous === undefined || previous.text === ';')) {
+    } else if (token.text === '/' && token.depth === baseDepth && (previous === undefined || previous.kind === 'semicolon')) {
       flush()
       lines.push('/')
     } else if (token.text === '(') {
@@ -275,7 +278,7 @@ export function formatSql(input: FormatInput, options: FormatOptions = {}): stri
   let current: SqlToken[] = []
   for (const token of tokens) {
     current.push(token)
-    if (token.text === ';' && token.depth === 0) { groups.push(current); current = [] }
+    if (token.kind === 'semicolon' && token.depth === 0) { groups.push(current); current = [] }
   }
   if (current.length > 0) groups.push(current)
   const pieces: string[] = []

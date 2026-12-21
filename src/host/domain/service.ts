@@ -11,10 +11,12 @@
  */
 import { randomUUID } from 'node:crypto'
 import {
+  RESULTS_DEFAULTS, RESULTS_RANGES,
   DomainError,
   type AiPolicy, type AiPolicySettings, type BrowseState, type ConnectionInput, type ConnectionView, type DatabaseObject,
   type DbSessionInfo, type ErrorInfo, type ExecutionLimits, type ObjectHit, type ObjectSearchRequest, type WorkbenchExplainRequest, type WorkbenchExplainResult, type ResultPage, type RoutineObject, type RoutineRef, type RoutineSource,
   type RunEvent, type RunId, type RunRequest, type RunStatus, type ServerInfo, type SessionBinding, type TableDescription,
+  type ExportStreamEvent, type ExportStreamRequest, type ResultAppend, type ResultFetchEvent, type ResultsPreferences, type ResultRow, type StreamExportFormat,
   type TableEditPreview, type TableEditRequest, type TableEditResult, type TableObject, type TableRef, type TableRowPage, type TxEvent, type TxView,
 } from '../../shared/index.ts'
 import type { Connection } from '../ports/index.ts'
@@ -24,10 +26,12 @@ import { assertTableRef, BrowseConnections, searchRequestOf } from './browse.ts'
 import { ConnectionRegistry, type ConnectionRecord } from './connections.ts'
 import { RunEvents } from './events.ts'
 import { ExecutionHistory, type HistoryOutcome, type HistoryRun } from './history.ts'
+import { createRowWriter, exportFilename, type RowWriter } from './export-writer.ts'
 import { decideManual } from './policy.ts'
 import type { PolicyRepository, PolicyService } from './policy.ts'
 import { summarizePlan } from './plan-summary.ts'
 import { ResultStore } from './result-store.ts'
+import { ResultSources } from './result-sources.ts'
 import { PerRunConnectionProvider } from './run-connection.ts'
 import { RunRunner, toErrorInfo, type LeasedDbConnection } from './runner.ts'
 import { RunRegistry } from './runs.ts'
@@ -48,6 +52,12 @@ export interface DatabaseServiceDeps {
   readonly bindingStore?: SessionBindingStore
   /** Execution history (M4 round 6, D29); absent in tests that construct the service without it — nothing is recorded then. */
   readonly history?: ExecutionHistory
+  /**
+   * The result-set preferences (M4 round 14), read per run like the history switch; absent, runs fetch
+   * `limits.maxRows` rows and cut there, as before.
+   */
+  readonly resultsOptions?: () => Promise<ResultsPreferences | null | undefined>
+  readonly sources?: ResultSources
   readonly now?: () => number
   readonly newId?: () => string
 }
@@ -61,6 +71,23 @@ export const DEFAULT_LIMITS: Readonly<ExecutionLimits> = Object.freeze({
 
 /** Rows the editing grid fetches at once (design §4 表详情 → 数据): DBeaver's default fetch size. */
 export const TABLE_ROWS_PAGE = 200
+
+/** The whole store may buffer four single-result byte budgets (user decision 2026-12-21: 10 万行 / 64 MB, 全局 4×). */
+export const RESULTS_TOTAL_FACTOR = 4
+
+/** Rows a streaming export pulls per batch (M4 round 14): the only memory the stream holds at a time. */
+export const EXPORT_BATCH = 5_000
+
+/** A stored or client-supplied preferences record as the run uses it: every field clamped into its range, absent fields default. */
+export function resolveResultsPreferences(value: Partial<ResultsPreferences> | null | undefined): Readonly<ResultsPreferences> {
+  const clamp = (field: keyof ResultsPreferences): number => {
+    const raw = value?.[field]
+    const [min, max] = RESULTS_RANGES[field]
+    const fallback = RESULTS_DEFAULTS[field]
+    return typeof raw === 'number' && Number.isFinite(raw) ? Math.min(max, Math.max(min, Math.trunc(raw))) : fallback
+  }
+  return Object.freeze({ fetchSize: clamp('fetchSize'), maxRows: clamp('maxRows'), maxMb: clamp('maxMb') })
+}
 
 function isFinal(event: RunEvent): event is Extract<RunEvent, { type: 'run/completed' | 'run/cancelled' | 'run/failed' }> {
   return event.type === 'run/completed' || event.type === 'run/cancelled' || event.type === 'run/failed'
@@ -124,6 +151,8 @@ export class DatabaseService {
   readonly #runs: RunRegistry
   readonly #events: RunEvents
   readonly #runner: RunRunner
+  readonly #sources: ResultSources
+  readonly #resultsOptions: (() => Promise<ResultsPreferences | null | undefined>) | undefined
   readonly #provider: PerRunConnectionProvider
   readonly #tx: TxManager
   readonly #browse: BrowseConnections
@@ -147,11 +176,19 @@ export class DatabaseService {
     this.#newId = deps.newId ?? randomUUID
     this.#now = deps.now ?? Date.now
     this.#history = deps.history
-    this.#runner = new RunRunner({ results: this.#results, now: this.#now })
+    this.#resultsOptions = deps.resultsOptions
+    this.#sources = deps.sources ?? new ResultSources({ results: this.#results, now: this.#now })
+    this.#runner = new RunRunner({ results: this.#results, now: this.#now, sources: this.#sources })
     this.#provider = new PerRunConnectionProvider(deps.connections)
     this.#tx = new TxManager(this.#provider, { idleMs: this.#limits.txIdleMs, now: this.#now })
     // Idle transactions roll back by themselves (D12): the sweep runs on the Host clock and the mirror hears of it.
-    this.#sweep = setInterval(() => { void this.#tx.sweepIdle().catch(() => undefined) }, 30_000)
+    // The idle sweeps (tx leases 5 min, result sources 5 min) and the run bookkeeping (30 min, the result store's TTL —
+    // a run whose results are gone needs no status left to release).
+    this.#sweep = setInterval(() => {
+      void this.#tx.sweepIdle().catch(() => undefined)
+      void this.#sources.sweepIdle().catch(() => undefined)
+      this.#runs.sweep(30 * 60_000)
+    }, 30_000)
     this.#sweep.unref?.()
     this.#browse = new BrowseConnections({ open: async (id) => this.#connections.open(await this.#connections.get(id)) })
     this.#bindings = deps.bindings ?? new SessionBindings()
@@ -159,6 +196,7 @@ export class DatabaseService {
     this.agent = new AgentGateway({
       connections: deps.connections, policy: deps.policy, bindings: this.#bindings, browse: this.#browse,
       provider: this.#provider, runner: this.#runner, results: this.#results, limits: this.#limits, newId: this.#newId,
+      sources: this.#sources,
     })
   }
 
@@ -466,7 +504,10 @@ export class DatabaseService {
           statements: statements.map((statement, index) => ({ index, categories: statement.categories, locks: statement.locks })),
         })
       }
-      const maxRows = Math.min(req.maxRows ?? this.#limits.maxRows, this.#limits.maxRows)
+      // How much a statement fetches first and how much one result may hold (M4 round 14, 续取): the
+      // user's results preferences, read per run like the history switch; a request's `maxRows` can only
+      // lower the budget. Without preferences the run fetches `limits.maxRows` and cuts there, as before.
+      const { fetchSize: maxRows, budget } = this.#runBudget(req, await this.#preferences())
       const stopOnError = req.stopOnError ?? true
       const initial = statements.map((statement, index) => ({
         index, rawSql: statement.rawSql, categories: [...statement.categories], status: 'pending' as const,
@@ -477,10 +518,10 @@ export class DatabaseService {
       forward = (): void => { controller.abort(signal.reason ?? 'user') }
       if (signal.aborted) forward()
       else signal.addEventListener('abort', forward, { once: true })
-      this.#runs.start(runId, record.id, initial, controller)
+      this.#runs.start(runId, record.id, initial, controller, req.database ?? record.database)
       handedToRunner = true
       const runInput = (leased: LeasedDbConnection, release: (completion: ConnectionCompletion) => Promise<ReleaseOutcome>) => ({
-        runId, connectionId: record.id, leased, statements, maxRows, stopOnError,
+        runId, connectionId: record.id, leased, statements, maxRows, budget, stopOnError,
         timeoutMs: this.#limits.queryTimeoutMs, signal: controller.signal, release,
       })
       const pinned = held!
@@ -538,6 +579,28 @@ export class DatabaseService {
   }
 
   /**
+   * How much a run fetches first and how much one result may hold: the preferences as read (a provider
+   * that fails reads as "no preferences", never a refusal). Without a provider at all — tests, and the
+   · agent road — the run fetches `limits.maxRows` rows and cuts there, exactly as before 续取.
+   */
+  #runBudget(req: RunRequest, stored: ResultsPreferences | null | undefined): { fetchSize: number; budget: { maxRows: number; maxBytes: number } } {
+    if (this.#resultsOptions === undefined) {
+      const maxRows = Math.min(req.maxRows ?? this.#limits.maxRows, this.#limits.maxRows)
+      return { fetchSize: maxRows, budget: { maxRows, maxBytes: 8 * 1024 * 1024 } }
+    }
+    const preferences = resolveResultsPreferences(stored)
+    const maxRows = Math.min(req.maxRows ?? preferences.maxRows, preferences.maxRows)
+    const budget = { maxRows, maxBytes: preferences.maxMb * 1024 * 1024 }
+    this.#results.configureTotalBytes(Math.max(budget.maxBytes * RESULTS_TOTAL_FACTOR, 32 * 1024 * 1024))
+    return { fetchSize: Math.min(preferences.fetchSize, maxRows), budget }
+  }
+
+  /** The result preferences as stored; a provider that fails reads as "no preferences" — the run takes the defaults, never a refusal. */
+  async #preferences(): Promise<ResultsPreferences | null | undefined> {
+    return this.#resultsOptions?.().catch(() => undefined)
+  }
+
+  /**
    * The lease stays busy for the whole run (a second run on the tab waits), and the pinned connection
    * stays with it: only a run that left the driver state unknown (a cancelled or timed-out statement)
    * ends the lease — rolled back if the driver still can, destroyed either way — and only once the
@@ -573,7 +636,129 @@ export class DatabaseService {
   async resultPage(caller: Caller, _runId: RunId, resultId: string, cursor?: string | null, limit?: number): Promise<ResultPage> {
     requireOwner(caller)
     this.#results.sweepExpired()
-    return this.#results.page(resultId, cursor ?? undefined, limit ?? 200)
+    const page = this.#results.page(resultId, cursor ?? undefined, limit ?? 200)
+    const description = this.#results.description(resultId)
+    return Object.freeze({
+      ...page, hasMore: this.#sources.hasMore(resultId),
+      ...(description.truncationReason === undefined ? {} : { truncationReason: description.truncationReason }),
+    })
+  }
+
+  /* ---------- owner: 续取 — the rows after the first batch (M4 round 14) ---------- */
+
+  /** One batch of `count` rows (the user's 每次取回 by default) appended to the result; the client pulls them with resultPage. */
+  async resultFetchMore(caller: Caller, _runId: RunId, resultId: string, count?: number, signal: AbortSignal = new AbortController().signal): Promise<ResultAppend> {
+    requireOwner(caller)
+    const size = count ?? resolveResultsPreferences(await this.#preferences()).fetchSize
+    return this.#sources.fetchMore(resultId, size, signal)
+  }
+
+  /** 「查看全部」: batches until the source ends or the budget is hit; one event per batch, for the progress line. */
+  async *resultFetchAll(caller: Caller, _runId: RunId, resultId: string, signal: AbortSignal = new AbortController().signal): AsyncIterable<ResultFetchEvent> {
+    requireOwner(caller)
+    const batch = Math.max(resolveResultsPreferences(await this.#preferences()).fetchSize, 2_000)
+    yield* this.#sources.fetchAll(resultId, batch, signal)
+  }
+
+  /** Ends a result's source and drops its rows (the client closed the tab); a run with no result left gives its connection back. */
+  async releaseResult(caller: Caller, runId: RunId, resultId: string): Promise<void> {
+    requireOwner(caller)
+    await this.#sources.release(resultId)
+    if (this.#sources.hasOpen(runId)) return
+    await this.#sources.releaseRun(runId)
+  }
+
+  /** Every result of a run is gone (replaced by a new run, cleared): sources, rows and the held connection go. */
+  async releaseResults(caller: Caller, runId: RunId): Promise<void> {
+    requireOwner(caller)
+    for (const report of this.#runs.status(runId)?.statements ?? []) {
+      if (report.resultId !== undefined) await this.#sources.release(report.resultId)
+    }
+    await this.#sources.releaseRun(runId)
+  }
+
+  /**
+   * The streaming export (M4 round 14): the result's statement again, on a dedicated connection, off a
+   * cursor in batches — the file's bytes go out as they are written, so a table of any size exports
+   * within one batch of memory and never touches the result budget. The statement is classified and
+   * admitted like a run; only a plain read streams. The first batch is under the query timeout, the
+   * rest under the caller's signal (the client's 取消).
+   */
+  async *exportStream(caller: Caller, req: ExportStreamRequest, signal: AbortSignal = new AbortController().signal): AsyncIterable<ExportStreamEvent> {
+    requireOwner(caller)
+    if (req === null || typeof req !== 'object') throw new DomainError('database/invalid-request', 'An export request is required.')
+    if (typeof req.runId !== 'string' || req.runId === '') throw new DomainError('database/invalid-request', 'runId is required.', { field: 'runId' })
+    if (typeof req.resultId !== 'string' || req.resultId === '') throw new DomainError('database/invalid-request', 'resultId is required.', { field: 'resultId' })
+    if (req.format !== 'csv' && req.format !== 'json' && req.format !== 'insert') {
+      throw new DomainError('database/invalid-request', 'This format cannot be streamed; it needs the whole result.', { field: 'format', format: req.format })
+    }
+    if (req.table !== undefined && typeof req.table !== 'string') throw new DomainError('database/invalid-request', 'table must be a string when supplied.', { field: 'table' })
+    if (req.format === 'insert' && (req.table === undefined || req.table.trim() === '')) {
+      throw new DomainError('database/invalid-request', 'INSERT export needs a table name.', { field: 'table' })
+    }
+    const status = this.#runs.status(req.runId)
+    const report = status?.statements.find((statement) => statement.resultId === req.resultId)
+    if (status === undefined || report === undefined) {
+      throw new DomainError('database/result-expired', 'The result is no longer available. Run the query again.', { resultId: req.resultId })
+    }
+    const record = await this.#connections.get(status.connectionId)
+    const leased = await this.#provider.acquire(record.id, this.#runs.databaseOf(req.runId))
+    const startedAt = this.#now()
+    const controller = new AbortController()
+    const forward = (): void => { controller.abort(signal.reason ?? 'user') }
+    if (signal.aborted) forward()
+    else signal.addEventListener('abort', forward, { once: true })
+    const timer = setTimeout(() => controller.abort('timeout'), this.#limits.queryTimeoutMs)
+    timer.unref?.()
+    let completion: ConnectionCompletion = 'clean'
+    let writer: RowWriter | undefined
+    try {
+      const caps = await leased.connection.effectiveCapabilities()
+      const statements = analyzeSql(report.rawSql, caps.product.engine, { stringEscapes: caps.stringEscapes })
+      if (statements.length !== 1) throw new DomainError('database/invalid-request', 'The exported statement could not be re-read as one statement.', { field: 'sql' })
+      const statement = statements[0]!
+      const plainRead = !statement.locks && statement.categories.length > 0 && statement.categories.every((category) => category === 'read')
+      if (!plainRead) throw new DomainError('database/invalid-request', 'Only a plain read can be exported as a stream.', { field: 'sql', categories: statement.categories })
+      const decision = decideManual([statement], { readOnly: caps.readOnly })
+      if (decision.outcome === 'deny') {
+        throw new DomainError('database/policy-denied', 'The connection refuses this statement.', { connectionId: record.id, readOnly: caps.readOnly, reasons: decision.reasons })
+      }
+      let rows = 0
+      let bytes = 0
+      const flush = (): ExportStreamEvent[] => {
+        if (buffer === '') return []
+        const data = Buffer.from(buffer, 'utf8').toString('base64')
+        bytes += Buffer.byteLength(buffer, 'utf8')
+        buffer = ''
+        return [Object.freeze({ type: 'export/chunk', data })]
+      }
+      let buffer = ''
+      for await (const batch of this.#runner.stream({ leased, sql: statement.rawSql, batch: EXPORT_BATCH, signal: controller.signal })) {
+        clearTimeout(timer)
+        if (rows === 0 && buffer === '' && bytes === 0) {
+          writer = createRowWriter(req.format, batch.columns, { engine: record.engine, ...(req.table === undefined ? {} : { table: req.table }) })
+          buffer = writer.head()
+          yield Object.freeze({ type: 'export/started', columns: batch.columns, ...exportFilename(req.format, new Date(startedAt)) })
+        }
+        const active = writer
+        if (active === undefined) throw new DomainError('database/internal', 'The export writer was not created.', {})
+        for (const row of batch.rows) buffer += active.row(row)
+        rows += batch.rows.length
+        yield* flush()
+      }
+      if (writer === undefined) throw new DomainError('database/invalid-request', 'The statement returned no result set.', {})
+      buffer += writer.tail()
+      yield* flush()
+      yield Object.freeze({ type: 'export/done', rows, bytes, durationMs: this.#now() - startedAt })
+    } catch (error) {
+      // A stream cut short leaves the driver state in doubt only when a statement was interrupted.
+      completion = controller.signal.aborted ? 'unknown' : 'clean'
+      throw error
+    } finally {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', forward)
+      await releaseAfterRun(this.#provider, leased, completion).catch(() => 'destroyed' as const)
+    }
   }
 
   /* ---------- owner: EXPLAIN from the toolbar (M3 计划树) ---------- */
@@ -679,7 +864,11 @@ export class DatabaseService {
       throw new DomainError('database/invalid-request', 'The table returned no result set.', { database: ref.database, table: ref.table })
     }
     const page = this.#results.page(resultId, undefined, limit)
-    return Object.freeze({ columns, rows: rowsAsObjects(columns, page.rows), truncated: page.truncated, durationMs: final.durationMs })
+    const table = Object.freeze({ columns, rows: rowsAsObjects(columns, page.rows), truncated: page.truncated, durationMs: final.durationMs })
+    // The grid reads a table once: its result and the source the capped read left open go at once, so the
+    // connection is not held for a result nobody continues.
+    await this.#sources.release(resultId)
+    return table
   }
 
   /** Owner (workbench Remote): the parameterized statements an edit set would run; nothing is executed. */
@@ -747,6 +936,11 @@ export class DatabaseService {
     return this.#events.onEvent(listener)
   }
 
+  /** The result sources of this service (M4 round 14): what the client continues results through. */
+  get resultSources(): ResultSources {
+    return this.#sources
+  }
+
   activeRuns(): number {
     return this.#runs.activeCount()
   }
@@ -756,6 +950,7 @@ export class DatabaseService {
     this.#runs.cancelAll()
     await this.#tx.shutdown()
     await this.#browse.shutdown()
+    await this.#sources.closeAll()
     this.#results.sweepExpired()
   }
 }

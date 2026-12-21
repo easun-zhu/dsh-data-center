@@ -54,14 +54,16 @@ export function DataGrid({ tab, run, t, workbench, contextMenu, onViewValue }: R
   const [notice, setNotice] = useState<{ readonly text: string; readonly error: boolean } | null>(null)
   /** The cell the value viewer shows (M4 round 7, D26): the row's index in the tab's rows and the column's name. */
   const [viewing, setViewing] = useState<{ readonly row: number; readonly column: string } | null>(null)
+  /** 「查看全部」 in flight (M4 round 14): its controller stops the asking; the source stays usable. */
+  const [fetchingAll, setFetchingAll] = useState<AbortController | null>(null)
 
   const latest = useRef({ tab, view, applied })
   latest.current = { tab, view, applied }
 
   const update = (change: (current: GridView) => GridView): void => { results.setView(tab.key, change) }
-  /** Sorting or filtering a paged tab first pulls the rest of the bounded result, so the view covers everything the Host holds. */
+  /** Sorting or filtering a paged tab first pulls the rest of what the Host holds, so the view covers the fetched rows. */
   const updateOrdering = (change: (current: GridView) => GridView): void => {
-    if (latest.current.tab.nextCursor !== null) void results.fetchAll(tab.key).catch(() => undefined)
+    if (latest.current.tab.nextCursor !== null) void results.drain(tab.key).catch(() => undefined)
     update(change)
   }
 
@@ -226,14 +228,30 @@ export function DataGrid({ tab, run, t, workbench, contextMenu, onViewValue }: R
       {tab.rows.length > 0 && applied.rows.length === 0 && <div className="dc-muted" style={{ padding: '6px 10px', flex: 'none' }} data-dc-grid-no-match="">{t('grid.noMatch')}</div>}
 
       <VirtualTable columns={applied.columns} rows={applied.rows} rowNumbers={applied.indexes} header={t('results.rowNumber')} cellText={cellText} label={t('results.gridLabel', { title: tab.title })}
+        onEndReached={() => { if (tab.hasMore && !tab.loadingMore && !tab.fetchingAll && fetchingAll === null) void results.fetchNext(tab.key).catch(() => undefined) }}
         onViewValue={openValue} onCellDoubleClick={openValue} cellProps={cellProps} onCopyCell={(text) => { void copyText(text) }}
         sort={view.sort} onSort={(column, additive) => { updateOrdering((current) => toggleSort(current, column, additive)) }}
         widths={view.widths} onResize={(column, width) => { update((current) => setWidth(current, column, width === null ? autofitWidth(column) : width)) }}
         headerProps={headerProps} rowProps={rowProps} headerHint={t('grid.headerHint')} />
-      <div style={{ padding: '6px 10px', display: 'flex', gap: 12, alignItems: 'center', flex: 'none' }}>
-        {t('results.rows', { n: tab.rows.length, total: tab.bufferedRows })}
+      <div style={{ padding: '6px 10px', display: 'flex', gap: 12, alignItems: 'center', flex: 'none' }} data-dc-grid-status="">
+        {tab.rows.length >= tab.bufferedRows ? t('results.fetchedRows', { n: tab.bufferedRows }) : t('results.rows', { n: tab.rows.length, total: tab.bufferedRows })}
         {tab.truncated && <span className="dc-warn" title={tab.truncationReason} role="status">{t('results.truncated')}</span>}
-        {tab.nextCursor !== null && <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} disabled={tab.loadingMore} onClick={() => { void results.fetchAll(tab.key).catch(() => undefined) }} data-dc-grid-load-more="">{t('results.more.load')}</button>}
+        {tab.hasMore && !tab.truncated && (
+          <>
+            <span className="dc-muted" data-dc-grid-more="">{t('results.moreAvailable')}</span>
+            <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} disabled={tab.loadingMore || tab.fetchingAll || fetchingAll !== null} onClick={() => { void results.fetchNext(tab.key).catch(() => undefined) }} data-dc-grid-fetch-next="">{t('results.more.continue')}</button>
+            <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} disabled={tab.loadingMore || tab.fetchingAll || fetchingAll !== null}
+              onClick={() => { const controller = new AbortController(); setFetchingAll(controller); void results.fetchAll(tab.key, controller.signal).catch(() => undefined).finally(() => setFetchingAll(null)) }} data-dc-grid-fetch-all="">{t('results.more.all')}</button>
+            {tab.continuation === 'offset' && <span className="dc-muted" title={t('results.more.offsetHint')} data-dc-grid-offset-hint="">{t('results.more.offsetShort')}</span>}
+          </>
+        )}
+        {(tab.fetchingAll || fetchingAll !== null) && (
+          <span className="dc-muted" role="status" data-dc-grid-fetching="">
+            {t('results.more.fetching', { n: tab.bufferedRows })}
+            <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px', marginLeft: 6 }} onClick={() => { fetchingAll?.abort() }} data-dc-grid-fetch-stop="">{t('results.more.stop')}</button>
+          </span>
+        )}
+        {tab.sourceNotice && <span className="dc-warn" role="status" title={tab.sourceNotice.message} data-dc-grid-source-closed="">{t('results.more.sourceClosed')}</span>}
         <span className="dc-muted" style={{ marginLeft: 'auto' }} data-dc-grid-cell-hint="">{t('grid.cellHint')}</span>
         {tab.loadingMore && <span className="dc-muted">{t('results.loading')}</span>}
         {tab.error && <span className="dc-error">{tab.error.message}</span>}

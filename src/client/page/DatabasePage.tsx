@@ -155,9 +155,9 @@ function Layout(props: {
 
   return (
     <div data-dc-page="" className="dc-panel" style={{ flex: 1, paddingTop: 'var(--dsh-frame-top-clearance, 0px)' }}>
-      <div style={{ display: 'flex', flex: 1, minHeight: 0 }}>
+      <div className="dc-page-row" style={{ display: 'flex', flex: 1, minHeight: 0 }}>
         <ConnectionPanel t={t} useContextMenu={useContextMenu} openContextMenu={openContextMenu} />
-        <div className="dc-panel" style={{ flex: 1, minWidth: 0 }}>
+        <div className="dc-panel dc-workarea" data-dc-workarea="" style={{ flex: 1, minWidth: 0 }}>
           <Toolbar t={t} onRun={() => run('current')} onRunAll={() => run('all')} onExplain={explain} onFormat={format} onSendToAi={sendToAi}
             aiReady={quoteTargetOf(workbench.ai, connections.selectedId) !== undefined && workbench.aiSessions !== undefined} />
           <EditorTabs t={t} onRun={() => run('current')} onHandle={onHandle} />

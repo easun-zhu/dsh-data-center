@@ -135,6 +135,13 @@ test('AiSessions: an existing binding is retained as is; a new conversation is c
   assert.deepEqual(services.created, [{ agentPreset: DBA_PRESET }])
   sessions.openInMain(first.sessionId)
   assert.deepEqual(services.opened, ['s2'])
+
+  // The pane's pinned Workspace (M4 round 13) reaches create; '' falls back to the main view's rule.
+  services.services.preferredWorkspaceId = (pinned?: string) => pinned || 'ws-auto'
+  services.created.length = 0
+  await sessions.open('c1', { fresh: true, workspaceId: 'ws-9' })
+  await sessions.open('c1', { fresh: true, workspaceId: '' })
+  assert.deepEqual(services.created, [{ workspaceId: 'ws-9', agentPreset: DBA_PRESET }, { workspaceId: 'ws-auto', agentPreset: DBA_PRESET }])
   sessions.dispose()
   assert.ok(services.released.includes('s2'))
 })

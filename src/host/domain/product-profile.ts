@@ -85,9 +85,8 @@ const ADAPTERS: Readonly<Record<Engine, EngineAdapterDefinition>> = Object.freez
       oceanbase: Object.freeze({
         displayName: 'OceanBase (Oracle mode)',
         minimumVersion: '4.1',
-        capabilityNotes: 'Reuse the Oracle protocol adapter; discovered capabilities decide whether a DBMS_XPLAN/management feature is available.',
-        status: 'deferred' as const,
-        deferredReason: 'No OceanBase Oracle-mode environment is available to verify the thin driver; reopen once S5 can run against one.',
+        capabilityNotes: 'Reuse the Oracle protocol adapter through OBProxy or the observer; every Oracle-only dictionary read falls back to a simpler statement, estimated plans only (no DBMS_XPLAN).',
+        status: 'available' as const,
       }),
     }),
   }),
@@ -107,8 +106,8 @@ export function productKey(engine: Engine, flavor: Flavor): string {
 /**
  * Built from the four engine adapters. The six entries are four engines plus
  * two OceanBase compatibility modes; no adapter object is copied per flavor.
- * One of them (oracle+oceanbase) is deferred, not removed, so reopening it is
- * a one-line change once a verification environment exists.
+ * `deferred` stays in the model for a product that is modelled but must not
+ * open connections yet (D2's gate; none is deferred at present).
  */
 export const PRODUCT_PROFILES: readonly ProductProfile[] = Object.freeze(
   ENGINES.flatMap((engine) => {

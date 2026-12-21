@@ -5,11 +5,12 @@
  * preset and bound to the connection before it is shown (design §5.2 "先 bindSession 再显示 composer");
  * switching the connection switches the conversation.
  */
-import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import type { ErrorInfo } from '../../shared/index.ts'
-import { toErrorInfo, useStore, type SessionReferenceLike } from '../stores/index.ts'
+import { toErrorInfo, useStore, type SessionReferenceLike, type WorkspaceSourceLike } from '../stores/index.ts'
 import { ui, EnvTag, type Translate } from '../views/index.ts'
 import { useWorkbench } from './context.tsx'
+import { SPLITTER_STEP, Splitter } from './Splitter.tsx'
 
 /** The framework-wired session area the `main` slot receives when it declares a session-scoped child. */
 export interface SessionProviderLike {
@@ -27,7 +28,12 @@ export interface AiPanelProps {
   readonly SessionProvider: SessionProviderLike
 }
 
-const SPLITTER = 6
+/** The Workspace list for the picker, live; empty while the registry service is not mounted or has not answered. */
+function useWorkspaces(source: WorkspaceSourceLike | undefined): readonly { readonly workspaceId: string; readonly title: string }[] {
+  return useSyncExternalStore(source?.subscribe ?? noSubscription, () => source?.getSnapshot() ?? [], () => [])
+}
+
+const noSubscription = (): (() => void) => () => {}
 
 export function AiPanel(props: AiPanelProps): ReactNode {
   const { t, report, renderSlot, SessionProvider } = props
@@ -37,26 +43,12 @@ export function AiPanel(props: AiPanelProps): ReactNode {
   useEffect(() => { void workbench.ai.load() }, [workbench])
   const selected = connections.items.find((item) => item.id === connections.selectedId)
 
-  const drag = useRef<{ startX: number; startWidth: number } | null>(null)
-  const onSplitterDown = (event: ReactMouseEvent): void => {
-    event.preventDefault()
-    drag.current = { startX: event.clientX, startWidth: ai.width }
-    const move = (e: MouseEvent): void => {
-      if (drag.current === null) return
-      workbench.ai.setWidth(drag.current.startWidth - (e.clientX - drag.current.startX))
-    }
-    const up = (): void => {
-      drag.current = null
-      window.removeEventListener('mousemove', move)
-      window.removeEventListener('mouseup', up)
-    }
-    window.addEventListener('mousemove', move)
-    window.addEventListener('mouseup', up)
-  }
+  /** The width a drag starts from: the splitter reports travel since the press; left (−x) widens the pane. */
+  const dragStart = useRef(0)
 
   if (ai.collapsed) {
     return (
-      <div data-dc-ai-rail="" className="dc-panel" style={{ flex: 'none', width: 36, borderLeft: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', alignItems: 'center', paddingTop: 8 }}>
+      <div data-dc-ai-rail="" className="dc-panel" style={{ flex: 'none', width: 36, alignItems: 'center', paddingTop: 8 }}>
         <button type="button" className="dc-btn dc-btn-ghost" style={{ writingMode: 'vertical-rl', padding: '8px 2px' }} onClick={() => workbench.ai.setCollapsed(false)} title={t('ai.expand')} data-dc-ai-expand="">AI</button>
       </div>
     )
@@ -64,12 +56,11 @@ export function AiPanel(props: AiPanelProps): ReactNode {
 
   return (
     <div data-dc-ai-panel="" className="dc-panel" style={{ flex: 'none', width: ai.width, position: 'relative' }}>
-      <div
-        data-dc-ai-splitter=""
-        onMouseDown={(event) => { onSplitterDown(event) }}
-        style={{ position: 'absolute', left: -SPLITTER / 2, top: 0, bottom: 0, width: SPLITTER, cursor: 'col-resize', zIndex: 2 }}
-        title={t('ai.resize')}
-      />
+      <Splitter orientation="vertical" label={t('ai.resize')} testId="data-dc-ai-splitter"
+        style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: 6, zIndex: 2 }}
+        onDragStart={() => { dragStart.current = ai.width }}
+        onDrag={(dx) => workbench.ai.setWidth(dragStart.current - dx)}
+        onStep={(direction) => workbench.ai.setWidth(ai.width - direction * SPLITTER_STEP)} />
       <div className="dc-header" style={{ borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', flex: 'none' }}>
         <span className="dc-muted" style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 6 }} data-dc-ai-title="">{t('ai.title')}{selected === undefined ? '' : ` · ${selected.name}`}{selected !== undefined && <EnvTag environment={selected.environment} color={selected.color} />}</span>
         <button type="button" className="dc-btn dc-btn-ghost" onClick={() => workbench.ai.setCollapsed(true)} title={t('ai.collapse')} aria-label={t('ai.collapse')} data-dc-ai-collapse="">›</button>
@@ -86,12 +77,19 @@ export function AiPanel(props: AiPanelProps): ReactNode {
   )
 }
 
-/** The connection's conversation: resolved (or created and bound) on mount; released on unmount. */
+/**
+ * The connection's conversation: resolved (or created and bound) on mount; released on unmount. The
+ * header's Workspace picker (M4 round 13) says where 「新对话」 creates: the pinned Workspace, else the
+ * main view's (M2 finding 19); the choice is a persisted preference and never moves an existing
+ * conversation.
+ */
 function Conversation(props: AiPanelProps & { readonly connectionId: string; readonly connectionName: string }): ReactNode {
   const { t, report, renderSlot, SessionProvider, connectionId, connectionName } = props
   const workbench = useWorkbench()
   const sessions = workbench.aiSessions!
   const aiState = useStore(workbench.ai)
+  const preferences = useStore(workbench.preferences)
+  const workspaces = useWorkspaces(sessions.services.workspaces)
   const bindings = aiState.bindings
   const browse = useStore(workbench.browse)
   const connections = useStore(workbench.connections)
@@ -108,7 +106,8 @@ function Conversation(props: AiPanelProps & { readonly connectionId: string; rea
     freshNext.current = false
     setFailure(null)
     setReference(null)
-    sessions.open(connectionId, { fresh }).then(
+    // Read at creation time only: moving the picker must not recreate the conversation shown.
+    sessions.open(connectionId, { fresh, workspaceId: workbench.preferences.getSnapshot().ai.workspaceId }).then(
       (next) => {
         if (!alive) { sessions.release(next.sessionId); return }
         held = next.sessionId
@@ -143,9 +142,21 @@ function Conversation(props: AiPanelProps & { readonly connectionId: string; rea
 
   return (
     <>
-      <div className="dc-header" style={{ flex: 'none', gap: 6 }}>
+      <div className="dc-header" style={{ flex: 'none', gap: 6, flexWrap: 'wrap' }}>
         <button type="button" className="dc-btn" disabled={reference === null} onClick={() => { freshNext.current = true; setGeneration((count) => count + 1) }} title={t('ai.newConversationHint')} data-dc-ai-new="">{t('ai.newConversation')}</button>
-        <button type="button" className="dc-btn" disabled={reference === null} onClick={() => { if (reference !== null) sessions.openInMain(reference.sessionId) }} title={t('ai.openInMainHint')} data-dc-ai-open-main="">{t('ai.openInMain')}</button>
+        <select
+          className="dc-input"
+          style={{ flex: '0 1 160px', minWidth: 0 }}
+          value={preferences.ai.workspaceId}
+          onChange={(event) => { void workbench.preferences.saveAi({ workspaceId: event.target.value }) }}
+          disabled={workspaces.length === 0}
+          title={t('ai.workspaceHint')}
+          aria-label={t('ai.workspace')}
+          data-dc-ai-workspace=""
+        >
+          <option value="">{t('ai.workspaceFollow')}</option>
+          {workspaces.map((workspace) => <option key={workspace.workspaceId} value={workspace.workspaceId}>{workspace.title}</option>)}
+        </select>
         <select
           className="dc-input" style={{ marginLeft: 'auto', maxWidth: 160 }}
           value={binding?.database ?? ''}

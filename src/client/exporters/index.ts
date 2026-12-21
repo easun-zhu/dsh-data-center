@@ -5,7 +5,7 @@
  * exactly as the grid shows them: numbers and booleans typed, binary as a tagged `hex:` string, everything
  * else text, NULL as null.
  */
-import type { Engine, ResultCell, ResultColumn, ResultRow } from '../../shared/index.ts'
+import { csvCell, quoteDotted, sqlLiteral as sqlLiteralOf, tsvCell, type Engine, type ResultCell, type ResultColumn, type ResultRow } from '../../shared/index.ts'
 import { toHtml } from './html.ts'
 import { toXml } from './xml.ts'
 import { toXlsx } from './xlsx.ts'
@@ -93,12 +93,6 @@ export function exportRows(format: ExportFormat, columns: readonly ResultColumn[
 
 /* ---------- CSV (RFC 4180: CRLF, quotes doubled; a UTF-8 BOM so Excel reads the Chinese) ---------- */
 
-function csvCell(cell: ResultCell, nullText: string): string {
-  if (cell === null) return nullText
-  const text = String(cell)
-  return /[",\r\n]/.test(text) || text.trim() !== text ? `"${text.replaceAll('"', '""')}"` : text
-}
-
 export function toCsv(columns: readonly ResultColumn[], rows: readonly ResultRow[], nullText = ''): string {
   const lines = [columns.map((column) => csvCell(column.name, '')).join(',')]
   for (const row of rows) lines.push(columns.map((_column, index) => csvCell(row[index] ?? null, nullText)).join(','))
@@ -107,11 +101,6 @@ export function toCsv(columns: readonly ResultColumn[], rows: readonly ResultRow
 }
 
 /* ---------- TSV: what the clipboard wants (Excel / Numbers paste a tab-separated block into cells) ---------- */
-
-function tsvCell(cell: ResultCell, nullText: string): string {
-  // Tabs and line breaks inside a cell would split it in the paste target; spaces keep the block rectangular.
-  return cell === null ? nullText : String(cell).replace(/[\t\r\n]+/g, ' ')
-}
 
 /** Tab-separated, no quoting, NULL as the given text (empty by default, so a paste shows a blank cell). */
 export function toTsv(columns: readonly ResultColumn[], rows: readonly ResultRow[], nullText = ''): string {
@@ -143,16 +132,11 @@ export function toMarkdown(columns: readonly ResultColumn[], rows: readonly Resu
 /* ---------- INSERT statements: identifiers quoted per engine, values as SQL literals ---------- */
 
 export function quoteIdentifier(engine: Engine, identifier: string): string {
-  // A dotted name keeps its parts separately quoted: `db`.`table`.
-  return identifier.split('.').map((part) => engine === 'mysql' ? `\`${part.replaceAll('`', '``')}\`` : `"${part.replaceAll('"', '""')}"`).join('.')
+  return quoteDotted(engine, identifier)
 }
 
 export function sqlLiteral(engine: Engine, cell: ResultCell): string {
-  if (cell === null) return 'NULL'
-  if (typeof cell === 'number') return Number.isFinite(cell) ? String(cell) : 'NULL'
-  if (typeof cell === 'boolean') return engine === 'mysql' ? (cell ? '1' : '0') : (cell ? 'TRUE' : 'FALSE')
-  if (cell.startsWith('hex:')) return engine === 'mysql' ? `X'${cell.slice(4)}'` : `'\\x${cell.slice(4)}'::bytea`
-  return `'${cell.replaceAll("'", "''")}'`
+  return sqlLiteralOf(engine, cell)
 }
 
 export function toInserts(columns: readonly ResultColumn[], rows: readonly ResultRow[], engine: Engine, table: string, rowsPerStatement = 100): string {

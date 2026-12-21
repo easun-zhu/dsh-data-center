@@ -11,13 +11,13 @@ import {
   resolveProduct,
 } from '../../src/host/domain/product-profile.ts'
 
-test('engine+flavor: four engine adapters model six product profiles, five of them open for connections', () => {
+test('engine+flavor: four engine adapters model six product profiles, all six open for connections', () => {
   assert.deepEqual([...ENGINES], ['mysql', 'postgres', 'sqlite', 'oracle'])
   const keys = PRODUCT_PROFILES.map((profile) => profile.key).sort()
   assert.deepEqual(keys, ['mysql+native', 'mysql+oceanbase', 'oracle+native', 'oracle+oceanbase', 'postgres+native', 'sqlite+native'])
   assert.deepEqual(
     AVAILABLE_PRODUCT_PROFILES.map((profile) => profile.key).sort(),
-    ['mysql+native', 'mysql+oceanbase', 'oracle+native', 'postgres+native', 'sqlite+native'],
+    ['mysql+native', 'mysql+oceanbase', 'oracle+native', 'oracle+oceanbase', 'postgres+native', 'sqlite+native'],
   )
   assert.equal(new Set(PRODUCT_PROFILES.map((profile) => profile.engine)).size, 4)
   assert.deepEqual(
@@ -33,7 +33,7 @@ test('engine+flavor: OceanBase modes reuse a single adapter per engine instead o
   const mysqlNative = requireProduct('mysql', 'native')
   const mysqlOceanBase = requireProduct('mysql', 'oceanbase')
   const oracleNative = requireProduct('oracle', 'native')
-  const oracleOceanBase = resolveProduct('oracle', 'oceanbase')
+  const oracleOceanBase = requireProduct('oracle', 'oceanbase')
 
   assert.equal(mysqlNative.adapter, mysqlOceanBase.adapter)
   assert.equal(oracleNative.adapter, oracleOceanBase?.adapter)
@@ -41,20 +41,17 @@ test('engine+flavor: OceanBase modes reuse a single adapter per engine instead o
   assert.equal(mysqlOceanBase.adapter.driver, 'mysql2')
   assert.equal(oracleOceanBase?.adapter.driver, 'oracledb-thin')
   assert.match(mysqlOceanBase.capabilityNotes, /disable MySQL-8-only/)
+  assert.match(oracleOceanBase.capabilityNotes, /estimated plans only/)
 })
 
-test('engine+flavor: OceanBase in Oracle mode is deferred, not removed, until a verification environment exists', () => {
-  const deferred = resolveProduct('oracle', 'oceanbase')
-  assert.equal(deferred?.status, 'deferred')
-  assert.match(deferred?.deferredReason ?? '', /environment/)
-  assert.throws(
-    () => requireProduct('oracle', 'oceanbase'),
-    (error: unknown) => error instanceof DomainError
-      && error.code === 'database/unsupported'
-      && error.details.status === 'deferred'
-      && /not open for connections yet/.test(error.message),
-  )
+test('engine+flavor: OceanBase in Oracle mode is open for connections (M4 round 13), and the deferred gate stays in the model', () => {
+  const oracleOceanBase = resolveProduct('oracle', 'oceanbase')
+  assert.equal(oracleOceanBase?.status, 'available')
+  assert.equal(oracleOceanBase?.deferredReason, undefined)
+  assert.equal(requireProduct('oracle', 'oceanbase').displayName, 'OceanBase (Oracle mode)')
   assert.equal(requireProduct('mysql', 'oceanbase').status, 'available')
+  // The gate itself: a deferred profile would refuse with `status: 'deferred'` in details (D2); none is deferred now.
+  assert.equal(PRODUCT_PROFILES.some((profile) => profile.status === 'deferred'), false)
 })
 
 test('engine+flavor: unsupported combinations fail closed instead of guessing from a version string', () => {

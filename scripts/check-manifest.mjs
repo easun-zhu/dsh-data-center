@@ -57,7 +57,8 @@ const BUDGETS = [
   ['lib/client.js', 900 * 1024, 850 * 1024],
   ['lib/index.js', 3_200 * 1024, 3_000 * 1024],
   ['lib/tools.js', 40 * 1024, 32 * 1024],
-  ['lib/sqlite-runner.js', 4 * 1024, 3 * 1024],
+  // M4 round 14 (续取): the runner also speaks the cursor protocol (open / fetch / close), so 8 KiB.
+  ['lib/sqlite-runner.js', 8 * 1024, 6 * 1024],
 ]
 for (const [file, limit, warn] of BUDGETS) {
   if (!existsSync(file)) continue

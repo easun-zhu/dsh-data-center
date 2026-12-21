@@ -55,22 +55,45 @@ interface EntryProps {
 /** The session-scoped child slot of the main panel (design §5.1): declared here, rendered by the page. */
 const CONVERSATION_SLOT = 'database.ai.conversation'
 
-/** DSH's session / workspace services when they are mounted; the AI pane needs sessions and uiWorkspace. */
+/** DSH's session / workspace services when they are mounted; the AI pane needs sessions, uiWorkspace and the Workspace list. */
 function sessionServicesOf(ctx: Context): AiSessionServices | undefined {
   const sessions = ctx.get('sessions') as (AiSessionServices['sessions'] & {
     list?: { getSnapshot(): { byId?: Record<string, { id: string; retainedBy?: Record<string, number> }> } }
   }) | undefined
   const uiWorkspace = ctx.get('uiWorkspace') as AiSessionServices['uiWorkspace'] | undefined
-  const workspaces = ctx.get('workspaces') as { list?: { getSnapshot(): { items?: { workspaceId: string; sessionIds?: readonly string[]; updatedAt?: string }[] } } } | undefined
+  const workspaces = ctx.get('workspaces') as {
+    list?: {
+      getSnapshot(): { items?: { workspaceId: string; title?: string; sessionIds?: readonly string[]; updatedAt?: string }[] }
+      subscribe?(listener: () => void): () => void
+    }
+  } | undefined
   if (sessions === undefined || uiWorkspace === undefined) return undefined
+  // The picker's live list (M4 round 13): id and title per Workspace, cached on the registry's
+  // identity-stable snapshot so `useSyncExternalStore` sees one array until the list really changes.
+  let cache: { snapshot: unknown; items: { workspaceId: string; title: string }[] } | undefined
+  const workspaceItems = (): { workspaceId: string; title: string }[] => {
+    const snapshot = workspaces?.list?.getSnapshot()
+    if (cache?.snapshot === snapshot) return cache?.items ?? []
+    const items = (snapshot?.items ?? []).map((item) => ({ workspaceId: item.workspaceId, title: item.title || item.workspaceId }))
+    cache = { snapshot, items }
+    return items
+  }
   return {
     sessions,
     uiWorkspace,
-    preferredWorkspaceId: () => {
+    workspaces: workspaces?.list === undefined ? undefined : {
+      getSnapshot: workspaceItems,
+      subscribe: (listener) => workspaces.list!.subscribe?.(listener) ?? (() => {}),
+    },
+    /**
+     * The Workspace a new conversation joins: the pane's pinned choice while that Workspace still exists
+     * (M4 round 13), else the one the user is looking at (M2 finding 19) — the workspace holding the main
+     * view's current session, the row the main view retains — else the most recently updated one.
+     */
+    preferredWorkspaceId: (pinned?: string) => {
       const items = workspaces?.list?.getSnapshot().items ?? []
       if (items.length === 0) return undefined
-      // The workspace the user is looking at: the one holding the main view's current session (the row the
-      // main view retains). Fallback: the most recently updated workspace.
+      if (pinned !== undefined && pinned !== '' && items.some((item) => item.workspaceId === pinned)) return pinned
       const byId = sessions.list?.getSnapshot().byId ?? {}
       const mainSession = Object.values(byId).find((row) => (row.retainedBy?.mainView ?? 0) > 0)?.id
       const current = mainSession === undefined ? undefined : items.find((item) => item.sessionIds?.includes(mainSession))?.workspaceId

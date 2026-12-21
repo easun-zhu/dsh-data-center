@@ -1,7 +1,10 @@
 /**
- * Workspace toolbar (design §4): data source · database · run current · run all · stop · EXPLAIN / ANALYZE · commit mode · commit / rollback.
+ * Workspace toolbar (design §4) in two rows. The first row is where a run goes and how it starts — connection ·
+ * environment · database | run current · run all · stop — with the link state at the right. The second row holds
+ * the tools on the statement and the tab's transaction — explain · analyze · format · send to AI | commit mode ·
+ * commit · rollback — with the transaction state at the right.
  * 「执行当前」 runs the selection, else the statement at the caret (M4 round 1, D23); 「执行全部」 runs the whole tab.
- * Format arrives with M4; export lives on the result tabs (M3 round 5).
+ * Every label comes from the locale, so the bar follows the client's language; export lives on the result tabs (M3 round 5).
  * The database picker (M3 round 1) belongs to the active SQL tab: it lists the connection's databases, the
  * connection's configured database is the default, and a connection without one leaves the pick to the
  * user — the run is refused until a database is chosen, never silently run without one.
@@ -22,9 +25,8 @@ export function tabDatabaseOf(tab: { kind: string; database?: { connectionId: st
 }
 
 /**
- * Toolbar controls keep their size: the row wraps onto a second line instead of squeezing a button until
- * its label folds or the right end of the bar is clipped (the bar holds both run buttons, stop, two
- * explains and three transaction controls besides two pickers).
+ * Toolbar controls keep their size: a row wraps as a last resort instead of squeezing a button until its
+ * label folds or the right end of the bar is clipped.
  */
 const button = { flex: 'none', whiteSpace: 'nowrap' } as const
 const picker = { flex: 'none' } as const
@@ -92,57 +94,64 @@ export function Toolbar(props: {
       ? outcome === undefined ? t('tx.manualHint') : t(`tx.outcome.${outcome.kind}`)
       : outcome === undefined ? null : t(`tx.outcome.${outcome.kind}`)
   return (
-    <div className="dc-header" style={{ borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', flex: 'none', flexWrap: 'wrap', rowGap: 4, gap: 6 }} data-dc-toolbar="">
-      <select className="dc-input" style={{ ...picker, width: 200 }} value={connections.selectedId ?? ''} data-dc-connection-pick=""
-        onChange={(e) => { const id = e.target.value; if (id === '') void workbench.connections.select(null); else void workbench.connections.activate(id) }} disabled={connections.phase !== 'ready'}>
-        <option value="">{t(connections.items.length === 0 ? 'connections.empty' : 'connections.pick')}</option>
-        {connections.items.map((item) => <option key={item.id} value={item.id}>{item.name}{item.environment === '' ? '' : ` · ${item.environment}`}{item.readOnly ? ` · ${t('connections.readOnlyShort')}` : ''}</option>)}
-      </select>
-      {/* D27: the environment pill sits beside the picker — a native <select> cannot host one inside its option text. */}
-      {selected !== undefined && selected.environment !== '' && <EnvTag environment={selected.environment} color={selected.color} />}
-      <select
-        className="dc-input"
-        style={{ ...picker, width: 180, ...(database === null && selected !== undefined ? { borderColor: 'var(--dsw-alias-state-error-primary)' } : {}) }}
-        value={database ?? ''}
-        onChange={(e) => pickDatabase(e.target.value)}
-        disabled={selected === undefined}
-        title={t('editor.databaseHint')}
-        data-dc-database=""
-        data-dc-database-missing={database === null && selected !== undefined ? '' : undefined}
-        aria-invalid={database === null && selected !== undefined}
-        aria-label={t('editor.databaseHint')}
-      >
-        {selected !== undefined && selected.database === '' && <option value="">{t('editor.pickDatabase')}</option>}
-        {selected !== undefined && selected.database !== '' && <option value={selected.database}>{selected.database}{t('editor.defaultSuffix')}</option>}
-        {databases.filter((item) => item.name !== selected?.database).map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
-        {selected !== undefined && databases.length === 0 && (entry?.loadingDatabases ?? false) && <option value="" disabled>{t('status.loading')}</option>}
-      </select>
-      <button type="button" className="dc-btn dc-btn-primary" style={button} onClick={onRun} disabled={running} title={selected === undefined ? t('run.noConnection') : t('toolbar.runHint')} data-dc-run="">{t('toolbar.run')}</button>
-      <button type="button" className="dc-btn" style={button} onClick={onRunAll} disabled={running} title={selected === undefined ? t('run.noConnection') : t('toolbar.runAllHint')} data-dc-run-all="">{t('toolbar.runAll')}</button>
-      <button type="button" className="dc-btn" style={button} onClick={() => { void stop() }} disabled={!running} data-dc-stop="">{t('toolbar.stop')}</button>
-      <button type="button" className="dc-btn" style={button} onClick={() => onExplain(false)} disabled={running || selected === undefined || sqlTab === undefined || sqlTab.text.trim() === '' || results.tabs.some((tab) => tab.kind === 'plan' && tab.loadingMore)} title={t('toolbar.explainHint')} data-dc-explain="">{t('toolbar.explain')}</button>
-      <button type="button" className="dc-btn" style={button} onClick={() => onExplain(true)} disabled={running || selected === undefined || sqlTab === undefined || sqlTab.text.trim() === '' || results.tabs.some((tab) => tab.kind === 'plan' && tab.loadingMore)} title={t('toolbar.analyzeHint')} data-dc-analyze="">{t('toolbar.analyze')}</button>
-      <button type="button" className="dc-btn" style={button} onClick={onFormat} disabled={sqlTab === undefined || sqlTab.text.trim() === ''} title={t('toolbar.formatHint')} data-dc-format="">{t('toolbar.format')}</button>
-      <button type="button" className="dc-btn" style={button} onClick={onSendToAi} disabled={selected === undefined || !aiReady} title={aiReady ? t('toolbar.sendToAiHint') : t('toolbar.sendToAiNoBinding')} data-dc-send-ai="">{t('toolbar.sendToAi')}</button>
-      {sqlTab !== undefined && (
-        <>
-          <span style={{ width: 1, alignSelf: 'stretch', background: 'var(--dsw-alias-border-l3)', margin: '2px 2px' }} />
-          <button type="button" className="dc-btn" style={button} onClick={() => { void toggleAutoCommit() }} disabled={txBusy}
-            title={t('tx.autoCommitHint')} aria-pressed={manual} data-dc-auto-commit={manual ? 'manual' : 'auto'}>
-            {manual ? t('tx.manual') : t('tx.autoCommit')}
-          </button>
-          <button type="button" className="dc-btn" style={button} onClick={() => { void workbench.transactions.commit(sqlTab.id) }} disabled={tx === undefined || txBusy} title={t('tx.commitHint')} data-dc-tx-commit="">{t('tx.commit')}</button>
-          <button type="button" className="dc-btn" style={button} onClick={() => { void workbench.transactions.rollback(sqlTab.id) }} disabled={tx === undefined || txBusy} title={t('tx.rollbackHint')} data-dc-tx-rollback="">{t('tx.rollback')}</button>
-        </>
-      )}
-      <span className={cx(linkError !== null ? 'dc-error' : 'dc-muted')} style={{ marginLeft: 'auto' }} data-dc-run-state="" data-dc-link-state={link?.state ?? 'disconnected'} title={linkError ?? undefined}>
-        {status}
-      </span>
-      {txSegment !== null && (
-        <span className={cx(tx === undefined && 'dc-muted')} style={tx !== undefined ? { color: 'var(--dsw-alias-label-primary)', fontWeight: 500 } : undefined} data-dc-tx-state={tx === undefined ? 'none' : 'active'} data-dc-tx-statements={tx?.statements ?? 0}>
-          {txSegment}
+    <div className="dc-toolbar" data-dc-toolbar="">
+      {/* Row 1 — the target and the run: where the statements go, then how they start; the link state sits at the right. */}
+      <div className="dc-toolbar-row" data-dc-toolbar-row="target">
+        <select className="dc-input" style={{ ...picker, width: 200 }} value={connections.selectedId ?? ''} data-dc-connection-pick=""
+          onChange={(e) => { const id = e.target.value; if (id === '') void workbench.connections.select(null); else void workbench.connections.activate(id) }} disabled={connections.phase !== 'ready'}>
+          <option value="">{t(connections.items.length === 0 ? 'connections.empty' : 'connections.pick')}</option>
+          {connections.items.map((item) => <option key={item.id} value={item.id}>{item.name}{item.environment === '' ? '' : ` · ${item.environment}`}{item.readOnly ? ` · ${t('connections.readOnlyShort')}` : ''}</option>)}
+        </select>
+        {/* D27: the environment pill sits beside the picker — a native <select> cannot host one inside its option text. */}
+        {selected !== undefined && selected.environment !== '' && <EnvTag environment={selected.environment} color={selected.color} />}
+        <select
+          className="dc-input"
+          style={{ ...picker, width: 180, ...(database === null && selected !== undefined ? { borderColor: 'var(--dsw-alias-state-error-primary)' } : {}) }}
+          value={database ?? ''}
+          onChange={(e) => pickDatabase(e.target.value)}
+          disabled={selected === undefined}
+          title={t('editor.databaseHint')}
+          data-dc-database=""
+          data-dc-database-missing={database === null && selected !== undefined ? '' : undefined}
+          aria-invalid={database === null && selected !== undefined}
+          aria-label={t('editor.databaseHint')}
+        >
+          {selected !== undefined && selected.database === '' && <option value="">{t('editor.pickDatabase')}</option>}
+          {selected !== undefined && selected.database !== '' && <option value={selected.database}>{selected.database}{t('editor.defaultSuffix')}</option>}
+          {databases.filter((item) => item.name !== selected?.database).map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
+          {selected !== undefined && databases.length === 0 && (entry?.loadingDatabases ?? false) && <option value="" disabled>{t('status.loading')}</option>}
+        </select>
+        <span className="dc-divider" aria-hidden="true" />
+        <button type="button" className="dc-btn dc-btn-primary" style={button} onClick={onRun} disabled={running} title={selected === undefined ? t('run.noConnection') : t('toolbar.runHint')} data-dc-run="">{t('toolbar.run')}</button>
+        <button type="button" className="dc-btn" style={button} onClick={onRunAll} disabled={running} title={selected === undefined ? t('run.noConnection') : t('toolbar.runAllHint')} data-dc-run-all="">{t('toolbar.runAll')}</button>
+        <button type="button" className="dc-btn" style={button} onClick={() => { void stop() }} disabled={!running} data-dc-stop="">{t('toolbar.stop')}</button>
+        <span className={cx(linkError !== null ? 'dc-error' : 'dc-muted')} style={{ marginLeft: 'auto' }} data-dc-run-state="" data-dc-link-state={link?.state ?? 'disconnected'} title={linkError ?? undefined}>
+          {status}
         </span>
-      )}
+      </div>
+      {/* Row 2 — the tools on the statement and the tab's transaction; the transaction state sits at the right. */}
+      <div className="dc-toolbar-row" data-dc-toolbar-row="tools">
+        <button type="button" className="dc-btn" style={button} onClick={() => onExplain(false)} disabled={running || selected === undefined || sqlTab === undefined || sqlTab.text.trim() === '' || results.tabs.some((tab) => tab.kind === 'plan' && tab.loadingMore)} title={t('toolbar.explainHint')} data-dc-explain="">{t('toolbar.explain')}</button>
+        <button type="button" className="dc-btn" style={button} onClick={() => onExplain(true)} disabled={running || selected === undefined || sqlTab === undefined || sqlTab.text.trim() === '' || results.tabs.some((tab) => tab.kind === 'plan' && tab.loadingMore)} title={t('toolbar.analyzeHint')} data-dc-analyze="">{t('toolbar.analyze')}</button>
+        <button type="button" className="dc-btn" style={button} onClick={onFormat} disabled={sqlTab === undefined || sqlTab.text.trim() === ''} title={t('toolbar.formatHint')} data-dc-format="">{t('toolbar.format')}</button>
+        <button type="button" className="dc-btn" style={button} onClick={onSendToAi} disabled={selected === undefined || !aiReady} title={aiReady ? t('toolbar.sendToAiHint') : t('toolbar.sendToAiNoBinding')} data-dc-send-ai="">{t('toolbar.sendToAi')}</button>
+        {sqlTab !== undefined && (
+          <>
+            <span className="dc-divider" aria-hidden="true" />
+            <button type="button" className="dc-btn" style={button} onClick={() => { void toggleAutoCommit() }} disabled={txBusy}
+              title={t('tx.autoCommitHint')} aria-pressed={manual} data-dc-auto-commit={manual ? 'manual' : 'auto'}>
+              {manual ? t('tx.manual') : t('tx.autoCommit')}
+            </button>
+            <button type="button" className="dc-btn" style={button} onClick={() => { void workbench.transactions.commit(sqlTab.id) }} disabled={tx === undefined || txBusy} title={t('tx.commitHint')} data-dc-tx-commit="">{t('tx.commit')}</button>
+            <button type="button" className="dc-btn" style={button} onClick={() => { void workbench.transactions.rollback(sqlTab.id) }} disabled={tx === undefined || txBusy} title={t('tx.rollbackHint')} data-dc-tx-rollback="">{t('tx.rollback')}</button>
+          </>
+        )}
+        {txSegment !== null && (
+          <span className={cx(tx === undefined && 'dc-muted')} style={{ marginLeft: 'auto', ...(tx !== undefined ? { color: 'var(--dsw-alias-label-primary)', fontWeight: 500 } : {}) }} data-dc-tx-state={tx === undefined ? 'none' : 'active'} data-dc-tx-statements={tx?.statements ?? 0}>
+            {txSegment}
+          </span>
+        )}
+      </div>
     </div>
   )
 }

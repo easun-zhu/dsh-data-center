@@ -3,7 +3,7 @@
  * bound to plugin Config. The note above the switches is the D3 contract with the user.
  */
 import { useEffect, useState, type ReactNode } from 'react'
-import type { AiPolicySettings, FormatPreferences } from '../../shared/index.ts'
+import { RESULTS_RANGES, type AiPolicySettings, type FormatPreferences } from '../../shared/index.ts'
 import { errorText, useStore, type Workbench } from '../stores/index.ts'
 import { ConfirmDialog, ui, type Translate } from '../views/index.ts'
 import { useWorkbench, WorkbenchProvider } from './context.tsx'
@@ -12,6 +12,29 @@ import { ErrorBoundary } from './ErrorBoundary.tsx'
 const SWITCHES: readonly (keyof AiPolicySettings)[] = [
   'allowInsert', 'allowUpdate', 'allowDelete', 'allowCreate', 'allowAlter', 'allowDrop', 'allowGrant', 'allowCall', 'allowMaintain', 'allowOther', 'confirmBeforeRun', 'confirmNoWhere',
 ]
+
+const FETCH_SIZES: readonly number[] = [50, 100, 200, 500, 1000, 2000, 5000]
+
+/** A whole-number field that commits on blur or Enter, clamped into its range (typing never saves a half number). */
+function NumberField(props: { readonly label: string; readonly value: number; readonly min: number; readonly max: number; readonly onCommit: (value: number) => void; readonly testId: string }): ReactNode {
+  const [text, setText] = useState(String(props.value))
+  useEffect(() => { setText(String(props.value)) }, [props.value])
+  const commit = (): void => {
+    const parsed = Number(text)
+    if (!Number.isFinite(parsed)) { setText(String(props.value)); return }
+    const clamped = Math.min(props.max, Math.max(props.min, Math.trunc(parsed)))
+    setText(String(clamped))
+    if (clamped !== props.value) props.onCommit(clamped)
+  }
+  return (
+    <label style={ui.row}>
+      <span className="dc-label">{props.label}</span>
+      <input type="number" className="dc-input" style={{ width: 120 }} value={text} min={props.min} max={props.max} data-dc-results-field={props.testId}
+        onChange={(event) => { setText(event.target.value) }} onBlur={commit}
+        onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); commit() } }} />
+    </label>
+  )
+}
 
 export function SettingsSection(props: { readonly t: Translate }): ReactNode {
   const { t } = props
@@ -55,6 +78,20 @@ export function SettingsSection(props: { readonly t: Translate }): ReactNode {
           {(['2', '4', 'tab'] as const).map((value) => <option key={value} value={value}>{t(`settings.format.indent.${value}`)}</option>)}
         </select>
       </label>
+      <h4 className="dc-header" style={{ paddingLeft: 0, paddingTop: 10 }} data-dc-settings-results="">{t('settings.results')}</h4>
+      <p className="dc-muted" style={{ margin: 0 }}>{t('settings.results.note')}</p>
+      <label style={ui.row}>
+        <span className="dc-label">{t('settings.results.fetchSize')}</span>
+        <select className="dc-input" style={{ width: 'auto' }} value={String(preferences.results.fetchSize)} data-dc-results-fetch-size=""
+          onChange={(event) => { void workbench.preferences.saveResults({ fetchSize: Number(event.target.value) }) }}>
+          {!FETCH_SIZES.includes(preferences.results.fetchSize) && <option value={preferences.results.fetchSize}>{t('settings.results.rows', { n: preferences.results.fetchSize })}</option>}
+          {FETCH_SIZES.map((value) => <option key={value} value={value}>{t('settings.results.rows', { n: value })}</option>)}
+        </select>
+      </label>
+      <NumberField label={t('settings.results.maxRows')} value={preferences.results.maxRows} min={RESULTS_RANGES.maxRows[0]} max={RESULTS_RANGES.maxRows[1]} testId="max-rows"
+        onCommit={(value) => { void workbench.preferences.saveResults({ maxRows: value }) }} />
+      <NumberField label={t('settings.results.maxMb')} value={preferences.results.maxMb} min={RESULTS_RANGES.maxMb[0]} max={RESULTS_RANGES.maxMb[1]} testId="max-mb"
+        onCommit={(value) => { void workbench.preferences.saveResults({ maxMb: value }) }} />
       <h4 className="dc-header" style={{ paddingLeft: 0, paddingTop: 10 }} data-dc-settings-history="">{t('settings.history')}</h4>
       <p className="dc-muted" style={{ margin: 0 }}>{t('settings.history.note')}</p>
       <label style={ui.row}>

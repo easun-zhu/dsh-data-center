@@ -27,6 +27,7 @@ import { summarizePlan } from './plan-summary.ts'
 import { assertPreparedRunUnchanged, describePolicyReasons, prepareRun, type PreparedConnection, type PreparedRun, type PreparedStatementInput, type PrepareResult } from './prepared-run.ts'
 import type { PolicyDecision, PolicyReason, PolicyService } from './policy.ts'
 import type { ResultStore } from './result-store.ts'
+import type { ResultSources } from './result-sources.ts'
 import type { PerRunConnectionProvider } from './run-connection.ts'
 import type { AnalyzedStatement } from './sql-risk.ts'
 import { analyzeToolSql, executeStopOnError, inspectRequest, readMaxRows, toolTarget, validateToolShape, type AgentToolName, type InspectRequest, type SqlAgentToolName } from './tool-surface.ts'
@@ -41,6 +42,8 @@ export interface AgentGatewayDeps {
   readonly provider: PerRunConnectionProvider
   readonly runner: RunRunner
   readonly results: ResultStore
+  /** Where a cut result's cursor went (M4 round 14); the agent reads a result once, so it releases the source right after. */
+  readonly sources?: ResultSources
   readonly limits: ExecutionLimits
   readonly newId?: () => string
 }
@@ -134,6 +137,7 @@ export class AgentGateway {
   readonly #provider: PerRunConnectionProvider
   readonly #runner: RunRunner
   readonly #results: ResultStore
+  readonly #sources: ResultSources | undefined
   readonly #limits: ExecutionLimits
   readonly #newId: () => string
 
@@ -145,6 +149,7 @@ export class AgentGateway {
     this.#provider = deps.provider
     this.#runner = deps.runner
     this.#results = deps.results
+    this.#sources = deps.sources
     this.#limits = deps.limits
     this.#newId = deps.newId ?? randomUUID
   }
@@ -254,9 +259,11 @@ export class AgentGateway {
           columns: Object.freeze(columns.map((column) => Object.freeze({ ...column }))),
           rows: Object.freeze(page.rows.map((row) => Object.freeze([...row].map((cell) => clipCell(cell, this.#limits.maxCellBytes))) as ResultRow)),
           rowCount: page.bufferedRows,
-          truncated: page.truncated,
+          // The store's cut or the driver's (the server-side cap, 续取 not being the agent's road).
+          truncated: page.truncated || report.truncated === true,
         }))
-        this.#results.release(report.resultId)
+        if (this.#sources !== undefined) await this.#sources.release(report.resultId)
+        else this.#results.release(report.resultId)
       }
       statements.push(Object.freeze({
         index: report.index, sql: report.rawSql, categories: Object.freeze([...report.categories]), status: report.status,

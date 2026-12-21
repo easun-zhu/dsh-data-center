@@ -59,9 +59,39 @@ test('connections: save writes the password to the credential store under the re
   assert.equal((await store.get('c-1'))?.name, 'renamed')
 })
 
-test('connections: a deferred product fails closed and nothing is saved', async () => {
+test('connections: a saved record that moves to another reference takes its password along (M4 round 13)', async () => {
+  const { reg, credentials } = registry()
+  await reg.save({ ...TEST_INPUT, name: 'local84' }, 's3cret')
+  // A rename onto the derived reference: the stored value is copied, the unshared old reference dropped.
+  const renamed = await reg.save({ ...TEST_INPUT, id: 'c-1', name: 'local84-prod', auth: { kind: 'env', passwordRef: 'DC_DB_LOCAL84_PROD_PASSWORD' } })
+  assert.equal(renamed.credentialConfigured, true)
+  assert.equal(credentials.values.get('DC_DB_LOCAL84_PROD_PASSWORD'), 's3cret')
+  assert.deepEqual(credentials.removed, ['DC_DB_TEST_PASSWORD'])
+  // A value already provided under the new name (the environment, typically) is left to it.
+  credentials.values.set('DC_DB_PROVIDED_PASSWORD', 'from-env')
+  await reg.save({ ...TEST_INPUT, id: 'c-1', auth: { kind: 'env', passwordRef: 'DC_DB_PROVIDED_PASSWORD' } })
+  assert.equal(credentials.values.get('DC_DB_PROVIDED_PASSWORD'), 'from-env')
+  assert.deepEqual(credentials.removed.slice(-1), ['DC_DB_LOCAL84_PROD_PASSWORD'])
+  // A typed password wins over the copy.
+  await reg.save({ ...TEST_INPUT, id: 'c-1', auth: { kind: 'env', passwordRef: 'DC_DB_TYPED_PASSWORD' } }, 'typed')
+  assert.equal(credentials.values.get('DC_DB_TYPED_PASSWORD'), 'typed')
+  assert.deepEqual(credentials.removed.slice(-1), ['DC_DB_PROVIDED_PASSWORD'])
+  // 「无密码」: the record stops using a reference; an unshared one is dropped.
+  await reg.save({ ...TEST_INPUT, id: 'c-1', auth: { kind: 'none' } })
+  assert.deepEqual(credentials.removed.slice(-1), ['DC_DB_TYPED_PASSWORD'])
+  // Another record on the old reference keeps it: only the copy happens.
+  await reg.save({ ...TEST_INPUT, name: 'shared-a' }, 'shared')
+  await reg.save({ ...TEST_INPUT, name: 'shared-b' }, 'shared')
+  const removedBefore = credentials.removed.length
+  await reg.save({ ...TEST_INPUT, id: 'c-2', auth: { kind: 'env', passwordRef: 'DC_DB_SHARED_A_PASSWORD' } })
+  assert.equal(credentials.values.get('DC_DB_SHARED_A_PASSWORD'), 'shared')
+  assert.equal(credentials.values.has('DC_DB_TEST_PASSWORD'), true, 'c-3 still names the old reference')
+  assert.deepEqual(credentials.removed.slice(removedBefore), [], 'nothing dropped while another record names it')
+})
+
+test('connections: an unsupported engine/flavor combination fails closed and nothing is saved', async () => {
   const { reg, store } = registry()
-  const code = await codeOf(reg.save({ ...TEST_INPUT, engine: 'oracle', flavor: 'oceanbase' }))
+  const code = await codeOf(reg.save({ ...TEST_INPUT, engine: 'postgres', flavor: 'oceanbase' }))
   assert.equal(code, 'database/unsupported')
   assert.equal((await store.list()).length, 0)
 })

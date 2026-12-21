@@ -69,7 +69,7 @@ export class ResultStore {
   readonly #ttlMs: number
   readonly #maxRows: number
   readonly #maxBytes: number
-  readonly #maxTotalBytes: number
+  #maxTotalBytes: number
   #totalBytes = 0
 
   constructor(options: ResultStoreOptions = {}) {
@@ -97,6 +97,11 @@ export class ResultStore {
       truncated: false,
     })
     return id
+  }
+
+  /** The whole-store byte budget (M4 round 14: the service keeps it at four single-result budgets). */
+  configureTotalBytes(maxTotalBytes: number): void {
+    this.#maxTotalBytes = positiveInteger(maxTotalBytes, 'maxTotalBytes')
   }
 
   /**

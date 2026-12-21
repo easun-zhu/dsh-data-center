@@ -8,7 +8,7 @@ import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typer
 import { createAdapterRegistry } from '../adapters/index.ts'
 import { resolveLimits } from '../config.ts'
 import {
-  DEFAULT_AI_POLICY, ConnectionRegistry, DatabaseService, ExecutionHistory, PolicyService, SessionBindings,
+  DEFAULT_AI_POLICY, ConnectionRegistry, DatabaseService, ExecutionHistory, PolicyService, ResultStore, SessionBindings,
   callerFromAuthenticatedPeer,
   type Caller,
 } from '../domain/index.ts'
@@ -18,8 +18,10 @@ import {
 } from '../storage/index.ts'
 import {
   DomainError,
-  type AiPolicy, type AiPolicySettings, type BrowseState, type ConnectionInput, type ConnectionView, type DatabaseObject, type EditorLayout, type FormatPreferences,
-  type DbSessionInfo, type HistoryEntry, type HistoryOptions, type ObjectHit, type ObjectSearchRequest, type ResultPage, type RoutineObject, type RoutineRef, type RoutineSource,
+  type AiPolicy, type AiPolicySettings, type AiPreferences, type BrowseState, type ConnectionInput, type ConnectionView, type DatabaseObject, type EditorLayout, type FormatPreferences,
+  type DbSessionInfo, type ExportStreamEvent, type ExportStreamRequest, type HistoryEntry, type HistoryOptions, type ObjectHit, type ObjectSearchRequest, type ResultAppend, type ResultFetchEvent,
+  type ResultPage, type ResultsPreferences,
+  type RoutineObject, type RoutineRef, type RoutineSource,
   type RunEvent, type RunRequest, type RunStatus, type ServerInfo, type SessionBinding, type TableDescription,
   type TableEditPreview, type TableEditRequest, type TableEditResult, type TableObject, type TableRef, type TableRowPage, type TxEvent, type TxView,
   type WorkbenchExplainRequest, type WorkbenchExplainResult,
@@ -100,6 +102,10 @@ export class DatabaseController extends TypertRemoteService {
     bindings.restore(await bindingStore.list())
     this.historyStore = new DomainHistoryStore(domain)
     const preferences = this.preferences
+    // The store's own ceilings are the hard maximums of the result preferences; the per-result budget
+    // comes from them at run time (M4 round 14). Results outlive the run's connection but not the tab
+    // they are shown in for long: 30 minutes, the page reads keep them alive.
+    const results = new ResultStore({ maxRowsPerResult: 1_000_000, maxBytesPerResult: 4_096 * 1024 * 1024, maxTotalBytes: 16 * 1024 * 1024 * 1024, ttlMs: 30 * 60_000 })
     this.domainService = new DatabaseService({
       connections: new ConnectionRegistry({
         store: new DomainConnectionStore(domain),
@@ -108,6 +114,8 @@ export class DatabaseController extends TypertRemoteService {
       }),
       policy,
       limits: resolveLimits(undefined),
+      results,
+      resultsOptions: () => preferences.resultsOptions(),
       bindings,
       bindingStore,
       // The history switch is read per run (a cheap in-memory record read), so a flip in the settings applies at once.
@@ -308,6 +316,48 @@ export class DatabaseController extends TypertRemoteService {
     return this.guarded((service, caller) => service.resultPage(caller, runId, resultId, cursor, limit))
   }
 
+  /** 「下一页」 (M4 round 14): one batch appended to the result; the client reads it with resultPage. */
+  @Remote
+  resultFetchMore(runId: string, resultId: string, count?: number): Promise<ResultAppend> {
+    return this.guarded((service, caller) => service.resultFetchMore(caller, runId, resultId, count))
+  }
+
+  /** 「查看全部」: batch after batch, one event each, until the source ends, the budget is hit, or the signal aborts. */
+  @Remote({ mode: 'stream' })
+  async *fetchResults(runId: string, resultId: string, signal: AbortSignal): AsyncIterable<ResultFetchEvent> {
+    const service = await this.service()
+    const caller = this.caller()
+    try {
+      for await (const event of service.resultFetchAll(caller, runId, resultId, signal)) yield event
+    } catch (error) {
+      throw toRemote(error)
+    }
+  }
+
+  /** The client closed a result tab: the source and the rows go; a run with no result left gives its connection back. */
+  @Remote
+  releaseResult(runId: string, resultId: string): Promise<void> {
+    return this.guarded((service, caller) => service.releaseResult(caller, runId, resultId))
+  }
+
+  /** Every result of a run is gone (a new run replaced the tabs, 清除): sources, rows and the held connection go. */
+  @Remote
+  releaseResults(runId: string): Promise<void> {
+    return this.guarded((service, caller) => service.releaseResults(caller, runId))
+  }
+
+  /** The streaming export (M4 round 14): the result's statement off a fresh cursor, as base64 chunks, until `signal` aborts. */
+  @Remote({ mode: 'stream' })
+  async *exportStream(req: ExportStreamRequest, signal: AbortSignal): AsyncIterable<ExportStreamEvent> {
+    const service = await this.service()
+    const caller = this.caller()
+    try {
+      for await (const event of service.exportStream(caller, req, signal)) yield event
+    } catch (error) {
+      throw toRemote(error)
+    }
+  }
+
   /** The toolbar's EXPLAIN (M3 计划树): one statement through the planner facet; ANALYZE only for plain reads. */
   @Remote
   explain(req: WorkbenchExplainRequest): Promise<WorkbenchExplainResult> {
@@ -371,6 +421,17 @@ export class DatabaseController extends TypertRemoteService {
     return this.guarded(async () => { await this.preferences!.saveFormatOptions(options) })
   }
 
+  /** The AI pane options (M4 round 13): the Workspace 「新对话」 creates conversations in; null before the first save. */
+  @Remote
+  aiOptions(): Promise<AiPreferences | null> {
+    return this.guarded(async () => this.preferences!.aiOptions())
+  }
+
+  @Remote
+  saveAiOptions(options: AiPreferences): Promise<void> {
+    return this.guarded(async () => { await this.preferences!.saveAiOptions(options) })
+  }
+
   /* ---------- execution history (M4 round 6, D29): the owner's manual runs, newest first ---------- */
 
   /**
@@ -404,6 +465,17 @@ export class DatabaseController extends TypertRemoteService {
   @Remote
   saveHistoryOptions(options: HistoryOptions): Promise<void> {
     return this.guarded(async () => { await this.preferences!.saveHistoryOptions(options) })
+  }
+
+  /** The result-set options (M4 round 14); null before the first save — which means the defaults. */
+  @Remote
+  resultsOptions(): Promise<ResultsPreferences | null> {
+    return this.guarded(async () => this.preferences!.resultsOptions())
+  }
+
+  @Remote
+  saveResultsOptions(options: ResultsPreferences): Promise<void> {
+    return this.guarded(async () => { await this.preferences!.saveResultsOptions(options) })
   }
 
   /* ---------- conversation ↔ connection bindings (design §5.2) ---------- */

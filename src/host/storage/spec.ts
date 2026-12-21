@@ -10,7 +10,7 @@
  */
 import { defineDomain, domainTable, type DomainSpec } from '@deepseek-ai/dsh-storage-domain'
 import z, { type ZodType } from 'zod'
-import type { AiPolicy, EditorLayout, FormatPreferences, SessionBinding } from '../../shared/index.ts'
+import type { AiPolicy, AiPreferences, EditorLayout, FormatPreferences, ResultsPreferences, SessionBinding } from '../../shared/index.ts'
 import type { ConnectionRecord } from '../domain/index.ts'
 
 const engine = z.enum(['mysql', 'postgres', 'sqlite', 'oracle'])
@@ -93,11 +93,27 @@ export interface Preferences {
   readonly format?: FormatPreferences | null
   /** Added in M4 round 6 (execution history switch, D29); absent means enabled, the default. */
   readonly history?: { readonly enabled: boolean } | null
+  /** Added in M4 round 13 (AI pane: the Workspace 「新对话」 creates conversations in); absent means follow the main view. */
+  readonly ai?: AiPreferences | null
+  /** Added in M4 round 14 (result sets: 每次取回 and the per-result budget, 续取); absent means the defaults. */
+  readonly results?: ResultsPreferences | null
 }
 
 export const formatPreferencesRecord = z.object({
   keywordCase: z.enum(['upper', 'lower', 'preserve']),
   indent: z.union([z.literal(2), z.literal(4), z.literal('tab')]),
+})
+
+/** The AI pane options (`preferences.ai`, M4 round 13): a Workspace id, '' = follow the main view. */
+export const aiPreferencesRecord = z.object({
+  workspaceId: z.string(),
+})
+
+/** The result-set options (`preferences.results`, M4 round 14): rows per fetch, and the most rows / megabytes one result buffers. */
+export const resultsPreferencesRecord = z.object({
+  fetchSize: z.number().int().min(50).max(5_000),
+  maxRows: z.number().int().min(1_000).max(1_000_000),
+  maxMb: z.number().int().min(8).max(4_096),
 })
 
 /**
@@ -172,6 +188,8 @@ const rawSpec = {
       editor: editorLayoutRecord.nullable().optional() as unknown as ZodType<EditorLayout | null | undefined>,
       format: formatPreferencesRecord.nullable().optional() as unknown as ZodType<FormatPreferences | null | undefined>,
       history: historyPreferencesRecord.nullable().optional() as unknown as ZodType<{ readonly enabled: boolean } | null | undefined>,
+      ai: aiPreferencesRecord.nullable().optional() as unknown as ZodType<AiPreferences | null | undefined>,
+      results: resultsPreferencesRecord.nullable().optional() as unknown as ZodType<ResultsPreferences | null | undefined>,
     }) as unknown as ZodType<Preferences>),
     // Table names must match /^[a-z][a-z0-9_]*$/ (storage-domain spec rule).
     ai_sessions: table<SessionBinding>(sessionBindingRecord as unknown as ZodType<SessionBinding>),

@@ -100,6 +100,8 @@ test('format: groups — function calls and short lists stay inline, long ones n
 
 test('format: statements, blank lines, comments and the SQL*Plus slash keep their places', () => {
   assert.equal(formatSql({ sql: 'select 1;select 2;', dialect: 'postgres' }), 'SELECT 1;\nSELECT 2;')
+  // A full-width `；` (U+FF1B) is a terminator to the lexer, and the printer writes it back as `;`.
+  assert.equal(formatSql({ sql: 'select 1；select 2；', dialect: 'postgres' }), 'SELECT 1;\nSELECT 2;')
   assert.equal(formatSql({ sql: 'select 1;\n\nselect 2;', dialect: 'postgres' }), 'SELECT 1;\n\nSELECT 2;')
   assert.equal(formatSql({ sql: '-- lead\nselect 1 -- trailing\nwhere x = 1', dialect: 'postgres' }), '-- lead\nSELECT 1  -- trailing\nWHERE x = 1')
   assert.equal(formatSql({ sql: 'select /* inline */ 1; /* own\nline */ select 2', dialect: 'postgres' }), 'SELECT /* inline */ 1;\n/* own\nline */\nSELECT 2')

@@ -8,8 +8,9 @@ import { DomainError } from '../../src/shared/index.ts'
 import type { RunEvent } from '../../src/shared/index.ts'
 import { RunRunner, type LeasedDbConnection } from '../../src/host/domain/runner.ts'
 import { ResultStore } from '../../src/host/domain/result-store.ts'
+import { ResultSources } from '../../src/host/domain/result-sources.ts'
 import { analyzeSql } from '../../src/host/domain/sql-risk.ts'
-import { FakeConnection, collect, rows, status } from '../helpers/fakes.ts'
+import { FakeConnection, collect, cut, rows, status } from '../helpers/fakes.ts'
 
 function leased(connection: FakeConnection, releases: { completion: string; outcome: string }[]): LeasedDbConnection {
   return {
@@ -140,4 +141,62 @@ test('runner: an abort before the first statement cancels the run without touchi
   const { events } = await run(connection, 'SELECT 1', { signal: controller.signal })
   assert.equal(connection.executed.length, 0)
   assert.equal(events.at(-1)?.type, 'run/cancelled')
+})
+
+/** A run over a registry, so a cut source continues; the release records what the runner decided. */
+async function runWithSources(connection: FakeConnection, sql: string, budget?: { maxRows: number; maxBytes: number }) {
+  const results = new ResultStore({ maxRowsPerResult: 1_000_000, maxBytesPerResult: 64 * 1024 * 1024 })
+  const sources = new ResultSources({ results })
+  const runner = new RunRunner({ results, sources })
+  const releases: string[] = []
+  const events = await collect(runner.run({
+    runId: 'run-1', connectionId: 'c1', leased: leased(connection, []), statements: analyzeSql(sql, 'mysql', { stringEscapes: 'backslash' }),
+    maxRows: 1, budget: budget ?? { maxRows: 1_000_000, maxBytes: 64 * 1024 * 1024 }, stopOnError: true, timeoutMs: 10_000, signal: new AbortController().signal,
+    release: async (completion) => { releases.push(completion); return 'released' },
+  }))
+  return { events, results, sources, releases }
+}
+
+test('runner: a cut source continues — the report says hasMore/continuation, the connection is held until the source closes, then released clean', async () => {
+  const source = cut([['n', 'LONGLONG']], [['1']], [[['2']], [['3']]])
+  const connection = new FakeConnection([source.outcome])
+  const { events, sources, releases } = await runWithSources(connection, 'SELECT n FROM t')
+  const completed = events.find((event) => event.type === 'statement/completed')
+  if (completed?.type !== 'statement/completed') throw new Error('no statement/completed')
+  assert.equal(completed.hasMore, true)
+  assert.equal(completed.continuation, 'cursor')
+  assert.equal(completed.truncated, undefined, 'a cut that continues is not a truncation')
+  assert.equal(connection.calls[0]?.options.maxRows, 1, 'the fetch size reached the driver')
+  assert.deepEqual(releases, [], 'the connection is held while the source is open')
+  const resultId = completed.resultId!
+  assert.equal(sources.hasMore(resultId), true)
+  assert.deepEqual(await sources.fetchMore(resultId, 1), { appended: 1, bufferedRows: 2, hasMore: true, truncated: false })
+  assert.deepEqual(releases, [], 'still open: one batch left')
+  assert.deepEqual(await sources.fetchMore(resultId, 1), { appended: 1, bufferedRows: 3, hasMore: false, truncated: false })
+  assert.equal(source.state.closed, 1, 'the spent source closed')
+  assert.deepEqual(releases, ['clean'], 'the last source gone, the connection goes back')
+  assert.equal(sources.hasMore(resultId), false)
+})
+
+test('runner: a source that meets the budget ends there — the progress says truncated with the reason, and the connection goes back', async () => {
+  const source = cut([['n', 'LONGLONG']], [['1']], [[['2']], [['3']]])
+  const connection = new FakeConnection([source.outcome])
+  const { events, sources, releases } = await runWithSources(connection, 'SELECT n FROM t', { maxRows: 2, maxBytes: 1024 * 1024 })
+  const completed = events.find((event) => event.type === 'statement/completed')
+  if (completed?.type !== 'statement/completed') throw new Error('no statement/completed')
+  assert.equal(completed.hasMore, true, 'the first batch fits the budget, so the source stays open')
+  assert.deepEqual(await sources.fetchMore(completed.resultId!, 10), { appended: 1, bufferedRows: 2, hasMore: false, truncated: true, truncationReason: 'rows' })
+  assert.equal(source.state.closed, 1)
+  assert.deepEqual(releases, ['clean'])
+})
+
+test('runner: without a registry the cut is final — the cursor closes at once and the report says truncated', async () => {
+  const source = cut([['n', 'LONGLONG']], [['1']], [[['2']]])
+  const connection = new FakeConnection([source.outcome])
+  const { events } = await run(connection, 'SELECT n FROM t', { maxRows: 1 })
+  const final = events.at(-1)!
+  if (final.type !== 'run/completed') throw new Error('not completed')
+  assert.equal(final.status.statements[0].truncated, true)
+  assert.equal(final.status.statements[0].hasMore, undefined)
+  assert.equal(source.state.closed, 1)
 })

@@ -94,6 +94,48 @@ test('sqlite: values arrive exact — integers as strings (also beyond 2^53), bi
   }
 })
 
+test('sqlite: a capped read steps the statement lazily and stops one row past the cap — truncatedByDriver says "more", a read that fits is not marked, the next statement is unaffected', async () => {
+  const { dir, path } = tempDatabase()
+  createEmpty(path)
+  const connection = await adapter.connect(resolved(path))
+  try {
+    await connection.execute('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)', { maxRows: 1, signal })
+    await connection.execute("INSERT INTO t (v) VALUES ('a'), ('b'), ('c'), ('d'), ('e')", { maxRows: 1, signal })
+    // `transactionEffect: 'none'` is the classifier's verdict for a plain read — what the runner passes; it is what routes the read through a kept cursor.
+    const capped = await settle(connection.execute('SELECT id, v FROM t ORDER BY id', { maxRows: 2, signal, transactionEffect: 'none' }))
+    assert.equal(capped.kind, 'rows')
+    if (capped.kind !== 'rows') return
+    assert.deepEqual(rowsOf(capped), [['1', 'a'], ['2', 'b']])
+    assert.equal(capped.truncatedByDriver, true, 'five rows exist, two were asked for')
+    // 续取 (M4 round 14): the statement stays mid-iteration in the runner; batches come from the same iterator,
+    // the row past the count is kept for the next batch, and the end closes the cursor by itself.
+    assert.ok(capped.cursor !== undefined, 'a cut read keeps its cursor')
+    assert.equal(capped.cursor.kind, 'cursor')
+    const batch = await capped.cursor.fetch(2)
+    assert.deepEqual([...batch.rows], [['3', 'c'], ['4', 'd']])
+    assert.equal(batch.hasMore, true)
+    const rest = await capped.cursor.fetch(2)
+    assert.deepEqual([...rest.rows], [['5', 'e']])
+    assert.equal(rest.hasMore, false)
+    await capped.cursor.close()
+    const fits = await settle(connection.execute('SELECT id, v FROM t ORDER BY id', { maxRows: 5, signal, transactionEffect: 'none' }))
+    assert.equal(fits.kind === 'rows' && rowsOf(fits).length, 5)
+    assert.equal(fits.kind === 'rows' && fits.truncatedByDriver, false, 'the cap is inclusive')
+    assert.equal(fits.kind === 'rows' && fits.cursor, undefined, 'a read that fits has nothing to continue')
+    // The statement left mid-iteration was reset: the connection answers the next statement as before.
+    const again = await settle(connection.execute('SELECT COUNT(*) AS n FROM t', { maxRows: 1, signal }))
+    assert.deepEqual(rowsOf(again), [['5']])
+    // Another statement on the same connection resets a kept cursor (SQLite locks a table with an open read against a write on the same connection).
+    const kept = await settle(connection.execute('SELECT id FROM t ORDER BY id', { maxRows: 1, signal, transactionEffect: 'none' }))
+    if (kept.kind !== 'rows' || kept.cursor === undefined) throw new Error('expected a kept cursor')
+    await settle(connection.execute('SELECT 1 AS x', { maxRows: 1, signal }))
+    await assert.rejects(kept.cursor.fetch(1), (error: DomainError) => error.code === 'database/result-source-closed')
+  } finally {
+    await connection.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('sqlite: aborting the signal kills the runner promptly; a file database survives, an in-memory one is lost', { timeout: 30_000 }, async () => {
   const { dir, path } = tempDatabase()
   createEmpty(path)

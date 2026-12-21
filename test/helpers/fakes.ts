@@ -4,11 +4,11 @@
  */
 import {
   DomainError,
-  type ConnectionInput, type DatabaseObject, type DbSessionInfo, type EffectiveCapabilities, type ObjectHit, type ResultColumn, type ResultRow,
-  type RoutineObject, type RoutineSource,
+  type ConnectionInput, type DatabaseObject, type DbSessionInfo, type EffectiveCapabilities, type ObjectHit, type ResultColumn, type ResultContinuation, type ResultRow,
+  type ResultsPreferences, type RoutineObject, type RoutineSource,
   type ServerInfo, type SessionBinding, type TableFacts, type TableObject,
 } from '../../src/shared/index.ts'
-import type { Adapter, Connection, ExecuteOptions, ExecuteOutcome, MetadataReader, Planner, PlanOutcome, ResolvedConnection, SessionAdmin, TxControl } from '../../src/host/ports/index.ts'
+import type { Adapter, Connection, ExecuteOptions, ExecuteOutcome, MetadataReader, Planner, PlanOutcome, ResolvedConnection, ResultCursor, SessionAdmin, TxControl } from '../../src/host/ports/index.ts'
 import {
   bindingKey, ConnectionRegistry, DEFAULT_AI_POLICY, DatabaseService, DEFAULT_LIMITS, ExecutionHistory, PolicyService, ResultStore,
   type ConnectionRecord, type ConnectionStore, type CredentialResolver, type PolicyRepository, type SessionBindingStore,
@@ -30,6 +30,41 @@ export function rows(columns: [string, string][], data: ResultRow[]): ExecuteOut
 
 export function status(affectedRows: number): ExecuteOutcome {
   return { kind: 'status', affectedRows, insertId: null, warnings: 0, durationMs: 1 }
+}
+
+/** What a fake source did: the counts it was asked for, the rows it still holds, how often it was closed. */
+export interface FakeSourceState {
+  readonly fetches: number[]
+  remaining: ResultRow[]
+  /** The row past the count that proved "more"; the next fetch hands it out first. */
+  pending: ResultRow | undefined
+  closed: number
+}
+
+/**
+ * A rows outcome the driver cut at its cap, with the source that continues it (M4 round 14, 续取): the
+ * first batch in the outcome, the later ones answered by `fetch` in order — each cut to the count asked
+ * for, the one row past it proving "more" — until the last batch says the source is spent.
+ */
+export function cut(columns: [string, string][], first: ResultRow[], batches: ResultRow[][], kind: ResultContinuation = 'cursor'): { readonly outcome: ExecuteOutcome; readonly state: FakeSourceState } {
+  const state: FakeSourceState = { fetches: [], remaining: batches.flat(), pending: undefined, closed: 0 }
+  const cursor: ResultCursor = {
+    kind,
+    fetch: async (count) => {
+      state.fetches.push(count)
+      const page: ResultRow[] = state.pending === undefined ? [] : [state.pending]
+      state.pending = undefined
+      while (page.length < count + 1 && state.remaining.length > 0) page.push(state.remaining.shift()!)
+      const hasMore = page.length > count
+      if (hasMore) state.pending = page.pop()
+      return { rows: page, hasMore }
+    },
+    close: async () => { state.closed += 1 },
+  }
+  const outcome: ExecuteOutcome = {
+    kind: 'rows', columns: columns.map(([name, type]) => Object.freeze({ name, type })), rows: first, truncatedByDriver: true, cursor, durationMs: 1,
+  }
+  return { outcome, state }
 }
 
 /** A statement that never finishes until the runner's signal aborts (then it fails like a killed query). */
@@ -290,6 +325,8 @@ export interface HarnessOptions {
   readonly bindings?: boolean
   /** The execution history (M4 round 6, D29); absent, as in every older test, nothing is recorded. */
   readonly history?: ExecutionHistory
+  /** The result-set preferences provider (M4 round 14); absent, runs fetch and cut at `limits.maxRows`, as before. */
+  readonly resultsOptions?: () => Promise<ResultsPreferences | null | undefined>
 }
 
 export class InMemoryBindingStore implements SessionBindingStore {
@@ -319,9 +356,9 @@ export async function makeHarness(options: HarnessOptions = {}) {
   const bindingStore = options.bindings ? new InMemoryBindingStore() : undefined
   const service = new DatabaseService({
     connections: registry, policy, limits: { ...DEFAULT_LIMITS, ...options.limits }, results, newId: () => 'run-1', now: options.now,
-    bindingStore, history: options.history,
+    bindingStore, history: options.history, resultsOptions: options.resultsOptions,
   })
-  return { service, store, credentials, adapter, results, policy, bindingStore }
+  return { service, store, credentials, adapter, results, policy, bindingStore, sources: service.resultSources }
 }
 
 export async function collect<T>(stream: AsyncIterable<T>): Promise<T[]> {

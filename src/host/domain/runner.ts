@@ -6,12 +6,13 @@
  */
 import {
   DomainError,
-  type EditStatement, type ErrorInfo, type ResultRow, type RunEvent, type RunId, type RunStatus, type StatementReport,
+  type EditStatement, type ErrorInfo, type ResultColumn, type ResultRow, type RunEvent, type RunId, type RunStatus, type StatementReport,
 } from '../../shared/index.ts'
-import type { Connection, ExecuteOptions } from '../ports/index.ts'
+import type { Connection, ExecuteOptions, ResultCursor } from '../ports/index.ts'
 import { editParam } from './table-edit.ts'
 import type { AnalyzedStatement } from './sql-risk.ts'
 import type { ResultStore } from './result-store.ts'
+import type { ResultSources } from './result-sources.ts'
 import type { ConnectionCompletion, LeasedConnection, ReleaseOutcome } from './tx-leases.ts'
 
 /** A leased connection that still exposes its driver facets to the loop. */
@@ -24,7 +25,13 @@ export interface RunnerInput {
   readonly connectionId: string
   readonly leased: LeasedDbConnection
   readonly statements: readonly AnalyzedStatement[]
+  /** Rows one `execute` fetches at most: the first batch of a result (M4 round 14: the user's 每次取回). */
   readonly maxRows: number
+  /**
+   * What one result may buffer before the store cuts it (M4 round 14); absent = `maxRows` rows and the
+   * store's own byte budget — the agent road, where a result is read once and released.
+   */
+  readonly budget?: { readonly maxRows: number; readonly maxBytes: number }
   readonly stopOnError: boolean
   readonly timeoutMs: number
   /** The caller's cancellation (user or transport); the loop adds its own timeout on top. */
@@ -36,6 +43,23 @@ export interface RunnerInput {
 export interface RunnerDeps {
   readonly results: ResultStore
   readonly now?: () => number
+  /** Where a cut result's cursor goes (M4 round 14, 续取); absent, a cursor closes at once — no continuation. */
+  readonly sources?: ResultSources
+}
+
+/** What the streaming export asks of the loop (M4 round 14): one statement, read batch by batch. */
+export interface StreamInput {
+  readonly leased: LeasedDbConnection
+  readonly sql: string
+  /** Rows per batch: the only rows the stream holds at a time. */
+  readonly batch: number
+  readonly signal: AbortSignal
+}
+
+/** One batch of a stream: the columns (every time, the same frozen array) and the rows. */
+export interface StreamBatch {
+  readonly columns: readonly ResultColumn[]
+  readonly rows: readonly ResultRow[]
 }
 
 export function toErrorInfo(error: unknown): ErrorInfo {
@@ -57,10 +81,12 @@ export function transactionEffectOf(statement: AnalyzedStatement): ExecuteOption
 export class RunRunner {
   readonly #results: ResultStore
   readonly #now: () => number
+  readonly #sources: ResultSources | undefined
 
   constructor(deps: RunnerDeps) {
     this.#results = deps.results
     this.#now = deps.now ?? Date.now
+    this.#sources = deps.sources
   }
 
   /**
@@ -101,6 +127,7 @@ export class RunRunner {
     timer.unref?.()
 
     let completion: ConnectionCompletion = 'clean'
+    const cursorOf = new Map<number, ResultCursor>()
     let failure: ErrorInfo | undefined
     let interrupted = false
     try {
@@ -117,10 +144,26 @@ export class RunRunner {
           })
           const durationMs = this.#now() - statementStarted
           if (outcome.kind === 'rows') {
-            const resultId = this.#results.createResult(outcome.columns, { maxRows: input.maxRows })
+            const resultId = this.#results.createResult(outcome.columns, input.budget ?? { maxRows: input.maxRows })
             yield { type: 'result/created', runId, resultId, statementIndex: index, columns: outcome.columns }
             const accounted = await this.#account(resultId, outcome.rows, outcome.truncatedByDriver)
-            reports[index] = { ...reports[index], status: 'done', durationMs, resultId, rows: accounted.rows, truncated: accounted.truncated }
+            // The driver cut the source. With a cursor and a registry to keep it, the result continues from
+            // there (M4 round 14, 续取): the connection stays with the run until the registry lets it go.
+            // Otherwise — no cursor, no registry, or the store's budget already reached — the cut is final.
+            const continues = outcome.cursor !== undefined && this.#sources !== undefined && !accounted.storeCut
+            if (outcome.cursor !== undefined) {
+              if (continues) {
+                this.#sources!.attach({ runId, resultId, statementIndex: index, cursor: outcome.cursor })
+                cursorOf.set(index, outcome.cursor)
+              } else {
+                await outcome.cursor.close()
+              }
+            }
+            reports[index] = {
+              ...reports[index], status: 'done', durationMs, resultId, rows: accounted.rows,
+              ...(accounted.storeCut || (!continues && accounted.driverCut) ? { truncated: true } : {}),
+              ...(continues ? { hasMore: true, continuation: outcome.cursor!.kind } : {}),
+            }
           } else {
             reports[index] = { ...reports[index], status: 'done', durationMs, affectedRows: outcome.affectedRows }
           }
@@ -130,6 +173,8 @@ export class RunRunner {
             ...(reports[index].affectedRows === undefined ? {} : { affectedRows: reports[index].affectedRows }),
             ...(reports[index].rows === undefined ? {} : { rows: reports[index].rows }),
             ...(reports[index].truncated === undefined ? {} : { truncated: reports[index].truncated }),
+            ...(reports[index].hasMore === undefined ? {} : { hasMore: reports[index].hasMore }),
+            ...(reports[index].continuation === undefined ? {} : { continuation: reports[index].continuation }),
           }
         } catch (error) {
           const durationMs = this.#now() - statementStarted
@@ -164,11 +209,26 @@ export class RunRunner {
     } catch {
       completion = 'unknown'
     }
+
+    // A run whose results keep their sources open holds its connection: the release goes to the registry,
+    // which calls it when the last source closes. Any other completion (a missed BEGIN, an aborted
+    // statement) closes the sources first — the connection must be cleaned up, not held.
+    let skipRelease = false
+    if (this.#sources !== undefined && this.#sources.hasOpen(runId)) {
+      if (completion === 'clean' && !interrupted && this.#sources.hold(runId, input.release)) {
+        skipRelease = true
+      } else {
+        await this.#sources.releaseRun(runId).catch(() => undefined)
+      }
+    }
+
     let release: ReleaseOutcome = 'released'
-    try {
-      release = await input.release(completion)
-    } catch {
-      release = 'destroyed'
+    if (!skipRelease) {
+      try {
+        release = await input.release(completion)
+      } catch {
+        release = 'destroyed'
+      }
     }
     const releaseValue = release === 'released' ? undefined : release
 
@@ -194,19 +254,50 @@ export class RunRunner {
   }
 
   /** Every row passes the bounded store; buffered drivers hand an array, streaming drivers an iterator. */
-  async #account(resultId: string, rows: Iterable<ResultRow> | AsyncIterable<ResultRow>, truncatedByDriver: boolean): Promise<{ rows: number; truncated: boolean }> {
+  async #account(resultId: string, rows: Iterable<ResultRow> | AsyncIterable<ResultRow>, truncatedByDriver: boolean): Promise<{ rows: number; storeCut: boolean; driverCut: boolean }> {
     if (Array.isArray(rows)) {
       const outcome = this.#results.append(resultId, rows as readonly ResultRow[])
-      return { rows: outcome.accepted, truncated: outcome.truncated || truncatedByDriver }
+      return { rows: outcome.accepted, storeCut: outcome.truncated, driverCut: truncatedByDriver }
     }
     let accepted = 0
-    let truncated = truncatedByDriver
+    let storeCut = false
     for await (const row of rows) {
       const outcome = this.#results.append(resultId, [row])
       accepted += outcome.accepted
-      truncated = truncated || outcome.truncated
+      storeCut = storeCut || outcome.truncated
       if (outcome.stop) break
     }
-    return { rows: accepted, truncated }
+    return { rows: accepted, storeCut, driverCut: truncatedByDriver }
+  }
+
+  /**
+   * The streaming export's road (M4 round 14): the statement once under the batch size, then its cursor
+   * batch by batch until the source ends, the signal aborts, or the caller stops reading (the cursor
+   * closes either way). Rows are handed over as they come — nothing is stored or accounted; the caller
+   * owns the connection's release. The one other reader of a driver besides `run`, so the "no second
+   * road" rule stays literally true.
+   */
+  async *stream(input: StreamInput): AsyncGenerator<StreamBatch> {
+    const outcome = await input.leased.connection.execute(input.sql, { maxRows: input.batch, signal: input.signal, transactionEffect: 'none' })
+    if (outcome.kind !== 'rows') throw new DomainError('database/invalid-request', 'The statement returned no result set.', {})
+    let cursor = outcome.cursor
+    try {
+      if (Symbol.asyncIterator in outcome.rows) {
+        for await (const row of outcome.rows as AsyncIterable<ResultRow>) yield { columns: outcome.columns, rows: Object.freeze([row]) }
+      } else {
+        yield { columns: outcome.columns, rows: [...(outcome.rows as Iterable<ResultRow>)] }
+      }
+      while (cursor !== undefined) {
+        if (input.signal.aborted) throw new DomainError('database/cancelled', 'The export was cancelled.', {})
+        const batch = await cursor.fetch(input.batch, input.signal)
+        yield { columns: outcome.columns, rows: batch.rows }
+        if (!batch.hasMore) {
+          await cursor.close()
+          cursor = undefined
+        }
+      }
+    } finally {
+      await cursor?.close().catch(() => undefined)
+    }
   }
 }

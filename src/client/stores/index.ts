@@ -6,6 +6,7 @@ import type { SessionBinding } from '../../shared/index.ts'
 import { unwrap, type DatabaseApi } from '../remote/index.ts'
 import { createAiStore, AiSessions, type AiSessionServices, type AiStore } from './ai.ts'
 import { createPreferencesStore, type PreferencesStore } from './preferences.ts'
+import { createLayoutStore, type LayoutStore } from './layout.ts'
 import { createBrowseStore, type BrowseStore } from './browse.ts'
 import { createConnectionsStore, type ConnectionsStore } from './connections.ts'
 import { createDetailNavStore, type DetailNavStore } from './detail-nav.ts'
@@ -20,6 +21,7 @@ import { createTransactionsStore, type TransactionsStore } from './transactions.
 export * from './snapshot.ts'
 export * from './ai.ts'
 export * from './preferences.ts'
+export * from './layout.ts'
 export * from './browse.ts'
 export * from './connections.ts'
 export * from './detail-nav.ts'
@@ -42,6 +44,8 @@ export interface Workbench {
   readonly ai: AiStore
   /** Workbench preferences (M4 round 4): the formatter options. */
   readonly preferences: PreferencesStore
+  /** Pane geometry the user drags (M4 round 13): connection list width / collapse, results share of the height. */
+  readonly layout: LayoutStore
   /**
    * Where each connection's detail tab was left (库 / 列表分区 / 表或过程 / 表分区 / 表过滤, review P1-2):
    * store state, so switching editor tabs and coming back — or generating SQL from a table and returning —
@@ -99,6 +103,7 @@ export function createWorkbench(api: DatabaseApi, services?: AiSessionServices):
   const ai = createAiStore(api)
   const preferences = createPreferencesStore(api)
   void preferences.load()
+  const layout = createLayoutStore()
   const aiSessions = services === undefined ? undefined : new AiSessions({ services, api, store: ai })
   transactions.start()
   return {
@@ -110,6 +115,7 @@ export function createWorkbench(api: DatabaseApi, services?: AiSessionServices):
     settings: createSettingsStore(api),
     ai,
     preferences,
+    layout,
     detailNav: createDetailNavStore(),
     history: createHistoryStore(api),
     tableEdit,

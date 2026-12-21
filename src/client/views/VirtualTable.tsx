@@ -57,6 +57,10 @@ export interface VirtualTableProps {
   readonly onCellDoubleClick?: (rowIndex: number, colIndex: number) => void
   /** Extra props for a data cell (its own context-menu trigger, M4 round 7). */
   readonly cellProps?: (rowIndex: number, colIndex: number, column: GridColumn) => HTMLAttributes<HTMLElement>
+  /** The viewport came within one screen of the last row (M4 round 14): the grid asks for the next batch. */
+  readonly onEndReached?: () => void
+  /** A row under the data — the 续取 affordance with the row count; absent, nothing. */
+  readonly footer?: ReactNode
 }
 
 /** The rendered cell font size in px (the probe is 1em tall); 12 until measured, the default the maths assumes. */
@@ -79,7 +83,7 @@ function useGridFontSize(): { readonly size: number; readonly probe: RefObject<H
 const ARIA_SORT: Record<SortDirection | 'none', 'ascending' | 'descending' | 'none'> = { asc: 'ascending', desc: 'descending', none: 'none' }
 
 export function VirtualTable(props: VirtualTableProps): ReactNode {
-  const { columns, rows, header, cellText, isNull = (cell) => cell === null, rowNumbers, sort = [], onSort, widths: userWidths, onResize, headerProps, rowProps, headerHint, label, onViewValue, onCopyCell, onCellDoubleClick, cellProps } = props
+  const { columns, rows, header, cellText, isNull = (cell) => cell === null, rowNumbers, sort = [], onSort, widths: userWidths, onResize, headerProps, rowProps, headerHint, label, onViewValue, onCopyCell, onCellDoubleClick, cellProps, onEndReached, footer } = props
   const container = useRef<HTMLDivElement>(null)
   const [scrollTop, setScrollTop] = useState(0)
   const [viewport, setViewport] = useState(600)
@@ -193,7 +197,11 @@ export function VirtualTable(props: VirtualTableProps): ReactNode {
   }
 
   return (
-    <div ref={container} onScroll={(event) => { setScrollTop(event.currentTarget.scrollTop) }} style={{ overflow: 'auto', flex: 1, minHeight: 0 }} data-dc-grid-virtual="">
+    <div ref={container} onScroll={(event) => {
+      const element = event.currentTarget
+      setScrollTop(element.scrollTop)
+      if (onEndReached !== undefined && element.scrollTop + element.clientHeight >= element.scrollHeight - element.clientHeight) onEndReached()
+    }} style={{ overflow: 'auto', flex: 1, minHeight: 0 }} data-dc-grid-virtual="">
       <span ref={probe} className="dc-grid-font-probe" aria-hidden="true" />
       <table className="dc-grid-table" role="grid" aria-rowcount={total + 1} aria-colcount={columns.length + 1} aria-label={label ?? header}
         onKeyDown={tableKeyDown} style={{ width: widths.reduce((sum, width) => sum + width, 0) }}>
@@ -247,6 +255,7 @@ export function VirtualTable(props: VirtualTableProps): ReactNode {
             )
           })}
           {spacer(total - last)}
+          {footer !== undefined && <tr className="dc-grid-footer" data-dc-grid-footer=""><td colSpan={columns.length + 1} style={{ padding: 0 }}>{footer}</td></tr>}
         </tbody>
       </table>
     </div>

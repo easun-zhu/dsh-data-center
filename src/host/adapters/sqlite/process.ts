@@ -11,20 +11,26 @@ import { DomainError } from '../../../shared/index.ts'
 
 export interface RunnerQueryOptions {
   readonly params?: readonly unknown[]
+  /** Stop one row past this cap and say so in `truncated`; absent = every row. */
+  readonly maxRows?: number
 }
 
 export interface RunnerColumns {
   readonly columns: readonly { readonly name: string; readonly type: string }[]
   readonly rows: readonly (readonly unknown[])[]
+  /** The cap cut the row source: there were more rows than `maxRows`. */
+  readonly truncated: boolean
   readonly affectedRows?: number
   readonly insertId?: string | null
 }
 
 type RunnerReply =
   | { readonly id: number; readonly ok: true; readonly version: string }
-  | { readonly id: number; readonly ok: true; readonly columns: { readonly name: string; readonly type: string }[]; readonly rows: unknown[][]; readonly affectedRows?: number; readonly insertId?: string | null }
+  | { readonly id: number; readonly ok: true; readonly columns: { readonly name: string; readonly type: string }[]; readonly rows: unknown[][]; readonly truncated: boolean; readonly affectedRows?: number; readonly insertId?: string | null }
   | { readonly id: number; readonly ok: true; readonly inTransaction: boolean }
   | { readonly id: number; readonly ok: true }
+  | { readonly id: number; readonly ok: true; readonly cursorId: number; readonly columns: { readonly name: string; readonly type: string }[] }
+  | { readonly id: number; readonly ok: true; readonly rows: unknown[][]; readonly hasMore: boolean }
   | { readonly id: number; readonly ok: false; readonly message: string; readonly errcode?: number; readonly code?: string }
 
 export interface RunnerFailure {
@@ -95,11 +101,32 @@ export class SqliteProcessClient {
   }
 
   query(sql: string, options: RunnerQueryOptions & { readonly signal?: AbortSignal } = {}): Promise<RunnerColumns> {
-    return this.#request({ kind: 'query', sql, params: [...(options.params ?? [])] }, options.signal) as Promise<RunnerColumns>
+    return this.#request({ kind: 'query', sql, params: [...(options.params ?? [])], ...(options.maxRows === undefined ? {} : { maxRows: options.maxRows }) }, options.signal) as Promise<RunnerColumns>
   }
 
   transaction(options: { readonly signal?: AbortSignal } = {}): Promise<boolean> {
     return this.#request({ kind: 'transaction' }, options.signal).then((reply) => ('inTransaction' in reply ? reply.inTransaction : false))
+  }
+
+  /** Opens a statement for 续取 (M4 round 14): it stays mid-iteration in the runner until closed or exhausted. */
+  openCursor(sql: string, options: RunnerQueryOptions & { readonly signal?: AbortSignal } = {}): Promise<{ readonly cursorId: number; readonly columns: RunnerColumns['columns'] }> {
+    return this.#request({ kind: 'cursorOpen', sql, params: [...(options.params ?? [])] }, options.signal).then((reply) => {
+      if (!('cursorId' in reply)) throw new Error('sqlite runner: unexpected cursorOpen reply')
+      return { cursorId: reply.cursorId, columns: reply.columns }
+    })
+  }
+
+  /** Up to `count` more rows of a cursor; `hasMore` = the statement still has rows. A closed cursor fails with `DC_CURSOR_CLOSED`. */
+  fetchCursor(cursorId: number, count: number, options: { readonly signal?: AbortSignal } = {}): Promise<{ readonly rows: readonly (readonly unknown[])[]; readonly hasMore: boolean }> {
+    return this.#request({ kind: 'cursorFetch', cursorId, count }, options.signal).then((reply) => {
+      if (!('hasMore' in reply)) throw new Error('sqlite runner: unexpected cursorFetch reply')
+      return { rows: reply.rows, hasMore: reply.hasMore }
+    })
+  }
+
+  /** Closes a cursor (resets its statement); an unknown cursor is a no-op. */
+  closeCursor(cursorId: number): Promise<void> {
+    return this.#request({ kind: 'cursorClose', cursorId }, undefined).then(() => undefined)
   }
 
   /** Kills the runner; the pending statement, if any, is rejected as cancelled. The next query forks a new one. */

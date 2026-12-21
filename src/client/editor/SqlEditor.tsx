@@ -9,13 +9,14 @@
  */
 import { useEffect, useRef, type ReactNode } from 'react'
 import { EditorState, Compartment, type Extension } from '@codemirror/state'
-import { EditorView, keymap, placeholder as placeholderExtension } from '@codemirror/view'
+import { EditorView, placeholder as placeholderExtension } from '@codemirror/view'
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { MySQL, PostgreSQL, StandardSQL, sql, type SQLNamespace } from '@codemirror/lang-sql'
 import { tags } from '@lezer/highlight'
 import { basicSetup } from 'codemirror'
 import type { Engine, StringEscapes } from '../../shared/index.ts'
 import { currentStatement, refreshCurrentStatement, type CurrentStatementConfig } from './current-statement.ts'
+import { runKeymap } from './keymap.ts'
 
 export interface SqlEditorProps {
   readonly value: string
@@ -113,10 +114,8 @@ export function SqlEditor(props: SqlEditorProps): ReactNode {
           EditorView.lineWrapping,
           // The caret is the focus indicator inside the content; the container gets the keyboard ring (styles.css).
           EditorView.contentAttributes.of({ 'aria-label': latest.current.ariaLabel ?? 'SQL', spellcheck: 'false' }),
-          keymap.of([
-            { key: 'Mod-Enter', run: () => { latest.current.onRun(); return true } },
-            { key: 'Alt-Enter', run: () => { latest.current.onRun(); return true } },
-          ]),
+          // Above basicSetup's own keymap: Mod-Enter is insertBlankLine there (keymap.ts).
+          runKeymap(() => latest.current.onRun()),
           EditorView.updateListener.of((update) => {
             if (update.docChanged) latest.current.onChange(update.state.doc.toString())
           }),

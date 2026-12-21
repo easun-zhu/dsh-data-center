@@ -141,7 +141,11 @@ export class ConnectionRegistry {
     return record
   }
 
-  /** Creates or replaces a record; a typed password goes to the credential store under the record's reference. */
+  /**
+   * Creates or replaces a record; a typed password goes to the credential store under the record's
+   * reference. A record that moves to another reference (the form derives it from the connection
+   * name, so a rename moves it) or stops using one takes its password along: see `#relocateCredential`.
+   */
   async save(input: ConnectionInput, password?: string): Promise<ConnectionView> {
     const fields = validateConnectionInput(input, password)
     requireProduct(fields.engine, fields.flavor)
@@ -164,6 +168,7 @@ export class ConnectionRegistry {
       updatedAt: now,
     })
     await this.#store.put(record)
+    if (existing !== undefined) await this.#relocateCredential(existing, record)
     return this.view(record)
   }
 
@@ -172,19 +177,36 @@ export class ConnectionRegistry {
     if (record === undefined || !(await this.#store.delete(id))) {
       throw new DomainError('database/connection-not-found', 'No such connection.', { connectionId: id })
     }
-    await this.#forgetCredential(record)
+    if (record.auth.kind === 'env') await this.#forgetCredentialIfUnshared(record.auth.passwordRef, record.id)
   }
 
   /**
-   * The password a deleted connection referred to goes with it — unless another record still names the
-   * same reference (references are user-editable and may be shared). Best effort: the record is already
-   * gone, and an orphaned secret is harmless next to a "delete failed" the user cannot act on.
+   * A saved record that no longer names its previous reference takes that reference's password along:
+   * the value under the old name is copied to the new one when the new one has none (a rename must
+   * keep the connection connectable; a value the environment already provides under the new name
+   * is left to it), then the old reference is dropped when no other record names it. Called after the
+   * record is written, so "names it" reads the saved state.
    */
-  async #forgetCredential(record: ConnectionRecord): Promise<void> {
-    if (record.auth.kind !== 'env') return
-    const ref = record.auth.passwordRef
+  async #relocateCredential(previous: ConnectionRecord, next: ConnectionRecord): Promise<void> {
+    if (previous.auth.kind !== 'env') return
+    const from = previous.auth.passwordRef
+    const to = next.auth.kind === 'env' ? next.auth.passwordRef : undefined
+    if (to === from) return
+    if (to !== undefined && !(await this.#credentials.configured(to))) {
+      const secret = await this.#credentials.resolve(from)
+      if (secret !== undefined && secret !== '') await this.#credentials.store(to, secret)
+    }
+    await this.#forgetCredentialIfUnshared(from, next.id)
+  }
+
+  /**
+   * The password under `ref` goes with the record that stopped naming it — unless another record still
+   * names the same reference (imported definitions may share one). Best effort: the record is already
+   * saved or gone, and an orphaned secret is harmless next to a "delete failed" the user cannot act on.
+   */
+  async #forgetCredentialIfUnshared(ref: string, exceptId: ConnectionId): Promise<void> {
     const others = await this.#store.list()
-    if (others.some((other) => other.auth.kind === 'env' && other.auth.passwordRef === ref)) return
+    if (others.some((other) => other.id !== exceptId && other.auth.kind === 'env' && other.auth.passwordRef === ref)) return
     await this.#credentials.remove(ref).catch(() => undefined)
   }
 

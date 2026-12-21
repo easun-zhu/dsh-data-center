@@ -27,7 +27,8 @@ export function Messages({ tab, run, t }: ResultViewProps): ReactNode {
           {statement.error && <span className="dc-error" style={{ gridColumn: '2 / -1' }}>[{statement.error.code}] {statement.error.message}</span>}
         </div>
       ))}
-      {run.error && <div className="dc-error">[{run.error.code}] {run.error.message}</div>}
+      {/* role=alert (review P1-10): a run that failed before any result existed is announced, not just drawn. */}
+      {run.error && <div className="dc-error" role="alert">[{run.error.code}] {run.error.message}</div>}
     </div>
   )
 }

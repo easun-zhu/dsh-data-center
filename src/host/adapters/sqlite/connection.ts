@@ -16,7 +16,7 @@ import {
   type DatabaseObject, type EffectiveCapabilities, type ForeignKeyObject, type IndexKind, type IndexObject, type ObjectHit,
   type ResultCell, type ResultColumn, type ResultRow, type ServerInfo, type TableFacts, type TableObject, type TableRef,
 } from '../../../shared/index.ts'
-import { likePattern, type Connection, type ExecuteOptions, type ExecuteOutcome, type MetadataReader, type Planner, type ResolvedConnection, type TxControl } from '../../ports/index.ts'
+import { likePattern, type Connection, type ExecuteOptions, type ExecuteOutcome, type MetadataReader, type Planner, type ResolvedConnection, type ResultCursor, type TxControl } from '../../ports/index.ts'
 import { ABORTED, mapRunnerError } from './errors.ts'
 import { SqliteProcessClient, type RunnerColumns } from './process.ts'
 
@@ -96,6 +96,8 @@ export class SqliteConnection implements Connection {
   #inTransaction: boolean | undefined = undefined
   #caps: EffectiveCapabilities | undefined
   #closed = false
+  /** Statements kept mid-iteration for 续取 (M4 round 14); the next statement on this connection resets them (SQLite locks a table with an open read to a write on the same connection). */
+  readonly #cursors = new Set<number>()
 
   private constructor(resolved: ResolvedConnection, client: SqliteProcessClient, path: string, version: string) {
     this.#resolved = resolved
@@ -209,14 +211,72 @@ export class SqliteConnection implements Connection {
 
   async execute(sql: string, options: ExecuteOptions): Promise<ExecuteOutcome> {
     const started = Date.now()
-    const outcome = await this.#race(this.#client.query(sql, { params: options.params }), options.signal)
+    if (this.#cursors.size > 0) await this.#closeCursors()
+    // A plain read (the classifier's `transactionEffect: 'none'`) goes through a kept cursor (M4 round 14,
+    // 续取): the first batch is pulled now and the statement stays mid-iteration in the runner when it was
+    // cut, so the Domain pulls later batches from it. Everything else takes the capped query.
+    if (options.transactionEffect === 'none' && options.params === undefined) {
+      const cursorRead = await this.#cursorRead(sql, options, started)
+      if (cursorRead !== undefined) return cursorRead
+    }
+    // The cap is the runner's: it steps the statement lazily and stops one row past it (design §8 止读).
+    const outcome = await this.#race(this.#client.query(sql, { params: options.params, maxRows: options.maxRows }), options.signal)
     const durationMs = Date.now() - started
     this.#noteTransaction(options.transactionEffect)
     if (outcome.columns.length > 0) {
       const columns: ResultColumn[] = outcome.columns.map((column) => Object.freeze({ name: column.name, type: column.type }))
-      return { kind: 'rows', columns: Object.freeze(columns), rows: outcome.rows.map(toResultRow), truncatedByDriver: false, durationMs }
+      // The runner hands over one row past the cap when it cut; the row the store never sees is the proof of "more".
+      return { kind: 'rows', columns: Object.freeze(columns), rows: outcome.rows.slice(0, options.maxRows).map(toResultRow), truncatedByDriver: outcome.truncated, durationMs }
     }
     return { kind: 'status', affectedRows: outcome.affectedRows ?? 0, insertId: outcome.insertId ?? null, durationMs }
+  }
+
+  /** The kept-cursor road; undefined when the statement has no result set at all (then the query road reports it). */
+  async #cursorRead(sql: string, options: ExecuteOptions, started: number): Promise<ExecuteOutcome | undefined> {
+    let cursorId: number
+    let columns: readonly { readonly name: string; readonly type: string }[]
+    try {
+      const opened = await this.#race(this.#client.openCursor(sql), options.signal)
+      cursorId = opened.cursorId
+      columns = opened.columns
+    } catch (error) {
+      if (error instanceof DomainError && error.details.code === 'DC_NO_RESULT_SET') return undefined
+      throw error
+    }
+    const first = await this.#race(this.#client.fetchCursor(cursorId, options.maxRows), options.signal)
+    const frozen: ResultColumn[] = columns.map((column) => Object.freeze({ name: column.name, type: column.type }))
+    const outcome: ExecuteOutcome = {
+      kind: 'rows', columns: Object.freeze(frozen), rows: first.rows.map(toResultRow), truncatedByDriver: first.hasMore, durationMs: Date.now() - started,
+    }
+    if (!first.hasMore) return outcome
+    const client = this.#client
+    this.#cursors.add(cursorId)
+    return {
+      ...outcome,
+      cursor: {
+        kind: 'cursor',
+        // The runner is not cancelled for a stopped fetch: the batch is small, and a kill would take every
+        // cursor of the connection with it. The Domain stops between batches instead.
+        fetch: async (count) => {
+          try {
+            const batch = await client.fetchCursor(cursorId, count)
+            if (!batch.hasMore) this.#cursors.delete(cursorId)
+            return { rows: batch.rows.map(toResultRow), hasMore: batch.hasMore }
+          } catch (error) {
+            // A closed or lost cursor (the runner was killed) is gone from the runner too.
+            if (!(error instanceof DomainError && error.code === 'database/connection-lost')) this.#cursors.delete(cursorId)
+            throw mapRunnerError(error, { path: this.#path })
+          }
+        },
+        close: async () => { this.#cursors.delete(cursorId); await client.closeCursor(cursorId).catch(() => undefined) },
+      },
+    }
+  }
+
+  async #closeCursors(): Promise<void> {
+    const open = [...this.#cursors]
+    this.#cursors.clear()
+    for (const cursorId of open) await this.#client.closeCursor(cursorId).catch(() => undefined)
   }
 
   /** Kills the runner process; the running statement stops at once and the next query forks a replacement. */

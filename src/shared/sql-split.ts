@@ -80,6 +80,22 @@ function isWordPart(code: number): boolean {
   return isWordStart(code) || (code >= 48 && code <= 57) || code === 36 || code === 35
 }
 
+/**
+ * The first non-ASCII punctuation or symbol in `sql[start, end)`: the trace of an input method that was not
+ * in ASCII mode (U+FF0C `，` and U+FF08 `（` are punctuation, U+FF1D `＝` and U+FF0B `＋` are math symbols,
+ * U+2018 `‘` is a quote). Letters, digits and combining marks of any script are names — `订单表` is a table —
+ * so only P and S count. `；` never reaches here: it is a terminator.
+ */
+function fullWidthMark(sql: string, start: number, end: number): { readonly char: string; readonly code: number; readonly at: number } | undefined {
+  for (let at = start; at < end;) {
+    const code = sql.codePointAt(at) ?? 0
+    const char = String.fromCodePoint(code)
+    if (code > 127 && /[\p{P}\p{S}]/u.test(char)) return { char, code, at }
+    at += char.length
+  }
+  return undefined
+}
+
 /** `$$` or `$tag$` starting at `at`: the offset just past the closing `$`, or -1 (the `$` is then an ordinary symbol). */
 function dollarDelimiterEnd(sql: string, at: number): number {
   const ascii = (code: number | undefined, from: number, to: number): boolean => code !== undefined && code >= from && code <= to
@@ -245,10 +261,29 @@ export function tokenize(sql: string, dialect: SqlDialect, stringEscapes: String
       }
     }
 
+    // A full-width semicolon (U+FF1B, the Chinese input method's `；`) terminates a statement exactly like
+    // `;`. Every non-ASCII code point reads as a word character below, so without this rule it glued itself to
+    // the last name and the server looked for a table called `t；` (user report 2026-12-21).
+    if (c === '；') {
+      i += 1
+      push('semicolon', i - 1, i)
+      continue
+    }
+
     if (isWordStart(c.codePointAt(0) ?? 0)) {
       const start = i
       i += 1
-      while (i < sql.length && isWordPart(sql.codePointAt(i) ?? 0)) i += 1
+      while (i < sql.length && sql[i] !== '；' && isWordPart(sql.codePointAt(i) ?? 0)) i += 1
+      // Full-width punctuation outside literals, quoted identifiers and comments is an input method that was
+      // not in ASCII mode. The server would read it as part of a name and answer with an error that hides the
+      // cause (`Unknown column '1，2'`), so the text fails closed with the character and its position instead.
+      const mark = fullWidthMark(sql, start, i)
+      if (mark !== undefined) {
+        syntaxError(
+          `Full-width punctuation "${mark.char}" (U+${mark.code.toString(16).toUpperCase()}) at offset ${mark.at}: switch the input method to ASCII, or put the text in a literal or a quoted identifier.`,
+          mark.at,
+        )
+      }
       push('word', start, i)
       continue
     }

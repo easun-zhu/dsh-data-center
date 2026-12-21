@@ -130,6 +130,54 @@ test('mysql: values arrive exact — integers as strings, binary as tagged hex, 
   }
 })
 
+test('mysql: a plain read is capped by the server — LIMIT one past the cap around the slice, truncatedByDriver says "more"; EXPLAIN takes the plain road; a fault in the SQL is the server\'s word', { skip: available ? false : skip('MySQL not reachable') }, async () => {
+  await withProbeDatabase(async () => {
+  const connection = await adapter.connect(resolved())
+  const signal = new AbortController().signal
+  try {
+    await connection.execute(`CREATE TABLE ${DB}.cap (id INT PRIMARY KEY, v VARCHAR(10))`, { maxRows: 1, signal })
+    await connection.execute(`INSERT INTO ${DB}.cap (id, v) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e')`, { maxRows: 1, signal })
+    const capped = await connection.execute(`SELECT id, v FROM ${DB}.cap ORDER BY id`, { maxRows: 2, signal, transactionEffect: 'none' })
+    assert.equal(capped.kind, 'rows')
+    if (capped.kind !== 'rows') return
+    // An INT column arrives as a number as before (only BIGINT / DECIMAL are exact strings); the derived table keeps the types.
+    assert.deepEqual([...(capped.rows as Iterable<unknown[]>)], [[1, 'a'], [2, 'b']])
+    assert.equal(capped.truncatedByDriver, true)
+    assert.deepEqual(capped.columns.map((column) => column.name), ['id', 'v'], 'the derived table keeps the column names')
+    // 续取 is a re-query by offset on the same connection, in the SQL's own order; the row past the count is kept for the next batch.
+    assert.ok(capped.cursor !== undefined, 'a cut read keeps its source')
+    assert.equal(capped.cursor.kind, 'offset')
+    const batch = await capped.cursor.fetch(2)
+    assert.deepEqual([...batch.rows], [[3, 'c'], [4, 'd']])
+    assert.equal(batch.hasMore, true)
+    const rest = await capped.cursor.fetch(2)
+    assert.deepEqual([...rest.rows], [[5, 'e']])
+    assert.equal(rest.hasMore, false)
+    await capped.cursor.close()
+    const fits = await connection.execute(`SELECT id, v FROM ${DB}.cap ORDER BY id`, { maxRows: 5, signal, transactionEffect: 'none' })
+    assert.equal(fits.kind === 'rows' && (fits.rows as unknown[]).length, 5)
+    assert.equal(fits.kind === 'rows' && fits.truncatedByDriver, false, 'the cap is inclusive')
+    // EXPLAIN cannot be a derived table: the parser's refusal takes the plain road and still answers.
+    const plan = await connection.execute(`EXPLAIN SELECT * FROM ${DB}.cap`, { maxRows: 2, signal, transactionEffect: 'none' })
+    assert.equal(plan.kind, 'rows')
+    assert.equal(plan.kind === 'rows' && plan.truncatedByDriver, false)
+    // A real fault is reported as before: the wrapped run fails the same way and is not retried.
+    await assert.rejects(
+      connection.execute(`SELECT nope FROM ${DB}.missing_table`, { maxRows: 2, signal, transactionEffect: 'none' }),
+      (error: DomainError) => error.code === 'database/driver' && error.details.code === 'ER_NO_SUCH_TABLE',
+    )
+    // A read inside a transaction the user opened stays in it.
+    await connection.execute('START TRANSACTION', { maxRows: 1, signal, transactionEffect: 'begin' })
+    const inside = await connection.execute(`SELECT id FROM ${DB}.cap ORDER BY id`, { maxRows: 1, signal, transactionEffect: 'none' })
+    assert.equal(inside.kind === 'rows' && inside.truncatedByDriver, true)
+    await connection.execute('ROLLBACK', { maxRows: 1, signal, transactionEffect: 'end' })
+  } finally {
+    await connection.execute(`DROP TABLE IF EXISTS ${DB}.cap`, { maxRows: 1, signal }).catch(() => undefined)
+    await connection.close()
+  }
+  })
+})
+
 test('mysql: status outcomes report affected rows; a transaction opened natively is visible to the tx facet', { skip: available ? false : skip('MySQL not reachable') }, async () => {
   await withProbeDatabase(async () => {
   const connection = await adapter.connect(resolved())
@@ -239,7 +287,15 @@ test('mysql: killing another session ends it (KILL); the own session and a gone 
       victim.execute('SELECT 1', { maxRows: 1, signal }),
       (error: unknown) => error instanceof DomainError && /connection-refused|connection-lost|driver|closed/.test(error.code),
     )
-    assert.equal((await connection.sessions!.list()).some((session) => session.id === id), false, 'the listing no longer shows it')
+    // MySQL drops a killed thread from the listing a moment after KILL returns: give it up to 3 s.
+    const gone = async (): Promise<boolean> => {
+      for (let attempt = 0; attempt < 30; attempt += 1) {
+        if (!(await connection.sessions!.list()).some((session) => session.id === id)) return true
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      return false
+    }
+    assert.equal(await gone(), true, 'the listing no longer shows it')
   } finally {
     await connection.close()
     await victim.close().catch(() => undefined)

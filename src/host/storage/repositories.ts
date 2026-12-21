@@ -3,9 +3,10 @@
  * Nothing above `host/` sees a KvTable or a CredentialRef: the service talks to ConnectionStore,
  * PolicyRepository and CredentialResolver only.
  */
-import { HISTORY_KEEP, DomainError, type AiPolicy, type ConnectionId, type EditorLayout, type FormatPreferences, type HistoryEntry, type HistoryOptions, type HistoryRecord, type SessionBinding } from '../../shared/index.ts'
+import { HISTORY_KEEP, DomainError, type AiPolicy, type AiPreferences, type ConnectionId, type EditorLayout, type FormatPreferences, type HistoryEntry, type HistoryOptions, type HistoryRecord, type ResultsPreferences, type SessionBinding } from '../../shared/index.ts'
 import { bindingKey, pageHistory, type ConnectionRecord, type ConnectionStore, type CredentialResolver, type HistoryStore, type PolicyRepository, type SessionBindingStore } from '../domain/index.ts'
-import { editorLayoutRecord, formatPreferencesRecord, historyPreferencesRecord, type DataCenterDomain, type Preferences } from './spec.ts'
+import type { ZodType } from 'zod'
+import { aiPreferencesRecord, editorLayoutRecord, formatPreferencesRecord, historyPreferencesRecord, resultsPreferencesRecord, type DataCenterDomain, type Preferences } from './spec.ts'
 
 const POLICY_KEY = 'default'
 const PREFERENCES_KEY = 'default'
@@ -75,22 +76,29 @@ export class DomainPreferences {
   /**
    * Replaces the editor strip, keeping the splitter positions; the record is validated here first so
    * an oversized or malformed strip is refused with a reason instead of failing inside the storage
-   * domain. `put` rather than `update`: the record may not exist yet.
+   * domain.
    */
   async saveEditorLayout(layout: EditorLayout): Promise<void> {
-    const parsed = editorLayoutRecord.safeParse(layout)
-    if (!parsed.success) {
-      throw new DomainError('database/invalid-request', 'The editor layout could not be saved: it is malformed or too large.', {
-        fields: parsed.error.issues.map((issue) => issue.path.join('.')),
-      })
-    }
+    await this.#saveSection('editor', layout, editorLayoutRecord, 'The editor layout could not be saved: it is malformed or too large.')
+  }
+
+  /**
+   * Validates one section and writes it over the current record, keeping every other section (M4
+   * finding 33: saving the strip keeps the formatter options, the history switch and the AI pane
+   * options, and so on). `put` rather than `update`: the record may not exist yet.
+   */
+  async #saveSection(section: 'editor' | 'format' | 'history' | 'ai' | 'results', value: unknown, schema: ZodType, message: string): Promise<void> {
+    const parsed = schema.safeParse(value)
+    if (!parsed.success) throw new DomainError('database/invalid-request', message, { fields: parsed.error.issues.map((issue) => issue.path.join('.')) })
     const table = this.#domain.table('preferences')
     const current = table.get(PREFERENCES_KEY)
-    // Every save keeps the sibling fields (M4 finding 33): the strip, the formatter options and the history switch.
     await table.put(PREFERENCES_KEY, {
-      layout: current?.layout ?? {}, editor: parsed.data as unknown as EditorLayout,
+      layout: current?.layout ?? {}, editor: current?.editor ?? null,
       ...(current?.format === undefined ? {} : { format: current.format }),
       ...(current?.history === undefined ? {} : { history: current.history }),
+      ...(current?.ai === undefined ? {} : { ai: current.ai }),
+      ...(current?.results === undefined ? {} : { results: current.results }),
+      ...({ [section]: parsed.data } as Partial<Preferences>),
     })
   }
 
@@ -100,16 +108,7 @@ export class DomainPreferences {
   }
 
   async saveFormatOptions(options: FormatPreferences): Promise<void> {
-    const parsed = formatPreferencesRecord.safeParse(options)
-    if (!parsed.success) {
-      throw new DomainError('database/invalid-request', 'The formatting options could not be saved.', { fields: parsed.error.issues.map((issue) => issue.path.join('.')) })
-    }
-    const table = this.#domain.table('preferences')
-    const current = table.get(PREFERENCES_KEY)
-    await table.put(PREFERENCES_KEY, {
-      layout: current?.layout ?? {}, editor: current?.editor ?? null, format: parsed.data as unknown as FormatPreferences,
-      ...(current?.history === undefined ? {} : { history: current.history }),
-    })
+    await this.#saveSection('format', options, formatPreferencesRecord, 'The formatting options could not be saved.')
   }
 
   /** The history switch (M4 round 6, D29); null before the first save, which means enabled. */
@@ -118,16 +117,25 @@ export class DomainPreferences {
   }
 
   async saveHistoryOptions(options: HistoryOptions): Promise<void> {
-    const parsed = historyPreferencesRecord.safeParse(options)
-    if (!parsed.success) {
-      throw new DomainError('database/invalid-request', 'The history options could not be saved.', { fields: parsed.error.issues.map((issue) => issue.path.join('.')) })
-    }
-    const table = this.#domain.table('preferences')
-    const current = table.get(PREFERENCES_KEY)
-    await table.put(PREFERENCES_KEY, {
-      layout: current?.layout ?? {}, editor: current?.editor ?? null, history: parsed.data,
-      ...(current?.format === undefined ? {} : { format: current.format }),
-    })
+    await this.#saveSection('history', options, historyPreferencesRecord, 'The history options could not be saved.')
+  }
+
+  /** The AI pane options (M4 round 13); null before the first save — which means follow the main view. */
+  async aiOptions(): Promise<AiPreferences | null> {
+    return this.#domain.table('preferences').get(PREFERENCES_KEY)?.ai ?? null
+  }
+
+  async saveAiOptions(options: AiPreferences): Promise<void> {
+    await this.#saveSection('ai', options, aiPreferencesRecord, 'The AI pane options could not be saved.')
+  }
+
+  /** The result-set options (M4 round 14); null before the first save — which means the defaults. */
+  async resultsOptions(): Promise<ResultsPreferences | null> {
+    return this.#domain.table('preferences').get(PREFERENCES_KEY)?.results ?? null
+  }
+
+  async saveResultsOptions(options: ResultsPreferences): Promise<void> {
+    await this.#saveSection('results', options, resultsPreferencesRecord, 'The result-set options could not be saved.')
   }
 }
 

@@ -11,13 +11,14 @@
  *    the same credentials and closed together with the parent (DBeaver does the same).
  */
 import pg, { type Client, type QueryArrayConfig, type QueryArrayResult } from 'pg'
+import { randomBytes } from 'node:crypto'
 import {
   DomainError, atTarget, compareVersions, parseVersion, quoteIdentifier,
   type DatabaseObject, type DbSessionInfo, type EffectiveCapabilities, type ForeignKeyObject, type IndexKind, type IndexObject, type ObjectHit, type ObjectHitKind,
   type ResultCell, type ResultColumn, type ResultRow, type RoutineObject, type RoutineRef, type RoutineSource,
   type ServerInfo, type TableFacts, type TableObject, type TableRef, type TlsMode,
 } from '../../../shared/index.ts'
-import { likePattern, type Connection, type ExecuteOptions, type ExecuteOutcome, type MetadataReader, type Planner, type ResolvedConnection, type SessionAdmin, type TxControl } from '../../ports/index.ts'
+import { likePattern, type Connection, type ExecuteOptions, type ExecuteOutcome, type MetadataReader, type Planner, type ResolvedConnection, type ResultCursor, type SessionAdmin, type TxControl } from '../../ports/index.ts'
 import { buildTableDdl, buildViewDdl } from './ddl.ts'
 import { ABORTED, mapDriverError } from './errors.ts'
 
@@ -87,6 +88,43 @@ function text(value: unknown): string | undefined {
 
 function cancelled(): DomainError {
   return new DomainError('database/cancelled', 'The statement was cancelled.', {})
+}
+
+/** A cursor over the user's exact slice; the name is the plugin's (lower-case hex, quoted either way). */
+export function cursorDeclare(cursor: string, sql: string): string {
+  return `DECLARE "${cursor}" NO SCROLL CURSOR FOR ${sql}`
+}
+
+/** One capped read of a cursor: one row past the cap, which is how "there are more" is known without counting. */
+export function cursorFetch(cursor: string, count: number): string {
+  return `FETCH ${count} FROM "${cursor}"`
+}
+
+/**
+ * SQLSTATEs meaning "this statement cannot be a cursor" — EXPLAIN, SHOW, DESCRIBE — not a fault in the
+ * user's SQL as such: the plain road then runs the same statement and reports whatever the server says
+ * about it. Such statements return few rows, so the plain road is safe for them.
+ */
+export const CURSOR_REFUSALS: ReadonlySet<string> = new Set(['42601', '0A000'])
+
+export function isCursorRefusal(error: unknown): boolean {
+  const sqlState = (error as { details?: { sqlState?: unknown } } | null)?.details?.sqlState
+  return error instanceof DomainError && typeof sqlState === 'string' && CURSOR_REFUSALS.has(sqlState)
+}
+
+/**
+ * A cursor the server does not know any more: 34000 invalid_cursor_name (the user's transaction that held
+ * it ended) or 25P02 in_failed_sql_transaction (a statement in that transaction failed). The result cannot
+ * be continued; the Domain reports it as a closed source, not a driver fault.
+ */
+const CURSOR_LOST: ReadonlySet<string> = new Set(['34000', '25P02'])
+
+function sourceClosedIfLost(error: unknown): unknown {
+  const sqlState = (error as { details?: { sqlState?: unknown } } | null)?.details?.sqlState
+  if (error instanceof DomainError && typeof sqlState === 'string' && CURSOR_LOST.has(sqlState)) {
+    return new DomainError('database/result-source-closed', 'The result\'s source is closed; run the query again to fetch more rows.', error.details)
+  }
+  return error
 }
 
 /**
@@ -330,18 +368,109 @@ export class PostgresConnection implements Connection {
 
   async execute(sql: string, options: ExecuteOptions): Promise<ExecuteOutcome> {
     const started = Date.now()
+    // A plain read (the classifier's `transactionEffect: 'none'`) goes under a server-side cap first (design
+    // §8 止读): a cursor over the exact slice, FETCHed one row past the cap, closed again. A statement a
+    // cursor cannot wrap comes back as a parser refusal and takes the plain road.
+    if (options.transactionEffect === 'none' && options.params === undefined) {
+      const capped = await this.#cursorRead(sql, options, started)
+      if (capped !== undefined) return capped
+    }
     const result = await this.#race(this.#query(sql, options.params ?? []), options.signal)
     const durationMs = Date.now() - started
     this.#noteTransaction(options.transactionEffect)
-    if (result.fields.length > 0) {
-      const columns: ResultColumn[] = result.fields.map((field) => Object.freeze({
-        name: field.name,
-        type: OID_NAMES.get(field.dataTypeID) ?? String(field.dataTypeID),
-      }))
-      const rows = (result.rows as unknown[][]).map((row) => Object.freeze([...row].map((cell, index) => toCell(cell, result.fields[index]?.dataTypeID))) as ResultRow)
-      return { kind: 'rows', columns: Object.freeze(columns), rows, truncatedByDriver: false, durationMs }
+    return this.#rowsOutcome(result, options.maxRows, false, durationMs)
+  }
+
+  #rowsOutcome(result: QueryArrayResult<unknown[]>, maxRows: number, capped: boolean, durationMs: number): ExecuteOutcome {
+    if (result.fields.length === 0) return { kind: 'status', affectedRows: result.rowCount ?? 0, insertId: null, durationMs }
+    const columns: ResultColumn[] = result.fields.map((field) => Object.freeze({
+      name: field.name,
+      type: OID_NAMES.get(field.dataTypeID) ?? String(field.dataTypeID),
+    }))
+    const rows = this.#mapRows(result)
+    if (!capped) return { kind: 'rows', columns: Object.freeze(columns), rows, truncatedByDriver: false, durationMs }
+    const truncatedByDriver = rows.length > maxRows
+    return { kind: 'rows', columns: Object.freeze(columns), rows: rows.slice(0, maxRows), truncatedByDriver, durationMs }
+  }
+
+  #mapRows(result: QueryArrayResult<unknown[]>): ResultRow[] {
+    return (result.rows as unknown[][]).map((row) => Object.freeze([...row].map((cell, index) => toCell(cell, result.fields[index]?.dataTypeID))) as ResultRow)
+  }
+
+  /**
+   * The capped road. A cursor needs a transaction block: the backend's own status says whose transaction
+   * this is — one opened here is rolled back here (a read-only block), a transaction the user opened (a
+   * script lease) is left as it is and only the cursor is closed. Returns undefined when the server
+   * refused the cursor as unwrappable (see CURSOR_REFUSALS), after undoing its own block. A cursor that
+   * was cut stays open for 续取 (M4 round 14) and closes with the result.
+   */
+  async #cursorRead(sql: string, options: ExecuteOptions, started: number): Promise<ExecuteOutcome | undefined> {
+    const cursor = `dc_${randomBytes(8).toString('hex')}`
+    const own = this.#client.getTransactionStatus() === 'I'
+    let held = false
+    try {
+      if (own) await this.#race(this.#query('BEGIN'), options.signal)
+      await this.#race(this.#query(cursorDeclare(cursor, sql)), options.signal)
+      const result = await this.#race(this.#query(cursorFetch(cursor, options.maxRows + 1)), options.signal)
+      const outcome = this.#rowsOutcome(result, options.maxRows, true, Date.now() - started)
+      if (outcome.kind !== 'rows' || !outcome.truncatedByDriver) return outcome
+      held = true
+      // The row past the cap — the proof of "more" — stays with the source for the next batch.
+      return { ...outcome, cursor: this.#cursorSource(cursor, own, (result.rows as unknown[][])[options.maxRows] as unknown[] | undefined) }
+    } catch (error) {
+      if (isCursorRefusal(error)) return undefined
+      throw error
+    } finally {
+      // ROLLBACK closes the cursor with the block and clears an aborted one; CLOSE only in the user's block.
+      if (!held) await this.#endCursor(cursor, own)
     }
-    return { kind: 'status', affectedRows: result.rowCount ?? 0, insertId: null, durationMs }
+  }
+
+  async #endCursor(cursor: string, own: boolean): Promise<void> {
+    try {
+      await (own ? this.#query('ROLLBACK') : this.#query(`CLOSE "${cursor}"`))
+      // The block was this cursor's: nothing of the user's ran on the connection while it was held, so the
+      // rollback is the truth — refresh() alone would never unmark a transaction it had seen open.
+      if (own) this.#inTransaction = false
+    } catch {
+      /* best effort: the connection is on its way out anyway */
+    }
+  }
+
+  /**
+   * The open cursor as the Domain's result source, closed with the result. `pending` is the row the
+   * first read fetched past its cap; each batch hands it out first and FETCHes `count` rows behind it,
+   * so the row past the count is always kept for the next batch and never fetched twice.
+   */
+  #cursorSource(cursor: string, own: boolean, pending: unknown[] | undefined): ResultCursor {
+    let closed = false
+    let held: unknown[] | undefined = pending
+    return {
+      kind: 'cursor',
+      fetch: async (count, signal) => {
+        if (closed) throw new DomainError('database/result-source-closed', 'The result\'s source is closed; run the query again to fetch more rows.', {})
+        let result: QueryArrayResult<unknown[]>
+        try {
+          result = await this.#race(this.#query(cursorFetch(cursor, count)), signal ?? new AbortController().signal)
+        } catch (error) {
+          throw sourceClosedIfLost(error)
+        }
+        const all = held === undefined ? [] : [held]
+        held = undefined
+        all.push(...(result.rows as unknown[][]))
+        const hasMore = all.length > count
+        if (hasMore) held = all[count]
+        return {
+          rows: all.slice(0, count).map((row) => Object.freeze([...row].map((cell, index) => toCell(cell, result.fields[index]?.dataTypeID))) as ResultRow),
+          hasMore,
+        }
+      },
+      close: async () => {
+        if (closed) return
+        closed = true
+        await this.#endCursor(cursor, own)
+      },
+    }
   }
 
   /** pg_cancel_backend from a second client: the running statement ends with SQLSTATE 57014, this connection stays usable (S5). */

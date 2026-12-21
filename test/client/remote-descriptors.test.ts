@@ -6,7 +6,7 @@
  * against the real signatures, not a regular expression over the text.
  */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import test from 'node:test'
 import ts from 'typescript'
 import { databaseContribution } from '../../src/client/remote/index.ts'
@@ -67,4 +67,44 @@ test('every @Remote method of the controller has a descriptor with exactly its p
   for (const descriptor of descriptors) {
     assert.ok(methods.has(descriptor.method), `descriptor ${descriptor.method} has no @Remote method`)
   }
+})
+
+/** Every `.ts` / `.tsx` under `dir`, as text. */
+function sourcesUnder(dir: URL, out: { file: string; source: string }[] = []): { file: string; source: string }[] {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const url = new URL(`${entry.name}${entry.isDirectory() ? '/' : ''}`, dir)
+    if (entry.isDirectory()) sourcesUnder(url, out)
+    else if (/\.tsx?$/.test(entry.name)) out.push({ file: url.pathname.slice(url.pathname.indexOf('src/client/')), source: readFileSync(url, 'utf8') })
+  }
+  return out
+}
+
+test('every call into the Remote api passes every declared parameter — the Gateway binds by position and refuses a short argument list', () => {
+  // M4 round 14, user report 2026-12-21: 「下一页」 died with "client api: database/resultFetchMore expected
+  // 3 argument(s), got 2" — the call site omitted the optional `count`, which the fake api of the store tests
+  // never notices. Optional parameters are still positions on the wire: pass `undefined` / `null` explicitly.
+  const descriptors = new Map((databaseContribution.descriptors as readonly Descriptor[]).map((descriptor) => [descriptor.method, descriptor]))
+  let calls = 0
+  const wrong: string[] = []
+  for (const { file, source } of sourcesUnder(new URL('../../src/client/', import.meta.url))) {
+    const ast = ts.createSourceFile(file, source, ts.ScriptTarget.ESNext, true, file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+        const target = node.expression.expression.getText(ast)
+        const descriptor = descriptors.get(node.expression.name.text)
+        if ((target === 'api' || target === 'this.#api') && descriptor !== undefined && !node.arguments.some((argument) => ts.isSpreadElement(argument))) {
+          calls += 1
+          const declared = descriptor.parameters.map((parameter) => parameter.name).join(', ')
+          const maximum = descriptor.parameters.length + (descriptor.mode === 'stream' ? 1 : 0)
+          if (node.arguments.length < descriptor.parameters.length || node.arguments.length > maximum) {
+            wrong.push(`${file}: api.${descriptor.method}(…) passes ${node.arguments.length} argument(s) for (${declared})${descriptor.mode === 'stream' ? ' + signal' : ''}`)
+          }
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(ast)
+  }
+  assert.ok(calls >= 30, `the scan found the call sites (${calls})`)
+  assert.deepEqual(wrong, [])
 })

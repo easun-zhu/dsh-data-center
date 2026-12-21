@@ -143,3 +143,55 @@ test('history (M4 round 6): rows round-trip under path-safe keys, and preference
   await store.clear()
   assert.equal(domain.tables.history.size, 0)
 })
+
+test('preferences.ai (M4 round 13): the AI pane\'s Workspace choice round-trips, is validated, and survives the other saves', async () => {
+  const domain = fakeDataCenterDomain()
+  const preferences = new DomainPreferences(domain)
+  assert.equal(await preferences.aiOptions(), null, 'never saved: follow the main view, the default')
+  await assert.rejects(
+    preferences.saveAiOptions({ workspaceId: 7 } as never),
+    (error: unknown) => error instanceof DomainError && error.code === 'database/invalid-request' && JSON.stringify(error.details).includes('workspaceId'),
+  )
+  assert.equal(await preferences.aiOptions(), null, 'the refused save changed nothing')
+  await preferences.saveAiOptions({ workspaceId: '' })
+  assert.deepEqual(await preferences.aiOptions(), { workspaceId: '' }, "'' is a saved choice (follow), not nothing")
+  await preferences.saveAiOptions({ workspaceId: 'ws-9' })
+  // The other saves keep the choice; its save keeps them (M4 finding 33).
+  await preferences.saveFormatOptions({ keywordCase: 'lower', indent: 4 })
+  await preferences.saveHistoryOptions({ enabled: false })
+  assert.deepEqual(await preferences.aiOptions(), { workspaceId: 'ws-9' })
+  await preferences.saveAiOptions({ workspaceId: 'ws-1' })
+  assert.deepEqual(domain.tables.preferences.get('default'), {
+    layout: {}, editor: null, format: { keywordCase: 'lower', indent: 4 }, history: { enabled: false }, ai: { workspaceId: 'ws-1' },
+  }, 'saving the choice kept the options and the switch')
+  // A record written before M4 round 13 has no `ai`: it is not invented, and reads as the default.
+  await domain.tables.preferences.put('default', { layout: {}, editor: null })
+  await preferences.saveFormatOptions({ keywordCase: 'upper', indent: 2 })
+  assert.deepEqual(domain.tables.preferences.get('default'), { layout: {}, editor: null, format: { keywordCase: 'upper', indent: 2 } })
+  assert.equal(await preferences.aiOptions(), null)
+})
+
+test('preferences.results (M4 round 14): 每次取回 and the budget round-trip, are validated against their ranges, and survive the other saves', async () => {
+  const domain = fakeDataCenterDomain()
+  const preferences = new DomainPreferences(domain)
+  assert.equal(await preferences.resultsOptions(), null, 'never saved: the defaults')
+  await assert.rejects(
+    preferences.saveResultsOptions({ fetchSize: 10, maxRows: 100_000, maxMb: 64 }),
+    (error: unknown) => error instanceof DomainError && error.code === 'database/invalid-request' && JSON.stringify(error.details).includes('fetchSize'),
+    'a fetch size under 50 is refused',
+  )
+  await assert.rejects(
+    preferences.saveResultsOptions({ fetchSize: 200, maxRows: 2_000_000, maxMb: 64 }),
+    (error: unknown) => error instanceof DomainError && error.code === 'database/invalid-request' && JSON.stringify(error.details).includes('maxRows'),
+    'a row budget over a million is refused',
+  )
+  assert.equal(await preferences.resultsOptions(), null, 'the refused saves changed nothing')
+  await preferences.saveResultsOptions({ fetchSize: 500, maxRows: 50_000, maxMb: 32 })
+  await preferences.saveAiOptions({ workspaceId: 'ws-9' })
+  await preferences.saveFormatOptions({ keywordCase: 'lower', indent: 'tab' })
+  assert.deepEqual(await preferences.resultsOptions(), { fetchSize: 500, maxRows: 50_000, maxMb: 32 }, 'the other saves kept it')
+  await preferences.saveResultsOptions({ fetchSize: 200, maxRows: 100_000, maxMb: 64 })
+  assert.deepEqual(domain.tables.preferences.get('default'), {
+    layout: {}, editor: null, format: { keywordCase: 'lower', indent: 'tab' }, ai: { workspaceId: 'ws-9' }, results: { fetchSize: 200, maxRows: 100_000, maxMb: 64 },
+  }, 'its save kept the other sections')
+})

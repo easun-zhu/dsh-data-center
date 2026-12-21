@@ -40,6 +40,73 @@
   color: var(--dsw-alias-label-secondary);
 }
 
+/*
+ * The page's column row — connection list · work area · AI pane — opens with one hairline under the
+ * window caption that runs across all three columns; the work area (toolbar · editor · results · status
+ * bar) closes its box on the other three sides, so its left and right lines are also the dividers to the
+ * side panels, which draw no border of their own on that edge (two adjacent hairlines would read as one
+ * thick line).
+ */
+.dc-page-row {
+  border-top: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+}
+
+.dc-workarea {
+  border-right: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+  border-bottom: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+  border-left: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+}
+
+/*
+ * A drag splitter (page/Splitter.tsx, M4 round 13): invisible over the hairline it follows; the pointer, a
+ * hover wash like the grid's column resizer, and the keyboard ring show where it is. The owner positions it.
+ */
+.dc-splitter {
+  background: transparent;
+  touch-action: none;
+}
+
+.dc-splitter:focus-visible {
+  outline: 1px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -1px;
+}
+
+@media (hover: hover) {
+  .dc-splitter:hover {
+    background: var(--dsw-alias-interactive-bg-hover-accent);
+  }
+}
+
+/* Workspace toolbar: two fixed rows — the target and the run controls, then the tools and the transaction. */
+.dc-toolbar {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  gap: 4px;
+  padding: 8px 10px;
+  border-bottom: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+  font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
+  font-weight: 600;
+  color: var(--dsw-alias-label-secondary);
+}
+
+/* One toolbar row: controls keep their size; the row wraps as a last resort instead of squeezing a label. */
+.dc-toolbar-row {
+  display: flex;
+  align-items: center;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* A vertical hairline between two control groups on one row. */
+.dc-divider {
+  width: 1px;
+  align-self: stretch;
+  margin: 2px 2px;
+  background: var(--dsw-alias-border-l3);
+}
+
 .dc-statusbar {
   display: flex;
   align-items: center;

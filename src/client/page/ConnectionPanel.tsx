@@ -7,7 +7,9 @@
  *  - a click on a row chooses the connection and opens it when it is not open (M3 round 12: choosing is
  *    connecting, the same rule as the toolbar's picker); a right-click only highlights;
  *  - deleting asks first (ConfirmDialog); the typed password goes with the record unless another
- *    connection still names the same credential reference (Host rule, mirrored in the dialog text).
+ *    connection still names the same credential reference (Host rule, mirrored in the dialog text);
+ *  - the pane drags wider and narrower on its right edge, and the footer's button collapses it to a rail
+ *    and back (M4 round 13), the way the AI pane does; the geometry lives in the layout store.
  * The create/edit form is a modal portalled to document.body; secrets go straight to the Host. 导出 writes
  * every definition (references, never passwords) to a JSON file; 导入 reads one back through the shared
  * parser and shows 新增 / 覆盖同名 / 无效 per entry before saving (page/ImportDialog.tsx).
@@ -23,7 +25,7 @@ import {
 } from '../../shared/index.ts'
 // `connectionTarget` is the context menu's target here; the shared address helper goes by another name.
 import { connectionTarget as targetText } from '../../shared/index.ts'
-import { errorText, filterConnections, toErrorInfo, useStore } from '../stores/index.ts'
+import { CONNECTIONS_RAIL_WIDTH, errorText, filterConnections, toErrorInfo, useStore } from '../stores/index.ts'
 import { ui, EnvTag, type Translate } from '../views/index.ts'
 import {
   fallbackContextMenu, type OpenContextMenu, type UseContextMenuLike,
@@ -33,17 +35,20 @@ import { ObjectSearchResults } from './ObjectSearch.tsx'
 import { useWorkbench } from './context.tsx'
 import { ImportDialog } from './ImportDialog.tsx'
 import { ConfirmDialog, Modal } from '../views/index.ts'
+import { SPLITTER_STEP, Splitter } from './Splitter.tsx'
 
 interface FormState {
   name: string; engine: Engine; flavor: Flavor; host: string; port: string; user: string; password: string; database: string; passwordRef: string; tls: TlsMode; readOnly: boolean
+  /** M4 round 13: the server needs no password (auth `none`); the credential reference is then not read. */
+  noPassword: boolean
   /** M4 round 5 (D27): the environment label ('' = none) and its tint. */
   environment: string; color: ConnectionColor
 }
 
-const EMPTY: FormState = { name: '', engine: 'mysql', flavor: 'native', host: '127.0.0.1', port: '3306', user: 'root', password: '', database: '', passwordRef: '', tls: 'unverified', readOnly: false, environment: '', color: 'neutral' }
+const EMPTY: FormState = { name: '', engine: 'mysql', flavor: 'native', host: '127.0.0.1', port: '3306', user: 'root', password: '', database: '', passwordRef: '', tls: 'unverified', readOnly: false, noPassword: false, environment: '', color: 'neutral' }
 
 /** The well-known port per product, so switching the product in the form moves the port along with it. */
-const DEFAULT_PORTS: Readonly<Record<string, string>> = { 'mysql+native': '3306', 'mysql+oceanbase': '2881', 'postgres+native': '5432', 'sqlite+native': '', 'oracle+native': '1521' }
+const DEFAULT_PORTS: Readonly<Record<string, string>> = { 'mysql+native': '3306', 'mysql+oceanbase': '2881', 'postgres+native': '5432', 'sqlite+native': '', 'oracle+native': '1521', 'oracle+oceanbase': '2883' }
 
 /** Port text as typed → wire number. An empty field becomes NaN so the shared rules report it as missing, not out of range. */
 function portNumber(text: string): number {
@@ -57,7 +62,9 @@ function toInput(form: FormState, id?: string): ConnectionInput {
     ...(id === undefined ? {} : { id }),
     name: form.name, engine: form.engine, flavor: form.flavor, host: sqlite ? '' : form.host, port: sqlite ? 0 : portNumber(form.port), user: sqlite ? '' : form.user,
     ...(form.database.trim() === '' ? {} : { database: form.database.trim() }),
-    auth: sqlite || form.passwordRef.trim() === '' ? { kind: 'none' } : { kind: 'env', passwordRef: form.passwordRef.trim() },
+    // The reference is derived from the name and shown read-only (M4 round 13); a record that still carries a
+    // hand-written or imported one keeps it. 「无密码」 replaces the old "empty reference" way to say auth none.
+    auth: sqlite || form.noPassword ? { kind: 'none' } : { kind: 'env', passwordRef: form.passwordRef.trim() === '' ? refFor(form.name) : form.passwordRef.trim() },
     tls: sqlite ? 'disabled' : form.tls, readOnly: form.readOnly,
     // D27: a blank label is "no environment"; the tint always travels (neutral = none).
     ...(form.environment.trim() === '' ? {} : { environment: form.environment.trim() }),
@@ -73,7 +80,7 @@ function refFor(name: string): string {
 function fromConnection(item: ConnectionView): FormState {
   return {
     ...EMPTY, name: item.name, engine: item.engine, flavor: item.flavor, host: item.host, port: String(item.port), user: item.user, database: item.database,
-    passwordRef: item.auth.kind === 'env' ? item.auth.passwordRef : '', tls: item.tls, readOnly: item.readOnly,
+    passwordRef: item.auth.kind === 'env' ? item.auth.passwordRef : '', noPassword: item.auth.kind !== 'env', tls: item.tls, readOnly: item.readOnly,
     environment: item.environment, color: item.color,
   }
 }
@@ -228,8 +235,13 @@ function ConnectionForm(props: FormProps): ReactNode {
             <option value="postgres+native">PostgreSQL</option>
             <option value="sqlite+native">SQLite</option>
             <option value="oracle+native">Oracle</option>
+            <option value="oracle+oceanbase">OceanBase (Oracle)</option>
           </select>
         ))}
+        {form.engine === 'oracle' && form.flavor === 'oceanbase' && (
+          /* M4 round 13: how an OceanBase Oracle-mode tenant is addressed; the OBProxy port is the default. */
+          <div className="dc-muted" style={{ padding: '0 0 2px' }} data-dc-ob-oracle-note="">{t('connections.obOracleHint')}</div>
+        )}
         {form.engine === 'sqlite' ? (
           /* SQLite: the database file is the whole target (DBeaver's model); no host, port, user, password or TLS. */
           field(['database'], t('connections.databaseFile'), <input className="dc-input dc-mono" value={form.database} placeholder={t('connections.databaseFileHint')} onChange={(e) => patch({ database: e.target.value })} {...inputProps('database')} data-dc-sqlite-path="" />)
@@ -245,11 +257,27 @@ function ConnectionForm(props: FormProps): ReactNode {
           </div>
         ))}
         {field(['user'], t('connections.user'), <input className="dc-input" value={form.user} onChange={(e) => patch({ user: e.target.value })} {...inputProps('user')} />)}
-        {field(['password'], t('connections.password'), <input className="dc-input" type="password" value={form.password} autoComplete="off"
-          placeholder={editingId === undefined ? t('connections.passwordHint', { ref: form.passwordRef.trim() === '' ? 'DC_DB_…_PASSWORD' : form.passwordRef.trim() }) : t('connections.passwordKeep')}
-          onChange={(e) => patch({ password: e.target.value })} {...inputProps('password')} />)}
+        {field(['password', 'auth.passwordRef'], t('connections.password'), (
+          <div style={{ display: 'flex', flex: 1, minWidth: 0, alignItems: 'center', gap: 8 }}>
+            <input className="dc-input" type="password" style={{ flex: 1, minWidth: 0 }} value={form.password} autoComplete="off" disabled={form.noPassword}
+              placeholder={editingId === undefined ? t('connections.passwordHint', { ref: form.passwordRef.trim() === '' ? 'DC_DB_…_PASSWORD' : form.passwordRef.trim() }) : t('connections.passwordKeep')}
+              onChange={(e) => patch({ password: e.target.value, ...(e.target.value === '' ? {} : { noPassword: false }) })} {...inputProps('password')} />
+            {/* M4 round 13: a server that needs no password — the one thing the hidden reference used to express by being empty. */}
+            <label className="dc-grid-check" style={{ flex: 'none' }} title={t('connections.noPasswordHint')} data-dc-no-password-label="">
+              <input type="checkbox" checked={form.noPassword} onChange={(e) => patch({ noPassword: e.target.checked, ...(e.target.checked ? { password: '' } : {}) })} data-dc-no-password="" />
+              {t('connections.noPassword')}
+            </label>
+          </div>
+        ))}
         {field(['database'], form.engine === 'oracle' ? t('connections.service') : t('connections.database'), <input className="dc-input" value={form.database} placeholder={form.engine === 'oracle' ? t('connections.serviceHint') : t('connections.databaseHint')} onChange={(e) => patch({ database: e.target.value })} {...inputProps('database')} data-dc-database-field="" />)}
-        {field(['auth.passwordRef'], t('connections.passwordRef'), <input className="dc-input" value={form.passwordRef} spellCheck={false} onChange={(e) => patch({ passwordRef: e.target.value })} {...inputProps('auth.passwordRef')} />)}
+        {/* The reference is information, not a field (M4 round 13): derived from the name, the password follows it on a rename (Host). */}
+        <div style={ui.row}>
+          <span className="dc-label">{t('connections.passwordRef')}</span>
+          <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <code className="dc-mono dc-sm" style={{ overflowWrap: 'anywhere' }} data-dc-field="auth.passwordRef" data-dc-password-ref="">{form.passwordRef.trim() === '' ? refFor(form.name) : form.passwordRef.trim()}</code>
+            <span className="dc-muted">{t('connections.passwordRefHint')}</span>
+          </div>
+        </div>
         {field(['tls'], t('connections.tls'), (
           <select className="dc-input" value={form.tls} onChange={(e) => patch({ tls: e.target.value as TlsMode })}>
             <option value="unverified">{t('connections.tls.unverified')}</option>
@@ -315,6 +343,9 @@ export function ConnectionPanel(props: ConnectionPanelProps): ReactNode {
   const { t } = props
   const workbench = useWorkbench()
   const state = useStore(workbench.connections)
+  const layout = useStore(workbench.layout)
+  /** The width a drag starts from (M4 round 13): the splitter reports travel since the press. */
+  const dragStart = useRef(0)
   // The service hands out a hook-shaped function; call it once, then bind each row with the factory.
   const menu = props.useContextMenu?.() ?? fallbackContextMenu(props.openContextMenu)
   const editingId = state.formRequest?.kind === 'edit' ? state.formRequest.id : undefined
@@ -404,9 +435,19 @@ export function ConnectionPanel(props: ConnectionPanelProps): ReactNode {
     }
   }
 
+  const collapsed = layout.connectionsCollapsed
+  const expand = (): void => workbench.layout.setConnectionsCollapsed(false)
   return (
-    <div className="dc-panel" style={{ ...ui.border, width: 240, flex: 'none' }} data-dc-connections="">
-      <div className="dc-header">
+    <div className="dc-panel" style={{ width: collapsed ? CONNECTIONS_RAIL_WIDTH : layout.connectionsWidth, flex: 'none', position: 'relative' }} data-dc-connections="" data-dc-connections-collapsed={collapsed ? '' : undefined}>
+      {collapsed ? (
+        /* The rail (like the AI pane's): the pane's name, and the same button at the bottom to open it again. */
+        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'space-between', padding: '8px 0 6px', minHeight: 0 }}>
+          <button type="button" className="dc-btn dc-btn-ghost" style={{ writingMode: 'vertical-rl', padding: '8px 2px' }} onClick={expand} title={t('connections.expand')} aria-label={t('connections.expand')} data-dc-connections-expand="">{t('connections.title')}</button>
+          <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={expand} title={t('connections.expand')} aria-label={t('connections.expand')} data-dc-connections-toggle="">›</button>
+        </div>
+      ) : (
+        <>
+      <div className="dc-header" style={{ flexWrap: 'wrap' }}>
         <span style={{ flex: 1 }}>{t('connections.title')}</span>
         <button type="button" className="dc-btn dc-btn-ghost" onClick={() => setImporting(true)} title={t('connections.import')} data-dc-import-open="">{t('connections.import')}</button>
         <button type="button" className="dc-btn dc-btn-ghost" onClick={exportAll} disabled={state.items.length === 0} title={t('connections.export')} data-dc-export="">{t('connections.export')}</button>
@@ -441,6 +482,17 @@ export function ConnectionPanel(props: ConnectionPanelProps): ReactNode {
           <div className="dc-muted" style={{ padding: '6px 10px' }} data-dc-object-search-noconnection="">{t('search.noConnection')}</div>
         )}
       </div>
+      <div style={{ flex: 'none', display: 'flex', justifyContent: 'flex-end', padding: '2px 6px', borderTop: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' }} data-dc-connections-footer="">
+        <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => workbench.layout.setConnectionsCollapsed(true)} title={t('connections.collapse')} aria-label={t('connections.collapse')} data-dc-connections-toggle="">‹</button>
+      </div>
+      {/* The right edge drags the width (M4 round 13); the work area's border beside it is the line the pointer follows. */}
+      <Splitter orientation="vertical" label={t('connections.resize')} testId="data-dc-connections-splitter"
+        style={{ position: 'absolute', top: 0, bottom: 0, right: 0, width: 6, zIndex: 2 }}
+        onDragStart={() => { dragStart.current = layout.connectionsWidth }}
+        onDrag={(dx) => workbench.layout.setConnectionsWidth(dragStart.current + dx)}
+        onStep={(direction) => workbench.layout.setConnectionsWidth(layout.connectionsWidth + direction * SPLITTER_STEP)} />
+        </>
+      )}
       {editing !== undefined && (
         <ConnectionForm t={t} initial={fromConnection(editing)} editingId={editing.id} onClose={() => workbench.connections.clearRequests()} />
       )}

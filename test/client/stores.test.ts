@@ -4,24 +4,46 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { BrowseState, ConnectionView, RunEvent, TableDescription } from '../../src/shared/index.ts'
+import type { BrowseState, ConnectionView, ResultAppend, ResultFetchEvent, RunEvent, StatementReport, TableDescription } from '../../src/shared/index.ts'
 import { createBrowseStore, createConnectionsStore, createEditorStore, createResultsStore, filterConnections, sqlNamespaceOf, tableKey } from '../../src/client/stores/index.ts'
 import type { DatabaseApi, RemoteResult } from '../../src/client/remote/index.ts'
 
 const ok = <T>(value: T): RemoteResult<T> => ({ ok: true, value })
 
-function fakeApi(options: { events?: RunEvent[]; pages?: Record<string, { rows: unknown[][]; nextCursor: string | null; bufferedRows: number; truncated: boolean }>; connections?: ConnectionView[]; browse?: Record<string, unknown> } = {}): DatabaseApi & { cancelled: string[]; runs: unknown[]; connectCalls: string[]; disconnectCalls: string[]; listCalls: string[] } {
+interface FakePage { rows: unknown[][]; nextCursor: string | null; bufferedRows: number; truncated: boolean; hasMore?: boolean }
+
+function fakeApi(options: {
+  events?: RunEvent[]
+  pages?: Record<string, FakePage>
+  /** What 续取 answers per result id, in order; an error as `{ error: { code, message } }`. */
+  appends?: Record<string, (ResultAppend | { readonly error: { code: string; message: string; details?: unknown } })[]>
+  /** What the 「查看全部」 stream yields per result id. */
+  fetchEvents?: Record<string, ResultFetchEvent[]>
+  connections?: ConnectionView[]
+  browse?: Record<string, unknown>
+} = {}): DatabaseApi & {
+  cancelled: string[]; runs: unknown[]; connectCalls: string[]; disconnectCalls: string[]; listCalls: string[]
+  fetchMoreCalls: { runId: string; resultId: string; count?: number }[]
+  fetchStreams: { runId: string; resultId: string; aborted: boolean }[]
+  released: string[]
+} {
   const cancelled: string[] = []
   const runs: unknown[] = []
   const connectCalls: string[] = []
   const disconnectCalls: string[] = []
   const listCalls: string[] = []
+  const fetchMoreCalls: { runId: string; resultId: string; count?: number }[] = []
+  const fetchStreams: { runId: string; resultId: string; aborted: boolean }[] = []
+  const released: string[] = []
   return {
     cancelled,
     runs,
     connectCalls,
     disconnectCalls,
     listCalls,
+    fetchMoreCalls,
+    fetchStreams,
+    released,
     async listConnections() { return ok(options.connections ?? []) },
     async saveConnection(input) { return ok({ ...input, id: 'c1', database: '', credentialConfigured: true, revision: 1 } as unknown as ConnectionView) },
     async deleteConnection() { return ok(undefined) },
@@ -55,6 +77,10 @@ function fakeApi(options: { events?: RunEvent[]; pages?: Record<string, { rows: 
     async saveEditorLayout() { return ok(undefined) },
     async formatOptions() { return ok(null) },
     async saveFormatOptions() { return ok(undefined) },
+    async aiOptions() { return ok(null) },
+    async saveAiOptions() { return ok(undefined) },
+    async resultsOptions() { return ok(null) },
+    async saveResultsOptions() { return ok(undefined) },
     watch() { throw new Error('not used') },
     async explain() { throw new Error('not used') },
     run(req, signal) {
@@ -75,8 +101,34 @@ function fakeApi(options: { events?: RunEvent[]; pages?: Record<string, { rows: 
     async resultPage(_runId, resultId, cursor) {
       const page = options.pages?.[`${resultId}:${cursor ?? ''}`]
       if (page === undefined) throw new Error(`no page for ${resultId}:${cursor}`)
-      return ok(page as never)
+      return ok({ hasMore: false, ...page } as never)
     },
+    async resultFetchMore(runId, resultId, count) {
+      fetchMoreCalls.push({ runId, resultId, count })
+      const next = options.appends?.[resultId]?.shift()
+      if (next === undefined) throw new Error(`no append for ${resultId}`)
+      return 'error' in next ? { ok: false, error: next.error } : ok(next)
+    },
+    fetchResults(runId, resultId, signal) {
+      const stream = { runId, resultId, aborted: false }
+      fetchStreams.push(stream)
+      const events = options.fetchEvents?.[resultId] ?? []
+      return {
+        [Symbol.asyncIterator]() {
+          let index = 0
+          return {
+            next: async () => {
+              if (signal.aborted) { stream.aborted = true; return { value: undefined as never, done: true } }
+              return index < events.length ? { value: events[index++]!, done: false } : { value: undefined as never, done: true }
+            },
+            async return() { return { value: undefined as never, done: true } },
+          }
+        },
+      }
+    },
+    async releaseResult(runId, resultId) { released.push(`${runId}:${resultId}`); return ok(undefined) },
+    async releaseResults(runId) { released.push(runId); return ok(undefined) },
+    exportStream() { throw new Error('not used') },
     async aiPolicy() { throw new Error('not used') },
     async readTableRows() { throw new Error('not used') },
     async previewTableEdit() { throw new Error('not used') },
@@ -167,6 +219,115 @@ test('results: a tab carries its grid view; fetchAll keeps it, so a sort made be
   assert.deepEqual(store.getSnapshot().tabs[0]!.view.hidden, ['n'])
 })
 
+const CUT_STATUS = { ...STATUS, statements: [{ ...STATEMENT_REPORT, hasMore: true as const, continuation: 'cursor' as const }] }
+const cutEvents = (continuation: 'cursor' | 'offset' = 'cursor'): RunEvent[] => [
+  { type: 'run/started', runId: 'run-1', connectionId: 'c1', statementCount: 1 },
+  { type: 'result/created', runId: 'run-1', resultId: 'r1', statementIndex: 0, columns: [{ name: 'n', type: 'LONGLONG' }] },
+  { type: 'statement/completed', runId: 'run-1', index: 0, durationMs: 2, resultId: 'r1', rows: 2, hasMore: true, continuation },
+  { type: 'run/completed', runId: 'run-1', durationMs: 3, status: { ...CUT_STATUS, statements: [{ ...STATEMENT_REPORT, hasMore: true, continuation }] } },
+]
+
+test('续取: a result whose source stayed open shows hasMore; 下一页 asks the Host for a batch and the new rows arrive behind the cursor', async () => {
+  const api = fakeApi({
+    events: cutEvents('offset'),
+    pages: {
+      'r1:': { rows: [['1'], ['2']], nextCursor: null, bufferedRows: 2, truncated: false, hasMore: true },
+      'r1:2': { rows: [['3'], ['4']], nextCursor: null, bufferedRows: 4, truncated: false, hasMore: true },
+    },
+    appends: { r1: [{ appended: 2, bufferedRows: 4, hasMore: true, truncated: false }] },
+  })
+  const store = createResultsStore(api)
+  await store.startRun({ connectionId: 'c1', sql: 'SELECT n FROM t' })
+  const tab = store.getSnapshot().tabs[0]!
+  assert.equal(tab.hasMore, true, 'the statement report said the source is open')
+  assert.equal(tab.continuation, 'offset')
+  await store.fetchNext(tab.key)
+  assert.deepEqual(api.fetchMoreCalls, [{ runId: 'run-1', resultId: 'r1', count: undefined }])
+  const after = store.getSnapshot().tabs[0]!
+  assert.deepEqual(after.rows, [['1'], ['2'], ['3'], ['4']], 'the batch was read back from the Host store')
+  assert.equal(after.bufferedRows, 4)
+  assert.equal(after.hasMore, true)
+  // The source is gone (idle timeout): a notice, not an error; the rows stay.
+  api.resultFetchMore = async () => ({ ok: false, error: { code: 'database/result-source-closed', message: 'closed' } })
+  await store.fetchNext(tab.key)
+  const closed = store.getSnapshot().tabs[0]!
+  assert.equal(closed.hasMore, false)
+  assert.equal(closed.sourceNotice?.code, 'database/result-source-closed')
+  assert.equal(closed.error, null)
+  assert.equal(closed.rows.length, 4)
+  // A tab without a source only drains what the Host holds; no fetch is asked.
+  await store.fetchNext(tab.key)
+  assert.equal(api.fetchMoreCalls.length, 1, 'no fetch is asked of a source that is gone')
+})
+
+test('续取: 查看全部 follows the stream batch by batch, the grid grows as rows arrive, and a stop keeps what came', async () => {
+  const api = fakeApi({
+    events: cutEvents(),
+    pages: {
+      'r1:': { rows: [['1'], ['2']], nextCursor: null, bufferedRows: 2, truncated: false, hasMore: true },
+      'r1:2': { rows: [['3'], ['4']], nextCursor: null, bufferedRows: 4, truncated: false, hasMore: true },
+      'r1:4': { rows: [['5']], nextCursor: null, bufferedRows: 5, truncated: true, hasMore: false },
+    },
+    fetchEvents: { r1: [
+      { type: 'result/appended', runId: 'run-1', resultId: 'r1', statementIndex: 0, bufferedRows: 4, hasMore: true, truncated: false },
+      { type: 'result/appended', runId: 'run-1', resultId: 'r1', statementIndex: 0, bufferedRows: 5, hasMore: false, truncated: true, truncationReason: 'rows' },
+    ] },
+  })
+  const store = createResultsStore(api)
+  await store.startRun({ connectionId: 'c1', sql: 'SELECT n FROM t' })
+  const key = store.getSnapshot().tabs[0]!.key
+  const full = await store.fetchAll(key)
+  assert.equal(api.fetchStreams.length, 1)
+  assert.deepEqual(full.rows, [['1'], ['2'], ['3'], ['4'], ['5']])
+  assert.equal(full.truncated, true)
+  assert.equal(full.truncationReason, 'rows')
+  assert.equal(full.hasMore, false)
+  assert.equal(full.fetchingAll, false, 'the flag is cleared when the stream ends')
+
+  // A stop before any batch: the signal reaches the stream, the rows that were there stay, the source stays open.
+  const stoppedApi = fakeApi({
+    events: cutEvents(),
+    pages: { 'r1:': { rows: [['1'], ['2']], nextCursor: null, bufferedRows: 2, truncated: false, hasMore: true } },
+    fetchEvents: { r1: [{ type: 'result/appended', runId: 'run-1', resultId: 'r1', statementIndex: 0, bufferedRows: 4, hasMore: true, truncated: false }] },
+  })
+  const stoppedStore = createResultsStore(stoppedApi)
+  await stoppedStore.startRun({ connectionId: 'c1', sql: 'SELECT n FROM t' })
+  const controller = new AbortController()
+  controller.abort('user')
+  const stopped = await stoppedStore.fetchAll(stoppedStore.getSnapshot().tabs[0]!.key, controller.signal)
+  assert.equal(stoppedApi.fetchStreams[0]!.aborted, true)
+  assert.deepEqual(stopped.rows, [['1'], ['2']], 'nothing was asked of the source')
+  assert.equal(stopped.hasMore, true)
+})
+
+test('续取: closing the last tab of a run releases the run, one of several only its result; a replacing run and 清除 release what they drop', async () => {
+  const api = fakeApi({ events: cutEvents(), pages: { 'r1:': { rows: [['1']], nextCursor: null, bufferedRows: 1, truncated: false, hasMore: true } } })
+  const store = createResultsStore(api)
+  await store.startRun({ connectionId: 'c1', sql: 'SELECT 1' })
+  store.closeTab('run-1:r1')
+  assert.deepEqual(api.released, ['run-1'], 'the last tab takes the run with it')
+  // Two result sets: closing one releases only that result.
+  const stream = (events: RunEvent[]) => () => ({ [Symbol.asyncIterator]() { let index = 0; return { next: async () => (index < events.length ? { value: events[index++]!, done: false } : { value: undefined as never, done: true }) } } }) as never
+  api.run = stream([
+    { type: 'run/started', runId: 'run-2', connectionId: 'c1', statementCount: 2 },
+    { type: 'result/created', runId: 'run-2', resultId: 'r2', statementIndex: 0, columns: [{ name: 'n', type: 'LONGLONG' }] },
+    { type: 'statement/completed', runId: 'run-2', index: 0, durationMs: 1, resultId: 'r2', rows: 1, hasMore: true, continuation: 'cursor' },
+    { type: 'result/created', runId: 'run-2', resultId: 'r3', statementIndex: 1, columns: [{ name: 'n', type: 'LONGLONG' }] },
+    { type: 'statement/completed', runId: 'run-2', index: 1, durationMs: 1, resultId: 'r3', rows: 1, hasMore: true, continuation: 'cursor' },
+    { type: 'run/completed', runId: 'run-2', durationMs: 2, status: { ...STATUS, runId: 'run-2', statements: [] } },
+  ])
+  api.resultPage = async (_runId, resultId) => ok({ rows: [['1']], nextCursor: null, bufferedRows: 1, truncated: false, hasMore: true, resultId } as never)
+  await store.startRun({ connectionId: 'c1', sql: 'SELECT 1; SELECT 2' })
+  store.closeTab('run-2:r2')
+  assert.equal(api.released.at(-1), 'run-2:r2')
+  api.run = stream(cutEvents().map((event) => ({ ...event, runId: 'run-3' }) as RunEvent))
+  await store.startRun({ connectionId: 'c1', sql: 'SELECT 1' })
+  assert.equal(api.released.at(-1), 'run-2', 'a new run releases the run whose tabs it replaces')
+  assert.deepEqual(store.getSnapshot().tabs.map((tab) => tab.key), ['run-3:r1'])
+  store.clear()
+  assert.equal(api.released.at(-1), 'run-3', '清除 releases the run it drops')
+})
+
 test('results: the run stream becomes a tab, the first page is pulled after completion, and cancel reaches the Host with the run id', async () => {
   const api = fakeApi({
     events: [
@@ -190,13 +351,75 @@ test('results: the run stream becomes a tab, the first page is pulled after comp
   assert.equal(store.getSnapshot().tabs.length, 0)
 })
 
-test('results: a failed run surfaces its error and leaves no tab', async () => {
-  const api = fakeApi({ events: [{ type: 'run/failed', runId: 'run-1', error: { code: 'database/driver', message: 'boom', details: {} }, status: { ...STATUS, state: 'failed', error: { code: 'database/driver', message: 'boom', details: {} } } }] })
+test('results: a run whose statements return no result set gets a messages-only tab, so its affected rows and timings stay visible', async () => {
+  const report = { index: 0, rawSql: 'UPDATE t SET a = 1', categories: ['write'], status: 'done' as const, durationMs: 2, affectedRows: 1 }
+  const api = fakeApi({
+    events: [
+      { type: 'run/started', runId: 'run-1', connectionId: 'c1', statementCount: 1 },
+      { type: 'statement/completed', runId: 'run-1', index: 0, durationMs: 2, affectedRows: 1 },
+      { type: 'run/completed', runId: 'run-1', durationMs: 3, status: { ...STATUS, statements: [report] } },
+    ],
+  })
+  const store = createResultsStore(api)
+  await store.startRun({ connectionId: 'c1', sql: 'UPDATE t SET a = 1' })
+  const state = store.getSnapshot()
+  assert.equal(state.tabs.length, 1, 'the outcome is a tab, not a flash of `running`')
+  assert.equal(state.tabs[0]?.key, 'run-1:messages')
+  assert.equal(state.tabs[0]?.columns.length, 0, 'no columns: the view registry offers only 「消息」')
+  assert.equal(state.tabs[0]?.resultId, '')
+  assert.equal(state.tabs[0]?.error, null, 'no page is pulled for a tab that has no result')
+  assert.equal(state.activeKey, 'run-1:messages')
+  assert.deepEqual(state.runs['run-1']?.statements, [report])
+})
+
+test('results: a failed first statement leaves a messages-only tab that carries the error', async () => {
+  const error = { code: 'database/driver', message: 'boom', details: {} }
+  const api = fakeApi({ events: [{ type: 'run/failed', runId: 'run-1', error, status: { ...STATUS, state: 'failed', statements: [{ ...STATEMENT_REPORT, status: 'error', error }], error } }] })
   const store = createResultsStore(api)
   await store.startRun({ connectionId: 'c1', sql: 'SELECT nope' })
   const state = store.getSnapshot()
-  assert.equal(state.tabs.length, 0)
+  assert.equal(state.tabs.length, 1, 'the panel and the status bar anchor on tabs; without one the error was invisible')
+  assert.equal(state.tabs[0]?.columns.length, 0)
+  assert.equal(state.tabs[0]?.error, null)
   assert.equal(state.runs['run-1']?.error?.code, 'database/driver')
+})
+
+test('results: a run replaces the previous run\'s tabs, numbers its result sets from 1, leaves plan tabs alone, and a refusal before it starts keeps everything', async () => {
+  const api = fakeApi()
+  const stream = (events: RunEvent[]) => () => ({ [Symbol.asyncIterator]() { let index = 0; return { next: async () => (index < events.length ? { value: events[index++]!, done: false } : { value: undefined as never, done: true }) } } }) as never
+  const page = { rows: [['1']], nextCursor: null, bufferedRows: 1, truncated: false }
+  api.resultPage = async () => ok(page as never)
+  const result = (runId: string, resultId: string, statementIndex: number): RunEvent[] => [
+    { type: 'result/created', runId, resultId, statementIndex, columns: [{ name: 'n', type: 'LONGLONG' }] },
+    { type: 'statement/completed', runId, index: statementIndex, durationMs: 2, resultId, rows: 1 },
+  ]
+  const done = (runId: string, statements: readonly StatementReport[]): RunEvent => ({ type: 'run/completed', runId, durationMs: 3, status: { ...STATUS, runId, statements } })
+  const store = createResultsStore(api)
+  // First run: one result set.
+  api.run = stream([{ type: 'run/started', runId: 'run-1', connectionId: 'c1', statementCount: 1 }, ...result('run-1', 'r1', 0), done('run-1', [STATEMENT_REPORT])])
+  await store.startRun({ connectionId: 'c1', sql: 'SELECT 1' })
+  assert.equal(store.getSnapshot().tabs.length, 1)
+  // An EXPLAIN opens the plan channel next to the result.
+  api.explain = async () => ok({ connectionId: 'c1', sql: 'SELECT 1', analyze: false, format: 'text', plan: 'Seq Scan', durationMs: 4 })
+  await store.startExplain({ connectionId: 'c1', sql: 'SELECT 1', analyze: false })
+  assert.deepEqual(store.getSnapshot().tabs.map((tab) => tab.kind), ['data', 'plan'])
+  // Second run, two result sets: the first run's tab goes, the plan stays, numbering restarts at 1.
+  api.run = stream([
+    { type: 'run/started', runId: 'run-2', connectionId: 'c1', statementCount: 2 },
+    ...result('run-2', 'r2', 0), ...result('run-2', 'r3', 1),
+    done('run-2', [STATEMENT_REPORT, { ...STATEMENT_REPORT, index: 1, resultId: 'r3' }]),
+  ])
+  await store.startRun({ connectionId: 'c1', sql: 'SELECT 1; SELECT 2' })
+  const state = store.getSnapshot()
+  assert.deepEqual(state.tabs.map((tab) => tab.key), ['plan:1', 'run-2:r2', 'run-2:r3'])
+  assert.deepEqual(state.tabs.filter((tab) => tab.kind === 'data').map((tab) => tab.ordinal), [1, 2], 'numbered from 1 within the run')
+  assert.deepEqual(Object.keys(state.runs), ['run-2'], 'the previous run record goes with its tabs')
+  assert.equal(state.activeKey, 'run-2:r3', 'the newest result set is the active tab')
+  // A refusal before the run starts (the stream throws before `run/started`) leaves the tabs in place.
+  api.run = () => ({ [Symbol.asyncIterator]() { return { next: async () => { throw new Error('refused') } } } }) as never
+  await store.startRun({ connectionId: 'c1', sql: 'SELECT nope' })
+  assert.equal(store.getSnapshot().tabs.length, 3, 'nothing is replaced before a run has started')
+  assert.equal(store.getSnapshot().error?.message, 'refused')
 })
 
 test('results: a stream that throws reports the error without a run', async () => {

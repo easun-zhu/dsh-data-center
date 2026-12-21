@@ -164,6 +164,69 @@ for (const target of TARGETS) {
     }
   })
 
+  test(`postgres [${target.label}]: a plain read is capped by a cursor — FETCH one past the cap, the cursor continues (续取) and closes with the block it opened, a user's block is left alone; EXPLAIN takes the plain road; a fault in the SQL is the server's word`, { skip }, async () => {
+    await withProbe(async () => {
+      const connection = await adapter.connect(resolved())
+      try {
+        const source = 'SELECT g::text AS id FROM generate_series(1, 5) AS g ORDER BY g'
+        const capped = await connection.execute(source, { maxRows: 2, signal, transactionEffect: 'none' })
+        assert.equal(capped.kind, 'rows')
+        if (capped.kind !== 'rows') return
+        assert.deepEqual([...(capped.rows as Iterable<unknown[]>)], [['1'], ['2']])
+        assert.equal(capped.truncatedByDriver, true)
+        assert.deepEqual(capped.columns.map((column) => `${column.name}:${column.type}`), ['id:TEXT'])
+        assert.ok(capped.cursor !== undefined, 'a cut read keeps its cursor for 续取')
+        const tx = connection.tx!
+        await tx.refresh()
+        assert.equal(tx.inTransaction(), true, 'the block the cursor needs stays open with it')
+        // 续取 from the same cursor: the next batch with the one row past it kept, then the end.
+        const batch = await capped.cursor!.fetch(2)
+        assert.deepEqual(batch.rows, [['3'], ['4']])
+        assert.equal(batch.hasMore, true)
+        const rest = await capped.cursor!.fetch(2)
+        assert.deepEqual(rest.rows, [['5']])
+        assert.equal(rest.hasMore, false)
+        await capped.cursor!.close()
+        await tx.refresh()
+        assert.equal(tx.inTransaction(), false, 'closing the source rolled back the block opened here')
+        const fits = await connection.execute(source, { maxRows: 5, signal, transactionEffect: 'none' })
+        assert.equal(fits.kind === 'rows' && (fits.rows as unknown[]).length, 5)
+        assert.equal(fits.kind === 'rows' && fits.truncatedByDriver, false, 'the cap is inclusive')
+        assert.equal(fits.kind === 'rows' && fits.cursor, undefined, 'a read that fits has nothing to continue')
+        await tx.refresh()
+        assert.equal(tx.inTransaction(), false)
+        // Inside a block the user opened: the cursor lives in it, and closing it leaves the block theirs.
+        await connection.execute('BEGIN', { maxRows: 1, signal, transactionEffect: 'begin' })
+        const inside = await connection.execute(source, { maxRows: 2, signal, transactionEffect: 'none' })
+        if (inside.kind !== 'rows') throw new Error('expected a rows outcome inside the block')
+        assert.equal(inside.truncatedByDriver, true)
+        assert.ok(inside.cursor !== undefined)
+        await inside.cursor.close()
+        await tx.refresh()
+        assert.equal(tx.inTransaction(), true)
+        await connection.execute('ROLLBACK', { maxRows: 1, signal, transactionEffect: 'end' })
+        // A cursor the user's transaction takes with it: ROLLBACK ends the block and the cursor with it; 续取
+        // then answers "source closed" (a notice on the client), not a driver fault.
+        await connection.execute('BEGIN', { maxRows: 1, signal, transactionEffect: 'begin' })
+        const orphan = await connection.execute(source, { maxRows: 2, signal, transactionEffect: 'none' })
+        if (orphan.kind !== 'rows' || orphan.cursor === undefined) throw new Error('expected a kept cursor inside the block')
+        await connection.execute('ROLLBACK', { maxRows: 1, signal, transactionEffect: 'end' })
+        await assert.rejects(orphan.cursor.fetch(2), (error: DomainError) => error.code === 'database/result-source-closed')
+        // EXPLAIN cannot be a cursor: the parser's refusal takes the plain road and still answers.
+        const plan = await connection.execute('EXPLAIN SELECT 1', { maxRows: 2, signal, transactionEffect: 'none' })
+        assert.equal(plan.kind, 'rows')
+        assert.equal(plan.kind === 'rows' && plan.truncatedByDriver, false)
+        // A real fault is reported as before: the wrapped attempt fails the same way and is not retried.
+        await assert.rejects(
+          connection.execute('SELECT nope FROM missing_table', { maxRows: 2, signal, transactionEffect: 'none' }),
+          (error: DomainError) => error.code === 'database/driver' && error.details.sqlState === '42P01',
+        )
+      } finally {
+        await connection.close()
+      }
+    })
+  })
+
   test(`postgres [${target.label}]: status outcomes; the tx facet reads a BEGIN back from server truth; multi-statement text is refused by the extended protocol`, { skip }, async () => {
     await withProbe(async () => {
       const connection = await adapter.connect(resolved())

@@ -3,7 +3,7 @@
  * compatibility promise. Optional facets are simply absent when a product lacks them.
  */
 import type {
-  DatabaseObject, DbSessionInfo, EffectiveCapabilities, Engine, Flavor, ObjectHit, ProductRef, ResultColumn, ResultRow, RoutineObject, RoutineRef, RoutineSource,
+  DatabaseObject, DbSessionInfo, EffectiveCapabilities, Engine, Flavor, ObjectHit, ProductRef, ResultColumn, ResultContinuation, ResultRow, RoutineObject, RoutineRef, RoutineSource,
   ServerInfo, TableFacts, TableObject, TableRef, TlsMode,
 } from '../../shared/index.ts'
 
@@ -46,7 +46,26 @@ export interface RowsOutcome {
   readonly rows: Iterable<ResultRow> | AsyncIterable<ResultRow>
   /** The driver itself cut the row source (server-side cap); the runner's own cap is reported separately. */
   readonly truncatedByDriver: boolean
+  /**
+   * The source the driver cut, still open (M4 round 14, 续取): absent when the rows handed over are all
+   * there are. The Domain owns it from here — it closes with the result — and nothing else runs on the
+   * connection while it is open.
+   */
+  readonly cursor?: ResultCursor
   readonly durationMs: number
+}
+
+/**
+ * A result's source after the first capped read (M4 round 14, 续取): a server cursor (PostgreSQL, Oracle,
+ * SQLite's kept statement) or a re-query by offset (MySQL, which has no pausable cursor over the text
+ * protocol). `fetch` never returns more than `count` rows; the row past them that proved "more" stays
+ * with the source.
+ */
+export interface ResultCursor {
+  readonly kind: ResultContinuation
+  fetch(count: number, signal?: AbortSignal): Promise<{ readonly rows: readonly ResultRow[]; readonly hasMore: boolean }>
+  /** Ends the source: a server cursor is closed, an offset source forgets its statement. Never throws. */
+  close(): Promise<void>
 }
 
 export interface StatusOutcome {

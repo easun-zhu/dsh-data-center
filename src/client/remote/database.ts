@@ -1,11 +1,14 @@
 /**
  * `ctx.remote.database`: a hand-written Remote contribution for the Host controller (S1: SRC mode —
  * the Gateway reads parameter names and JSON values; no generated typert artifact). The descriptors
- * mirror `host/remote/controller.ts` method for method.
+ * mirror `host/remote/controller.ts` method for method. The Gateway binds arguments by position and
+ * **refuses a short argument list** ("expected 3 argument(s), got 2"): a parameter the controller marks
+ * optional is still a position here, so it is declared `… | undefined` rather than `?` — the compiler
+ * then makes every call pass it (M4 round 14, user report 2026-12-21).
  */
 import type {
-  AiPolicy, AiPolicySettings, BrowseState, ConnectionInput, ConnectionView, DatabaseObject, DbSessionInfo, EditorLayout, FormatPreferences, HistoryEntry, HistoryOptions, ObjectHit,
-  ObjectSearchRequest, ResultPage,
+  AiPolicy, AiPolicySettings, AiPreferences, BrowseState, ConnectionInput, ConnectionView, DatabaseObject, DbSessionInfo, EditorLayout, FormatPreferences, HistoryEntry, HistoryOptions, ObjectHit,
+  ExportStreamEvent, ExportStreamRequest, ObjectSearchRequest, ResultAppend, ResultFetchEvent, ResultPage, ResultsPreferences,
   RoutineObject, RoutineRef, RoutineSource, RunEvent, RunRequest, RunStatus, ServerInfo, SessionBinding, TableDescription, TableEditPreview, TableEditRequest, TableEditResult,
   TableObject, TableRef, TableRowPage, TxEvent, TxView, WorkbenchExplainRequest, WorkbenchExplainResult,
 } from '../../shared/index.ts'
@@ -22,9 +25,9 @@ export interface StreamHandle<T> extends AsyncIterable<T> {
 
 export interface DatabaseApi {
   listConnections(): Promise<RemoteResult<readonly ConnectionView[]>>
-  saveConnection(input: ConnectionInput, password?: string): Promise<RemoteResult<ConnectionView>>
+  saveConnection(input: ConnectionInput, password: string | undefined): Promise<RemoteResult<ConnectionView>>
   deleteConnection(id: string): Promise<RemoteResult<void>>
-  testConnection(input: ConnectionInput, password?: string): Promise<RemoteResult<ServerInfo>>
+  testConnection(input: ConnectionInput, password: string | undefined): Promise<RemoteResult<ServerInfo>>
   connect(id: string): Promise<RemoteResult<BrowseState>>
   disconnect(id: string): Promise<RemoteResult<void>>
   connectionStates(): Promise<RemoteResult<Readonly<Record<string, BrowseState>>>>
@@ -54,10 +57,20 @@ export interface DatabaseApi {
   /** The history switch (D29); null before the first save, which means enabled. */
   historyOptions(): Promise<RemoteResult<HistoryOptions | null>>
   saveHistoryOptions(options: HistoryOptions): Promise<RemoteResult<void>>
-  run(req: RunRequest, signal?: AbortSignal): StreamHandle<RunEvent>
+  run(req: RunRequest, signal: AbortSignal | undefined): StreamHandle<RunEvent>
   cancel(runId: string): Promise<RemoteResult<boolean>>
   runStatus(runId: string): Promise<RemoteResult<RunStatus>>
-  resultPage(runId: string, resultId: string, cursor?: string | null, limit?: number): Promise<RemoteResult<ResultPage>>
+  resultPage(runId: string, resultId: string, cursor: string | null | undefined, limit: number | undefined): Promise<RemoteResult<ResultPage>>
+  /** 「下一页」 (M4 round 14): one batch of `count` rows (undefined = the user's 每次取回) appended to the result on the Host; the rows come back through resultPage. */
+  resultFetchMore(runId: string, resultId: string, count: number | undefined): Promise<RemoteResult<ResultAppend>>
+  /** 「查看全部」: one event per batch until the source ends, the budget is hit, or `signal` aborts. */
+  fetchResults(runId: string, resultId: string, signal: AbortSignal): StreamHandle<ResultFetchEvent>
+  /** The client closed a result tab: the source and the rows go; the run's connection goes back when nothing is left. */
+  releaseResult(runId: string, resultId: string): Promise<RemoteResult<void>>
+  /** Every result of a run is gone (replaced by a new run, 清除). */
+  releaseResults(runId: string): Promise<RemoteResult<void>>
+  /** The streaming export (M4 round 14): the statement again off a fresh cursor, base64 chunks, unbounded by the result budget; `signal` cancels. */
+  exportStream(req: ExportStreamRequest, signal: AbortSignal): StreamHandle<ExportStreamEvent>
   /** The toolbar's EXPLAIN (M3): one statement through the planner facet; ANALYZE only for plain reads. */
   explain(req: WorkbenchExplainRequest): Promise<RemoteResult<WorkbenchExplainResult>>
   /* ---------- managed transactions (M3): a lease is addressed by its SQL tab ---------- */
@@ -96,6 +109,12 @@ export interface DatabaseApi {
   /** The formatter options (M4 round 4); null before the first save. */
   formatOptions(): Promise<RemoteResult<FormatPreferences | null>>
   saveFormatOptions(options: FormatPreferences): Promise<RemoteResult<void>>
+  /** The AI pane options (M4 round 13): the Workspace 「新对话」 creates conversations in; null before the first save. */
+  aiOptions(): Promise<RemoteResult<AiPreferences | null>>
+  saveAiOptions(options: AiPreferences): Promise<RemoteResult<void>>
+  /** The result-set options (M4 round 14): 每次取回 and the per-result budget; null before the first save. */
+  resultsOptions(): Promise<RemoteResult<ResultsPreferences | null>>
+  saveResultsOptions(options: ResultsPreferences): Promise<RemoteResult<void>>
 }
 
 export interface RemoteLike {
@@ -156,6 +175,11 @@ export const databaseContribution = {
     descriptor('cancel', ['runId']),
     descriptor('runStatus', ['runId']),
     descriptor('resultPage', ['runId', 'resultId', 'cursor', 'limit']),
+    descriptor('resultFetchMore', ['runId', 'resultId', 'count']),
+    descriptor('fetchResults', ['runId', 'resultId'], true),
+    descriptor('releaseResult', ['runId', 'resultId']),
+    descriptor('releaseResults', ['runId']),
+    descriptor('exportStream', ['req'], true),
     descriptor('explain', ['req']),
     descriptor('beginTx', ['tabId', 'connectionId', 'database']),
     descriptor('commitTx', ['tabId']),
@@ -177,6 +201,10 @@ export const databaseContribution = {
     descriptor('saveEditorLayout', ['layout']),
     descriptor('formatOptions', []),
     descriptor('saveFormatOptions', ['options']),
+    descriptor('aiOptions', []),
+    descriptor('saveAiOptions', ['options']),
+    descriptor('resultsOptions', []),
+    descriptor('saveResultsOptions', ['options']),
   ],
 }
 

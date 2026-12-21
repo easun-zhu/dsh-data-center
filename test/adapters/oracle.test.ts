@@ -11,7 +11,7 @@ import { DomainError } from '../../src/shared/index.ts'
 import { deriveRowIdentity, requireProduct } from '../../src/host/domain/index.ts'
 import type { ExecuteOutcome, ResolvedConnection } from '../../src/host/ports/index.ts'
 import { OracleAdapter, mapDriverError } from '../../src/host/adapters/oracle/index.ts'
-import { foldForeignKeys, foldIndexes, oracleTypeName } from '../../src/host/adapters/oracle/connection.ts'
+import { explainTable, foldForeignKeys, foldIndexes, oracleTypeName } from '../../src/host/adapters/oracle/connection.ts'
 
 const TARGET = process.env.DC_ORACLE_URL ?? 'oracle://dc:dc@127.0.0.1:1521/FREEPDB1'
 const parsed = new URL(TARGET)
@@ -116,6 +116,38 @@ test('oracle: break() on the busy connection stops a long statement promptly (OR
     assert.ok(elapsed < 8000, `break took ${elapsed}ms`)
     const again = await connection.execute('SELECT 41 + 1 AS n FROM dual', { maxRows: 1, signal })
     assert.equal(again.kind === 'rows' && rowsOf(again)[0]![0], '42', 'connection still usable')
+  } finally {
+    await connection.close()
+  }
+})
+
+test('oracle: a plain read is capped by its result set — getRows one past the cap, the source continues (续取) from the same result set and closes with it; a read that fits has nothing to continue', { skip: available ? false : skip('Oracle not reachable'), timeout: 60_000 }, async () => {
+  const connection = await adapter.connect(resolved())
+  try {
+    const read = (sql: string, maxRows: number) => connection.execute(sql, { maxRows, signal, transactionEffect: 'none' })
+    const source = 'SELECT LEVEL AS id FROM dual CONNECT BY LEVEL <= 5 ORDER BY LEVEL'
+    const capped = await read(source, 2)
+    assert.equal(capped.kind, 'rows')
+    if (capped.kind !== 'rows') return
+    assert.deepEqual(rowsOf(capped), [['1'], ['2']])
+    assert.equal(capped.truncatedByDriver, true, 'five rows exist, two were asked for')
+    assert.ok(capped.cursor !== undefined, 'a cut read keeps its result set')
+    assert.equal(capped.cursor.kind, 'cursor')
+    // The row past the count is kept for the next batch; a row is never fetched twice.
+    const batch = await capped.cursor.fetch(2)
+    assert.deepEqual([...batch.rows], [['3'], ['4']])
+    assert.equal(batch.hasMore, true)
+    const rest = await capped.cursor.fetch(2)
+    assert.deepEqual([...rest.rows], [['5']])
+    assert.equal(rest.hasMore, false)
+    await capped.cursor.close()
+    const fits = await read(source, 5)
+    assert.equal(fits.kind === 'rows' && rowsOf(fits).length, 5)
+    assert.equal(fits.kind === 'rows' && fits.truncatedByDriver, false, 'the cap is inclusive')
+    assert.equal(fits.kind === 'rows' && fits.cursor, undefined, 'nothing to continue')
+    // The result sets closed, the connection answers as before.
+    const again = await read('SELECT 41 + 1 AS n FROM dual', 1)
+    assert.equal(again.kind === 'rows' && rowsOf(again)[0]![0], '42')
   } finally {
     await connection.close()
   }
@@ -320,4 +352,29 @@ test('oracle: index / foreign-key folds, type names and error mapping (no server
   assert.equal(mapDriverError({ num: 955, message: 'name is already used' }).code, 'database/driver')
   assert.equal(mapDriverError(new DomainError('database/x', 'kept', {})).code, 'database/x')
   assert.equal(mapDriverError(new Error('boom')).code, 'database/driver')
+})
+
+test('oracle: OceanBase\'s EXPLAIN result set renders as text — one text column as it is, several columns as a | table (no server needed)', () => {
+  assert.equal(explainTable([]), '')
+  assert.equal(
+    explainTable([
+      { 'PLAN': '| =====================================' },
+      { 'PLAN': '|ID|OPERATOR  |NAME  |EST. ROWS|COST |' },
+      { 'PLAN': '=====================================   ' },
+    ]),
+    '| =====================================\n|ID|OPERATOR  |NAME  |EST. ROWS|COST |\n=====================================',
+    'one column is the server\'s own drawing, trailing blanks dropped',
+  )
+  assert.equal(
+    explainTable([
+      { ID: 0, OPERATION: 'TABLE ACCESS', NAME: 'DC_ORDERS', ROWS: 1, COST: 1 },
+      { ID: 1, OPERATION: 'SORT AGGREGATE', NAME: null, ROWS: 1, COST: 2 },
+    ]),
+    [
+      '| ID | OPERATION      | NAME      | ROWS | COST |',
+      '| -- | -------------- | --------- | ---- | ---- |',
+      '| 0  | TABLE ACCESS   | DC_ORDERS | 1    | 1    |',
+      '| 1  | SORT AGGREGATE |           | 1    | 2    |',
+    ].join('\n'),
+  )
 })

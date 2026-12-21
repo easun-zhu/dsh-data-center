@@ -21,6 +21,11 @@ export function mapDriverError(error: unknown, target?: { readonly path: string 
   const primary = typeof shape.errcode === 'number' ? shape.errcode & 0xff : undefined
   const details = { code: shape.code, errcode: shape.errcode, message, ...(target === undefined ? {} : { path: target.path }) }
   switch (primary) {
+    // A kept statement that is gone (closed, exhausted, or lost with a replaced runner) — 续取 is over for that result.
+    case undefined:
+      return shape.code === 'DC_CURSOR_CLOSED'
+        ? new DomainError('database/result-source-closed', 'The result\'s source is closed; run the query again to fetch more rows.', details)
+        : new DomainError('database/driver', message, details)
     case SQLITE_CANTOPEN:
       return new DomainError('database/connection-refused', 'The SQLite database file could not be opened.', details)
     case SQLITE_READONLY:

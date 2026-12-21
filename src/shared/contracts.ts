@@ -15,6 +15,34 @@ export interface FormatPreferences {
   readonly keywordCase: 'upper' | 'lower' | 'preserve'
   readonly indent: 2 | 4 | 'tab'
 }
+
+/**
+ * AI pane preferences (M4 round 13), stored in `preferences.ai`: the Workspace 「新对话」 creates a
+ * conversation in; `''` follows the main view's current Workspace (M2 finding 19), the default.
+ */
+export interface AiPreferences {
+  readonly workspaceId: string
+}
+
+/**
+ * Result-set preferences (M4 round 14, 续取), stored in `preferences.results`: how many rows a run fetches
+ * first and each 「下一页」 adds, and the most one result buffers before it is cut — rows and megabytes
+ * (JSON bytes), whichever comes first. The Host clamps a stored value into `RESULTS_RANGES`.
+ */
+export interface ResultsPreferences {
+  readonly fetchSize: number
+  readonly maxRows: number
+  readonly maxMb: number
+}
+
+export const RESULTS_DEFAULTS: Readonly<ResultsPreferences> = Object.freeze({ fetchSize: 200, maxRows: 100_000, maxMb: 64 })
+/** `[min, max]` per field; the whole run of results may buffer four single-result budgets. */
+export const RESULTS_RANGES: Readonly<Record<keyof ResultsPreferences, readonly [number, number]>> = Object.freeze({
+  fetchSize: Object.freeze([50, 5_000]) as readonly [number, number],
+  maxRows: Object.freeze([1_000, 1_000_000]) as readonly [number, number],
+  maxMb: Object.freeze([8, 4_096]) as readonly [number, number],
+})
+
 export type Flavor = 'native' | 'oceanbase'
 
 export type TlsMode = 'disabled' | 'unverified' | 'verified'
@@ -318,9 +346,36 @@ export interface ResultPage {
   readonly nextCursor: string | null
   readonly bufferedRows: number
   readonly truncated: boolean
+  readonly truncationReason?: TruncationReason
+  /** The result's source still has rows to fetch (a held cursor, an offset to re-query from). */
+  readonly hasMore: boolean
 }
 
 export type TruncationReason = 'rows' | 'result-bytes' | 'total-bytes'
+
+/**
+ * How far a result has been fetched (M4 round 14, 续取): what the store holds and whether the source
+ * still has rows. `truncated` means the budget was hit — the fetch stopped there and says why.
+ */
+export interface ResultProgress {
+  readonly bufferedRows: number
+  readonly hasMore: boolean
+  readonly truncated: boolean
+  readonly truncationReason?: TruncationReason
+}
+
+/** What one 「下一页」 answered: the progress plus how many rows this fetch appended. */
+export interface ResultAppend extends ResultProgress {
+  readonly appended: number
+}
+
+/** The `fetchResults` stream: one event per batch appended, the last one with `hasMore` false or `truncated` true. */
+export interface ResultFetchEvent extends ResultProgress {
+  readonly type: 'result/appended'
+  readonly runId: RunId
+  readonly resultId: ResultId
+  readonly statementIndex: number
+}
 
 export interface ResultDescription {
   readonly resultId: ResultId
@@ -343,8 +398,33 @@ export interface StatementReport {
   readonly resultId?: ResultId
   readonly rows?: number
   readonly truncated?: boolean
+  /** The result's source is still open and can be fetched further (rows outcomes only). */
+  readonly hasMore?: boolean
+  /** How the source continues: a server cursor, or (MySQL) a re-query by offset whose order is only as stable as the SQL's ORDER BY. */
+  readonly continuation?: ResultContinuation
   readonly error?: ErrorInfo
 }
+
+export type ResultContinuation = 'cursor' | 'offset'
+
+/* ---------- streaming export (M4 round 14): a result's statement off a fresh cursor, as a file, unbounded by the result budget ---------- */
+
+/** The text formats a stream can write row by row; HTML / XML / XLSX need the whole result and stay on the client. */
+export type StreamExportFormat = 'csv' | 'json' | 'insert'
+
+export interface ExportStreamRequest {
+  readonly runId: RunId
+  readonly resultId: ResultId
+  readonly format: StreamExportFormat
+  /** The INSERT target as typed (`table`, `db.table`); required for `insert`. */
+  readonly table?: string
+}
+
+/** The `exportStream` events: the file's shape, its bytes in base64 chunks, then the tally. */
+export type ExportStreamEvent =
+  | { readonly type: 'export/started'; readonly columns: readonly ResultColumn[]; readonly filename: string; readonly mime: string }
+  | { readonly type: 'export/chunk'; readonly data: string }
+  | { readonly type: 'export/done'; readonly rows: number; readonly bytes: number; readonly durationMs: number }
 
 export interface ErrorInfo {
   readonly code: string
@@ -395,6 +475,8 @@ export type RunEvent =
     readonly resultId?: ResultId
     readonly rows?: number
     readonly truncated?: boolean
+    readonly hasMore?: boolean
+    readonly continuation?: ResultContinuation
   }
   | { readonly type: 'statement/failed'; readonly runId: RunId; readonly index: number; readonly error: ErrorInfo }
   | { readonly type: 'run/completed'; readonly runId: RunId; readonly durationMs: number; readonly release?: 'released' | 'rolled-back' | 'destroyed'; readonly status: RunStatus }

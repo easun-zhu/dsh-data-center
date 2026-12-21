@@ -1,6 +1,7 @@
 node_modules/
-lib/
-stage/
+/lib/
+/stage/
+/prototype/s0/spike-bundle/lib/
 *.log
 .DS_Store
 *.tgz

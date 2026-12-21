@@ -116,10 +116,22 @@ export interface AiSessionServices {
   }
   readonly uiWorkspace: { openSession(sessionId: string): void }
   /**
-   * The Workspace a new conversation joins (M2 finding 19: the workspace the user is looking at — the one
-   * holding the main view's current session — else the most recently used one); undefined when there is none.
+   * DSH's Workspace registry as the pane's picker needs it: the Workspaces (id and title) as a live
+   * snapshot; undefined when the service is not mounted.
    */
-  preferredWorkspaceId(): string | undefined
+  readonly workspaces?: WorkspaceSourceLike
+  /**
+   * The Workspace a new conversation joins: `pinned` while that Workspace still exists (the pane's
+   * choice, M4 round 13), else the workspace the user is looking at (M2 finding 19: the one holding the
+   * main view's current session, else the most recently used one); undefined when there is none.
+   */
+  preferredWorkspaceId(pinned?: string): string | undefined
+}
+
+/** The slice of DSH's `workspaces.list` the picker reads (subscribe is optional for older runtimes). */
+export interface WorkspaceSourceLike {
+  getSnapshot(): readonly { readonly workspaceId: string; readonly title: string }[]
+  subscribe?(listener: () => void): () => void
 }
 
 /**
@@ -148,14 +160,16 @@ export class AiSessions {
 
   /**
    * The conversation to show for a connection: its latest bound session, or — with `fresh`, or when
-   * none is bound — a new session under the DBA preset, bound to the connection before it is shown.
+   * none is bound — a new session under the DBA preset in the Workspace `workspaceId` names ('' or a
+   * Workspace that no longer exists: the main view's, see `preferredWorkspaceId`), bound to the
+   * connection before it is shown.
    */
-  async open(connectionId: string, options: { readonly fresh?: boolean } = {}): Promise<SessionReferenceLike> {
+  async open(connectionId: string, options: { readonly fresh?: boolean; readonly workspaceId?: string } = {}): Promise<SessionReferenceLike> {
     if (options.fresh !== true) {
       const existing = this.#store.latestSession(connectionId)
       if (existing !== undefined) return this.retain(existing)
     }
-    const workspaceId = this.#services.preferredWorkspaceId()
+    const workspaceId = this.#services.preferredWorkspaceId(options.workspaceId)
     const sessionId = await this.#services.sessions.create({ ...(workspaceId === undefined ? {} : { workspaceId }), agentPreset: DBA_PRESET })
     // The Gateway insists on every declared parameter: the database (null = the connection's default) is passed explicitly.
     const binding = await unwrap(this.#api.bindSession(sessionId, connectionId, null))

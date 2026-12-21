@@ -15,7 +15,7 @@ import {
   type ResultCell, type ResultColumn, type ResultRow, type RoutineObject, type RoutineRef, type RoutineSource,
   type ServerInfo, type TableFacts, type TableObject, type TableRef, type TlsMode,
 } from '../../../shared/index.ts'
-import { likePattern, type Connection, type ExecuteOptions, type ExecuteOutcome, type MetadataReader, type Planner, type ResolvedConnection, type SessionAdmin, type TxControl } from '../../ports/index.ts'
+import { likePattern, type Connection, type ExecuteOptions, type ExecuteOutcome, type MetadataReader, type Planner, type ResolvedConnection, type ResultCursor, type SessionAdmin, type TxControl } from '../../ports/index.ts'
 import { ABORTED, mapDriverError } from './errors.ts'
 
 const FIDELITY = { supportBigNumbers: true, bigNumberStrings: true, dateStrings: true, rowsAsArray: true } as const
@@ -36,6 +36,33 @@ export function stringEscapesFromSqlMode(sqlMode: string): 'standard' | 'backsla
  * slices never have parameters), so the text protocol is safe for them — one slice, one statement.
  */
 export const TEXT_PROTOCOL = /^\s*(?:CREATE\s+(?:PROCEDURE|FUNCTION|DATABASE|SCHEMA|TEMPORARY\s+TABLE)|DROP\s+(?:PROCEDURE|FUNCTION|DATABASE|SCHEMA)|ALTER\s+(?:PROCEDURE|FUNCTION)|USE\b)/i
+
+/**
+ * A plain read as the server caps it (design §8 止读): the user's slice becomes a derived table under a
+ * LIMIT one row past the cap, so the server stops producing rows there and a million-row table costs the
+ * cap, not the table. The slice is used verbatim — it never ends in `;` (the splitter cuts before it) and
+ * the alias is the plugin's, never a column's.
+ */
+export function limitedSelect(sql: string, maxRows: number): string {
+  return `SELECT * FROM (${sql}) AS \`dc_limit\` LIMIT ${maxRows + 1}`
+}
+
+/** The same slice re-run from `offset` for the next batch (M4 round 14, 续取): MySQL has no pausable cursor over this protocol. */
+export function offsetSelect(sql: string, count: number, offset: number): string {
+  return `SELECT * FROM (${sql}) AS \`dc_limit\` LIMIT ${count + 1} OFFSET ${offset}`
+}
+
+/**
+ * Parser refusals that mean "this statement cannot be a derived table" — EXPLAIN, SHOW, SELECT … INTO —
+ * not a fault in the user's SQL as such: the plain road then runs the same statement and reports whatever
+ * the server says about it. Such statements return few rows, so the plain road is safe for them.
+ */
+export const WRAP_REFUSALS: ReadonlySet<string> = new Set(['ER_PARSE_ERROR', 'ER_SYNTAX_ERROR'])
+
+export function isWrapRefusal(error: unknown): boolean {
+  const code = (error as { details?: { code?: unknown } } | null)?.details?.code
+  return error instanceof DomainError && typeof code === 'string' && WRAP_REFUSALS.has(code)
+}
 
 /** Driver values → ResultCell: binary becomes a tagged hex string, everything non-scalar is stringified. */
 export function toCell(value: unknown): ResultCell {
@@ -417,15 +444,56 @@ export class MySqlConnection implements Connection {
 
   async execute(sql: string, options: ExecuteOptions): Promise<ExecuteOutcome> {
     const started = Date.now()
+    // A plain read (the classifier's `transactionEffect: 'none'`) goes under the server-side cap first; a
+    // statement the wrap cannot express comes back as a parser refusal and takes the plain road.
+    if (options.transactionEffect === 'none' && options.params === undefined) {
+      const capped = await this.#run(limitedSelect(sql, options.maxRows), sql, options, started, true)
+      if (capped !== undefined) {
+        // Cut by the server: the slice stays with the result as an offset source (a re-query per batch, in the SQL's own order).
+        return capped.kind === 'rows' && capped.truncatedByDriver ? { ...capped, cursor: this.#offsetSource(sql, options.maxRows) } : capped
+      }
+    }
+    return (await this.#run(sql, sql, options, started, false))!
+  }
+
+  /** The cut slice as the Domain's result source: each batch re-runs it from the offset, in the SQL's own order. */
+  #offsetSource(sql: string, offset: number): ResultCursor {
+    return {
+      kind: 'offset',
+      fetch: async (count, signal) => {
+        const outcome = await this.#run(offsetSelect(sql, count, offset), sql, { maxRows: count, signal: signal ?? new AbortController().signal, transactionEffect: 'none' }, Date.now(), false)
+        if (outcome === undefined || outcome.kind !== 'rows') throw new DomainError('database/internal', 'The offset fetch returned no rows outcome.', {})
+        const rows = [...(outcome.rows as readonly ResultRow[])]
+        offset += Math.min(rows.length, count)
+        return { rows: rows.slice(0, count), hasMore: rows.length > count }
+      },
+      // Nothing is open on the server; the source just forgets where it was.
+      close: async () => undefined,
+    }
+  }
+
+  /**
+   * One statement over its protocol. `text` is what runs, `protocolSql` decides the protocol (the text
+   * protocol for what the prepared path refuses); `capped` reads the LIMIT one past the cap and reports the cut.
+   * Returns undefined when a capped run was refused as unwrappable (see WRAP_REFUSALS).
+   */
+  async #run(text: string, protocolSql: string, options: ExecuteOptions, started: number, capped: boolean): Promise<ExecuteOutcome | undefined> {
     // BEGIN / START TRANSACTION and a few DDL statements are refused by the prepared-statement protocol
     // (ER_UNSUPPORTED_PS, M0 finding and M3 round 8). The Domain has already split and classified the
     // slice and it carries no user data, so those go over the text protocol; every other statement stays
     // on the binary protocol, bound parameters included (M3 table edits).
     const work = options.transactionEffect === 'begin'
-      ? this.#conn.query(sql)
-      : TEXT_PROTOCOL.test(sql) ? this.#conn.query({ sql, rowsAsArray: true })
-      : options.params === undefined ? this.#conn.execute(sql) : this.#conn.execute(sql, options.params as ExecuteValues[])
-    const [result, fields] = await this.#race(work, options.signal)
+      ? this.#conn.query(text)
+      : TEXT_PROTOCOL.test(protocolSql) ? this.#conn.query({ sql: text, rowsAsArray: true })
+      : options.params === undefined ? this.#conn.execute(text) : this.#conn.execute(text, options.params as ExecuteValues[])
+    let result: unknown
+    let fields: FieldPacket[] | undefined
+    try {
+      [result, fields] = await this.#race(work, options.signal)
+    } catch (error) {
+      if (capped && isWrapRefusal(error)) return undefined
+      throw error
+    }
     const durationMs = Date.now() - started
     this.#noteTransaction(options.transactionEffect)
     if (Array.isArray(result)) {
@@ -435,6 +503,10 @@ export class MySqlConnection implements Connection {
         type: typeNames[field.type ?? -1] ?? String(field.type),
       }))
       const rows = (result as unknown[][]).map((row) => Object.freeze([...row].map(toCell)) as ResultRow)
+      if (capped) {
+        const truncatedByDriver = rows.length > options.maxRows
+        return { kind: 'rows', columns: Object.freeze(columns), rows: rows.slice(0, options.maxRows), truncatedByDriver, durationMs }
+      }
       return { kind: 'rows', columns: Object.freeze(columns), rows, truncatedByDriver: false, durationMs }
     }
     const header = result as ResultSetHeader

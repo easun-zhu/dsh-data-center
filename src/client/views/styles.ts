@@ -15,7 +15,6 @@ export const ui = {
   required: { color: 'var(--dsw-alias-state-error-primary)' } as CSSProperties,
   /** An inline error, aligned under the control it belongs to (label width + row gap). */
   fieldError: { paddingLeft: 80 } as CSSProperties,
-  border: { borderRight: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' } as CSSProperties,
 }
 
 /** Class-name joiner: `cx('dc-btn', active && 'dc-tab-active')`. */
