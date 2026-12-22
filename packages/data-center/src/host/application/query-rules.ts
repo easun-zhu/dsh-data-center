@@ -13,6 +13,8 @@ export interface SqlSlice {
   readonly start: number
   readonly end: number
   readonly category: StatementCategory
+  /** Every statement category the policy gate must authorize; see {@link SqlClassification.categories}. */
+  readonly categories: readonly StatementCategory[]
   readonly risk: RiskLevel
   /** UPDATE/DELETE without a WHERE keyword outside literals and comments. */
   readonly noWhere: boolean
@@ -68,23 +70,137 @@ export function lexicalSkeleton(profile: SqlAuthoringProfile, sql: string): stri
 
 export interface SqlClassification {
   readonly category: StatementCategory
+  /**
+   * Every statement category the policy gate must authorize. For an ordinary statement this is
+   * `[category]`. For a `WITH` statement it lists each data-modifying statement category found in
+   * source order (e.g. `['delete', 'insert']` for a DELETE CTE attached to an INSERT, or `['update']`
+   * for `WITH ... UPDATE`). A read-only CTE has `['read']`.
+   */
+  readonly categories: readonly StatementCategory[]
   readonly risk: RiskLevel
   readonly noWhere: boolean
 }
 
 /** Data-modifying statements a CTE body may contain (PostgreSQL, MySQL 8, SQLite 3.34 all allow `WITH … AS (DELETE … RETURNING)`). */
 const CTE_DML = /\b(INSERT|UPDATE|DELETE|MERGE)\b/i
+const DML_WORDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE'])
+/** Words that make a following DML word part of another clause, not a data-modifying statement. */
+const DML_MODIFIER_WORDS = new Set([
+  'FOR', 'DO', 'KEY', 'THEN', 'ELSE', 'WHEN', 'BEFORE', 'AFTER', 'ON', 'AS',
+  'SELECT', 'FROM', 'WHERE', 'JOIN', 'INTO', 'VALUES', 'TABLE', 'SET', 'UNION', 'ALL', 'DISTINCT',
+  'ORDER', 'BY', 'GROUP', 'HAVING', 'LIMIT', 'OFFSET', 'RETURNING', 'WITH', 'RECURSIVE', 'AND', 'OR', 'NOT',
+])
+
+interface SkeletonToken {
+  readonly kind: 'word' | 'open' | 'close' | 'semi'
+  readonly upper: string
+  readonly depth: number
+}
+
+function isSkeletonWordStart(ch: string): boolean {
+  return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_'
+}
+
+function isSkeletonWordChar(ch: string): boolean {
+  return isSkeletonWordStart(ch) || (ch >= '0' && ch <= '9') || ch === '$'
+}
+
+/** Words, parentheses and semicolons of the keyword skeleton with their nesting depth. */
+function skeletonTokens(skeleton: string): SkeletonToken[] {
+  const tokens: SkeletonToken[] = []
+  let depth = 0
+  let i = 0
+  while (i < skeleton.length) {
+    const ch = skeleton[i]!
+    if (isSkeletonWordStart(ch)) {
+      let j = i + 1
+      while (j < skeleton.length && isSkeletonWordChar(skeleton[j]!)) j += 1
+      tokens.push({ kind: 'word', upper: skeleton.slice(i, j).toUpperCase(), depth })
+      i = j
+      continue
+    }
+    if (ch === '(') { tokens.push({ kind: 'open', upper: '(', depth }); depth += 1; i += 1; continue }
+    if (ch === ')') { depth = Math.max(0, depth - 1); tokens.push({ kind: 'close', upper: ')', depth }); i += 1; continue }
+    if (ch === ';') { tokens.push({ kind: 'semi', upper: ';', depth }); i += 1; continue }
+    i += 1
+  }
+  return tokens
+}
+
+/**
+ * Data-modifying statements that are the head of a `WITH` CTE body or of the primary statement.
+ * A CTE body starts right after its `(`; the primary statement follows the last CTE's `)` (and any
+ * SEARCH/CYCLE clause). This deliberately does not count `FOR UPDATE`, `ON CONFLICT DO UPDATE`,
+ * `ON DUPLICATE KEY UPDATE` or `MERGE ... THEN UPDATE`: those keywords are not DML statements.
+ */
+function withDmlHeads(tokens: readonly SkeletonToken[]): number[] {
+  const heads: number[] = []
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]!
+    if (token.kind !== 'word' || !DML_WORDS.has(token.upper)) continue
+    const previous = tokens[i - 1]
+    const atHead = previous?.kind === 'open' || previous?.kind === 'close'
+      || !(previous?.kind === 'word' && DML_MODIFIER_WORDS.has(previous.upper))
+    if (atHead) heads.push(i)
+  }
+  return heads
+}
+
+/** Whether the DML clause headed at `headIndex` has its own WHERE at the clause's nesting level. */
+function clauseHasWhere(tokens: readonly SkeletonToken[], headIndex: number): boolean {
+  const head = tokens[headIndex]
+  if (head === undefined) return false
+  for (let i = headIndex + 1; i < tokens.length; i += 1) {
+    const token = tokens[i]!
+    if (token.depth < head.depth) break
+    if (token.depth !== head.depth) continue
+    if (token.kind === 'semi') break
+    if (token.kind === 'word' && token.upper === 'WHERE') return true
+  }
+  return false
+}
+
+function dmlCategory(profile: SqlAuthoringProfile, word: string): StatementCategory {
+  return word === 'MERGE' ? 'update' : (profile.statementCategories[word] ?? 'unknown')
+}
 
 export function classifySql(profile: SqlAuthoringProfile, sql: string): SqlClassification {
   const keyword = firstKeyword(profile, sql)
   let category: StatementCategory = keyword === undefined ? 'unknown' : (profile.statementCategories[keyword] ?? 'unknown')
+  let categories: readonly StatementCategory[] = [category]
   const skeleton = lexicalSkeleton(profile, sql)
+  let noWhere = false
   if (keyword === 'WITH') {
-    // A CTE is whatever its body does: a plain `WITH … SELECT` is a read; a data-modifying CTE is
-    // classified as the DML it contains so policy and the read-only gate see it as a write.
-    const dml = CTE_DML.exec(skeleton)?.[1]?.toUpperCase()
-    if (dml !== undefined) category = dml === 'MERGE' ? 'update' : (profile.statementCategories[dml] ?? 'unknown')
-    else category = 'read'
+    // A CTE is whatever its bodies do: check every data-modifying statement, not only the first.
+    const tokens = skeletonTokens(skeleton)
+    const heads = withDmlHeads(tokens)
+    if (heads.length > 0) {
+      const found: StatementCategory[] = []
+      for (const headIndex of heads) {
+        const mapped = dmlCategory(profile, tokens[headIndex]!.upper)
+        if (!found.includes(mapped)) found.push(mapped)
+        if ((mapped === 'update' || mapped === 'delete') && !clauseHasWhere(tokens, headIndex)) noWhere = true
+      }
+      category = found[0]!
+      categories = found
+    } else {
+      // Keywords that are not separate DML statements (FOR UPDATE, ON CONFLICT DO UPDATE ...) keep
+      // the previous single-category behaviour so locking reads and upserts do not change meaning.
+      const dml = CTE_DML.exec(skeleton)?.[1]?.toUpperCase()
+      if (dml !== undefined) {
+        category = dmlCategory(profile, dml)
+        categories = [category]
+        noWhere = (category === 'update' || category === 'delete') && !/\bWHERE\b/i.test(skeleton)
+      } else {
+        category = 'read'
+        categories = ['read']
+      }
+    }
+  } else if (category === 'update' || category === 'delete') {
+    // Judge WHERE on the DML's own clause: a WHERE in a subquery does not make an unfiltered UPDATE safe.
+    const tokens = skeletonTokens(skeleton)
+    const headIndex = tokens.findIndex((token) => token.kind === 'word' && token.upper === keyword)
+    noWhere = headIndex < 0 ? !/\bWHERE\b/i.test(skeleton) : !clauseHasWhere(tokens, headIndex)
   }
   let risk: RiskLevel
   switch (category) {
@@ -98,8 +214,7 @@ export function classifySql(profile: SqlAuthoringProfile, sql: string): SqlClass
     case 'unknown': default: risk = 'unknown'
   }
   if (category === 'read' && /\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b|\bFOR\s+SHARE\b|\bLOCK\s+IN\s+SHARE\s+MODE\b|\bINTO\s+(?:TEMP(?:ORARY)?\s+)?[A-Za-z_"`[]/i.test(skeleton)) risk = 'write'
-  const noWhere = (category === 'update' || category === 'delete') && !/\bWHERE\b/i.test(skeleton)
-  return { category, risk, noWhere }
+  return { category, categories, risk, noWhere }
 }
 
 /**
@@ -142,8 +257,12 @@ export function policyDecision(slices: readonly SqlSlice[], policy: AiPolicySett
   let noWhere = false
   for (const slice of slices) {
     if (slice.risk === 'read') continue
-    const key = CATEGORY_POLICY[slice.category]
-    if (key === undefined || policy[key] !== true) return { allowed: false, deniedCategory: slice.category, needsConfirmation: false, noWhere: false }
+    // WITH can contain several DML kinds; every one of them must be enabled by the policy.
+    const categories = slice.categories ?? [slice.category]
+    for (const category of categories) {
+      const key = CATEGORY_POLICY[category]
+      if (key === undefined || policy[key] !== true) return { allowed: false, deniedCategory: category, needsConfirmation: false, noWhere: false }
+    }
     if (slice.noWhere) noWhere = true
     if (noWhere && policy.confirmNoWhere) needsConfirmation = true
     if (policy.confirmBeforeRun) needsConfirmation = true

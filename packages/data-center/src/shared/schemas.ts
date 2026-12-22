@@ -103,7 +103,7 @@ export const targetSnapshotSchema = z.object({
 export const queryRunRequestSchema = z.object({
   target: targetRequestSchema, sql: z.string().min(1).max(4_000_000), transactionId: z.string().min(1).optional(),
   maxRows: z.number().int().positive().optional(), fetchSize: z.number().int().positive().optional(), maxMb: z.number().positive().optional(),
-  cancelOnDetach: z.boolean().optional(),
+  cancelOnDetach: z.boolean().optional(), stopOnError: z.boolean().optional(),
 }) as unknown as z.ZodType<T.QueryRunRequest>
 const failureSchema = z.object({
   code: z.enum(ERROR_CODES), message: z.string(), kind: z.enum(DRIVER_ERROR_KINDS).optional(), driverCode: z.string().optional(),

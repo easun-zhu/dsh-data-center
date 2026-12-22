@@ -130,19 +130,40 @@ export class TransactionManager {
   /** Replays the journal from `afterSeq`, then follows live changes until `signal` aborts or the manager closes. */
   async *watch(afterSeq = 0, signal: AbortSignal): AsyncIterable<TransactionEvent> {
     let cursor = afterSeq
-    while (!signal.aborted && !this.#closed) {
-      const status = this.status(cursor)
-      if (status.resyncRequired) throw new DomainError('database/events-resync-required', 'Some transaction events were evicted; reconcile with listTransactions.', { minSeq: status.minSeq })
-      for (const event of status.events) {
-        cursor = event.seq
-        yield event
-        if (signal.aborted) return
+    let cleanup: (() => void) | undefined
+    try {
+      while (!signal.aborted && !this.#closed) {
+        // Subscribe before reading the journal. A wake that arrives while events are being
+        // yielded (or between the status read and the await) is remembered by this promise,
+        // and the next iteration always re-reads the journal instead of waiting on old state.
+        let wake!: () => void
+        const notified = new Promise<void>((resolve) => {
+          wake = (): void => { this.#watchers.delete(wake); signal.removeEventListener('abort', wake); resolve() }
+          this.#watchers.add(wake)
+          signal.addEventListener('abort', wake, { once: true })
+        })
+        const stop = (): void => { this.#watchers.delete(wake); signal.removeEventListener('abort', wake) }
+        cleanup = stop
+        try {
+          const status = this.status(cursor)
+          if (status.resyncRequired) throw new DomainError('database/events-resync-required', 'Some transaction events were evicted; reconcile with listTransactions.', { minSeq: status.minSeq })
+          if (status.events.length > 0) {
+            for (const event of status.events) {
+              cursor = event.seq
+              yield event
+              if (signal.aborted) return
+            }
+            continue
+          }
+          if (signal.aborted || this.#closed) return
+          await notified
+        } finally {
+          stop()
+          cleanup = undefined
+        }
       }
-      await new Promise<void>((resolve) => {
-        const wake = (): void => { this.#watchers.delete(wake); signal.removeEventListener('abort', wake); resolve() }
-        this.#watchers.add(wake)
-        signal.addEventListener('abort', wake, { once: true })
-      })
+    } finally {
+      cleanup?.()
     }
   }
   activeCount(): number { return [...this.#entries.values()].filter((entry) => entry.state === 'active' && !entry.held).length }

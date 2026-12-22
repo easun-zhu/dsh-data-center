@@ -91,6 +91,10 @@ export function connectionOptionsFor(config: MysqlConnectConfig): ConnectionOpti
     multipleStatements: false,
     namedPlaceholders: false,
     jsonStrings: true,
+    // CLIENT_FOUND_ROWS makes affectedRows report matched rows, not changed rows: an UPDATE that
+    // matches the optimistic WHERE but writes an identical value must not be mistaken for a conflict.
+    // The flag is additive to mysql2's defaults, so it stays pinned even if those defaults change.
+    flags: ['FOUND_ROWS'],
     ...FIDELITY,
   }
   if (config.password !== undefined) options.password = config.password

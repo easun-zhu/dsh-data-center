@@ -16,12 +16,17 @@ import type { AuditRecord } from '../application/audit.ts'
 const SPECS = new Map<string, RouteSpec>(ROUTES.map((route) => [route.key, route]))
 const DENIED_CODES = new Set(['database/permission-denied', 'database/policy-denied', 'database/approval-policy-never'])
 /** Argument fields worth keeping in the audit trail: identifiers and labels, never SQL, secrets or option bags. */
-const AUDIT_DETAIL_KEYS = /(?:^|_)id$|^sessionId$|^name$|^kind$|^role$|^format$|^analyze$|^action$/i
+const AUDIT_DETAIL_KEYS = [/(?:^|_)id$/i, /Id$/, /^(?:name|kind|role|format|analyze|action)$/i] as const
+/** Free-form payloads that can contain user data or secrets: never descend into these containers. */
+const AUDIT_DETAIL_SKIP_KEYS = new Set(['sql', 'options', 'secrets', 'secretBindings', 'clearSecrets'])
+const AUDIT_DETAIL_MAX_DEPTH = 4
+const AUDIT_DETAIL_MAX_FIELDS = 32
 
 function remoteError(code: string, message: string, details: unknown): RemoteError {
   return new RemoteError(code as never, message, details as never)
 }
 function clip(value: string, max: number): string { return value.length > max ? `${value.slice(0, max)}…` : value }
+function auditDetailKey(key: string): boolean { return AUDIT_DETAIL_KEYS.some((pattern) => pattern.test(key)) }
 
 /**
  * Base of the generated Remote controller. cordis 4 hands every Service method a shadow Proxy as `this`
@@ -75,15 +80,31 @@ export abstract class DatabaseRemoteBase extends TypertRemoteService {
   /** Identifiers and labels of a call for its audit record; SQL text, option bags and secrets never enter it. */
   private auditDetail(spec: RouteSpec, args: readonly unknown[]): JsonValue | undefined {
     const detail: Record<string, string | number | boolean> = {}
+    const seen = new WeakSet<object>()
+    const put = (path: string, value: string | number | boolean, max: number): void => {
+      if (Object.keys(detail).length >= AUDIT_DETAIL_MAX_FIELDS) return
+      detail[path] = typeof value === 'string' ? clip(value, max) : value
+    }
+    const visit = (path: string, value: unknown, depth: number): void => {
+      if (depth > AUDIT_DETAIL_MAX_DEPTH || value === null || typeof value !== 'object' || Array.isArray(value)) return
+      if (Object.keys(detail).length >= AUDIT_DETAIL_MAX_FIELDS || seen.has(value)) return
+      seen.add(value)
+      for (const [key, inner] of Object.entries(value as Record<string, unknown>)) {
+        if (AUDIT_DETAIL_SKIP_KEYS.has(key)) continue
+        const childPath = `${path}.${key}`
+        if (typeof inner === 'string' || typeof inner === 'number' || typeof inner === 'boolean') {
+          if (auditDetailKey(key)) put(childPath, inner, 120)
+        } else {
+          visit(childPath, inner, depth + 1)
+        }
+      }
+    }
     spec.params.forEach((param, index) => {
       const value = args[index]
-      if (typeof value === 'string') { detail[param.name] = clip(value, 200); return }
-      if (typeof value === 'number' || typeof value === 'boolean') { detail[param.name] = value; return }
-      if (value === null || typeof value !== 'object' || Array.isArray(value)) return
-      for (const [key, inner] of Object.entries(value as Record<string, unknown>)) {
-        if (!AUDIT_DETAIL_KEYS.test(key)) continue
-        if (typeof inner === 'string') detail[`${param.name}.${key}`] = clip(inner, 120)
-        else if (typeof inner === 'number' || typeof inner === 'boolean') detail[`${param.name}.${key}`] = inner
+      if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+        if (auditDetailKey(param.name)) put(param.name, value, 200)
+      } else {
+        visit(param.name, value, 0)
       }
     })
     return Object.keys(detail).length === 0 ? undefined : detail

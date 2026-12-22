@@ -19,6 +19,26 @@ import { createStateStore, withoutKey, type StateStore } from './store.ts'
 import type { TransactionStore } from './transactionStore.ts'
 import type { UiStore } from './uiStore.ts'
 
+export const STOP_ON_ERROR_STORAGE_KEY = 'dsh.data-center.run.stopOnError'
+
+export interface StopOnErrorStorage {
+  getItem(key: string): string | null
+  setItem(key: string, value: string): void
+}
+
+function browserStopOnErrorStorage(): StopOnErrorStorage | undefined {
+  return typeof localStorage === 'undefined' ? undefined : localStorage
+}
+
+/** The manual-run option is true (stop at the first failure) unless the user opted into continuing. */
+export function readStopOnErrorPreference(storage: StopOnErrorStorage | undefined = browserStopOnErrorStorage()): boolean {
+  try { return storage?.getItem(STOP_ON_ERROR_STORAGE_KEY) !== 'false' } catch { return true }
+}
+
+export function writeStopOnErrorPreference(stopOnError: boolean, storage: StopOnErrorStorage | undefined = browserStopOnErrorStorage()): void {
+  try { storage?.setItem(STOP_ON_ERROR_STORAGE_KEY, stopOnError ? 'true' : 'false') } catch { /* unavailable storage: the in-memory setting still applies */ }
+}
+
 export interface RunStoreState {
   readonly runs: Readonly<Record<string, RunView>>
   /** Per-tab errors: gate refusals, connection failures, stream failures. */
@@ -26,9 +46,11 @@ export interface RunStoreState {
   readonly plans: Readonly<Record<string, PlanView>>
   /** Bumped after every settled stream so the history overlay refreshes. */
   readonly historyTick: number
+  /** Manual-run stop-on-error preference (default true); persisted in local storage. */
+  readonly stopOnError: boolean
 }
 
-export interface RunOptions { readonly fetchSize?: number; readonly maxRows?: number; readonly maxMb?: number }
+export interface RunOptions { readonly fetchSize?: number; readonly maxRows?: number; readonly maxMb?: number; readonly stopOnError?: boolean }
 
 export interface RunStoreDependencies {
   readonly api: Pick<DatabaseApi, 'startRun' | 'watchRun' | 'runStatus' | 'cancelRun' | 'explain'>
@@ -40,6 +62,8 @@ export interface RunStoreDependencies {
   readonly results: Pick<ResultStore, 'register' | 'loadRun' | 'releaseRun'>
   readonly transactions: Pick<TransactionStore, 'ensureManualTransaction'>
   readonly runOptions: () => RunOptions
+  /** Override the local-storage backed run-option store (tests / hosts without DOM storage). */
+  readonly stopOnErrorStorage?: StopOnErrorStorage
   readonly ui: Pick<UiStore, 'notify' | 'dismissNotice' | 'setOverlay'>
   /** After every settled stream (finished, failed or aborted), with the tab it ran for: the composer reloads transactions and re-reads the target snapshot (a DDL run may have bumped the catalog epoch). */
   readonly onSettled?: (tabId: string) => void
@@ -54,6 +78,8 @@ export interface RunStore {
   clear(tabId: string): void
   /** Closing a tab: aborts its stream and releases everything the run owned. */
   dropTab(tabId: string): void
+  /** Changes the manual-run stop-on-error option and remembers it for the next page load. */
+  setStopOnError(stopOnError: boolean): void
   setTabError(tabId: string, error: UiError | undefined): void
   /** Opens the history entry in a new tab bound to its connection and runs the whole text. */
   rerun(connectionId: string, sql: string): void
@@ -107,7 +133,7 @@ export function statementsOf(run: RunView | undefined): readonly StatementSummar
 }
 
 export function createRunStore(deps: RunStoreDependencies): RunStore {
-  const state = createStateStore<RunStoreState>({ runs: {}, errors: {}, plans: {}, historyTick: 0 })
+  const state = createStateStore<RunStoreState>({ runs: {}, errors: {}, plans: {}, historyTick: 0, stopOnError: readStopOnErrorPreference(deps.stopOnErrorStorage) })
   const controllers = new Map<string, AbortController>()
 
   const setTabError = (tabId: string, error: UiError | undefined): void => {
@@ -209,11 +235,13 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
       try {
         const transaction = await deps.transactions.ensureManualTransaction(tabId, target, tab.title)
         const options = deps.runOptions()
+        const stopOnError = options.stopOnError ?? state.get().stopOnError
         const started = await deps.api.startRun({
           target, sql, ...(transaction === undefined ? {} : { transactionId: transaction.id }),
           ...(options.fetchSize === undefined ? {} : { fetchSize: options.fetchSize }),
           ...(options.maxRows === undefined ? {} : { maxRows: options.maxRows }),
           ...(options.maxMb === undefined ? {} : { maxMb: options.maxMb }),
+          ...(stopOnError === false ? { stopOnError: false } : {}),
         })
         const controller = new AbortController()
         controllers.get(tabId)?.abort()
@@ -274,6 +302,11 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
     void execute(deps.editor.openSqlInTab(sql, undefined, connectionId), 'all')
   }
 
+  const setStopOnError = (stopOnError: boolean): void => {
+    const changed = state.update((current) => (current.stopOnError === stopOnError ? current : { ...current, stopOnError }))
+    if (changed) writeStopOnErrorPreference(stopOnError, deps.stopOnErrorStorage)
+  }
+
   return {
     store: state,
     setTabError,
@@ -285,5 +318,6 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
     clear,
     dropTab,
     rerun,
+    setStopOnError,
   }
 }

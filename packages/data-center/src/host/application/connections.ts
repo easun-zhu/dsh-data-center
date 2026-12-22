@@ -299,8 +299,9 @@ export class ConnectionService {
     for (const [index, item] of file.connections.entries()) {
       const existing = this.#records.list().find((record) => record.name.toLowerCase() === item.name.toLowerCase())
       if (existing !== undefined && options.overwrite !== true) { skipped.push({ index, name: item.name, reason: 'duplicate-name' }); continue }
+      let declaredSlots: ReadonlySet<string>
       try {
-        await this.#catalog.load(item.driverId, item.productId)
+        declaredSlots = new Set((await this.#catalog.load(item.driverId, item.productId)).manifest.secretSlots.map((slot) => slot.key))
       } catch (error) {
         const code = error instanceof DomainError ? error.code : 'database/internal'
         skipped.push({
@@ -312,7 +313,13 @@ export class ConnectionService {
       // An import file is not the user naming an environment variable: only record bindings travel, and
       // they arrive unconfigured. A file claiming `env` refs would otherwise send a host variable to
       // whatever server the file points at the moment the user tests the connection.
-      const secretBindings = Object.fromEntries(Object.entries(item.secretBindings).filter(([, binding]) => binding.kind === 'record'))
+      // Overwrite used to replace the whole binding table with the incoming record bindings, erasing
+      // existing env bindings and any record bindings the file omitted. Keep the existing bindings the
+      // target manifest still declares, then apply the incoming record bindings on top. Bindings for
+      // slots the target product does not declare are dropped so a product switch passes save's check.
+      const inherited = Object.entries(existing?.secretBindings ?? {}).filter(([slot]) => declaredSlots.has(slot))
+      const incoming = Object.entries(item.secretBindings).filter(([, binding]) => binding.kind === 'record')
+      const secretBindings = Object.fromEntries([...inherited, ...incoming])
       try {
         // Overwrite keeps the record id, so its credential records (keyed by id + slot) survive the new definition.
         const record = await this.save({

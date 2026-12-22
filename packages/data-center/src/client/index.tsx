@@ -123,7 +123,12 @@ export async function apply(ctx: Context): Promise<void> {
   const slots = scope.get('slots') as SlotsLike
   const remote = scope.get('remote') as RemoteLike
   const remoteAccess = scope.get('remoteAccess') as RemoteAccessLike
-  const t = registerLocale(scope.get('locale') as LocaleLike | undefined)
+  let t!: ReturnType<typeof registerLocale>
+  scope.effect(() => {
+    const registered = registerLocale(scope.get('locale') as LocaleLike | undefined)
+    t = registered
+    return () => registered.dispose()
+  }, 'database: locale')
   const unmountRemote = await remote.$mount(databaseContribution)
   scope.effect(() => unmountRemote, 'database: remote mount')
   scope.effect(() => {

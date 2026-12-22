@@ -64,14 +64,22 @@ export function createExportWriter(format: ExportFormat, dialect: ExportWriterDi
     case 'insert': {
       const table = options.table?.trim()
       if (table === undefined || table === '') throw new DomainError('database/bad-request', 'An INSERT export needs the target table name.')
+      const targetParts = table.split('.').map((part) => part.trim())
       const rowsPerStatement = Math.max(1, Math.min(1000, Math.trunc(options.rowsPerInsert ?? DEFAULT_ROWS_PER_INSERT)))
-      const target = `INSERT INTO ${dialect.quoteIdentifier(table)}`
+      const target = targetParts.some((part) => part === '') ? undefined : `INSERT INTO ${targetParts.map((part) => dialect.quoteIdentifier(part)).join('.')}`
+      // The writer is created just before TaskCenter enters its guarded work block. Surface a bad target
+      // on first use so it is recorded as a failed task and the task slot is released normally.
+      const targetSql = (): string => {
+        if (target === undefined) throw new DomainError('database/bad-request', 'An INSERT export target table must not contain empty identifier parts.')
+        return target
+      }
       return {
         format, extension: 'sql', mime: 'text/plain;charset=utf-8',
-        head: (columns) => `-- ${rowsPerStatement} row(s) per statement\n`,
+        head: (columns) => { targetSql(); return `-- ${rowsPerStatement} row(s) per statement\n` },
         row: (row, columns, rowIndex) => {
+          const insertTarget = targetSql()
           const inStatement = rowIndex % rowsPerStatement
-          const prefix = inStatement === 0 ? `${target} (${columns.map((column) => dialect.quoteIdentifier(column.name)).join(', ')}) VALUES\n` : ',\n'
+          const prefix = inStatement === 0 ? `${insertTarget} (${columns.map((column) => dialect.quoteIdentifier(column.name)).join(', ')}) VALUES\n` : ',\n'
           const values = row.map((cell, index) => (cell.kind === 'null' ? 'NULL' : dialect.literal(cell, columns[index]))).join(', ')
           const suffix = inStatement === rowsPerStatement - 1 ? ';\n' : ''
           return `${prefix}(${values})${suffix}`

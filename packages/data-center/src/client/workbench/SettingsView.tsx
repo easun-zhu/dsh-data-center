@@ -1,5 +1,5 @@
 /** Settings section in the old card-less layout: live AI policy first, then workbench preferences, results and runtime diagnostics. */
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useState, type CSSProperties, type ReactNode } from 'react'
 import type { AiPolicySettings, FormatPreferences } from '../../shared/types.ts'
 import { useStoreSelector } from '../store/react.ts'
 import type { PreferencesStore } from '../store/preferencesStore.ts'
@@ -15,6 +15,11 @@ const SWITCHES: readonly { readonly key: keyof AiPolicySettings; readonly label:
   { key: 'allowOther', label: '允许 AI 执行无法归类的语句（不建议）' }, { key: 'confirmBeforeRun', label: '允许的类别执行前仍需审批' }, { key: 'confirmNoWhere', label: '无 WHERE 的 UPDATE / DELETE 必须审批' },
 ]
 const FETCH_SIZES: readonly number[] = [50, 100, 200, 500, 1000, 2000, 5000]
+/** A real button that reads like the `.dc-header` section titles it used to be. */
+const DISCLOSURE_STYLE: CSSProperties = {
+  paddingLeft: 0, paddingTop: 10, cursor: 'pointer', border: 0, background: 'transparent',
+  width: '100%', textAlign: 'left', fontFamily: 'inherit',
+}
 
 function NumberField(props: { readonly label: string; readonly value: number; readonly min: number; readonly max: number; readonly onCommit: (value: number) => void; readonly testId: string }): ReactNode {
   const [text, setText] = useState(String(props.value))
@@ -151,19 +156,19 @@ export function SettingsView({ preferences, api }: SettingsViewProps): ReactNode
         <span>记录我手动运行的 SQL</span>
       </label>
       <div><button type="button" className="dc-btn dc-btn-danger" onClick={() => setConfirmingClear(true)} data-dc-settings-history-clear="">清空历史</button></div>
-      <h4 className="dc-header" style={{ paddingLeft: 0, paddingTop: 10, cursor: 'pointer' }} onClick={() => setStorageOpen((value) => !value)} data-dc-runtime-toggle="">部署 Config 生效值 {storageOpen ? '▾' : '▸'}</h4>
-      {storageOpen && <>
+      <button type="button" className="dc-header" style={DISCLOSURE_STYLE} aria-expanded={storageOpen} aria-controls="dc-runtime-config" onClick={() => setStorageOpen((value) => !value)} data-dc-runtime-toggle="">部署 Config 生效值 <span aria-hidden="true">{storageOpen ? '▾' : '▸'}</span></button>
+      {storageOpen && <div id="dc-runtime-config">
         <p className="dc-muted" style={{ margin: 0 }}>来源：{prefs.runtime.source}；运行时字段在下一操作边界生效，不追溯截断已开始的驱动调用。</p>
         <table className="dc-table"><thead><tr><th className="dc-th">项</th><th className="dc-th">生效值</th><th className="dc-th">最小</th><th className="dc-th">最大</th><th className="dc-th">默认</th></tr></thead><tbody>
           {Object.entries(prefs.runtime.limits).map(([key, value]) => <tr key={key}><td className="dc-td dc-mono">{key}</td><td className="dc-td">{value}</td><td className="dc-td">{prefs.runtime.ranges[key]?.min}</td><td className="dc-td">{prefs.runtime.ranges[key]?.max}</td><td className="dc-td">{prefs.runtime.ranges[key]?.defaultValue}</td></tr>)}
         </tbody></table>
-      </>}
+      </div>}
       {configError !== undefined && <div className="dc-error" role="alert">{configError}</div>}
       {historyError !== undefined && <div className="dc-error" role="alert">清空历史失败：{errorText(historyError)}</div>}
       {api !== undefined && (
         <>
-          <h4 className="dc-header" style={{ paddingLeft: 0, paddingTop: 10, cursor: 'pointer' }} onClick={() => setDiagnosticsOpen((value) => !value)} data-dc-diagnostics-toggle="">运行状态（诊断） {diagnosticsOpen ? '▾' : '▸'}</h4>
-          {diagnosticsOpen && <DiagnosticsSection feed={diagnostics} />}
+          <button type="button" className="dc-header" style={DISCLOSURE_STYLE} aria-expanded={diagnosticsOpen} aria-controls="dc-diagnostics-section" onClick={() => setDiagnosticsOpen((value) => !value)} data-dc-diagnostics-toggle="">运行状态（诊断） <span aria-hidden="true">{diagnosticsOpen ? '▾' : '▸'}</span></button>
+          {diagnosticsOpen && <div id="dc-diagnostics-section"><DiagnosticsSection feed={diagnostics} /></div>}
         </>
       )}
       {confirmingClear && (

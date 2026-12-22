@@ -3,7 +3,7 @@ import test from 'node:test'
 import { validateManifest } from '../../packages/driver-sdk/src/runtime.ts'
 import type { CellValue, ColumnMetadata } from '../../packages/driver-sdk/src/wire.ts'
 import { columnsFromFields, decodeRows, isGeneratedExtra, logicalTypeForDataType, valueCodec } from '../../packages/driver-mysql/src/codec.ts'
-import { resolveConnectConfig } from '../../packages/driver-mysql/src/config.ts'
+import { connectionOptionsFor, resolveConnectConfig } from '../../packages/driver-mysql/src/config.ts'
 import { buildEdit, dialectRuntime, literal, quoteIdentifier } from '../../packages/driver-mysql/src/dialect.ts'
 import { classifyMysqlError, DriverFault } from '../../packages/driver-mysql/src/errors.ts'
 import * as plugin from '../../packages/driver-mysql/src/index.ts'
@@ -428,6 +428,17 @@ test('mysql connect config: the target namespace is the database the connection 
   assert.equal(resolveConnectConfig({ ...base, options, namespace: [] }).database, 'default_db')
   assert.throws(() => resolveConnectConfig({ ...base, options, namespace: ['a', 'b'] }), /one namespace level/)
   assert.equal(resolveConnectConfig({ ...base, options: { host: 'h', user: 'root' }, namespace: ['chosen'] }).database, 'chosen')
+})
+
+test('mysql connect config: connection options explicitly request CLIENT_FOUND_ROWS for matched-row counts', () => {
+  const config = resolveConnectConfig({
+    options: { host: 'h', port: 3306, user: 'root', database: 'shop' }, secrets: {}, timeouts: { connectMs: 1000, statementMs: 1000 }, access: 'read-write',
+  })
+  const options = connectionOptionsFor(config)
+  assert.ok(Array.isArray(options.flags), 'mysql2 ConnectionOptions.flags is a string array')
+  assert.ok(options.flags?.includes('FOUND_ROWS'), 'FOUND_ROWS is requested so affectedRows counts matched, not changed, rows')
+  assert.equal(options.multipleStatements, false)
+  assert.equal(options.jsonStrings, true)
 })
 
 test('driver contract suite: manifest, probe and facets agree for both products', async () => {

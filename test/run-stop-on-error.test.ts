@@ -1,8 +1,29 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import type { Context } from '@deepseek-ai/cordis'
+import { DatabaseRemoteBase } from '../packages/data-center/src/host/remote/base.ts'
+import type { RemoteRoutes } from '../packages/data-center/src/host/remote/routes.ts'
+import type { ApiFunctions } from '../packages/data-center/src/shared/api.ts'
 import { createTestKernel } from './helpers/kernel.ts'
 
 const owner = { kind: 'user', id: 'u' } as const
+
+class QueryRemote extends DatabaseRemoteBase {
+  startRun(req: Parameters<ApiFunctions['startRun']>[0]): ReturnType<ApiFunctions['startRun']> {
+    return this.unaryRoute('startRun', [req]) as ReturnType<ApiFunctions['startRun']>
+  }
+}
+
+function queryRemote(env: Awaited<ReturnType<typeof createTestKernel>>): QueryRemote {
+  const routes = {
+    startRun: (caller: Parameters<typeof env.kernel.query.startRun>[1], req: Parameters<ApiFunctions['startRun']>[0]) =>
+      env.kernel.query.startRun(req, caller),
+    shutdown: async () => {},
+    kernel: env.kernel,
+  } as unknown as RemoteRoutes
+  const ctx = { invocation: { peer: { principal: { kind: 'owner' } } } } as unknown as Context
+  return Object.assign(Object.create(QueryRemote.prototype), { ctx, routes: Promise.resolve(routes) }) as QueryRemote
+}
 
 async function runToTerminal(env: Awaited<ReturnType<typeof createTestKernel>>, sql: string, stopOnError?: boolean) {
   const saved = await env.kernel.connectionService.save({ name: '脚本库', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
@@ -40,5 +61,18 @@ test('stopOnError never continues past a cancellation or a session-fatal failure
     assert.equal(snapshot.state, 'cancelled')
     assert.deepEqual(snapshot.statements.map((statement) => statement.status), ['failed', 'skipped'])
     assert.equal(snapshot.statements[0]!.error?.code, 'database/cancelled')
+  } finally { await env.close() }
+})
+
+test('Remote startRun validation preserves stopOnError:false through to the supervisor', async () => {
+  const env = await createTestKernel({ behavior: { failOnExecuteCall: 1, failWithCode: '42601' } })
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '脚本库', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const started = await queryRemote(env).startRun({
+      target: { connectionId: saved.id }, sql: 'SELECT ONE; SELECT MANY; SELECT ONE', stopOnError: false,
+    })
+    const snapshot = await env.kernel.supervisor.waitForTerminal(started.runId)
+    assert.equal(snapshot.state, 'completed')
+    assert.deepEqual(snapshot.statements.map((statement) => statement.status), ['failed', 'completed', 'completed'])
   } finally { await env.close() }
 })

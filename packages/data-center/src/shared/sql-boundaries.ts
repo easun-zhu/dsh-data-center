@@ -72,11 +72,14 @@ export function scanDollar(profile: SqlAuthoringProfile, sql: string, from: numb
 
 /** Oracle `q'[…]'`: the delimiter is `[ ( { <` paired with `] ) } >`, or any other single character. */
 export function scanQQuote(profile: SqlAuthoringProfile, sql: string, from: number): LexicalScan | undefined {
-  if (profile.supportsQQuote !== true || (sql[from] !== 'q' && sql[from] !== 'Q') || sql[from + 1] !== "'") return undefined
-  const open = sql[from + 2]
+  if (profile.supportsQQuote !== true) return undefined
+  const national = (sql[from] === 'n' || sql[from] === 'N') && (sql[from + 1] === 'q' || sql[from + 1] === 'Q')
+  const quoteAt = national ? from + 1 : from
+  if ((sql[quoteAt] !== 'q' && sql[quoteAt] !== 'Q') || sql[quoteAt + 1] !== "'") return undefined
+  const open = sql[quoteAt + 2]
   if (open === undefined) return { end: sql.length, closed: false }
   const close = open === '[' ? ']' : open === '(' ? ')' : open === '{' ? '}' : open === '<' ? '>' : open
-  const at = sql.indexOf(`${close}'`, from + 3)
+  const at = sql.indexOf(`${close}'`, quoteAt + 3)
   return { end: at < 0 ? sql.length : at + 2, closed: at >= 0 }
 }
 
@@ -100,6 +103,21 @@ const HEADER_OPENERS = new Set(['AS'])
 const END_KINDS = new Set(['IF', 'LOOP', 'CASE', 'REPEAT'])
 // `IF` opens a block only at a statement start; MySQL's `IF(a, b, c)` function is an expression.
 const IF_STATEMENT_STARTS = new Set(['THEN', 'ELSE', 'DO', 'LOOP', 'BEGIN', 'WHEN', 'REPEAT'])
+// `REPEAT` opens a loop only as a statement; MySQL's `REPEAT('x', 3)` function is an expression.
+const REPEAT_STATEMENT_STARTS = new Set(['THEN', 'ELSE', 'LOOP', 'BEGIN', 'REPEAT'])
+// Words that identify a non-routine CREATE before any routine keyword is seen (CREATE VIEW ... AS SELECT FUNCTION …).
+const NON_ROUTINE_CREATE = new Set([
+  'VIEW', 'TABLE', 'INDEX', 'UNIQUE', 'FULLTEXT', 'SPATIAL', 'DATABASE', 'SCHEMA', 'USER', 'ROLE',
+  'SEQUENCE', 'SYNONYM', 'TABLESPACE', 'SERVER', 'AGGREGATE', 'OPERATOR', 'CAST', 'COLLATION',
+  'CONVERSION', 'DOMAIN', 'EXTENSION', 'PUBLICATION', 'SUBSCRIPTION', 'STATISTICS', 'POLICY', 'RULE',
+  'FOREIGN', 'ACCESS', 'TRANSFORM', 'MATERIALIZED', 'RESOURCE', 'CONNECTION', 'LOGFILE', 'EDITION',
+])
+
+function opensBlock(word: string, previous: SqlToken | undefined): boolean {
+  if (word === 'IF') return previous === undefined || previous.kind === 'semi' || IF_STATEMENT_STARTS.has(previous.upper)
+  if (word === 'REPEAT') return previous === undefined || previous.kind === 'semi' || REPEAT_STATEMENT_STARTS.has(previous.upper)
+  return true
+}
 
 function isWordStart(ch: string): boolean { return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_' }
 function isWordChar(ch: string): boolean { return isWordStart(ch) || (ch >= '0' && ch <= '9') || ch === '$' }
@@ -174,17 +192,28 @@ export function splitSqlBoundaries(sql: string, profile: SqlAuthoringProfile): S
     const first = tokens[index]!
     let mode: 'plain' | 'anonymous' | 'routine' = 'plain'
     let wrapper = false
+    let routineKinds: string[] = []
     if (first.kind === 'word' && first.depth === 0) {
       if (profile.anonymousBlock === true && (first.upper === 'BEGIN' || first.upper === 'DECLARE')) mode = 'anonymous'
       else if (first.upper === 'CREATE') {
         const words: string[] = []
-        for (let k = index + 1; k < Math.min(tokens.length, index + 8); k += 1) {
+        let sawRoutine = false
+        for (let k = index + 1; k < tokens.length; k += 1) {
           const token = tokens[k]!
           if (token.kind === 'semi') break
-          if (token.kind === 'word' && token.depth === 0) {
-            words.push(token.upper)
-            if (routineWords.has(token.upper)) mode = 'routine'
+          if (token.kind !== 'word' || token.depth !== 0) continue
+          words.push(token.upper)
+          if (routineWords.has(token.upper)) {
+            mode = 'routine'
+            sawRoutine = true
+            if (!routineKinds.includes(token.upper)) routineKinds.push(token.upper)
+            continue
           }
+          if (sawRoutine) {
+            // Keep the word after TYPE/PACKAGE so TYPE BODY and PACKAGE BODY are still recognised.
+            break
+          }
+          if (NON_ROUTINE_CREATE.has(token.upper)) break
         }
         wrapper = words.includes('PACKAGE') || (words.includes('TYPE') && words.includes('BODY'))
       }
@@ -197,32 +226,111 @@ export function splitSqlBoundaries(sql: string, profile: SqlAuthoringProfile): S
       }
     } else {
       const stack: string[] = []
-      // Before the first opener a `;` ends a routine without a body (`CREATE TRIGGER … EXECUTE f()`),
-      // but never a `DECLARE` section of an anonymous block.
-      let opened = mode !== 'anonymous'
-      for (let k = mode === 'anonymous' ? index : index + 1; k < tokens.length; k += 1) {
-        const token = tokens[k]!
-        if (token.kind === 'semi') {
-          if (token.depth === 0 && stack.length === 0 && opened) { end = k; break }
-          continue
+      const hasTopLevelBegin = tokens.some((token, at) => at > index && token.kind === 'word' && token.depth === 0 && token.upper === 'BEGIN')
+      const plsql = profile.anonymousBlock === true
+      // Oracle PL/SQL: an anonymous DECLARE block and a standalone PROCEDURE/FUNCTION/TRIGGER may
+      // declare nested subprograms before their main BEGIN. Track that declaration section so a
+      // nested subprogram's BEGIN…END cannot pop the outer block. Package/type bodies keep their
+      // wrapper AS level and are handled by the ordinary stack below.
+      const plsqlDeclarations = plsql && (
+        mode === 'anonymous'
+        || (!wrapper && hasTopLevelBegin && routineKinds.some((word) => word === 'PROCEDURE' || word === 'FUNCTION' || word === 'TRIGGER'))
+      )
+      if (plsqlDeclarations) {
+        const anonymous = mode === 'anonymous'
+        const subprograms: { declared: boolean }[] = []
+        let bodyStarted = anonymous && first.upper === 'BEGIN'
+        let declaring = anonymous && first.upper === 'DECLARE'
+        let afterEnd = false
+        let endedBegin = false
+        for (let k = anonymous ? index : index + 1; k < tokens.length; k += 1) {
+          const token = tokens[k]!
+          if (token.kind === 'semi') {
+            if (token.depth !== 0) continue
+            const closedSubprogramBody = afterEnd && endedBegin
+            afterEnd = false
+            endedBegin = false
+            if (closedSubprogramBody && stack[stack.length - 1] === 'SUBPROGRAM') { stack.pop(); subprograms.pop(); continue }
+            if (stack[stack.length - 1] === 'SUBPROGRAM' && subprograms[subprograms.length - 1]?.declared === false) {
+              // A forward declaration (`PROCEDURE p;`) has no IS/AS section: its semicolon also ends it.
+              stack.pop(); subprograms.pop(); continue
+            }
+            if (stack.length === 0 && (bodyStarted || (!anonymous && !declaring))) { end = k; break }
+            continue
+          }
+          if (token.kind !== 'word' || token.depth !== 0) continue
+          if (afterEnd) continue // trailing END label/name before its semicolon
+          const word = token.upper
+          if (!bodyStarted && declaring && (word === 'PROCEDURE' || word === 'FUNCTION')) {
+            stack.push('SUBPROGRAM')
+            subprograms.push({ declared: false })
+            continue
+          }
+          if (stack[stack.length - 1] === 'SUBPROGRAM' && (word === 'IS' || word === 'AS' || word === 'DECLARE')) {
+            const current = subprograms[subprograms.length - 1]
+            if (current !== undefined) current.declared = true
+          }
+          if (!anonymous && !bodyStarted && word === 'LANGUAGE') {
+            // Oracle call spec (`IS LANGUAGE JAVA NAME '…';`): an external routine has no PL/SQL body.
+            if (stack.length === 0) { declaring = false; continue }
+            if (stack[stack.length - 1] === 'SUBPROGRAM') {
+              const current = subprograms[subprograms.length - 1]
+              if (current !== undefined) current.declared = false
+              continue
+            }
+          }
+          if (!anonymous && !bodyStarted && !declaring && stack.length === 0 && (word === 'IS' || word === 'AS' || word === 'DECLARE')) { declaring = true; continue }
+          if (word === 'END') {
+            const next = tokens[k + 1]
+            if (next !== undefined && next.kind === 'word' && END_KINDS.has(next.upper)) {
+              k += 1
+              if (stack[stack.length - 1] === next.upper) stack.pop()
+            } else {
+              const popped = stack.pop()
+              afterEnd = true
+              endedBegin = popped === 'BEGIN'
+            }
+            continue
+          }
+          if (word === 'BEGIN') {
+            if (!bodyStarted && stack.length === 0) bodyStarted = true
+            stack.push('BEGIN')
+            continue
+          }
+          if (BLOCK_OPENERS.has(word)) {
+            const previous = tokens[k - 1]
+            if (!opensBlock(word, previous)) continue
+            stack.push(word)
+          }
         }
-        if (token.kind !== 'word' || token.depth !== 0) continue
-        if (BLOCK_OPENERS.has(token.upper)) {
-          const previous = tokens[k - 1]
-          if (token.upper === 'IF' && previous !== undefined && !(previous.kind === 'semi' || IF_STATEMENT_STARTS.has(previous.upper))) continue
-          stack.push(token.upper); opened = true; continue
-        }
-        // `CREATE PROCEDURE p IS BEGIN … END;` shares one END between its IS section and its block, so
-        // IS/AS opens a level only inside package and type bodies.
-        if (wrapper && stack.length === 0 && HEADER_OPENERS.has(token.upper)) { stack.push(token.upper); opened = true; continue }
-        if (token.upper === 'END') {
-          const next = tokens[k + 1]
-          // `END IF` / `END LOOP` / `END CASE` / `END REPEAT` close that kind; an `IF (…)` condition
-          // that was not counted leaves the stack holding BEGIN, which the final bare `END` closes.
-          if (next !== undefined && next.kind === 'word' && END_KINDS.has(next.upper)) {
-            k += 1
-            if (stack[stack.length - 1] === next.upper) stack.pop()
-          } else stack.pop()
+      } else {
+        // Before the first opener a `;` ends a routine without a body (`CREATE TRIGGER … EXECUTE f()`),
+        // but never a `DECLARE` section of an anonymous block.
+        let opened = mode !== 'anonymous'
+        for (let k = mode === 'anonymous' ? index : index + 1; k < tokens.length; k += 1) {
+          const token = tokens[k]!
+          if (token.kind === 'semi') {
+            if (token.depth === 0 && stack.length === 0 && opened) { end = k; break }
+            continue
+          }
+          if (token.kind !== 'word' || token.depth !== 0) continue
+          if (BLOCK_OPENERS.has(token.upper)) {
+            const previous = tokens[k - 1]
+            if (!opensBlock(token.upper, previous)) continue
+            stack.push(token.upper); opened = true; continue
+          }
+          // `CREATE PROCEDURE p IS BEGIN … END;` shares one END between its IS section and its block, so
+          // IS/AS opens a level only inside package and type bodies.
+          if (wrapper && stack.length === 0 && HEADER_OPENERS.has(token.upper)) { stack.push(token.upper); opened = true; continue }
+          if (token.upper === 'END') {
+            const next = tokens[k + 1]
+            // `END IF` / `END LOOP` / `END CASE` / `END REPEAT` close that kind; an `IF (…)` condition
+            // that was not counted leaves the stack holding BEGIN, which the final bare `END` closes.
+            if (next !== undefined && next.kind === 'word' && END_KINDS.has(next.upper)) {
+              k += 1
+              if (stack[stack.length - 1] === next.upper) stack.pop()
+            } else stack.pop()
+          }
         }
       }
     }

@@ -1,11 +1,14 @@
 /** Connection manifest form (create / edit): fields, secrets and options all come from the product manifest; secrets go only through the dedicated save call. */
 import { useEffect, useState, type ReactNode } from 'react'
 import type { JsonObject, JsonValue, LocalizedText, ProductManifest, SecretSlotSpec } from '@dsh-data-center/driver-sdk/wire'
-import type { ConnectionColor, ConnectionId, ConnectionSaveInput, ConnectionTestResult, ConnectionView, DriverCatalogView, SecretBinding } from '../../shared/types.ts'
+import type { ConnectionColor, ConnectionId, ConnectionSaveInput, ConnectionTestResult, ConnectionView, DriverCatalogView } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
-import { defaultOptions, localized, manifestFieldIssues, manifestFor } from './helpers.ts'
+import {
+  defaultOptions, localized, manifestFieldIssues, manifestFor, planSecrets, secretSlotIssues, secretSourceOf,
+  type SecretDraft, type SecretSource,
+} from './helpers.ts'
 import { EnvTag, errorText, Modal, ui } from './ui.tsx'
 
 const COLORS: readonly { readonly id: ConnectionColor; readonly label: string; readonly title: string }[] = [
@@ -41,11 +44,22 @@ export function blankDraft(drivers: DriverCatalogView): ConnectionDraft {
 
 function draftOf(connection: ConnectionView): ConnectionDraft {
   const secretSource: Record<string, 'record' | 'env' | 'none'> = {}
-  for (const status of connection.secretStatus) secretSource[status.slot] = status.source === 'env' ? 'env' : 'record'
+  for (const status of connection.secretStatus) secretSource[status.slot] = secretSourceOf(status)
   return {
     id: connection.id, name: connection.name, driverId: connection.driverId, productId: connection.productId, options: connection.options,
     secrets: {}, secretSource, envRefs: {}, readOnly: connection.readOnly, environment: connection.environment ?? '', color: connection.color,
   }
+}
+
+/** The form draft keeps 「无密码」 apart from the two bound sources; `SecretDraft` carries it as a flag map. */
+function secretDraftOf(draft: ConnectionDraft): SecretDraft {
+  const source: Record<string, SecretSource> = {}
+  const none: Record<string, true> = {}
+  for (const [slot, value] of Object.entries(draft.secretSource)) {
+    if (value === 'none') none[slot] = true
+    else source[slot] = value
+  }
+  return { source, values: draft.secrets, refs: draft.envRefs, none }
 }
 
 export function ManifestForm({ editing, onClose, onSaved }: {
@@ -62,6 +76,12 @@ export function ManifestForm({ editing, onClose, onSaved }: {
   const manifest = manifestFor(drivers, draft.driverId, draft.productId)
   const fieldIssues = manifest === undefined ? [] : manifestFieldIssues(manifest, draft.options)
   const issueOf = (key: string): string | undefined => fieldIssues.find((issue) => issue.field === key)?.message
+  const secretDraft = secretDraftOf(draft)
+  const fresh = editing === undefined
+  const existingSecrets = editing?.secretStatus ?? []
+  const secretPlan = manifest === undefined ? undefined : planSecrets(manifest.secretSlots, secretDraft, existingSecrets, fresh)
+  const secretIssues = manifest === undefined || secretPlan === undefined ? [] : secretSlotIssues(manifest.secretSlots, secretDraft, existingSecrets, secretPlan, fresh)
+  const secretIssueOf = (key: string): string | undefined => secretIssues.find((issue) => issue.field === `secret:${key}`)?.message
   const driverMissing = editing !== undefined && editing.driverInstalled === false
   const selectableFields = manifest?.fields.filter((field) => field.visibleWhen === undefined || JSON.stringify(draft.options[field.visibleWhen.field]) === JSON.stringify(field.visibleWhen.equals)) ?? []
 
@@ -86,29 +106,15 @@ export function ManifestForm({ editing, onClose, onSaved }: {
   }
 
   const save = async (): Promise<void> => {
+    if (secretIssues.length > 0) return
     setBusy(true); setError(undefined); setTestResult(undefined)
     try {
-      const secrets: Record<string, string> = {}
-      const secretBindings: Record<string, SecretBinding> = {}
-      const clearSecrets: string[] = []
-      for (const slot of manifest?.secretSlots ?? []) {
-        const source = draft.secretSource[slot.key] ?? 'record'
-        if (source === 'none') { clearSecrets.push(slot.key); continue }
-        if (source === 'env') {
-          const ref = (draft.envRefs[slot.key] ?? '').trim()
-          if (ref !== '') secretBindings[slot.key] = { kind: 'env', ref }
-        } else {
-          secretBindings[slot.key] = { kind: 'record' }
-          const value = draft.secrets[slot.key] ?? ''
-          if (value !== '') secrets[slot.key] = value
-        }
-      }
       const input: ConnectionSaveInput = {
         ...(draft.id === undefined ? {} : { id: draft.id }), name: draft.name.trim(), driverId: draft.driverId, productId: draft.productId,
         options: draft.options, readOnly: draft.readOnly, ...(draft.environment.trim() === '' ? {} : { environment: draft.environment.trim() }), color: draft.color,
-        ...(Object.keys(secrets).length === 0 ? {} : { secrets }),
-        ...(clearSecrets.length === 0 ? {} : { clearSecrets }),
-        ...(Object.keys(secretBindings).length === 0 ? {} : { secretBindings }),
+        ...(secretPlan === undefined || Object.keys(secretPlan.secrets).length === 0 ? {} : { secrets: secretPlan.secrets }),
+        ...(secretPlan === undefined || secretPlan.clearSecrets.length === 0 ? {} : { clearSecrets: secretPlan.clearSecrets }),
+        ...(secretPlan?.secretBindings === undefined ? {} : { secretBindings: secretPlan.secretBindings }),
       }
       const saved = await api.saveConnection(input)
       await onSaved(saved)
@@ -183,21 +189,23 @@ export function ManifestForm({ editing, onClose, onSaved }: {
             {manifest.secretSlots.map((slot: SecretSlotSpec) => {
               const source = draft.secretSource[slot.key] ?? 'record'
               const status = editing?.secretStatus.find((candidate) => candidate.slot === slot.key)
+              const issue = secretIssueOf(slot.key)
               return (
                 <div key={`secret-${slot.key}`}>
                   <div style={{ ...ui.row, alignItems: 'flex-start' }}>
                     <span className="dc-label" style={{ width: 108, paddingTop: 6 }}>{fieldText(slot.label)}{slot.required && <span style={ui.required}> *</span>}</span>
                     <div style={{ flex: 1, minWidth: 0, display: 'flex', gap: 6 }}>
-                      <select className="dc-input" style={{ width: 98, flex: 'none' }} disabled={driverMissing} aria-label={`${fieldText(slot.label)}来源`} value={source} onChange={(event) => patch({ secretSource: { ...draft.secretSource, [slot.key]: event.target.value as 'record' | 'env' | 'none' } })}>
+                      <select className="dc-input" style={{ width: 98, flex: 'none' }} disabled={driverMissing} aria-label={`${fieldText(slot.label)}来源`} aria-invalid={issue !== undefined ? true : undefined} value={source} onChange={(event) => patch({ secretSource: { ...draft.secretSource, [slot.key]: event.target.value as 'record' | 'env' | 'none' } })}>
                         <option value="record">凭据保存</option><option value="env">环境变量</option>{!slot.required && <option value="none">无密码</option>}
                       </select>
                       {source === 'none' && <span className="dc-muted" style={{ alignSelf: 'center' }} data-dc-secret-none="">不保存凭据（密码为空）</span>}
                       {source === 'none' ? null : source === 'record'
-                        ? <input className="dc-input" style={{ flex: 1 }} disabled={driverMissing} type="password" autoComplete="new-password" aria-label={fieldText(slot.label)} placeholder={status?.configured === true && status.source === 'record' ? '留空保留现有值，输入则替换' : '输入凭据值'} value={draft.secrets[slot.key] ?? ''} onChange={(event) => patch({ secrets: { ...draft.secrets, [slot.key]: event.target.value } })} />
-                        : <input className="dc-input" style={{ flex: 1 }} disabled={driverMissing} aria-label={`${fieldText(slot.label)}环境变量名`} placeholder={status?.source === 'env' ? '留空保留现有环境变量引用' : '环境变量名，如 DB_PASSWORD'} value={draft.envRefs[slot.key] ?? ''} onChange={(event) => patch({ envRefs: { ...draft.envRefs, [slot.key]: event.target.value } })} />}
+                        ? <input className="dc-input" style={{ flex: 1 }} disabled={driverMissing} type="password" autoComplete="new-password" aria-label={fieldText(slot.label)} aria-invalid={issue !== undefined ? true : undefined} placeholder={status?.configured === true && status.source === 'record' ? '留空保留现有值，输入则替换' : '输入凭据值'} value={draft.secrets[slot.key] ?? ''} onChange={(event) => patch({ secrets: { ...draft.secrets, [slot.key]: event.target.value } })} />
+                        : <input className="dc-input" style={{ flex: 1 }} disabled={driverMissing} aria-label={`${fieldText(slot.label)}环境变量名`} aria-invalid={issue !== undefined ? true : undefined} placeholder={secretSourceOf(status) === 'env' ? (secretPlan?.lostEnvSlots.includes(slot.key) === true ? '需重新填写现有环境变量名' : '留空保留现有环境变量引用') : '环境变量名，如 DB_PASSWORD'} value={draft.envRefs[slot.key] ?? ''} onChange={(event) => patch({ envRefs: { ...draft.envRefs, [slot.key]: event.target.value } })} />}
                     </div>
                   </div>
                   <div className="dc-muted" style={{ paddingLeft: 116 }}>{status === undefined ? '尚未配置凭据' : status.configured ? `已配置（${status.source === 'env' ? '环境变量' : '凭据记录'}）` : '未配置'}</div>
+                  {issue !== undefined && issue !== '' && <div className="dc-error" role="alert" style={{ paddingLeft: 116 }} data-dc-field-error="">{issue}</div>}
                 </div>
               )
             })}
@@ -216,8 +224,8 @@ export function ManifestForm({ editing, onClose, onSaved }: {
         {error !== undefined && <div className="dc-error" role="alert" data-dc-form-error="">{errorText(error)}</div>}
         <div style={{ ...ui.row, justifyContent: 'flex-end', gap: 6, marginTop: 8 }}>
           <button type="button" className="dc-btn" onClick={onClose} disabled={busy}>取消</button>
-          <button type="button" className="dc-btn" onClick={() => void test()} disabled={busy || manifest === undefined || driverMissing || fieldIssues.length > 0}>测试</button>
-          <button type="button" className="dc-btn dc-btn-primary" onClick={() => void save()} disabled={busy || draft.name.trim() === '' || fieldIssues.length > 0 || manifest === undefined && editing === undefined}>{busy ? '处理中…' : editing === undefined ? '保存' : '保存修改'}</button>
+          <button type="button" className="dc-btn" onClick={() => void test()} disabled={busy || manifest === undefined || driverMissing || fieldIssues.length > 0 || secretIssues.length > 0}>测试</button>
+          <button type="button" className="dc-btn dc-btn-primary" onClick={() => void save()} disabled={busy || draft.name.trim() === '' || fieldIssues.length > 0 || secretIssues.length > 0 || (manifest === undefined && editing === undefined)}>{busy ? '处理中…' : editing === undefined ? '保存' : '保存修改'}</button>
         </div>
       </div>
     </Modal>

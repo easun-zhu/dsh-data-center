@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import type { EditOperation } from '@dsh-data-center/driver-sdk/wire'
 import { createTestKernel } from './helpers/kernel.ts'
 import type { FakeBehavior } from './helpers/fake-driver.ts'
+import { moveCell } from '../packages/data-center/src/client/workbench/helpers.ts'
 
 test('edit preview is digest-bound, applies parameterised DML in one transaction, and cannot replay', async () => {
   const env = await createTestKernel()
@@ -174,4 +175,15 @@ test('tables without a primary key, rowid or eligible unique key stay read-only 
     }), (error: { code?: string }) => error.code === 'database/row-key-invalid')
     assert.equal(env.kernel.connections.metrics().openSessions, 0)
   } finally { await env.close() }
+})
+
+test('grid navigation helper walks only editable visible stops and stays inside the grid on arrow keys', () => {
+  const stops = [[true, false, true], [false, true, false], [true, true, false]]
+  assert.deepEqual(moveCell(stops, 0, 0, 'ArrowRight'), { row: 0, column: 2 })
+  assert.equal(moveCell(stops, 0, 2, 'ArrowRight'), undefined)
+  assert.deepEqual(moveCell(stops, 2, 0, 'ArrowLeft'), undefined)
+  assert.deepEqual(moveCell(stops, 0, 2, 'ArrowDown'), undefined)
+  assert.deepEqual(moveCell(stops, 0, 0, 'ArrowDown'), { row: 2, column: 0 })
+  assert.deepEqual(moveCell(stops, 2, 1, 'ArrowUp'), { row: 1, column: 1 })
+  assert.deepEqual(moveCell(stops, 1, 1, 'ArrowUp'), undefined)
 })

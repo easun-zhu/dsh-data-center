@@ -201,6 +201,9 @@ const JOIN_PREFIXES: ReadonlySet<string> = new Set(['INNER', 'LEFT', 'RIGHT', 'F
 /** Words after which a word names a table (or another object), so a following `(` is a column list, not a call. */
 const OBJECT_POSITION_WORDS: ReadonlySet<string> = new Set(['INTO', 'UPDATE', 'TABLE', 'VIEW', 'FROM', 'JOIN', 'EXPLAIN', 'TRIGGER', 'PROCEDURE', 'FUNCTION', 'DATABASE', 'SCHEMA', 'INDEX', 'SEQUENCE'])
 
+/** Numeric literals (bases, underscores, fractions and exponents) that the shared lexer splits into pieces. */
+const NUMERIC_LITERAL = /^(?:0[xX][0-9A-Fa-f_]*[0-9A-Fa-f][0-9A-Fa-f_]*|0[bB][01_]*[01][01_]*|0[oO][0-7_]*[0-7][0-7_]*|(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)(?:[eE][+-]?[0-9][0-9_]*)?)(?:[uUlLfFdD]+)?/
+
 /**
  * Tokens for the printer: the shared lexer's tokens with whitespace removed, adjacent numeric pieces
  * merged into one `number`, adjacent symbol tokens merged into one operator, and parenthesis depth.
@@ -210,13 +213,19 @@ function formatterTokens(sql: string, profile: SqlAuthoringProfile): FormatToken
   const merged: FormatToken[] = []
   for (let index = 0; index < raw.length; index += 1) {
     const token = raw[index]!
-    if (token.kind === 'symbol' && /[0-9]/.test(token.text)) {
+    const next = raw[index + 1]
+    const startsNumber = token.kind === 'symbol' && (/[0-9]/.test(token.text) || (token.text === '.' && next !== undefined && next.start === token.end && /[0-9]/.test(next.text)))
+    if (startsNumber) {
+      // The shared lexer emits single-symbol digits, so join every adjacent piece of the literal
+      // (`0xFF`, `0b1010`, `1e10`, `1e-5`, `1.5`, `1_000`, `.5`) before the printer sees it.
+      const literal = NUMERIC_LITERAL.exec(sql.slice(token.start))?.[0] ?? token.text
+      const literalEnd = token.start + literal.length
       let end = token.end
       let cursor = index + 1
       while (cursor < raw.length) {
-        const next = raw[cursor]!
-        if (next.start !== end || next.text.length !== 1 || !/[0-9A-Za-z_.]/.test(next.text)) break
-        end = next.end; cursor += 1
+        const part = raw[cursor]!
+        if (part.start !== end || part.end > literalEnd) break
+        end = part.end; cursor += 1
       }
       const text = sql.slice(token.start, end)
       merged.push({ kind: 'number', text, upper: text.toUpperCase(), start: token.start, end, depth: 0 })
@@ -282,8 +291,13 @@ function caseOf(token: FormatToken, keywordCase: KeywordCase, keywords: Readonly
  */
 function separator(previous: FormatToken | undefined, token: FormatToken, before: FormatToken | undefined, keywords: ReadonlySet<string>): string {
   if (previous === undefined) return ''
-  // PostgreSQL E'…' / MySQL N'…': the prefix must stay glued to the literal.
-  if (token.kind === 'string' && previous.kind === 'word' && (previous.upper === 'E' || previous.upper === 'N') && previous.end === token.start) return ''
+  // Prefixed literals (`E'…'`, `N'…'`, `X'…'`, `_utf8mb4'…'`, `b'…'`, `q'[…]'`, `U&'…'`, …) must stay
+  // glued to the word they touch in the source. The shared lexer does not split the prefix off the
+  // quote itself, so preserve every adjacent word/string boundary, including the pieces of q'[…]'.
+  if (previous.end === token.start && ((token.kind === 'string' && previous.kind === 'word') || (previous.kind === 'string' && token.kind === 'word'))) return ''
+  // The same holds for numeric pieces the lexer could not merge (`0xFF`, `1e10`, `1_000`): only a
+  // source-adjacent word/number is glued, so whitespace in `SELECT 1 FROM t` still becomes one space.
+  if (previous.end === token.start && ((previous.kind === 'number' && (token.kind === 'word' || token.kind === 'number')) || (token.kind === 'number' && (previous.kind === 'word' || previous.kind === 'number')))) return ''
   if (token.text === ',' || token.text === ')' || token.kind === 'semicolon' || token.text === '.') return ''
   if (token.text === '(') {
     if (before !== undefined && before.kind === 'word' && OBJECT_POSITION_WORDS.has(before.upper)) return ' '
@@ -314,11 +328,13 @@ function indentOf(level: number, style: IndentStyle | undefined): string {
 /** The group `( … )` starting at `open` stays inline when it is short or its items are simple literals / names. */
 function groupIsInline(tokens: readonly FormatToken[], open: number, close: number, keywordCase: KeywordCase, keywords: ReadonlySet<string>): boolean {
   const inner = tokens.slice(open + 1, close)
+  // Comments must keep their lines: inlining a `--` comment would make it swallow the closing `)`.
+  if (inner.some((token) => token.kind === 'comment')) return false
   const text = flatText(tokens.slice(open, close + 1), keywordCase, keywords)
   if (text.length <= 30) return true
   const previous = tokens[open - 1]
   if (previous !== undefined && previous.kind === 'word' && (!keywords.has(previous.upper) || FUNCTIONS.has(previous.upper)) && text.length <= 60) return true
-  if (inner.some((token) => token.text === '(' || token.kind === 'comment')) return false
+  if (inner.some((token) => token.text === '(')) return false
   let itemLength = 0
   for (const token of inner) {
     if (token.text === ',') { if (itemLength > 3) return false; itemLength = 0 } else itemLength += 1
@@ -384,7 +400,12 @@ function renderFormat(tokens: readonly FormatToken[], level: number, baseDepth: 
         if (tokens[close]!.text === '(') depth += 1
         else if (tokens[close]!.text === ')') { depth -= 1; if (depth === 0) break }
       }
-      if (close >= tokens.length) close = tokens.length - 1
+      if (close >= tokens.length) {
+        // formatSqlText rejects unbalanced parentheses; never guess a close and drop tokens if reached.
+        current += glue(token, index) + '('
+        previous = token
+        continue
+      }
       const group = tokens.slice(index + 1, close)
       current += (current === '' ? '' : separator(previous, token, tokens[index - 2], keywords)) + '('
       if (groupIsInline(tokens, index, close, options.keywordCase, keywords)) {
@@ -442,6 +463,14 @@ export function formatSqlText(sql: string, profile: SqlAuthoringProfile, options
   let tokens: FormatToken[]
   try { tokens = formatterTokens(sql, profile) } catch { return sql }
   if (tokens.length === 0) return sql.trim()
+  // The formatter only rewrites balanced parentheses: unbalanced input is returned verbatim.
+  let depth = 0
+  let balanced = true
+  for (const token of tokens) {
+    if (token.text === '(') depth += 1
+    else if (token.text === ')') { depth -= 1; if (depth < 0) { balanced = false; break } }
+  }
+  if (!balanced || depth !== 0) return sql
   // Statements end at a depth-0 `;` (kept with its statement); a trailing group without one is a statement too.
   const groups: FormatToken[][] = []
   let current: FormatToken[] = []

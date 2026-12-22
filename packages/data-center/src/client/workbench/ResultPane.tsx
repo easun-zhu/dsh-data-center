@@ -19,6 +19,7 @@ import { TasksPanel } from './TasksPanel.tsx'
 import { isRunLive } from './view-model.ts'
 import { errorText, panelProps, SPLITTER_STEP, Splitter, TabList, type TabItem } from './ui.tsx'
 import { statementsOf, terminalOf } from '../store/runStore.ts'
+import { parseRowsPerInsert, ROWS_PER_INSERT_DEFAULT, ROWS_PER_INSERT_ISSUE } from '../store/taskStore.ts'
 
 function shareOf(raw: string | undefined): number { const n = Number(raw); return raw !== undefined && raw !== '' && Number.isFinite(n) ? Math.min(0.85, Math.max(0.15, n)) : 0.45 }
 const NO_DISMISSED: ReadonlySet<string> = new Set()
@@ -30,6 +31,7 @@ export function ResultPane(): ReactNode {
   const { editor, runs, results, ui, preferences, tasks, connections, catalog } = stores
   const [insertTable, setInsertTable] = useState<string | undefined>(undefined)
   const [insertTableName, setInsertTableName] = useState('')
+  const [rowsPerInsertText, setRowsPerInsertText] = useState(String(ROWS_PER_INSERT_DEFAULT))
   useMemo(() => registerBuiltinResultViews(resultViewRegistry), [])
   const activeSqlTab = useStoreSelector(editor.store, selectActiveSqlTab)
   const tabId = activeSqlTab?.id ?? ''
@@ -95,9 +97,16 @@ export function ResultPane(): ReactNode {
     else setChoice({ ...current, dismissed: new Set([...current.dismissed, id]) })
     if (visibleKey === id) setChoice({ ...current, key: visibleTabs.find((tab) => tab.id !== id)?.id })
   }
-  const exportTask = (format: ExportTaskRequest['format'], options?: { table?: string }): void => {
+  const exportTask = (format: ExportTaskRequest['format'], options?: { table?: string; rowsPerInsert?: number }): void => {
     const statement = activeResult === undefined ? undefined : statements.find((candidate) => candidate.index === activeResult.info.statementIndex)
     void tasks.startExport(tabId, format, statement?.sql ?? activeSqlTab?.text, options)
+  }
+  const rowsPerInsert = parseRowsPerInsert(rowsPerInsertText)
+  const submitInsert = (): void => {
+    const table = insertTableName.trim()
+    if (table === '' || rowsPerInsert === undefined) return
+    exportTask('insert', { table, rowsPerInsert })
+    setInsertTable(undefined)
   }
   const clear = (): void => { runs.clear(tabId); ui.setOverlay(undefined) }
   const pane = (children: ReactNode): ReactNode => (
@@ -118,7 +127,7 @@ export function ResultPane(): ReactNode {
         <select className="dc-input" value="" onChange={(event) => {
           const value = event.target.value as '' | ExportTaskRequest['format']
           event.currentTarget.value = ''
-          if (value === 'insert') { setInsertTable(''); setInsertTableName(''); return }
+          if (value === 'insert') { setInsertTable(''); setInsertTableName(''); setRowsPerInsertText(String(ROWS_PER_INSERT_DEFAULT)); return }
           if (value !== '') exportTask(value)
         }} style={{ width: 'auto', padding: '0 6px', marginLeft: 4 }} title={exportReason ?? '由 Host 另起任务流式导出；CSV / JSON / JSONL / INSERT 任务产物可重新下载'} data-dc-export="" disabled={exportReason !== undefined}>
           <option value="">导出</option><optgroup label="导出为后台任务（可离开页面）"><option value="csv">CSV</option><option value="json">JSON</option><option value="jsonl">JSONL</option><option value="insert">INSERT 语句…</option></optgroup>
@@ -127,8 +136,13 @@ export function ResultPane(): ReactNode {
       {insertTable !== undefined && (
         <span style={{ ...{ display: 'inline-flex', alignItems: 'center', gap: 4 } as React.CSSProperties, marginLeft: 4 }} data-dc-export-insert="">
           <input className="dc-input" style={{ width: 160, padding: '0 6px' }} placeholder="INSERT 目标表名，如 app.items" aria-label="INSERT 目标表名" value={insertTableName} onChange={(event) => setInsertTableName(event.target.value)}
-            onKeyDown={(event) => { if (event.key === 'Enter' && insertTableName.trim() !== '') { exportTask('insert', { table: insertTableName.trim() }); setInsertTable(undefined) } if (event.key === 'Escape') setInsertTable(undefined) }} autoFocus />
-          <button type="button" className="dc-btn" style={{ padding: '0 8px' }} disabled={insertTableName.trim() === ''} onClick={() => { exportTask('insert', { table: insertTableName.trim() }); setInsertTable(undefined) }}>导出</button>
+            onKeyDown={(event) => { if (event.key === 'Enter') submitInsert(); if (event.key === 'Escape') setInsertTable(undefined) }} autoFocus />
+          <input className="dc-input" style={{ width: 92, padding: '0 6px' }} placeholder="每批 100 行" aria-label="每批 INSERT 行数" inputMode="numeric" value={rowsPerInsertText}
+            onChange={(event) => setRowsPerInsertText(event.target.value)} title={`每条 INSERT 语句包含的行数（${ROWS_PER_INSERT_DEFAULT} 为默认值，允许 1–1000 的整数）`}
+            aria-invalid={rowsPerInsert === undefined} aria-describedby={rowsPerInsert === undefined ? 'dc-export-rows-issue' : undefined}
+            onKeyDown={(event) => { if (event.key === 'Enter') submitInsert(); if (event.key === 'Escape') setInsertTable(undefined) }} data-dc-export-rows-per-insert="" />
+          {rowsPerInsert === undefined && <span id="dc-export-rows-issue" className="dc-error" role="alert" style={{ whiteSpace: 'nowrap' }} data-dc-export-rows-error="">{ROWS_PER_INSERT_ISSUE}</span>}
+          <button type="button" className="dc-btn" style={{ padding: '0 8px' }} disabled={insertTableName.trim() === '' || rowsPerInsert === undefined} onClick={submitInsert} data-dc-export-insert-submit="">导出</button>
           <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => setInsertTable(undefined)}>取消</button>
         </span>
       )}

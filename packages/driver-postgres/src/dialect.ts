@@ -1,5 +1,5 @@
 /** PostgreSQL identifiers, placeholders, offset pagination and preview-only literal rendering. */
-import type { CellValue, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
+import type { CellValue, ColumnMetadata, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
 import { leadingKeyword as scanLeadingKeyword, quoteIdentifier as quoteWith, type DialectRuntime, type SqlTriviaSyntax } from '@dsh-data-center/driver-sdk/runtime'
 import { bytesFromBase64Cell } from '@dsh-data-center/driver-sdk/cells'
 import { postgresProduct } from './manifest.ts'
@@ -15,6 +15,30 @@ export function qualifyObject(ref: ObjectRef): string {
 export function placeholder(index: number): string {
   if (!Number.isInteger(index) || index < 1) throw new RangeError(`PostgreSQL placeholder index must be a positive integer: ${String(index)}`)
   return `$${index}`
+}
+
+/** The type name without modifiers, array brackets or a schema qualifier, lower-cased. */
+function postgresNativeBase(nativeType: string): string {
+  let name = nativeType.trim().toLowerCase().replace(/"/g, '')
+  while (name.endsWith('[]')) name = name.slice(0, -2).trim()
+  name = name.replace(/\([^)]*\)/g, '').replace(/\s+/g, ' ').trim()
+  const dot = name.lastIndexOf('.')
+  if (dot >= 0) name = name.slice(dot + 1).trim()
+  return name
+}
+
+/**
+ * Optimistic concurrency compares the old row with `column = $n`. PostgreSQL has no `=` for
+ * `json` (only `jsonb`) or `xml`, so those columns stay out of the WHERE clause. `xml` is carried
+ * as logicalType `text` by the catalog, hence the native-type check; binary and unclassified
+ * columns never take part either.
+ */
+export function postgresComparable(column: Pick<ColumnMetadata, 'nativeType' | 'logicalType'>): boolean {
+  if (column.logicalType === 'bytes' || column.logicalType === 'unknown') return false
+  const base = postgresNativeBase(column.nativeType)
+  if (base === 'json' || base === 'xml' || base === '_json' || base === '_xml') return false
+  if (column.logicalType === 'json') return base === 'jsonb' || base === '_jsonb'
+  return true
 }
 
 const POSTGRES_TRIVIA: SqlTriviaSyntax = Object.freeze({ lineComments: postgresProduct.authoring.lineComments, blockComments: postgresProduct.authoring.blockComments })

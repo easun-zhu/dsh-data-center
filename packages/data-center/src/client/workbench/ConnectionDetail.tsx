@@ -6,14 +6,40 @@ import { toUiError, type UiError } from '../api.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench, type DetailTab } from './bridge.ts'
 import { useDescription, useNamespaces, useObjects, useTargetSnapshot } from './catalog-hooks.ts'
-import { connectionAddress, featureReason, filterObjects, isSupported, manifestFor, objectKindLabel, targetFromConnection, targetKey } from './helpers.ts'
+import { connectionAddress, detailNavLayoutKey, featureReason, filterObjects, isSupported, manifestFor, objectKindLabel, parseDetailNav, serializeDetailNav, targetFromConnection, targetKey, type DetailNav, type DetailSection } from './helpers.ts'
 import { ConfirmDialog, copyText, errorText, panelProps, TabList, ui } from './ui.tsx'
 import { previewSelect } from './sql.ts'
 import { TableDataEditor } from './TableDataEditor.tsx'
 
 type ObjectSection = 'columns' | 'indexes' | 'foreignKeys' | 'ddl' | 'data'
 
-function ObjectDetailView({ tab, target, snapshot, namespace, object, initialSection = 'columns', onBack }: {
+const OBJECT_SECTIONS: readonly ObjectSection[] = ['columns', 'indexes', 'foreignKeys', 'ddl', 'data']
+const OBJECT_KINDS: readonly ObjectInfo['kind'][] = ['table', 'view', 'materialized-view', 'procedure', 'function', 'other']
+
+/** The persisted object descriptor is untrusted layout data: only restore a recognized object kind. */
+function navObject(nav: DetailNav | undefined): ObjectInfo | undefined {
+  if (nav?.object === undefined || !OBJECT_KINDS.includes(nav.object.kind as ObjectInfo['kind'])) return undefined
+  return { kind: nav.object.kind as ObjectInfo['kind'], name: nav.object.name, ...(nav.object.schema === undefined ? {} : { schema: nav.object.schema }) }
+}
+
+function navObjectSection(nav: DetailNav | undefined): ObjectSection {
+  return nav?.objectSection !== undefined && OBJECT_SECTIONS.includes(nav.objectSection as ObjectSection)
+    ? nav.objectSection as ObjectSection
+    : 'columns'
+}
+
+/** The minimal per-connection location stored in the workspace layout map. */
+function navOf(namespace: string, section: DetailSection, object: ObjectInfo | undefined, objectSection: ObjectSection): DetailNav {
+  return {
+    namespace, section,
+    ...(object === undefined ? {} : {
+      object: { kind: object.kind, name: object.name, ...(object.schema === undefined || object.schema === '' ? {} : { schema: object.schema }) },
+      objectSection,
+    }),
+  }
+}
+
+function ObjectDetailView({ tab, target, snapshot, namespace, object, initialSection = 'columns', onBack, onSectionChange }: {
   readonly tab: DetailTab
   readonly target: TargetRequest
   readonly snapshot: TargetSnapshot
@@ -21,6 +47,7 @@ function ObjectDetailView({ tab, target, snapshot, namespace, object, initialSec
   readonly object: ObjectInfo
   readonly initialSection?: ObjectSection
   readonly onBack: () => void
+  readonly onSectionChange: (section: ObjectSection) => void
 }): ReactNode {
   const { api, stores } = useWorkbench()
   const { editor } = stores
@@ -71,7 +98,7 @@ function ObjectDetailView({ tab, target, snapshot, namespace, object, initialSec
       {description.error !== undefined && <div className="dc-error" role="alert" style={{ padding: '4px 10px' }}>{errorText(description.error)}</div>}
       {described !== undefined && (
         <>
-          <TabList label={`${object.name} 的详情分区`} activeId={section} onSelect={(id) => setSection(id as ObjectSection)} style={{ display: 'flex', gap: 2, padding: '2px 6px 0', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', flex: 'none' }}
+          <TabList label={`${object.name} 的详情分区`} activeId={section} onSelect={(id) => { const next = id as ObjectSection; setSection(next); onSectionChange(next) }} style={{ display: 'flex', gap: 2, padding: '2px 6px 0', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', flex: 'none' }}
             tabs={sections.filter((item) => item.enabled).map((item) => ({ id: item.id, label: item.label, extra: { 'data-dc-object-section': item.id } }))} />
           <div {...panelProps(tab.id)} style={ui.scroll} data-dc-object-section-panel={section}>
             {section === 'columns' && (
@@ -130,7 +157,7 @@ function RoutinesView({ target, namespace, snapshot, reload }: { readonly target
 
 export function ConnectionDetail({ tab }: { readonly tab: DetailTab }): ReactNode {
   const { stores } = useWorkbench()
-  const { connections, editor, catalog } = stores
+  const { connections, editor, catalog, preferences } = stores
   const connection = useStoreSelector(connections.store, (state) => state.connections.find((candidate) => candidate.id === tab.connectionId))
   const drivers = useStoreSelector(connections.store, (state) => state.drivers)
   const sessions = useStoreSelector(connections.store, (state) => state.sessions)
@@ -149,7 +176,7 @@ export function ConnectionDetail({ tab }: { readonly tab: DetailTab }): ReactNod
   const manifest = connection === undefined ? undefined : manifestFor(drivers, connection.driverId, connection.productId)
   const [pickedNamespace, setPickedNamespace] = useState<string | null>(null)
   const [objectFilter, setObjectFilter] = useState('')
-  const [section, setSection] = useState<'tables' | 'routines' | 'sessions'>('tables')
+  const [section, setSection] = useState<DetailSection>('tables')
   const [selectedObject, setSelectedObject] = useState<ObjectInfo>()
   const [objectInitialSection, setObjectInitialSection] = useState<ObjectSection>('columns')
   const [objectFocusNonce, setObjectFocusNonce] = useState(0)
@@ -160,6 +187,7 @@ export function ConnectionDetail({ tab }: { readonly tab: DetailTab }): ReactNod
   const [killBusy, setKillBusy] = useState(false)
   const [killError, setKillError] = useState<UiError>()
   const [reload, setReload] = useState(0)
+  const [navRestoredFor, setNavRestoredFor] = useState<string | undefined>(undefined)
   const connectionId = connection?.id
   const connectionRevision = connection?.revision
   const defaultNamespace = target?.namespace?.[0] ?? ''
@@ -168,7 +196,18 @@ export function ConnectionDetail({ tab }: { readonly tab: DetailTab }): ReactNod
   const catalogEpoch = snapshot?.catalogEpoch
   const generationId = snapshot?.generationId
 
-  useEffect(() => { setPickedNamespace(null); setSelectedObject(undefined); setSection('tables'); setObjectFilter('') }, [connectionId, connectionRevision])
+  // Restore the connection's last detail location from the persisted layout map before writing anything back.
+  useEffect(() => {
+    if (connectionId === undefined) { setNavRestoredFor(undefined); return }
+    const saved = parseDetailNav(preferences.store.get().layout[detailNavLayoutKey(connectionId)])
+    setPickedNamespace(saved?.namespace ?? null)
+    setSection(saved?.section ?? 'tables')
+    setSelectedObject(navObject(saved))
+    setObjectInitialSection(navObjectSection(saved))
+    setObjectFilter('')
+    setObjectFocusNonce((value) => value + 1)
+    setNavRestoredFor(connectionId)
+  }, [connectionId, connectionRevision, preferences])
   useEffect(() => {
     if (detailFocus === undefined || detailFocus.connectionId !== connectionId) return
     setPickedNamespace(detailFocus.namespace)
@@ -177,6 +216,15 @@ export function ConnectionDetail({ tab }: { readonly tab: DetailTab }): ReactNod
     setObjectFocusNonce(detailFocus.nonce)
     setSection('tables'); setObjectFilter('')
   }, [detailFocus?.nonce, connectionId])
+  // Do not persist before the restore ran (which would overwrite the saved location with defaults), and
+  // wait until the fallback namespace has resolved when no namespace was explicitly picked.
+  const namespaceResolved = pickedNamespace !== null || defaultNamespace !== '' || namespaces.value !== undefined
+  useEffect(() => {
+    if (connectionId === undefined || navRestoredFor !== connectionId || !namespaceResolved) return
+    const raw = serializeDetailNav(navOf(namespace, section, selectedObject, objectInitialSection))
+    if (preferences.store.get().layout[detailNavLayoutKey(connectionId)] === raw) return
+    preferences.setLayoutValue(detailNavLayoutKey(connectionId), raw)
+  }, [connectionId, navRestoredFor, namespaceResolved, namespace, section, selectedObject, objectInitialSection, preferences])
   const sessionsSupported = snapshot !== undefined && isSupported(snapshot.capabilities, 'session.list')
   useEffect(() => {
     if (section !== 'sessions' || !sessionsSupported || target === undefined) return
@@ -201,7 +249,7 @@ export function ConnectionDetail({ tab }: { readonly tab: DetailTab }): ReactNod
     setReload((value) => value + 1)
     void stores.refreshConnection(connection.id)
   }
-  const pickNamespace = (name: string): void => { setPickedNamespace(name); setSelectedObject(undefined); setObjectFilter(''); setSection('tables') }
+  const pickNamespace = (name: string): void => { setPickedNamespace(name); setSelectedObject(undefined); setObjectInitialSection('columns'); setObjectFilter(''); setSection('tables') }
 
   if (connection === undefined || target === undefined) return <div className="dc-panel" style={{ padding: 16 }}><div className="dc-error">该连接已被删除，无法浏览对象。</div></div>
   const supported = snapshot !== undefined && isSupported(snapshot.capabilities, 'catalog.browse')
@@ -249,10 +297,10 @@ export function ConnectionDetail({ tab }: { readonly tab: DetailTab }): ReactNod
           </section>
           <section className="dc-panel" style={{ flex: 1 }}>
             {selectedObject !== undefined ? (
-              <ObjectDetailView key={`${namespace}.${selectedObject.kind}.${selectedObject.name}:${objectFocusNonce}`} tab={tab} target={target} snapshot={snapshot} namespace={namespace} object={selectedObject} initialSection={objectInitialSection} onBack={() => { setSelectedObject(undefined); setObjectInitialSection('columns') }} />
+              <ObjectDetailView key={`${namespace}.${selectedObject.kind}.${selectedObject.name}:${objectFocusNonce}`} tab={tab} target={target} snapshot={snapshot} namespace={namespace} object={selectedObject} initialSection={objectInitialSection} onBack={() => { setSelectedObject(undefined); setObjectInitialSection('columns') }} onSectionChange={setObjectInitialSection} />
             ) : (
               <>
-                <TabList label="对象浏览分区" activeId={section} onSelect={(id) => setSection(id as 'tables' | 'routines' | 'sessions')} style={{ display: 'flex', gap: 2, padding: '2px 6px 0', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', flex: 'none' }} tabs={sectionTabs.map((item) => ({ id: item.id, label: item.label, extra: { 'data-dc-section': item.id } }))} />
+                <TabList label="对象浏览分区" activeId={section} onSelect={(id) => setSection(id as DetailSection)} style={{ display: 'flex', gap: 2, padding: '2px 6px 0', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', flex: 'none' }} tabs={sectionTabs.map((item) => ({ id: item.id, label: item.label, extra: { 'data-dc-section': item.id } }))} />
                 <div {...panelProps(section)} style={ui.scroll} data-dc-section-panel={section}>
                   {section === 'tables' && (
                     <>

@@ -11,7 +11,7 @@ import {
   postgresQueryTypes, postgresValueCodec,
 } from '../../packages/driver-postgres/src/codec.ts'
 import {
-  firstKeyword, isWrappableRead, literal, paginateRead, pgArrayLiteralFromCells, postgresDialect, quoteIdentifier,
+  firstKeyword, isWrappableRead, literal, paginateRead, pgArrayLiteralFromCells, postgresComparable, postgresDialect, quoteIdentifier,
 } from '../../packages/driver-postgres/src/dialect.ts'
 import { buildEditPlan, postgresEditFacet } from '../../packages/driver-postgres/src/edit.ts'
 import { classifyError, makeDriverError } from '../../packages/driver-postgres/src/errors.ts'
@@ -335,6 +335,47 @@ test('postgres edit facet: parameterised INSERT/UPDATE/DELETE, safe previews and
   await assert.rejects(() => postgresEditFacet.build({ ...base, operation: { kind: 'update', key: { name: textCell('x') }, values: { name: textCell('y') } } }))
   await assert.rejects(() => postgresEditFacet.build({ ...base, operation: { kind: 'insert', values: { full_name: textCell('x') } } }))
   await assert.rejects(() => postgresEditFacet.build({ ...base, operation: { kind: 'insert', values: { nope: textCell('x') } } }))
+})
+
+test('postgres edit facet: optimistic concurrency excludes json, xml and non-round-trippable cells but keeps jsonb', async () => {
+  assert.equal(postgresComparable(column('payload', 'json', 'json')), false, 'json has no = operator')
+  assert.equal(postgresComparable(column('doc', 'xml', 'text')), false, 'xml is catalogued as logical text but has no = operator')
+  assert.equal(postgresComparable(column('docs', 'xml[]', 'array')), false)
+  assert.equal(postgresComparable(column('payloads', 'json[]', 'array')), false)
+  assert.equal(postgresComparable(column('meta', 'jsonb', 'json')), true, 'jsonb has an equality operator')
+  assert.equal(postgresComparable(column('raw', 'bytea', 'bytes')), false)
+  assert.equal(postgresComparable(column('mystery', 'mystery_type', 'unknown')), false)
+  assert.equal(postgresComparable(column('name', 'character varying(64)', 'text')), true)
+  assert.equal(postgresComparable(column('created_at', 'timestamp(6) without time zone', 'timestamp')), true)
+
+  const columns: ColumnMetadata[] = [
+    column('id', 'int4', 'integer', { ordinal: 1, nullable: false }),
+    column('name', 'character varying(64)', 'text', { ordinal: 2 }),
+    column('payload', 'json', 'json', { ordinal: 3 }),
+    column('doc', 'xml', 'text', { ordinal: 4 }),
+    column('meta', 'jsonb', 'json', { ordinal: 5 }),
+    column('raw', 'bytea', 'bytes', { ordinal: 6 }),
+    column('mystery', 'mystery_type', 'unknown', { ordinal: 7, editable: false }),
+  ]
+  const plan = await postgresEditFacet.build({
+    table: { namespace: ['public'], name: 'items' },
+    columns,
+    rowIdentity: { kind: 'primary-key', columns: ['id'] },
+    operation: {
+      kind: 'update', key: { id: intCell('1') }, values: { name: textCell('new') },
+      expected: {
+        id: intCell('1'), name: textCell('old'), payload: { kind: 'json', value: { a: 1 } },
+        doc: textCell('<x/>'), meta: { kind: 'json', value: { b: 2 } }, raw: { kind: 'bytes', base64: 'AP8B', length: 3 },
+        mystery: { kind: 'opaque', typeName: 'mystery_type', display: '?' },
+      },
+    },
+  })
+  assert.equal(
+    plan.statements[0]!.sql,
+    'UPDATE "public"."items" SET "name" = $1 WHERE "id" = $2 AND "name" = $3 AND "meta" = $4',
+    'only the key, the changed text column and comparable jsonb widen the optimistic WHERE',
+  )
+  assert.deepEqual(plan.statements[0]!.params.map((cell) => cell.kind), ['text', 'int64', 'text', 'json'])
 })
 
 test('postgres planner: EXPLAIN JSON parse, summary and analyze prefix', async () => {

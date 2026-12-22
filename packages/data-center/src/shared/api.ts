@@ -25,14 +25,14 @@ export interface ApiFunctions {
   listDrivers(): Promise<T.DriverCatalogView>
   listConnections(): Promise<readonly T.ConnectionView[]>
   listConnectionSessions(): Promise<readonly T.ConnectionSessionView[]>
-  connectConnection(connectionId: T.ConnectionRecord['id'], expectedRevision?: number): Promise<T.ConnectionSessionView>
+  connectConnection(connectionId: T.ConnectionRecord['id'], expectedRevision: number | undefined): Promise<T.ConnectionSessionView>
   disconnectConnection(connectionId: T.ConnectionRecord['id']): Promise<void>
   saveConnection(input: T.ConnectionSaveInput): Promise<T.ConnectionView>
   deleteConnection(connectionId: T.ConnectionRecord['id']): Promise<void>
   testConnection(input: T.ConnectionTestInput): Promise<T.ConnectionTestResult>
   exportConnections(): Promise<T.ConnectionsExport>
   /** `overwrite` replaces an existing connection with the same name (bumping its revision); otherwise duplicates are skipped. */
-  importConnections(file: T.ConnectionsExport, options?: T.ConnectionsImportOptions): Promise<T.ConnectionsImportResult>
+  importConnections(file: T.ConnectionsExport, options: T.ConnectionsImportOptions | undefined): Promise<T.ConnectionsImportResult>
   getCapabilities(target: T.TargetRequest): Promise<EffectiveCapabilities>
   getTargetSnapshot(target: T.TargetRequest): Promise<T.TargetSnapshot>
 

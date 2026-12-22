@@ -524,28 +524,43 @@ export class ExecutionSupervisor {
     let terminalSeen = false
     const run = this.#runs.get(runId)
     if (run === undefined) throw new DomainError('database/run-not-found', `Run "${runId}" was not found.`, { runId })
+    let cleanup: (() => void) | undefined
     try {
-      while (!terminalSeen) {
-        if (signal.aborted) return
-        const status = this.status(runId, cursor)
-        if (status.resyncRequired) {
-          throw new DomainError('database/events-resync-required', 'Some run events were evicted; reconcile with runStatus.', { runId, minSeq: status.minSeq })
-        }
-        for (const event of status.events) {
-          cursor = event.seq
-          yield event
-          if (event.type === 'run/terminal') { terminalSeen = true; break }
-          if (signal.aborted) return
-        }
-        if (terminalSeen) return
-        if (status.run.terminal !== undefined) return
-        await new Promise<void>((resolve) => {
-          const wake = (): void => { run.notify.delete(wake); signal.removeEventListener('abort', wake); resolve() }
+      while (!terminalSeen && !signal.aborted) {
+        // Subscribe before reading the journal: an event emitted while the consumer is handling
+        // a yielded event resolves this promise, and the next iteration re-reads from the cursor.
+        let wake!: () => void
+        const notified = new Promise<void>((resolve) => {
+          wake = (): void => { run.notify.delete(wake); signal.removeEventListener('abort', wake); resolve() }
           run.notify.add(wake)
           signal.addEventListener('abort', wake, { once: true })
         })
+        const stop = (): void => { run.notify.delete(wake); signal.removeEventListener('abort', wake) }
+        cleanup = stop
+        try {
+          const status = this.status(runId, cursor)
+          if (status.resyncRequired) {
+            throw new DomainError('database/events-resync-required', 'Some run events were evicted; reconcile with runStatus.', { runId, minSeq: status.minSeq })
+          }
+          if (status.events.length > 0) {
+            for (const event of status.events) {
+              cursor = event.seq
+              yield event
+              if (event.type === 'run/terminal') { terminalSeen = true; break }
+              if (signal.aborted) return
+            }
+            if (terminalSeen) return
+            continue
+          }
+          if (status.run.terminal !== undefined || signal.aborted) return
+          await notified
+        } finally {
+          stop()
+          cleanup = undefined
+        }
       }
     } finally {
+      cleanup?.()
       if (!terminalSeen && run.plan.options.cancelOnDetach) {
         void this.cancel(runId, 'client-disconnected')
       }

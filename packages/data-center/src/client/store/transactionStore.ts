@@ -24,6 +24,33 @@ export interface TransactionStoreDependencies {
 
 export interface BeginForTab { readonly target: TargetRequest; readonly owner: { readonly kind: 'tab'; readonly id: string }; readonly label?: string }
 
+/**
+ * `toUiError` keeps `details`, but a transport may wrap the DatabaseClientError as a `cause`.
+ * Read the resync position structurally from either shape instead of depending on one wrapper.
+ */
+function resyncMinSeq(error: unknown): number | undefined {
+  let current: unknown = error
+  for (let depth = 0; depth < 4 && current !== null && typeof current === 'object'; depth += 1) {
+    const record = current as { code?: unknown; details?: unknown; cause?: unknown }
+    if (record.code === 'database/events-resync-required' && record.details !== null && typeof record.details === 'object') {
+      const minSeq = (record.details as { minSeq?: unknown }).minSeq
+      if (typeof minSeq === 'number' && Number.isSafeInteger(minSeq) && minSeq >= 1) return minSeq
+    }
+    current = record.cause
+  }
+  return undefined
+}
+
+function backoff(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    let timer: ReturnType<typeof setTimeout>
+    const done = (): void => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve() }
+    timer = setTimeout(done, ms)
+    signal.addEventListener('abort', done, { once: true })
+  })
+}
+
 export interface TransactionStore {
   readonly store: StateStore<TransactionState>
   reload(): Promise<void>
@@ -109,10 +136,16 @@ export function createTransactionStore(deps: TransactionStoreDependencies): Tran
           }
         } catch (cause) {
           if (signal.aborted) return
-          // The journal evicted events behind the cursor (events-resync-required): reconcile and start over.
+          // The journal evicted events behind the cursor: reconcile, then resume at the oldest
+          // event the Host still retains. Resetting to 0 would be resync-required forever.
+          const minSeq = resyncMinSeq(cause)
           await reload()
-          cursor = 0
-          await new Promise((resolve) => setTimeout(resolve, 1_000))
+          if (signal.aborted) return
+          if (minSeq !== undefined) {
+            cursor = minSeq - 1
+            continue
+          }
+          await backoff(1_000, signal)
         }
       }
     },

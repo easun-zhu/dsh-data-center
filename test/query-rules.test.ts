@@ -171,3 +171,107 @@ test('read-only connections reject writes and locking reads before opening a ses
     assert.equal(env.driver.runtime.opened.at(-1)?.request.access, 'read-only')
   } finally { await env.close() }
 })
+
+test('WITH checks every DML category and judges WHERE on each DML clause', () => {
+  const policy = {
+    allowInsert: true, allowUpdate: true, allowDelete: true, allowCreate: false, allowAlter: false, allowDrop: false,
+    allowGrant: false, allowCall: false, allowMaintain: false, allowOther: false, confirmBeforeRun: false, confirmNoWhere: true,
+  }
+  const mixed = splitSql('WITH d AS (DELETE FROM t RETURNING *) INSERT INTO log SELECT * FROM d', authoring)
+  assert.deepEqual(mixed[0]!.categories, ['delete', 'insert'])
+  assert.equal(mixed[0]!.category, 'delete')
+  assert.equal(mixed[0]!.risk, 'write')
+  assert.equal(policyDecision(mixed, policy).allowed, true, 'both delete and insert are enabled')
+  const denied = policyDecision(mixed, { ...policy, allowInsert: false })
+  assert.equal(denied.allowed, false, 'allowDelete=true must not authorize the INSERT')
+  assert.equal(denied.deniedCategory, 'insert')
+
+  const reverse = splitSql('WITH ins AS (INSERT INTO log VALUES (1) RETURNING 1) DELETE FROM t WHERE id = 1', authoring)
+  assert.deepEqual(reverse[0]!.categories, ['insert', 'delete'])
+  assert.equal(policyDecision(reverse, { ...policy, allowDelete: false }).allowed, false)
+  assert.equal(policyDecision(reverse, policy).allowed, true)
+  const nested = splitSql('WITH a AS (WITH b AS (SELECT 1) UPDATE t SET x = 1 RETURNING *) INSERT INTO log SELECT * FROM a', authoring)
+  assert.deepEqual(nested[0]!.categories, ['update', 'insert'])
+  assert.equal(policyDecision(nested, { ...policy, allowUpdate: false }).allowed, false, 'an UPDATE inside a nested WITH is still checked')
+
+  const cteWhereDoesNotMaskOuter = splitSql('WITH x AS (SELECT 1 WHERE true) UPDATE t SET a = 1', authoring)
+  assert.equal(cteWhereDoesNotMaskOuter[0]!.noWhere, true)
+  assert.equal(policyDecision(cteWhereDoesNotMaskOuter, policy).needsConfirmation, true)
+  const ownWhere = splitSql('WITH x AS (SELECT 1) UPDATE t SET a = 1 WHERE id = 1', authoring)
+  assert.equal(ownWhere[0]!.noWhere, false)
+  assert.equal(policyDecision(ownWhere, policy).needsConfirmation, false)
+  assert.equal(classifySql(authoring, 'WITH x AS (UPDATE t SET a = 1 RETURNING *) SELECT * FROM x WHERE true').noWhere, true, 'an outer WHERE does not filter the CTE UPDATE')
+  assert.equal(classifySql(authoring, 'WITH x AS (UPDATE t SET a = 1 WHERE id = 1 RETURNING *) SELECT * FROM x').noWhere, false)
+  assert.equal(classifySql(authoring, 'WITH x AS (DELETE FROM t WHERE id = 1 RETURNING *), y AS (UPDATE t SET a = 1 RETURNING *) SELECT * FROM x').noWhere, true)
+  assert.equal(classifySql(authoring, 'WITH x AS (SELECT 1 WHERE true) DELETE FROM t').noWhere, true)
+  // ON CONFLICT's UPDATE is part of the INSERT, not a second DML statement with its own policy switch.
+  assert.deepEqual(classifySql(authoring, 'WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x ON CONFLICT (id) DO UPDATE SET a = 1').categories, ['insert'])
+  assert.deepEqual(classifySql(authoring, 'WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x ON DUPLICATE KEY UPDATE a = 1').categories, ['insert'])
+  assert.deepEqual(classifySql(authoring, 'WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x WHERE n < 3) SEARCH DEPTH FIRST BY n SET ordercol DELETE FROM t WHERE id = 1').categories, ['delete'])
+  // A subquery WHERE does not make a top-level UPDATE filtered.
+  assert.equal(classifySql(authoring, 'UPDATE t SET a = (SELECT max(a) FROM s WHERE id = 1)').noWhere, true)
+  assert.equal(classifySql(authoring, 'SELECT (SELECT 1 WHERE true)').noWhere, false)
+})
+
+test('Oracle DECLARE blocks keep nested subprogram declarations inside the outer block', () => {
+  const sql = `DECLARE
+  PROCEDURE p IS
+  BEGIN
+    NULL;
+  END;
+  FUNCTION f RETURN NUMBER IS
+  BEGIN
+    RETURN 1;
+  END;
+BEGIN
+  p;
+  IF f = 1 THEN NULL; END IF;
+END;
+/
+SELECT 1 FROM dual;`
+  const slices = splitSql(sql, oracle)
+  assert.equal(slices.length, 2, slices.map((slice) => slice.sql.slice(0, 30)).join(' | '))
+  assert.ok(slices[0]!.sql.startsWith('DECLARE') && slices[0]!.sql.includes('FUNCTION f RETURN NUMBER') && slices[0]!.sql.includes('BEGIN\n  p;'))
+  assert.ok(slices[0]!.sql.trimEnd().endsWith('END'))
+  assert.equal(slices[1]!.sql, 'SELECT 1 FROM dual')
+
+  const routine = splitSql('CREATE OR REPLACE PROCEDURE p IS v NUMBER; PROCEDURE q IS BEGIN NULL; END; BEGIN v := 1; q; END;\n/\nSELECT 1 FROM dual;', oracle)
+  assert.equal(routine.length, 2, routine.map((slice) => slice.sql.slice(0, 40)).join(' | '))
+  assert.ok(routine[0]!.sql.endsWith('END') && routine[0]!.sql.includes('PROCEDURE q IS BEGIN NULL; END;'))
+  assert.equal(routine[1]!.sql, 'SELECT 1 FROM dual')
+
+  const trigger = splitSql('CREATE OR REPLACE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW DECLARE v NUMBER; BEGIN v := 1; END;\n/\nSELECT 1 FROM dual;', oracle)
+  assert.equal(trigger.length, 2, trigger.map((slice) => slice.sql.slice(0, 40)).join(' | '))
+  assert.ok(trigger[0]!.sql.includes('DECLARE v NUMBER; BEGIN v := 1; END'))
+  assert.equal(trigger[1]!.sql, 'SELECT 1 FROM dual')
+
+  const forward = splitSql('DECLARE\n  PROCEDURE a;\n  PROCEDURE b IS BEGIN a; END;\n  PROCEDURE a IS BEGIN NULL; END;\nBEGIN\n  b;\nEND;\n/\nSELECT 1 FROM dual;', oracle)
+  assert.equal(forward.length, 2, forward.map((slice) => slice.sql.slice(0, 40)).join(' | '))
+  assert.equal(forward[1]!.sql, 'SELECT 1 FROM dual')
+})
+
+test('MySQL routine headers and REPEAT expressions are split correctly; Oracle nq quotes are literals', () => {
+  const mysql = { ...authoring, routineObjectKeywords: ['PROCEDURE', 'FUNCTION', 'TRIGGER', 'EVENT'] }
+  const repeatFn = splitSql("CREATE PROCEDURE p() BEGIN SET @v = REPEAT('x', 3); SET @w = 1; END; SELECT 1;", mysql)
+  assert.equal(repeatFn.length, 2, repeatFn.map((slice) => slice.sql.slice(0, 40)).join(' | '))
+  assert.ok(repeatFn[0]!.sql.endsWith('END') && repeatFn[0]!.sql.includes("REPEAT('x', 3)"))
+  assert.equal(repeatFn[1]!.sql, 'SELECT 1')
+
+  const repeatLoop = splitSql('CREATE PROCEDURE p() BEGIN REPEAT SET @v = COALESCE(@v, 0) + 1; UNTIL @v > 3 END REPEAT; END; SELECT 1;', mysql)
+  assert.equal(repeatLoop.length, 2, repeatLoop.map((slice) => slice.sql.slice(0, 40)).join(' | '))
+  assert.ok(repeatLoop[0]!.sql.includes('END REPEAT; END'))
+  assert.equal(repeatLoop[1]!.sql, 'SELECT 1')
+
+  const longHeader = splitSql('CREATE ALGORITHM=UNDEFINED DEFINER=root@localhost SQL SECURITY DEFINER FUNCTION f() RETURNS INT DETERMINISTIC BEGIN RETURN 1; END; SELECT 1;', mysql)
+  assert.equal(longHeader.length, 2, longHeader.map((slice) => slice.sql.slice(0, 40)).join(' | '))
+  assert.ok(longHeader[0]!.sql.includes('RETURN 1; END'))
+  assert.equal(longHeader[1]!.sql, 'SELECT 1')
+  assert.equal(splitSql('CREATE INDEX i ON t (function, case_id); SELECT 1;', mysql).length, 2, 'a word in a column list is not a routine header')
+
+  const nq = splitSql("SELECT nq'[it's; ok]' FROM dual; SELECT 2 FROM dual", oracle)
+  assert.equal(nq.length, 2, nq.map((slice) => slice.sql.slice(0, 40)).join(' | '))
+  assert.equal(nq[0]!.sql, "SELECT nq'[it's; ok]' FROM dual")
+  assert.equal(nq[1]!.sql, 'SELECT 2 FROM dual')
+  assert.equal(splitSql("SELECT NQ'[a;b]' FROM dual; SELECT 2 FROM dual", oracle).length, 2)
+  assert.equal(classifySql(oracle, "SELECT nq'[FOR UPDATE]' AS x FROM dual").risk, 'read')
+})

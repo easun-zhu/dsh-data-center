@@ -36,6 +36,7 @@ export function Toolbar(): ReactNode {
   const sqlTab = useStoreSelector(editor.store, (state) => (selectActiveDetail(state) === undefined ? selectActiveSqlTab(state) : undefined))
   const tabId = sqlTab?.id
   const run = useStoreSelector(runs.store, (state) => (tabId === undefined ? undefined : state.runs[tabId]))
+  const stopOnError = useStoreSelector(runs.store, (state) => state.stopOnError)
   const transaction = useStoreSelector(transactions.store, (state) => selectActiveForTab(state.transactions, tabId))
   const manual = useStoreSelector(transactions.store, (state) => tabId !== undefined && state.manualTabs[tabId] === true)
   const aiSession = useStoreSelector(preferences.store, (state) => (sqlTab?.targetRef === undefined ? undefined : state.layout[aiSessionLayoutKey(sqlTab.targetRef.connectionId)]))
@@ -139,6 +140,12 @@ export function Toolbar(): ReactNode {
         <button type="button" className="dc-btn dc-btn-primary" style={button} onClick={() => { if (tabId !== undefined) void runs.execute(tabId, 'current') }} disabled={executeReason !== undefined} title={executeReason ?? EXECUTE_TITLE} data-dc-run="">▶ 执行当前</button>
         <button type="button" className="dc-btn" style={button} onClick={() => { if (tabId !== undefined) void runs.execute(tabId, 'all') }} disabled={executeReason !== undefined} title={executeReason ?? EXECUTE_ALL_TITLE} data-dc-run-all="">▶ 执行全部</button>
         <button type="button" className="dc-btn" style={button} onClick={() => { if (tabId !== undefined) void runs.cancel(tabId) }} disabled={!running} data-dc-stop="">■ 停止</button>
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer', fontSize: 'inherit', fontWeight: 'inherit', color: 'inherit', whiteSpace: 'nowrap', flex: 'none' }}
+          title="默认遇到第一条失败语句即停止；勾选后记录失败并继续执行剩余语句（stopOnError=false）。" data-dc-continue-on-error="">
+          <input type="checkbox" checked={!stopOnError} onChange={(event) => runs.setStopOnError(!event.target.checked)} aria-label="遇错继续"
+            title="遇错继续：单条语句失败后仍执行剩余语句（默认关闭，遇错即停止）" data-dc-continue-on-error-checkbox="" />
+          <span>遇错继续</span>
+        </label>
         <span className={cx(linkError !== null ? 'dc-error' : 'dc-muted')} style={{ marginLeft: 'auto', maxWidth: '32%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} data-dc-run-state="" data-dc-link-state={linkState} title={linkError ?? undefined}>{status}</span>
       </div>
       <div className="dc-toolbar-row" data-dc-toolbar-row="tools">

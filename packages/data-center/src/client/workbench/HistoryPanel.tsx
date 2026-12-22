@@ -49,8 +49,14 @@ export function HistoryPanel({ onClose }: { readonly onClose: () => void }): Rea
     const entry = deleting
     setDeleting(undefined)
     if (entry === undefined) return
-    try { await api.deleteHistory(entry.id); setEntries((current) => current.filter((candidate) => candidate.id !== entry.id)) }
-    catch (cause) { setError(toUiError(cause)) }
+    try {
+      await api.deleteHistory(entry.id)
+      setEntries((current) => current.filter((candidate) => candidate.id !== entry.id))
+      // `nextBefore` may have pointed at the entry just removed; Host then can't find the cursor
+      // and would return the first page again as "more". Reload from the top so the cursor is
+      // derived from a page that still exists.
+      await load(undefined, false)
+    } catch (cause) { setError(toUiError(cause)) }
   }
   const outcomeClass = (entry: HistoryRecord): string => entry.outcome === 'failed' ? 'dc-error' : entry.outcome === 'cancelled' ? 'dc-muted' : 'dc-ok'
   const outcomeLabel = (entry: HistoryRecord): string => entry.outcome === 'completed' ? '完成' : entry.outcome === 'cancelled' ? '已取消' : '失败'

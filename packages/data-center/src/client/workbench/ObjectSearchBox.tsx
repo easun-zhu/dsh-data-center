@@ -1,5 +1,5 @@
 /** Object-name search hits for the selected connection (needs a session, a target snapshot and `catalog.search`). */
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ObjectInfo } from '@dsh-data-center/driver-sdk/wire'
 import { toUiError, type UiError } from '../api.ts'
 import { useStoreSelector } from '../store/react.ts'
@@ -15,6 +15,16 @@ const HIT_LIMIT = 100
 interface HitInfo { readonly loading: boolean; readonly maybeMore?: boolean; readonly error?: UiError; readonly text?: string }
 const IDLE: HitInfo = { loading: false }
 
+/**
+ * Arrow-key target for a roving-focus option list. With no active option, Down selects the first
+ * and Up the last; otherwise movement is clamped at both ends (no wrap-around).
+ */
+export function nextActiveIndex(current: number, delta: -1 | 1, length: number): number {
+  if (length <= 0) return -1
+  if (current < 0) return delta > 0 ? 0 : length - 1
+  return Math.min(length - 1, Math.max(0, current + delta))
+}
+
 export function ObjectSearchBox({ query, connectionId }: { readonly query: string; readonly connectionId: string }): ReactNode | null {
   const { api, stores } = useWorkbench()
   const connection = useStoreSelector(stores.connections.store, (state) => state.connections.find((candidate) => candidate.id === connectionId))
@@ -25,6 +35,7 @@ export function ObjectSearchBox({ query, connectionId }: { readonly query: strin
   const [hits, setHits] = useState<readonly ObjectInfo[]>([])
   const [active, setActive] = useState(-1)
   const [info, setInfo] = useState<HitInfo>(IDLE)
+  const optionRefs = useRef<Array<HTMLDivElement | null>>([])
   const objectQuery = query.trim()
   const canSearch = objectQuery.length >= MIN_QUERY && target !== undefined && session !== undefined && snapshot !== undefined && isSupported(snapshot.capabilities, 'catalog.search')
   const targetKeyText = target === undefined ? '' : targetKey(target)
@@ -47,16 +58,18 @@ export function ObjectSearchBox({ query, connectionId }: { readonly query: strin
     return () => { cancelled = true; clearTimeout(timer) }
   }, [api, canSearch, objectQuery, targetKeyText, generation, epoch, target])
 
+  // Roving focus: the highlighted option is the focused option, so aria-selected and the keyboard
+  // target never disagree. Setting active is the only way arrows move the selection.
+  useEffect(() => {
+    if (active >= 0) optionRefs.current[active]?.focus()
+  }, [active])
+
   if (objectQuery === '') return null
   const open = (hit: ObjectInfo, section: 'columns' | 'data'): void => {
     stores.editor.openObjectDetail(connectionId, hit, section, hit.schema === undefined || hit.schema === '' ? undefined : hit.schema)
   }
   const groups = groupObjectHits(hits)
   const flat = groups.flatMap((group) => group.hits)
-  const moveActive = (delta: number): void => {
-    if (flat.length === 0) return
-    setActive((current) => (current + delta + flat.length) % flat.length)
-  }
   return (
     <div style={{ borderTop: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' }} data-dc-object-search="" data-dc-object-search-connection={connectionId}>
       <div className="dc-header" style={{ padding: '6px 10px 2px' }} data-dc-object-search-title="">
@@ -76,9 +89,15 @@ export function ObjectSearchBox({ query, connectionId }: { readonly query: strin
       {hits.length > 0 && (
         <div role="listbox" aria-label={`对象搜索结果：${objectQuery}`} data-dc-object-search-results=""
           onKeyDown={(event) => {
-            if (event.key === 'ArrowDown') { event.preventDefault(); moveActive(1) }
-            else if (event.key === 'ArrowUp') { event.preventDefault(); moveActive(-1) }
-            else if (event.key === 'Enter' && active >= 0 && flat[active] !== undefined) { event.preventDefault(); open(flat[active]!, event.altKey || event.metaKey ? 'data' : 'columns') }
+            if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+              event.preventDefault()
+              setActive((current) => nextActiveIndex(current, event.key === 'ArrowDown' ? 1 : -1, flat.length))
+              return
+            }
+            if ((event.key === 'Enter' || event.key === ' ') && active >= 0 && flat[active] !== undefined) {
+              event.preventDefault()
+              open(flat[active]!, event.altKey || event.metaKey ? 'data' : 'columns')
+            }
           }}>
           {groups.map((group) => (
             <div key={group.namespace} data-dc-object-search-group={group.namespace}>
@@ -88,12 +107,12 @@ export function ObjectSearchBox({ query, connectionId }: { readonly query: strin
             const hitLabel = hit.schema === undefined || hit.schema === '' ? hit.name : `${hit.schema}.${hit.name}`
             return (
               <div key={`${hit.schema ?? ''}.${hit.kind}.${hit.name}`} role="option" aria-selected={index === active} tabIndex={index === active || (active < 0 && index === 0) ? 0 : -1}
+                ref={(element) => { optionRefs.current[index] = element }}
                 data-dc-hit-active={index === active ? '' : undefined}
                 data-dc-hit={`${hit.schema ?? ''}.${hit.kind}.${hit.name}`} data-dc-object-kind={hit.kind} data-dc-object-name={hit.name}
                 title={`${hitLabel} · ${objectKindLabel(hit.kind)} · 点击查看结构，Alt / ⌘+点击查看数据`}
                 onClick={(event) => open(hit, event.altKey || event.metaKey ? 'data' : 'columns')}
                 onFocus={() => setActive(index)}
-                onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(hit, event.altKey || event.metaKey ? 'data' : 'columns') } }}
                 style={{ padding: '2px 10px 2px 18px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6, background: index === active ? 'var(--dsw-alias-interactive-bg-hover)' : undefined }}>
                 <span className="dc-muted dc-mono" style={{ width: 10 }} aria-hidden="true">{objectKindGlyph(hit.kind)}</span>
                 <span className="dc-mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{hitLabel}</span>

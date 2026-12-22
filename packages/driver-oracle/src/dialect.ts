@@ -1,4 +1,4 @@
-import type { CellValue, DialectRuntime, EditBuildRequest, EditFacet, EditPlan, ObjectRef } from '@dsh-data-center/driver-sdk/runtime'
+import type { CellValue, ColumnMetadata, DialectRuntime, EditBuildRequest, EditFacet, EditPlan, ObjectRef } from '@dsh-data-center/driver-sdk/runtime'
 import { buildSimpleEdit, quoteIdentifier as quoteWith, type EditDialectHooks } from '@dsh-data-center/driver-sdk/runtime'
 import { bytesFromBase64Cell } from '@dsh-data-center/driver-sdk/cells'
 import { fault } from './errors.ts'
@@ -50,12 +50,25 @@ export const oracleDialect: DialectRuntime = {
   literal,
 }
 
+/**
+ * node-oracledb may hand back DATE/TIMESTAMP as JS Date (sub-millisecond fractions lost),
+ * NUMBER/FLOAT as JS number (large integers and decimals rounded) and RAW/BLOB as bytes. Binding
+ * those read values back cannot be trusted to reproduce the stored value, so they must not widen
+ * the optimistic `WHERE`: only plain character and boolean columns take part. LOBs, LONG, JSON and
+ * XMLTYPE are also excluded because `=` is unsupported or their textual form is not faithful.
+ */
+export function oracleComparable(column: Pick<ColumnMetadata, 'nativeType' | 'logicalType'>): boolean {
+  if (column.logicalType !== 'text' && column.logicalType !== 'bool') return false
+  const nativeType = column.nativeType.trim().toUpperCase()
+  if (/^(?:TIMESTAMP|DATE\b|INTERVAL\b|NUMBER\b|NUMERIC\b|DECIMAL\b|DEC\b|FLOAT\b|REAL\b|BINARY_|RAW\b|LONG\b)/.test(nativeType)) return false
+  return !/(?:N?CLOB|BLOB|BFILE|JSON|XMLTYPE)\b/.test(nativeType)
+}
+
 const editHooks: EditDialectHooks = {
   quoteIdentifier, qualify,
   placeholder: (position) => oracleDialect.placeholder(position - 1),
   literal: (cell) => literal(cell),
-  // `=` on a LOB raises ORA-00932; such columns take no part in the optimistic comparison.
-  comparable: (column) => !/CLOB|BLOB|BFILE|JSON|XMLTYPE/i.test(column.nativeType.toUpperCase()),
+  comparable: oracleComparable,
   summarize: {
     insert: (target, columns) => `INSERT ${columns.length} value${columns.length === 1 ? '' : 's'} into ${target.qualified}`,
     update: (target, columns, key) => `UPDATE ${target.qualified} · ${columns.length} value${columns.length === 1 ? '' : 's'} · key ${key.join(', ')}`,

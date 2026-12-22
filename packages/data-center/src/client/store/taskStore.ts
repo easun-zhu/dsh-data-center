@@ -43,6 +43,23 @@ export interface TaskStore {
 
 const POLL_MS = 1000
 
+export const ROWS_PER_INSERT_DEFAULT = 100
+export const ROWS_PER_INSERT_MIN = 1
+export const ROWS_PER_INSERT_MAX = 1000
+export const ROWS_PER_INSERT_ISSUE = `每批 INSERT 行数须为 ${ROWS_PER_INSERT_MIN}–${ROWS_PER_INSERT_MAX} 的整数`
+
+export function isValidRowsPerInsert(value: number): boolean {
+  return Number.isInteger(value) && value >= ROWS_PER_INSERT_MIN && value <= ROWS_PER_INSERT_MAX
+}
+
+/** Parses the INSERT batch size typed in the UI; undefined means invalid (empty, non-integer or out of range). */
+export function parseRowsPerInsert(raw: string): number | undefined {
+  const text = raw.trim()
+  if (!/^\d+$/.test(text)) return undefined
+  const value = Number(text)
+  return isValidRowsPerInsert(value) ? value : undefined
+}
+
 export function createTaskStore(deps: TaskStoreDependencies): TaskStore {
   const state = createStateStore<TaskState>({ tasks: [], error: undefined, loading: false })
   const sequence = new Sequence()
@@ -117,6 +134,10 @@ export function createTaskStore(deps: TaskStoreDependencies): TaskStore {
       if (source === undefined) { deps.onError(tabId, { code: 'client/no-target', message: '请先给这个 SQL 标签绑定连接目标。' }); return }
       const sql = sqlOverride ?? source.sql
       if (sql.trim() === '') { deps.onError(tabId, { code: 'client/validation', message: '没有可导出的 SQL。' }); return }
+      if (format === 'insert' && options?.rowsPerInsert !== undefined && !isValidRowsPerInsert(options.rowsPerInsert)) {
+        deps.onError(tabId, { code: 'client/validation', message: ROWS_PER_INSERT_ISSUE })
+        return
+      }
       try {
         const task = await deps.api.startExport({ target: source.target, sql, format, ...(options?.table === undefined ? {} : { table: options.table }), ...(options?.rowsPerInsert === undefined ? {} : { rowsPerInsert: options.rowsPerInsert }) })
         state.update((current) => ({ ...current, tasks: [task, ...current.tasks.filter((candidate) => candidate.id !== task.id)], error: undefined }))

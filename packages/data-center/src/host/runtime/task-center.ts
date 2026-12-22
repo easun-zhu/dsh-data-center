@@ -349,24 +349,44 @@ export class TaskCenter {
     const entry = this.#require(taskId)
     let cursor = afterSeq
     let terminalSeen = false
-    while (!terminalSeen) {
-      if (signal.aborted) return
-      const minSeq = entry.events[0]?.seq ?? entry.nextSeq
-      if (cursor < minSeq - 1) {
-        throw new DomainError('database/events-resync-required', 'Some task events were evicted; read the task snapshot again.', { taskId, minSeq })
+    let cleanup: (() => void) | undefined
+    try {
+      while (!terminalSeen && !signal.aborted) {
+        // Subscribe before reading the journal: a task event emitted while the consumer is
+        // handling a yielded event resolves this promise and the next iteration re-reads.
+        let wake!: () => void
+        const notified = new Promise<void>((resolve) => {
+          wake = (): void => { entry.notify.delete(wake); signal.removeEventListener('abort', wake); resolve() }
+          entry.notify.add(wake)
+          signal.addEventListener('abort', wake, { once: true })
+        })
+        const stop = (): void => { entry.notify.delete(wake); signal.removeEventListener('abort', wake) }
+        cleanup = stop
+        try {
+          const minSeq = entry.events[0]?.seq ?? entry.nextSeq
+          if (cursor < minSeq - 1) {
+            throw new DomainError('database/events-resync-required', 'Some task events were evicted; read the task snapshot again.', { taskId, minSeq })
+          }
+          const pending = entry.events.filter((candidate) => candidate.seq > cursor)
+          if (pending.length > 0) {
+            for (const event of pending) {
+              cursor = event.seq
+              yield event
+              if (event.type === 'task/terminal') { terminalSeen = true; break }
+              if (signal.aborted) return
+            }
+            if (terminalSeen) return
+            continue
+          }
+          if (isTerminal(entry.view.state) || signal.aborted) return
+          await notified
+        } finally {
+          stop()
+          cleanup = undefined
+        }
       }
-      for (const event of entry.events.filter((candidate) => candidate.seq > cursor)) {
-        cursor = event.seq
-        yield event
-        if (event.type === 'task/terminal') { terminalSeen = true; break }
-      }
-      if (terminalSeen) return
-      if (isTerminal(entry.view.state)) return
-      await new Promise<void>((resolve) => {
-        const wake = (): void => { entry.notify.delete(wake); signal.removeEventListener('abort', wake); resolve() }
-        entry.notify.add(wake)
-        signal.addEventListener('abort', wake, { once: true })
-      })
+    } finally {
+      cleanup?.()
     }
   }
 

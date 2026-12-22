@@ -1,7 +1,7 @@
 /** Parameterised INSERT/UPDATE/DELETE: the SDK builder with this dialect's spelling and Chinese summaries. */
 import { buildSimpleEdit, type DialectRuntime, type EditDialectHooks, type EditFacet } from '@dsh-data-center/driver-sdk/runtime'
 import type { EditBuildRequest, EditPlan } from '@dsh-data-center/driver-sdk/wire'
-import { postgresDialect as postgresDialectForEdit } from './dialect.ts'
+import { postgresComparable, postgresDialect as postgresDialectForEdit } from './dialect.ts'
 
 const summaries: EditDialectHooks['summarize'] = {
   insert: (target, columns) => `插入 ${target.qualified}（${columns.length} 列）`,
@@ -15,6 +15,7 @@ export function buildEditPlan(request: EditBuildRequest, dialect: DialectRuntime
     qualify: (ref) => dialect.qualify(ref),
     placeholder: (position) => dialect.placeholder(position),
     literal: (cell, column) => dialect.literal(cell, column),
+    comparable: postgresComparable,
     summarize: summaries,
   })
 }

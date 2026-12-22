@@ -26,6 +26,28 @@ function cellEq(left: CellValue | undefined, right: CellValue | undefined): bool
 function cellText(cell: CellValue | undefined): string { return cell === undefined ? '' : cell.kind === 'null' ? 'NULL' : displayValue(cell) }
 function inputText(cell: CellValue | undefined): string { return cell === undefined ? '' : cell.kind === 'null' ? 'NULL' : cell.kind === 'json' ? JSON.stringify(cell.value) : cell.kind === 'array' ? JSON.stringify(cell.value) : displayValue(cell) }
 
+/**
+ * The subset of a row that is safe in the optimistic `expected` map: only plain scalars from
+ * columns whose logical type round-trips. Bytes, JSON, arrays, opaque cells and unclassified
+ * columns stay out, because their display form is not a faithful bind value for every dialect.
+ */
+export function expectedCellValue(cell: CellValue | undefined, column: Pick<ColumnMetadata, 'logicalType'>): CellValue | undefined {
+  if (cell === undefined) return undefined
+  switch (column.logicalType) {
+    case 'bool': case 'integer': case 'number': case 'decimal': case 'text':
+    case 'date': case 'time': case 'timestamp': case 'timestamptz': case 'interval':
+      break
+    default:
+      return undefined
+  }
+  switch (cell.kind) {
+    case 'null': case 'bool': case 'number': case 'int64': case 'decimal': case 'text': case 'temporal':
+      return cell
+    default:
+      return undefined
+  }
+}
+
 export function TableDataEditor({ target, snapshot, description, authoring }: {
   readonly target: TargetRequest
   readonly snapshot: TargetSnapshot
@@ -45,6 +67,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
   const [error, setError] = useState<UiError>()
   const [notice, setNotice] = useState('')
   const [filter, setFilter] = useState('')
+  const [activeCellKey, setActiveCellKey] = useState<string>()
   const nextInsert = useRef(0)
   const supported = isSupported(snapshot.capabilities, 'data.edit')
   const targetId = targetKey(target)
@@ -65,10 +88,29 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
   const editableSet = useMemo(() => new Set(editableIndexes.map(({ index }) => index)), [editableIndexes])
   /** Rows the quick filter leaves (loaded rows only); editing and deletion apply to the original array indexes. */
   const visibleRowIndexes = useMemo(() => rows.map((row, index) => index).filter((index) => rowMatchesFilter(rows[index]!.values, filter.trim().toLowerCase())), [rows, filter])
+  /** Roving tabindex: exactly one editable cell is in the page tab order, and it must stay visible. */
+  const firstEditableCellKey = useMemo(() => {
+    if (!hasIdentity || editableIndexes.length === 0) return undefined
+    for (const index of visibleRowIndexes) {
+      const row = rows[index]
+      if (row === undefined || row.deleted) continue
+      return `${row.key}:${editableIndexes[0]!.index}`
+    }
+    return undefined
+  }, [rows, visibleRowIndexes, editableIndexes, hasIdentity])
+  const tabStopKey = useMemo(() => {
+    if (activeCellKey === undefined) return firstEditableCellKey
+    const separator = activeCellKey.lastIndexOf(':')
+    if (separator < 0) return firstEditableCellKey
+    const rowKey = activeCellKey.slice(0, separator)
+    const column = Number(activeCellKey.slice(separator + 1))
+    const visible = visibleRowIndexes.some((index) => rows[index]?.key === rowKey && rows[index]?.deleted !== true)
+    return visible && hasIdentity && editableSet.has(column) ? activeCellKey : firstEditableCellKey
+  }, [activeCellKey, firstEditableCellKey, visibleRowIndexes, rows, editableSet, hasIdentity])
   const columnLock = (column: ColumnMetadata): string | undefined => columnLockReason(column, { identityColumns, unlocked: hasIdentity })
 
   useEffect(() => {
-    setConfirmedKey(undefined); setPreview(undefined); setEditor(undefined); setError(undefined); setNotice('')
+    setConfirmedKey(undefined); setPreview(undefined); setEditor(undefined); setError(undefined); setNotice(''); setActiveCellKey(undefined)
   }, [refKey, candidateSignature])
 
   useEffect(() => {
@@ -135,7 +177,10 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
   /** The row exactly as it was read; Host adds it to WHERE so a row changed in between matches nothing. */
   const expectedOf = (original: readonly CellValue[]): Record<string, CellValue> => {
     const expected: Record<string, CellValue> = {}
-    description.columns.forEach((column, index) => { const cell = original[index]; if (cell !== undefined) expected[column.name] = cell })
+    description.columns.forEach((column, index) => {
+      const cell = expectedCellValue(original[index], column)
+      if (cell !== undefined) expected[column.name] = cell
+    })
     return expected
   }
   const operations = (): EditOperation[] | undefined => {
@@ -286,21 +331,25 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
                       const canEdit = hasIdentity && editableIndexes.some((candidate) => candidate.index === columnIndex) && !row.deleted
                       const editing = editor?.rowKey === row.key && editor.column === columnIndex
                       const changed = !inserted && !cellEq(row.original?.[columnIndex], cell)
+                      const cellKey = `${row.key}:${columnIndex}`
                       return (
                         <td key={column.name} className="dc-td" data-dc-edit-cell={column.name} data-dc-edit-changed={changed ? '' : undefined} data-dc-null={cell?.kind === 'null' ? '' : undefined}
                           title={canEdit && !editing ? (changed ? '已修改；双击或 Enter 继续编辑，Delete 清空' : '双击或 Enter 编辑，Delete 清空') : columnLock(column)}
-                          onDoubleClick={() => { if (!canEdit || busy) return; setError(undefined); setEditor({ rowKey: row.key, column: columnIndex, text: inputText(cell) }) }}
-                          tabIndex={canEdit ? 0 : -1}
-                          data-dc-edit-cell-key={`${row.key}:${columnIndex}`}
+                          onDoubleClick={(event) => { if (event.target !== event.currentTarget || !canEdit || busy) return; setActiveCellKey(cellKey); setError(undefined); setEditor({ rowKey: row.key, column: columnIndex, text: inputText(cell) }) }}
+                          onFocus={(event) => { if (event.target === event.currentTarget) setActiveCellKey(cellKey) }}
+                          tabIndex={canEdit && cellKey === tabStopKey ? 0 : -1}
+                          data-dc-edit-cell-key={cellKey}
                           onKeyDown={(event) => {
-                            if (editing || !canEdit || busy) return
+                            // Nested buttons / editors own their keyboard: only the cell itself drives grid shortcuts.
+                            if (event.target !== event.currentTarget || editing || !canEdit || busy) return
                             const key = event.key
-                            if (key === 'Enter' || key === 'F2') { event.preventDefault(); setError(undefined); setEditor({ rowKey: row.key, column: columnIndex, text: inputText(cell) }); return }
+                            if (key === 'Enter' || key === 'F2') { event.preventDefault(); setActiveCellKey(cellKey); setError(undefined); setEditor({ rowKey: row.key, column: columnIndex, text: inputText(cell) }); return }
                             if (key === 'Delete' || key === 'Backspace') { event.preventDefault(); const cleared = clearedCell(column); if (cleared !== undefined) mutate((current) => current.map((candidate) => candidate.key === row.key ? { ...candidate, values: candidate.values.map((value, at) => at === columnIndex ? cleared : value) } : candidate)); return }
-                            const nav: GridKey | undefined = key === 'ArrowLeft' || key === 'ArrowRight' || key === 'ArrowUp' || key === 'ArrowDown' || key === 'Tab' ? key : undefined
+                            // Tab is intentionally left to the browser so keyboard users can move out of the grid.
+                            const nav: GridKey | undefined = key === 'ArrowLeft' || key === 'ArrowRight' || key === 'ArrowUp' || key === 'ArrowDown' ? key : undefined
                             if (nav === undefined) return
                             // Navigation walks the editable cells of the rows the filter left visible.
-                            const stops = visibleRowIndexes.map((index) => description.columns.map((_, at) => editableSet.has(at) && !(rows[index]?.deleted ?? false)))
+                            const stops = visibleRowIndexes.map((index) => description.columns.map((_, at) => hasIdentity && editableSet.has(at) && !(rows[index]?.deleted ?? false)))
                             // moveCell indexes the visible list, so translate the source row index first.
                             const at = visibleRowIndexes.indexOf(rowIndex)
                             const target = moveCell(stops, at, columnIndex, nav, event.shiftKey)
@@ -308,7 +357,9 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
                             event.preventDefault()
                             const targetRow = rows[visibleRowIndexes[target.row]!]
                             if (targetRow === undefined) return
-                            const element = event.currentTarget.closest('[data-dc-edit-grid]')?.querySelector(`[data-dc-edit-cell-key="${targetRow.key}:${target.column}"]`) as HTMLElement | null
+                            const targetKey = `${targetRow.key}:${target.column}`
+                            setActiveCellKey(targetKey)
+                            const element = event.currentTarget.closest('[data-dc-edit-grid]')?.querySelector(`[data-dc-edit-cell-key="${targetKey}"]`) as HTMLElement | null
                             element?.focus()
                           }}
                           style={{ minWidth: 100, maxWidth: 340, whiteSpace: 'nowrap', background: changed ? 'var(--dsw-alias-interactive-bg-active)' : undefined, cursor: canEdit ? 'text' : undefined }}>

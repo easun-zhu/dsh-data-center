@@ -409,7 +409,7 @@ export interface SecretDraft {
 export interface SecretPlan {
   /** Typed values for the dedicated save call; the Host stores them as credential records. */
   readonly secrets: Readonly<Record<string, string>>
-  /** Slots whose binding and credential record are removed (switched to 「无密码」). */
+  /** Slots whose binding and credential record are removed (switched to 「无密码」, or an env binding switched to an empty record). */
   readonly clearSecrets: readonly string[]
   /** Sent only when a binding must change wholesale; otherwise the Host keeps the stored bindings. */
   readonly secretBindings?: Readonly<Record<string, SecretBinding>>
@@ -418,7 +418,15 @@ export interface SecretPlan {
 }
 
 export function secretSourceOf(status: SecretStatus | undefined): SecretSource {
-  return status?.source === 'env' ? 'env' : 'record'
+  // A missing value on a non-writable slot is an unresolved env binding: the Host never echoes
+  // the reference, but the binding still exists and must stay selectable as env.
+  return status?.source === 'env' || (status?.source === 'missing' && status.writable === false) ? 'env' : 'record'
+}
+
+function currentSecretSource(status: SecretStatus | undefined): 'none' | SecretSource {
+  if (status === undefined) return 'none'
+  if (status.source === 'record') return 'record'
+  return secretSourceOf(status) === 'env' ? 'env' : 'none'
 }
 
 /**
@@ -431,14 +439,17 @@ export function planSecrets(slots: readonly SecretSlotSpec[], draft: SecretDraft
   const clearSecrets: string[] = []
   const lostEnvSlots: string[] = []
   const desiredOf = (slot: SecretSlotSpec): 'none' | SecretSource => (draft.none[slot.key] === true ? 'none' : (draft.source[slot.key] ?? 'record'))
-  const currentOf = (slot: SecretSlotSpec): 'none' | SecretSource => {
-    const status = existing.find((candidate) => candidate.slot === slot.key)
-    return status === undefined || status.source === 'missing' ? 'none' : status.source
-  }
+  const currentOf = (slot: SecretSlotSpec): 'none' | SecretSource => currentSecretSource(existing.find((candidate) => candidate.slot === slot.key))
   for (const slot of slots) {
     const desired = desiredOf(slot)
     if (desired === 'none') { if (currentOf(slot) !== 'none') clearSecrets.push(slot.key); continue }
-    if (desired === 'record') { const value = draft.values[slot.key] ?? ''; if (value !== '') secrets[slot.key] = value }
+    if (desired === 'record') {
+      const value = draft.values[slot.key] ?? ''
+      if (value !== '') secrets[slot.key] = value
+      // Switching away from an env binding without typing a value still has to drop that binding;
+      // `secrets` alone cannot do it, and a missing binding behaves like an empty record anyway.
+      else if (currentOf(slot) === 'env') clearSecrets.push(slot.key)
+    }
   }
   const needsBindings = slots.some((slot) => desiredOf(slot) === 'env' && (fresh || (draft.refs[slot.key] ?? '').trim() !== '' || currentOf(slot) !== 'env'))
   let secretBindings: Record<string, SecretBinding> | undefined
@@ -451,7 +462,7 @@ export function planSecrets(slots: readonly SecretSlotSpec[], draft: SecretDraft
       if (desired === 'env') {
         const ref = (draft.refs[slot.key] ?? '').trim()
         if (ref !== '') secretBindings[slot.key] = { kind: 'env', ref }
-        else if (current === 'env' && existing.find((candidate) => candidate.slot === slot.key)?.configured === true) lostEnvSlots.push(slot.key)
+        else if (current === 'env') lostEnvSlots.push(slot.key)
       } else if ((draft.values[slot.key] ?? '') !== '' || current === 'record') secretBindings[slot.key] = { kind: 'record' }
     }
   }
@@ -466,7 +477,7 @@ export function secretSlotIssues(slots: readonly SecretSlotSpec[], draft: Secret
   for (const slot of slots) {
     const label = localized(slot.label)
     const status = existing.find((candidate) => candidate.slot === slot.key)
-    const current = status === undefined || status.source === 'missing' ? 'none' : status.source
+    const current = currentSecretSource(status)
     const desired = draft.none[slot.key] === true ? 'none' : (draft.source[slot.key] ?? 'record')
     if (desired === 'none') {
       if (slot.required) issues.push({ field: `secret:${slot.key}`, label, message: `${label}为必填项，不能选择「无密码」` })

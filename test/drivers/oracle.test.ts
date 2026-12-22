@@ -7,7 +7,7 @@ import { oracleManifest } from '../../packages/driver-oracle/src/manifest.ts'
 import { apply, contribution, inject, name } from '../../packages/driver-oracle/src/index.ts'
 import { createOracleRuntime } from '../../packages/driver-oracle/src/runtime.ts'
 import { classifyOracleError, fault, isDriverError } from '../../packages/driver-oracle/src/errors.ts'
-import { oracleDialect } from '../../packages/driver-oracle/src/dialect.ts'
+import { oracleComparable, oracleDialect } from '../../packages/driver-oracle/src/dialect.ts'
 import { oracleValueCodec, logicalTypeForNativeType, columnMetadataFromOracleMeta } from '../../packages/driver-oracle/src/values.ts'
 import { OracleSession, type OracleSessionEnvironment } from '../../packages/driver-oracle/src/session.ts'
 import { ORACLE_PROFILES, profileOf } from '../../packages/driver-oracle/src/profile.ts'
@@ -242,6 +242,51 @@ test('edit facet builds parameterised INSERT/UPDATE/DELETE with safe previews', 
   const nullKey = await facet.build({ ...editBase, operation: { kind: 'delete', key: { ID: { kind: 'null' } } } })
   assert.equal(nullKey.statements[0]?.sql, 'DELETE FROM "APP"."ITEMS" WHERE "ID" IS NULL')
   assert.deepEqual(nullKey.statements[0]?.params, [])
+})
+
+test('oracle edit facet: optimistic concurrency skips values whose read representation is not round-trip safe', async () => {
+  const oracleColumn = (nativeType: string, logicalType: ColumnMetadata['logicalType']): ColumnMetadata => ({
+    name: 'COL', ordinal: 1, nativeType, logicalType, nullable: true, editable: true, generated: false, identity: false,
+  })
+  for (const [nativeType, logicalType] of [
+    ['VARCHAR2(100)', 'text'], ['NVARCHAR2(100)', 'text'], ['CHAR(1)', 'text'], ['NCHAR(1)', 'text'], ['BOOLEAN', 'bool'],
+  ] as const) assert.equal(oracleComparable(oracleColumn(nativeType, logicalType)), true, nativeType)
+  for (const [nativeType, logicalType] of [
+    ['NUMBER(10)', 'decimal'], ['NUMBER', 'decimal'], ['FLOAT(126)', 'number'], ['BINARY_FLOAT', 'number'], ['BINARY_DOUBLE', 'number'],
+    ['TIMESTAMP(6)', 'timestamp'], ['TIMESTAMP(6) WITH TIME ZONE', 'timestamptz'], ['DATE', 'timestamp'],
+    ['INTERVAL DAY(2) TO SECOND(6)', 'interval'], ['RAW(16)', 'bytes'], ['LONG RAW', 'bytes'], ['LONG', 'text'],
+    ['CLOB', 'text'], ['NCLOB', 'text'], ['BLOB', 'bytes'], ['BFILE', 'unknown'], ['JSON', 'json'], ['XMLTYPE', 'unknown'],
+    ['VARCHAR2(100)', 'unknown'], ['SDO_GEOMETRY', 'unknown'],
+  ] as const) assert.equal(oracleComparable(oracleColumn(nativeType, logicalType)), false, nativeType)
+
+  const facet = (await import('../../packages/driver-oracle/src/dialect.ts')).oracleEditFacet
+  const expectedColumns: ColumnMetadata[] = [
+    { name: 'ID', ordinal: 0, nativeType: 'NUMBER(10)', logicalType: 'decimal', nullable: false, editable: true, generated: false, identity: false },
+    { name: 'NAME', ordinal: 1, nativeType: 'VARCHAR2(100)', logicalType: 'text', nullable: true, editable: true, generated: false, identity: false },
+    { name: 'FLAG', ordinal: 2, nativeType: 'BOOLEAN', logicalType: 'bool', nullable: true, editable: true, generated: false, identity: false },
+    { name: 'TS', ordinal: 3, nativeType: 'TIMESTAMP(6)', logicalType: 'timestamp', nullable: true, editable: true, generated: false, identity: false },
+    { name: 'AMT', ordinal: 4, nativeType: 'NUMBER(19,2)', logicalType: 'decimal', nullable: true, editable: true, generated: false, identity: false },
+    { name: 'BIN', ordinal: 5, nativeType: 'RAW(16)', logicalType: 'bytes', nullable: true, editable: true, generated: false, identity: false },
+    { name: 'NOTE', ordinal: 6, nativeType: 'CLOB', logicalType: 'text', nullable: true, editable: true, generated: false, identity: false },
+    { name: 'DOC', ordinal: 7, nativeType: 'JSON', logicalType: 'json', nullable: true, editable: true, generated: false, identity: false },
+  ]
+  const plan = await facet.build({
+    table: { namespace: ['APP'], name: 'ITEMS' }, columns: expectedColumns, rowIdentity: { kind: 'primary-key', columns: ['ID'] },
+    operation: {
+      kind: 'update', key: { ID: dec('1') }, values: { NAME: text('new') },
+      expected: {
+        ID: dec('1'), NAME: text('old'), FLAG: { kind: 'bool', value: true },
+        TS: { kind: 'temporal', subtype: 'timestamp', value: '2026-12-21 19:52:05.123456' }, AMT: dec('12.34'),
+        BIN: { kind: 'bytes', base64: 'AQID', length: 3 }, NOTE: text('long text'), DOC: { kind: 'json', value: { a: 1 } },
+      },
+    },
+  })
+  assert.equal(
+    plan.statements[0]?.sql,
+    'UPDATE "APP"."ITEMS" SET "NAME" = :1 WHERE "ID" = :2 AND "NAME" = :3 AND "FLAG" = :4',
+    'only text/bool expectations remain in the optimistic WHERE',
+  )
+  assert.deepEqual(plan.statements[0]?.params.map((cell) => cell.kind), ['text', 'decimal', 'text', 'bool'])
 })
 
 class FakeResultSet implements OraResultSet {
