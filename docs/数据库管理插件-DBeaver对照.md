@@ -116,7 +116,7 @@ DBeaver 的高频路径——连接、对象树、DDL、编辑器（含执行当
 | 最近连接 / 搜索 | 🟡 | 连接搜索框（名称 / 环境 / 产品 / 地址 / id，多词 AND，↑ ↓ Home End）；仍无「按最近使用排序」 |
 | 对象树（库 → 表 → 列 / 索引 / 外键 / DDL / 数据 / 过程 / 会话） | ✅ | `ConnectionDetail.tsx`；目标 `namespace` 现在同时作用于**运行连接**（MySQL 以该库打开、PG `SET search_path`、Oracle `CURRENT_SCHEMA`） |
 | 懒加载 / 刷新 / 失效 | ✅ | `catalogStore` 按 `generation|catalogEpoch|kind|key` 缓存并合并并发请求；DDL / 事务提交后 epoch 失效 |
-| 行数 / 大小估算 | ✅ | 随 `listObjects` 由各驱动给出（SQLite 不估算） |
+| 行数估算 / 注释 | ✅ | `ObjectInfo.comment / rowsEstimate` 随 `listObjects` 返回：MySQL / PG / Oracle 提供（统计估算，非精确计数），SQLite 不提供；对象列表显示「≈行数」与注释列；无字节大小列 |
 | 表结构 / 行身份 | ✅ | `describeObject` 返回 `rowIdentity` / `rowIdentityCandidates`；Client 不再猜可编辑键 |
 | DDL 查看 / 复制 | ✅ | `catalog.ddl` 能力门禁 |
 | 存储过程 / 函数 / 源码 | 🟡 | MySQL / PG / Oracle 可用（`catalog.routines`）；SQLite 未声明 |
@@ -127,9 +127,9 @@ DBeaver 的高频路径——连接、对象树、DDL、编辑器（含执行当
 | 自动补全 | ✅ | CodeMirror 6；方言按 `editorLanguageId` 精确注册表选择，表 / 列名来自 `catalogStore` |
 | 执行当前语句 / 全部 | ✅ | 切分器与 Host 共用 `shared/sql-boundaries.ts`（括号深度、Oracle 匿名块 / `q'[…]'`、`CREATE <例程>` 体的 `BEGIN…END`、未闭合 fail-closed） |
 | 执行计划 | ✅ | 工具栏 EXPLAIN / EXPLAIN ANALYZE → `PlanTreeTable.tsx`（归一化树 + 原文）；AI `db_explain` 同源 |
-| 格式化 SQL | 🟡 | 当前是保守词法打印器（`client/workbench/sql.ts` `formatSqlText`：只改关键字大小写、断顶层子句、缩进）；完整版正在移植 |
+| 格式化 SQL | ✅ | 完整版 `client/workbench/sql.ts` `formatSqlText`（80 列折行、子句换行、列表逐项、括号组、CASE、注释、Oracle `/`；关键字大小写 / 缩进 / 行宽可配）；含注释括号不 inline、不配平括号原样返回、前缀/数字字面量保真、token 序列等价且幂等 |
 | 模板 / 变量 / 书签 | ❌ | 后续阶段 |
-| 生成 SQL（SELECT / INSERT / UPDATE / DELETE） | ❌ | v2 只恢复「查看数据」= 在新标签生成 `SELECT * FROM …`（`ConnectionDetail.tsx`），下拉的 INSERT / UPDATE / DELETE 尚未恢复 |
+| 生成 SQL（SELECT / INSERT / UPDATE / DELETE） | ✅ | `ConnectionDetail.tsx` 的「生成 SQL…」下拉按 `describeObject` 的列与行标识生成四种骨架（`sql-generate.ts`：跳过生成列/标识列、中性占位符、方言引用标识符）；「查看数据」仍生成 `SELECT * FROM …`；只打开新 SQL 标签不自动执行 |
 | ```sql 围栏「在工作台打开」 | ✅ | `SqlFenceLayer.tsx` |
 | 取消正在运行的查询 | ✅ | `cancelRun`；`query.cancel` 能力（SQLite 为 `destroy-session`） |
 | 结果 tab / 虚拟滚动 / 预算 | ✅ | `ResultGrid.tsx` 按可视窗口渲染；预算是用户偏好（`fetchSize/maxRows/maxMb`），Host 按硬上限 clamp |
@@ -137,7 +137,7 @@ DBeaver 的高频路径——连接、对象树、DDL、编辑器（含执行当
 | 消息 / 统计面板 | ✅ | 逐语句状态 / 耗时 / 影响行数 / 错误 / 租约处置 |
 | 执行历史 | ✅ | `HistoryPanel.tsx` + `listHistory / deleteHistory / clearHistory`（阶段 2 新增单条删除） |
 | 导出（本地 7 格式） | ✅ | `exporters.ts`：CSV（BOM + CRLF）/ JSON / Markdown / INSERT / HTML / XML / XLSX；当前视图或全部已取回行 |
-| 导出（Host 流式任务） | ✅ | 阶段 2 目标：`csv`（BOM + CRLF）/ `jsonl` / `json` / `insert`（`host/runtime/export-writer.ts`）；产物可在任务面板重新下载 |
+| 导出（Host 流式任务） | ✅ | `csv`（BOM + CRLF）/ `jsonl` / `json` / `insert`（`host/runtime/export-writer.ts`），结果区四格式下拉 + `insert` 表名、每批行数（1–1000，默认 100）输入；产物可在任务面板重新下载 |
 | 网格排序 / 过滤 / 列显示隐藏 / 拖宽 | ✅ | 本地视图（不重新查询），按 `resultId` 缓存 |
 | 分组统计面板 | ❌ | 可选项 |
 | 单元格查看器 | ✅ | `ValueViewer.tsx`：文本（换行 / 行号）/ JSON 树 + 路径复制 / 十六进制 / 图片 |
@@ -160,4 +160,4 @@ DBeaver 的高频路径——连接、对象树、DDL、编辑器（含执行当
 | AI 危险操作多开关 | ✅ | `aiPolicy / updateAiPolicy`（审计 `policy.update`） |
 | 唯一执行路径 | ✅ | 只有 `ExecutionSupervisor` 能启动 `DriverSession.execute`；导出任务也走 supervisor stream run |
 | 编辑器 → AI | ✅ | 工具栏「⤴ 发给 AI」经 `insertQuote` 进绑定对话草稿，不自动发送 |
-| 界面语言（i18n） | ❌ | v2 界面文案目前中英混排（Host 错误信息英文、Client 文案中文），`locale/*.json` 仅覆盖标题；恢复排在后续阶段 |
+| 界面语言（i18n） | ✅ | 客户端全量走 `t()`（约 930 处），中文源句作 key、774 条英文词条（`i18n-text-a.ts / i18n-text-b.ts`）；`registerLocale` 走 `scope.effect` 归 disposer；缺英文回退中文；params 插值；模块级文案均为渲染期取值。Host 错误信息仍为英文（原样透传） |

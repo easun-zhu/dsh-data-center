@@ -1,6 +1,6 @@
 # dsh-data-center 架构改造方案（v2）
 
-> 状态：已实施（v2，提交 `65ed274` 阶段 0–3 → `5bbcbe3` 阶段 1 六项修复；阶段 2 进行中）· 2026-12-22
+> 状态：已实施并完成审核整改（v2，提交 `65ed274` 阶段 0–3 → `5bbcbe3` → `b0ee28d` → `6698984` → `7f5c54d` → 审核整改 `1403803` / `21a37c3` / `7d011de`）· 2026-12-22
 > 评审基线：工作区 `F:\workspaces\github\dsh-data-center`，版本 `0.2.0-m4`，HEAD `0ec8182`；运行中的 DeepSeek Harness `0.3.0-rc.4`。
 > 定位：项目仍在开发期，本方案是一次**破坏性的彻底重构**。不保留旧连接记录、旧导入文件、旧 RPC、旧 store 或旧类型别名，不写双读双写和兼容层。旧的《总体设计》中关于 Engine/Flavor、端口与客户端的章节由本文取代；历史验证记录仍保留为历史材料，不再是新实现的依据。
 >
@@ -20,17 +20,18 @@
 6. **Remote 与审计**：Remote 只接受 owner principal（`remote/base.ts` `caller()`；Agent 必须走 `db_*` 工具与审批门）；审计记录新增 `detail`（仅 `*id / sessionId / name / kind / role / format / analyze / action` 等标识字段，不含 SQL、选项袋、秘密）；非 `DomainError` 的路由失败把堆栈写入 Host 日志（peer 只收 message）；新增 info 级事件 `db.connection.open / db.run.finish / db.run.cancel / db.task.transition / db.kernel.open / db.shutdown.done`；审计轮转/写入失败经 `db.audit.rotate-failed / write-failed` 上报。
 7. **阶段 0–3 其它落地**：`DeadlineScheduler`（所有定时器单一所有者）、`LeaseTable`（租约唯一账本）、`ExecutionSupervisor` 的 `sink` 抽象（导出任务作为 stream run，TaskCenter 不再自己 acquire/execute/cancel）、`ERROR_CODES` 移到无 zod 的 `shared/error-codes.ts`、`ROUTES` 声明 `audit` 由 Remote 层统一审计、九个 feature store、`runContractSuite` 真实合约套件、十类重复逻辑提到 `driver-sdk/runtime`。
 
-**阶段 2 目标状态（进行中，以代码合入为准）**
+**阶段 2–5 与 2026-12-22 审核整改（已落地，以代码为准）**
 
 8. 导出任务格式扩为 `csv | jsonl | json | insert`，CSV 带 UTF-8 BOM + CRLF（`host/runtime/export-writer.ts`；`insert` 需 `table`，`rowsPerInsert` 1–1000 默认 100）；新增 `deleteHistory(id)` 路由；新增 `watchTransactions(afterSeq, signal)` 事件流路由；`QueryRunRequest.stopOnError`（默认 true）；`db_inspect` 新增 `kind: 'objects' | 'routines' | 'sessions'`；`importConnections(file, { overwrite })` 返回 `{ imported, skipped }`（`skipped[].reason` ∈ `driver-missing | product-missing | invalid | duplicate-name`）。
-9. 真库矩阵：`test/integration/*.integration.test.ts` 由 `DC_MYSQL_URL / DC_PG14_URL / DC_PG17_URL / DC_ORACLE_URL / DC_OB_URL / DC_OB_ORACLE_URL` 门控，未设置时显式 skip 并写明缺失变量。
+9. 真库矩阵：`test/integration/driver-matrix.integration.test.ts` 由 `DC_MYSQL_URL / DC_PG14_URL / DC_PG17_URL / DC_ORACLE_URL / DC_OB_URL / DC_OB_ORACLE_URL` 门控，未设置时逐用例显式 skip 并写明缺失变量。
+10. **审核整改**（提交 `1403803`、`21a37c3`、`7d011de`）：`WITH` 分类改为 `categories[]` 每个 DML 语句头逐类过策略、`noWhere` 按各 DML 子句判；格式化器对含注释/不配平的括号原样返回，前缀字面量（`X'…'`/`N'…'`/`E'…'`/`_utf8mb4'…'`/`q'[…]'`）与数字字面量保持紧贴，并保证 token 序列等价与二次格式化幂等；`queryRunRequestSchema` 补 `stopOnError`；两个可选 API 参数槽（`expectedRevision`、`importConnections.options`）由类型与生成客户端统一为必传（值可为 `undefined`）；导出 INSERT 按段引用限定表名；事务/运行/任务 watch 改为先订阅再读 journal（不再丢唤醒），客户端与 `runStore` 在 `events-resync-required` 时用 `minSeq-1` 续传；导入 overwrite 保留既有 env 绑定并合并 record 绑定，表单保存改走 `planSecrets/secretSlotIssues`；乐观并发按方言排除不可比较列（PG json/xml、Oracle 仅 text/bool）、MySQL 启用 `FOUND_ROWS`、客户端只带可 round-trip 的 expected；切分器修复 Oracle `DECLARE` 子程序、MySQL `REPEAT()` 与长 `CREATE` 头、`nq'…'`；表编辑器 roving tabindex（Tab 可离开、内嵌按钮按键不被吞）、对象搜索 roving focus；i18n 管道修正（scope.effect dispose、重复注册容错、缺键回退、params 插值）并全量接入 774 条英文词条；审计 detail 支持驼峰 Id 与嵌套 target；补回 detail-nav 持久化、`rowsPerInsert` 输入、`stopOnError` 开关、SQL 骨架生成（SELECT/INSERT/UPDATE/DELETE）、对象列表注释与行数估算（wire `ObjectInfo.comment/rowsEstimate`，MySQL/PG/Oracle）。Client bundle 891,628 B（850 KiB warning 线之上、900 KiB hard 线之内）。
 
-**方案明确推迟、仍为后续的项（未实施，不在阶段 2）**
+**方案明确推迟、仍为后续的项（未实施）**
 
 - `catalog.snapshot` 能力与 Schema Diff 用例（§5.3、§7.2）；`dataCenterUi` 可选 UI 包（§12.4）。
 - savepoint / 隔离级别 facet（§6.4、`transaction.savepoints` 未注册）；通用连接池（§13 第 5 条、§6.2）。
-- 新驱动反向验证（§11 阶段 F 的 SQL Server/DuckDB 原型）。
-- Client：i18n 恢复、生成 SQL 下拉的 INSERT/UPDATE/DELETE、完整版 SQL 格式化（当前为保守词法打印器）。
+- 真实 SQL Server / DuckDB 驱动包：只做 `third-party-driver.test.ts` 的 `proto-driver` 扩展点验证（`DriverCatalog.register` 即可走 list/load/connect/execute/unregister）；未落地真实第三方驱动、原生依赖与 UI 路径。
+- 真库矩阵已写好但本环境没有数据库环境变量（6 个用例 skip）：需在带 MySQL/PG/Oracle/OB 的环境设 `DC_*_URL` 后运行。
 
 **与方案原文的偏差（已按代码写入本节或修正表格）**
 
