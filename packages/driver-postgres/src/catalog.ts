@@ -278,17 +278,30 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
     },
     objects: async (namespace: readonly string[], signal: AbortSignal): Promise<ObjectInfo[]> => {
       const rows = (await run.query(
-        'SELECT hits.name, hits.kind, hits.schema FROM ('
+        'SELECT hits.name, hits.kind, hits.schema, '
+        + 'CASE WHEN c.reltuples >= 0 THEN c.reltuples::float8 END AS "rowsEstimate", '
+        + 'obj_description(c.oid, \'pg_class\') AS comment FROM ('
         + 'SELECT t.table_name::text AS name, CASE WHEN t.table_type = \'VIEW\' THEN \'view\' ELSE \'table\' END::text AS kind, '
         + 't.table_schema::text AS schema FROM information_schema.tables t '
         + 'WHERE t.table_schema = COALESCE($1::text, current_schema()) '
         + 'UNION ALL '
         + 'SELECT m.matviewname::text AS name, \'materialized-view\'::text AS kind, m.schemaname::text AS schema '
         + 'FROM pg_matviews m WHERE m.schemaname = COALESCE($1::text, current_schema())'
-        + ') AS hits ORDER BY hits.kind, hits.name',
+        + ') AS hits '
+        + 'LEFT JOIN pg_namespace n ON n.nspname = hits.schema '
+        + 'LEFT JOIN pg_class c ON c.relname = hits.name AND c.relnamespace = n.oid AND c.relkind IN (\'r\', \'p\', \'v\', \'m\', \'f\') '
+        + 'ORDER BY hits.kind, hits.name',
         [schemaOf(namespace)], signal,
       )).rows
-      return rows.map((row) => ({ name: String(row[0] ?? ''), kind: objectKind(String(row[1] ?? '')), schema: String(row[2] ?? '') }))
+      return rows.map((row) => {
+        const comment = text(row[4])
+        const estimate = row[3] === null || row[3] === undefined ? undefined : Number(row[3])
+        return {
+          name: String(row[0] ?? ''), kind: objectKind(String(row[1] ?? '')), schema: String(row[2] ?? ''),
+          ...(comment === undefined || comment === '' ? {} : { comment }),
+          ...(estimate !== undefined && Number.isFinite(estimate) && estimate >= 0 ? { rowsEstimate: estimate } : {}),
+        }
+      })
     },
     describe,
     ddl,

@@ -216,9 +216,20 @@ export const objectRefSchema = z.object({
 }) as z.ZodType<ObjectRef>
 
 export interface NamespaceInfo { readonly name: string; readonly isDefault?: boolean }
-export interface ObjectInfo { readonly name: string; readonly kind: ObjectKind; readonly schema?: string }
+export interface ObjectInfo {
+  readonly name: string
+  readonly kind: ObjectKind
+  readonly schema?: string
+  /** Table/view comment when the product reports one (MySQL/Oracle/PG). */
+  readonly comment?: string
+  /** Planner/statistics row estimate when the product exposes one (never an exact count). */
+  readonly rowsEstimate?: number
+}
 export const namespaceInfoSchema: z.ZodType<NamespaceInfo> = z.object({ name: z.string(), isDefault: z.boolean().optional() })
-export const objectInfoSchema: z.ZodType<ObjectInfo> = z.object({ name: z.string(), kind: z.string(), schema: z.string().optional() }) as z.ZodType<ObjectInfo>
+export const objectInfoSchema: z.ZodType<ObjectInfo> = z.object({
+  name: z.string(), kind: z.string(), schema: z.string().optional(),
+  comment: z.string().optional(), rowsEstimate: z.number().nonnegative().optional(),
+}) as z.ZodType<ObjectInfo>
 
 export interface KeyInfo { readonly name: string; readonly columns: readonly string[] }
 export interface ForeignKeyInfo extends KeyInfo {

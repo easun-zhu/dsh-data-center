@@ -3,9 +3,17 @@
  * dict)` adds a dictionary and `bind(ns)` returns the translator the slots/labels consume. The
  * dictionaries are the package `locale/*.json` files (the same ones DSH reads for the manifest), with
  * the `ui` section holding the workbench's own labels.
+ *
+ * The workbench's own copy uses the Chinese source sentence as its key: `t('执行当前')` reads
+ * naturally in code, zh needs no entry (the key is the display text), and the English translation
+ * lives in the `i18n-text-*.ts` tables. Components import the module-level `t`; `registerLocale`
+ * installs the locale-service-bound translator once at apply time (with the zh dictionary as the
+ * fallback for a missing service or a missing key).
  */
 import zh from '../../locale/zh.json' with { type: 'json' }
 import en from '../../locale/en.json' with { type: 'json' }
+import { EN_TEXT_A } from './i18n-text-a.ts'
+import { EN_TEXT_B } from './i18n-text-b.ts'
 
 export const LOCALE_NS = 'dsh-data-center'
 
@@ -21,9 +29,11 @@ function flatten(value: NestedDictionary, prefix = '', out: Dictionary = {}): Di
   return out
 }
 
+const enText: Dictionary = { ...EN_TEXT_A, ...EN_TEXT_B }
+
 export const dictionaries: Readonly<Record<'zh' | 'en', Dictionary>> = {
   zh: flatten(zh as NestedDictionary),
-  en: flatten(en as NestedDictionary),
+  en: { ...flatten(en as NestedDictionary), ...enText },
 }
 
 /** Parameters for `{name}` placeholders in a dictionary value. */
@@ -53,6 +63,18 @@ export function translate(key: string, dialect: 'zh' | 'en' = 'zh', params?: Tra
 }
 
 /**
+ * The translator every component imports. Until `registerLocale` installs the service-bound one it
+ * reads the bundled zh dictionary, so module code loaded before `apply` (and tests) still shows the
+ * Chinese source text.
+ */
+let activeTranslator: BoundTranslate | undefined
+
+export function t(key: string, params?: TranslateParams): string {
+  if (activeTranslator !== undefined) return activeTranslator(key, params)
+  return translate(key, 'zh', params)
+}
+
+/**
  * Registers both dictionaries with the DSH locale service and returns the bound translator (or the
  * zh fallback). The returned function also owns `dispose()`: the caller's scope effect must call it
  * so a hot reload / plugin re-enable does not leak dictionaries or trip the service's duplicate
@@ -64,6 +86,7 @@ export function registerLocale(locale: LocaleLike | undefined): BoundTranslator 
   if (locale === undefined) {
     const fallback = ((key: string, params?: TranslateParams) => translate(key, 'zh', params)) as BoundTranslator
     fallback.dispose = () => undefined
+    activeTranslator = fallback
     return fallback
   }
   const disposers: (() => void)[] = []
@@ -79,21 +102,23 @@ export function registerLocale(locale: LocaleLike | undefined): BoundTranslator 
   }
   let bound: BoundTranslate | undefined
   try { bound = locale.bind(LOCALE_NS) } catch { bound = undefined }
-  const t = ((key: string, params?: TranslateParams): string => {
+  const translator = ((key: string, params?: TranslateParams): string => {
     if (bound !== undefined) {
       try {
         const value = bound(key, params)
         // DSH's translate returns the key itself when no dictionary has it. Both that and an empty
         // value mean "fall back", otherwise the bundled zh text would never be reached.
-        if (value !== '' && value !== undefined && value !== null && value !== key) return value
+        if (value !== '' && value !== undefined && value !== null && value !== key) return interpolate(value, params)
       } catch { /* fall back to the bundled dictionary below */ }
     }
     return translate(key, 'zh', params)
   }) as BoundTranslator
-  t.dispose = () => {
+  translator.dispose = () => {
     for (const dispose of disposers.splice(0)) {
       try { dispose() } catch { /* best effort; a disposed locale service is already gone */ }
     }
+    if (activeTranslator === translator) activeTranslator = undefined
   }
-  return t
+  activeTranslator = translator
+  return translator
 }

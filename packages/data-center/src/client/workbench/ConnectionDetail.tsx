@@ -9,6 +9,7 @@ import { useDescription, useNamespaces, useObjects, useTargetSnapshot } from './
 import { connectionAddress, detailNavLayoutKey, featureReason, filterObjects, isSupported, manifestFor, objectKindLabel, parseDetailNav, serializeDetailNav, targetFromConnection, targetKey, type DetailNav, type DetailSection } from './helpers.ts'
 import { ConfirmDialog, copyText, errorText, panelProps, TabList, ui } from './ui.tsx'
 import { previewSelect } from './sql.ts'
+import { GENERATED_KINDS, generateSql, type GeneratedKind } from './sql-generate.ts'
 import { TableDataEditor } from './TableDataEditor.tsx'
 
 type ObjectSection = 'columns' | 'indexes' | 'foreignKeys' | 'ddl' | 'data'
@@ -78,6 +79,11 @@ function ObjectDetailView({ tab, target, snapshot, namespace, object, initialSec
     editor.selectConnection(tab.connectionId)
     editor.openSqlInTab(previewSelect(manifest.authoring, ref.namespace, ref.name), `数据 · ${object.name}`)
   }
+  const openGenerated = (kind: GeneratedKind): void => {
+    if (manifest === undefined || described === undefined) return
+    editor.selectConnection(tab.connectionId)
+    editor.openSqlInTab(generateSql(kind, manifest.authoring, described), `${kind.toUpperCase()} · ${object.name}`)
+  }
   const indexKind = (kind: string): string => kind === 'primary' ? '主键' : kind === 'unique' ? '唯一' : kind === 'nonUnique' ? '普通' : kind === 'fulltext' ? '全文' : kind === 'spatial' ? '空间' : kind
   const sections: readonly { readonly id: ObjectSection; readonly label: string; readonly enabled: boolean }[] = [
     { id: 'columns', label: '列', enabled: true }, { id: 'indexes', label: '索引', enabled: described !== undefined },
@@ -91,6 +97,11 @@ function ObjectDetailView({ tab, target, snapshot, namespace, object, initialSec
         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={`${ref.namespace.join('.')}.${object.name}`}>{object.name}</span>
         <span className="dc-pill">{objectKindLabel(object.kind)}</span>
         <span style={{ flex: 1 }} />
+        <select className="dc-input" style={{ width: 'auto' }} aria-label="生成 SQL 骨架" title="按当前对象描述生成 SQL 骨架并在新标签页打开（不自动执行）" data-dc-generate-sql="" disabled={described === undefined || manifest === undefined} defaultValue=""
+          onChange={(event) => { const kind = event.target.value; event.target.value = ''; if (kind !== '') openGenerated(kind as GeneratedKind) }}>
+          <option value="">生成 SQL…</option>
+          {GENERATED_KINDS.map((kind) => <option key={kind} value={kind}>{kind === 'select' ? 'SELECT 查询' : kind === 'insert' ? 'INSERT 插入' : kind === 'update' ? 'UPDATE 更新' : 'DELETE 删除'}</option>)}
+        </select>
         <button type="button" className="dc-btn" onClick={viewData} disabled={described === undefined} title="在新 SQL 标签中打开 SELECT *，由你确认后执行" data-dc-view-data="">查看数据</button>
         <button type="button" className="dc-btn" onClick={() => { stores.catalog.invalidate(target.connectionId); setReload((value) => value + 1) }} disabled={description.loading} title="刷新对象描述" data-dc-object-refresh="">⟳</button>
       </div>
@@ -313,8 +324,8 @@ export function ConnectionDetail({ tab }: { readonly tab: DetailTab }): ReactNod
                       {!objectsLoading && objects.value !== undefined && displayedObjects.length === 0 && objectFilter.trim() === '' && <div className="dc-muted" style={{ padding: 10 }}>该命名空间没有表或视图。</div>}
                       {objects.value !== undefined && objects.value.items.length > 0 && displayedObjects.length === 0 && <div className="dc-muted" style={{ padding: 10 }}>没有匹配的对象</div>}
                       {displayedObjects.length > 0 && (
-                        <table className="dc-table"><thead><tr><th className="dc-th">名称</th><th className="dc-th">类型</th><th className="dc-th">命名空间</th></tr></thead><tbody>
-                          {displayedObjects.map((object) => <tr key={`${object.kind}.${object.schema ?? ''}.${object.name}`} tabIndex={0} style={{ cursor: 'pointer' }} onClick={() => { setObjectInitialSection('columns'); setObjectFocusNonce((value) => value + 1); setSelectedObject(object) }} onKeyDown={(event) => { if (event.key === 'Enter') { setObjectInitialSection('columns'); setObjectFocusNonce((value) => value + 1); setSelectedObject(object) } }} data-dc-object={object.name}><td className="dc-td dc-mono">{object.name}</td><td className="dc-td">{objectKindLabel(object.kind)}</td><td className="dc-td dc-muted">{object.schema ?? namespace}</td></tr>)}
+                        <table className="dc-table"><thead><tr><th className="dc-th">名称</th><th className="dc-th">类型</th><th className="dc-th">命名空间</th><th className="dc-th">行数估算</th><th className="dc-th">注释</th></tr></thead><tbody>
+                          {displayedObjects.map((object) => <tr key={`${object.kind}.${object.schema ?? ''}.${object.name}`} tabIndex={0} style={{ cursor: 'pointer' }} onClick={() => { setObjectInitialSection('columns'); setObjectFocusNonce((value) => value + 1); setSelectedObject(object) }} onKeyDown={(event) => { if (event.key === 'Enter') { setObjectInitialSection('columns'); setObjectFocusNonce((value) => value + 1); setSelectedObject(object) } }} data-dc-object={object.name}><td className="dc-td dc-mono">{object.name}</td><td className="dc-td">{objectKindLabel(object.kind)}</td><td className="dc-td dc-muted">{object.schema ?? namespace}</td><td className="dc-td" style={{ textAlign: 'right' }}>{object.rowsEstimate === undefined ? '' : `≈${object.rowsEstimate.toLocaleString()}`}</td><td className="dc-td dc-muted" style={{ maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={object.comment ?? ''}>{object.comment ?? ''}</td></tr>)}
                         </tbody></table>
                       )}
                     </>

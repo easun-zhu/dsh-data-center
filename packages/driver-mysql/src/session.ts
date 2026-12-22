@@ -655,10 +655,19 @@ export class MysqlSession {
   async #objects(namespace: readonly string[], signal: AbortSignal): Promise<ObjectInfo[]> {
     const database = this.#databaseFor(namespace)
     const rows = await this.#rows(
-      'SELECT TABLE_NAME AS name, TABLE_TYPE AS type FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME',
+      'SELECT TABLE_NAME AS name, TABLE_TYPE AS type, TABLE_ROWS AS rowsEstimate, TABLE_COMMENT AS comment '
+      + 'FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME',
       [database], signal,
     )
-    return rows.map((row) => ({ name: String(row.name), kind: objectKindOf(String(row.type ?? '')), schema: database }))
+    return rows.map((row) => {
+      const comment = row.comment === null || row.comment === undefined ? '' : String(row.comment)
+      const estimate = row.rowsEstimate === null || row.rowsEstimate === undefined ? undefined : Number(row.rowsEstimate)
+      return {
+        name: String(row.name), kind: objectKindOf(String(row.type ?? '')), schema: database,
+        ...(comment === '' ? {} : { comment }),
+        ...(estimate !== undefined && Number.isFinite(estimate) && estimate >= 0 ? { rowsEstimate: estimate } : {}),
+      }
+    })
   }
 
   async #describe(ref: ObjectRef, signal: AbortSignal): Promise<ObjectDescription> {

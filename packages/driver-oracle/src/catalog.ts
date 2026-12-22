@@ -167,20 +167,30 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
 
     async objects(namespace: readonly string[], signal: AbortSignal): Promise<ObjectInfo[]> {
       const owner = ownerOf(namespace, ctx)
-      const base = 'SELECT object_name AS name, object_type AS object_type FROM all_objects '
-        + "WHERE owner = :1 AND object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW') AND object_name NOT LIKE 'BIN$%' "
+      const base = 'SELECT o.object_name AS name, o.object_type AS object_type, t.num_rows AS num_rows, c.comments AS comments '
+        + 'FROM all_objects o '
+        + 'LEFT JOIN all_tables t ON t.owner = o.owner AND t.table_name = o.object_name '
+        + 'LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name '
+        + "WHERE o.owner = :1 AND o.object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW') AND o.object_name NOT LIKE 'BIN$%' "
       let rows: OracleRow[]
       try {
-        rows = await ctx.query(`${base}AND (generated IS NULL OR generated = 'N') ORDER BY object_name`, [owner], signal)
+        rows = await ctx.query(`${base}AND (o.generated IS NULL OR o.generated = 'N') ORDER BY o.object_name`, [owner], signal)
       } catch (error) {
         if (!isUnknownIdentifierError(error)) throw error
-        rows = await ctx.query(`${base}ORDER BY object_name`, [owner], signal)
+        rows = await ctx.query(`${base}ORDER BY o.object_name`, [owner], signal)
       }
-      return rows.map((row) => ({
-        name: String(rowValue(row, 'NAME')),
-        kind: kindOfObjectType(rowValue(row, 'OBJECT_TYPE')),
-        schema: owner,
-      }))
+      return rows.map((row) => {
+        const comment = rowValue(row, 'COMMENTS')
+        const estimateRaw = rowValue(row, 'NUM_ROWS')
+        const estimate = estimateRaw === null || estimateRaw === undefined ? undefined : Number(estimateRaw)
+        return {
+          name: String(rowValue(row, 'NAME')),
+          kind: kindOfObjectType(rowValue(row, 'OBJECT_TYPE')),
+          schema: owner,
+          ...(comment === null || comment === undefined || String(comment) === '' ? {} : { comment: String(comment) }),
+          ...(estimate !== undefined && Number.isFinite(estimate) && estimate >= 0 ? { rowsEstimate: estimate } : {}),
+        }
+      })
     },
 
     async describe(ref: ObjectRef, signal: AbortSignal): Promise<ObjectDescription> {

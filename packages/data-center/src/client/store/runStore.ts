@@ -98,6 +98,28 @@ export function failureUi(failure: { readonly code: string; readonly message: st
   }
 }
 
+function validMinSeq(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
+}
+
+/** A resync failure (possibly wrapped in `cause`) and the oldest sequence still retained by the Host. */
+function resyncFailure(error: unknown): { readonly minSeq?: number } | undefined {
+  let current: unknown = error
+  for (let depth = 0; depth < 4 && current !== null && typeof current === 'object'; depth += 1) {
+    const record = current as { code?: unknown; details?: unknown; cause?: unknown }
+    if (typeof record.code === 'string' && record.code.endsWith('events-resync-required')) {
+      const details = record.details
+      const minSeq = details !== null && typeof details === 'object' ? (details as { minSeq?: unknown }).minSeq : undefined
+      return validMinSeq(minSeq) ? { minSeq } : {}
+    }
+    current = record.cause
+  }
+  return undefined
+}
+
+/** Bound consecutive resync recoveries without at least one delivered event; a healthy journal only makes progress. */
+const MAX_RESYNC_RECOVERIES = 8
+
 function planSummary(result: ExplainResult): string | undefined {
   const summary = result.summary
   if (summary === undefined) return undefined
@@ -171,37 +193,63 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
   const consumeRun = async (tabId: string, runId: RunView['runId'], controller: AbortController): Promise<void> => {
     let cursor = 0
     let terminal: RunTerminalEvent | undefined
+    let recoveries = 0
     const loadResults = async (resultIds: readonly string[]): Promise<void> => {
       const outcome = await deps.results.loadRun(runId, resultIds)
       if (outcome.error !== undefined) setTabError(tabId, outcome.error)
     }
     try {
-      for await (const event of deps.api.watchRun(runId, cursor, controller.signal)) {
-        cursor = Math.max(cursor, event.seq)
-        if (event.type === 'result/created') deps.results.register(runId, event.resultId)
-        patch(tabId, runId, (run) => applyRunEvent(run, event))
-        if (event.type === 'run/terminal') { terminal = event; break }
-      }
-      if (terminal === undefined && !controller.signal.aborted) {
+      while (!controller.signal.aborted) {
+        try {
+          for await (const event of deps.api.watchRun(runId, cursor, controller.signal)) {
+            recoveries = 0
+            cursor = Math.max(cursor, event.seq)
+            if (event.type === 'result/created') deps.results.register(runId, event.resultId)
+            patch(tabId, runId, (run) => applyRunEvent(run, event))
+            if (event.type === 'run/terminal') { terminal = event; break }
+          }
+        } catch (cause) {
+          if (controller.signal.aborted) return
+          const resync = resyncFailure(cause)
+          if (resync === undefined) { setTabError(tabId, toUiError(cause)); return }
+          let minSeq = resync.minSeq
+          try {
+            // The snapshot is authoritative after a gap; its minSeq is the fallback when details are absent.
+            const latest = await deps.api.runStatus(runId, 0)
+            patch(tabId, runId, (run) => ({ ...run, snapshot: latest.run, state: latest.run.state, error: failureUi(latest.run.terminal?.error) ?? run.error }))
+            if (minSeq === undefined && validMinSeq(latest.minSeq)) minSeq = latest.minSeq
+            await loadResults(latest.run.resultIds)
+          } catch (inner) {
+            if (controller.signal.aborted) return
+            // Details.minSeq is enough to keep following; only a failure we cannot recover from is user-visible.
+            if (minSeq === undefined) setTabError(tabId, toUiError(inner))
+          }
+          if (controller.signal.aborted) return
+          const next = minSeq === undefined ? undefined : minSeq - 1
+          if (next === undefined || next <= cursor || recoveries >= MAX_RESYNC_RECOVERIES) return
+          cursor = next
+          recoveries += 1
+          continue
+        }
+        if (terminal !== undefined) break
+        if (controller.signal.aborted) return
         // The stream ended without a terminal event (detach, expiry): trust the Host's snapshot.
         const status = await deps.api.runStatus(runId, cursor)
         patch(tabId, runId, (run) => ({ ...run, snapshot: status.run, state: status.run.state, error: failureUi(status.run.terminal?.error) ?? run.error }))
-        const latest = status.resyncRequired ? await deps.api.runStatus(runId, 0) : status
-        if (latest !== status) patch(tabId, runId, (run) => ({ ...run, snapshot: latest.run, state: latest.run.state, error: failureUi(latest.run.terminal?.error) ?? run.error }))
-        if (!isLiveState(latest.run.state)) await loadResults(latest.run.resultIds)
-      } else if (terminal !== undefined) {
-        await loadResults(terminal.resultIds)
+        if (status.resyncRequired && validMinSeq(status.minSeq)) {
+          const next = status.minSeq - 1
+          if (next > cursor && recoveries < MAX_RESYNC_RECOVERIES) {
+            cursor = next
+            recoveries += 1
+            continue
+          }
+        }
+        if (!isLiveState(status.run.state)) await loadResults(status.run.resultIds)
+        break
       }
+      if (terminal !== undefined) await loadResults(terminal.resultIds)
     } catch (cause) {
-      if (controller.signal.aborted) return
-      const error = toUiError(cause)
-      if (error.code.endsWith('events-resync-required')) {
-        try {
-          const latest = await deps.api.runStatus(runId, 0)
-          patch(tabId, runId, (run) => ({ ...run, state: latest.run.state, error: failureUi(latest.run.terminal?.error) ?? run.error }))
-          await loadResults(latest.run.resultIds)
-        } catch (inner) { setTabError(tabId, toUiError(inner)) }
-      } else setTabError(tabId, error)
+      if (!controller.signal.aborted) setTabError(tabId, toUiError(cause))
     } finally {
       // Same-tab re-run guard: a newer run registered its own controller; only the owner clears the slot.
       if (controllers.get(tabId) === controller) controllers.delete(tabId)
