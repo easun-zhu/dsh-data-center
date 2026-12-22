@@ -76,6 +76,18 @@ for (const target of TARGETS) {
       if (session.catalog !== undefined) {
         const namespaces = await session.catalog.namespaces(new AbortController().signal)
         assert.ok(Array.isArray(namespaces))
+        // The object query includes the optional comment / rowsEstimate metadata: exercise it against
+        // the real server so a bad catalog SQL fails here instead of only in the driver's mock.
+        const pick = namespaces.find((namespace) => namespace.isDefault === true) ?? namespaces[0]
+        if (pick !== undefined) {
+          const objects = await session.catalog.objects([pick.name], new AbortController().signal)
+          assert.ok(Array.isArray(objects))
+          for (const object of objects) {
+            assert.equal(typeof object.name, 'string')
+            if (object.comment !== undefined) assert.equal(typeof object.comment, 'string')
+            if (object.rowsEstimate !== undefined) assert.equal(typeof object.rowsEstimate, 'number')
+          }
+        }
       }
       if (session.transaction !== undefined) {
         await session.transaction.begin(new AbortController().signal)
