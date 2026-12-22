@@ -6,7 +6,7 @@ import type { EditOperation, RunEvent, RunId, TableEditPreview, TargetRequest, T
 import { toUiError, type UiError } from '../api.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
-import { featureReason, isSupported, targetKey } from './helpers.ts'
+import { clearedCell, columnLockReason, editErrorText, featureReason, isSupported, moveCell, rowMatchesFilter, targetKey, type GridKey } from './helpers.ts'
 import { errorText, Modal, ui } from './ui.tsx'
 import { previewSelect } from './sql.ts'
 
@@ -44,6 +44,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<UiError>()
   const [notice, setNotice] = useState('')
+  const [filter, setFilter] = useState('')
   const nextInsert = useRef(0)
   const supported = isSupported(snapshot.capabilities, 'data.edit')
   const targetId = targetKey(target)
@@ -61,6 +62,10 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
   const indexes = useMemo(() => new Map(description.columns.map((column, index) => [column.name, index] as const)), [description])
   const editableIndexes = useMemo(() => description.columns.map((column, index) => ({ column, index }))
     .filter(({ column }) => column.editable && !column.generated && !column.identity && !identity.has(column.name) && column.logicalType !== 'unknown'), [description, identity])
+  const editableSet = useMemo(() => new Set(editableIndexes.map(({ index }) => index)), [editableIndexes])
+  /** Rows the quick filter leaves (loaded rows only); editing and deletion apply to the original array indexes. */
+  const visibleRowIndexes = useMemo(() => rows.map((row, index) => index).filter((index) => rowMatchesFilter(rows[index]!.values, filter.trim().toLowerCase())), [rows, filter])
+  const columnLock = (column: ColumnMetadata): string | undefined => columnLockReason(column, { identityColumns, unlocked: hasIdentity })
 
   useEffect(() => {
     setConfirmedKey(undefined); setPreview(undefined); setEditor(undefined); setError(undefined); setNotice('')
@@ -250,15 +255,22 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
         <button type="button" className="dc-btn" disabled={busy || loading || !hasIdentity || !modified} onClick={discard} data-dc-edit-discard="">放弃更改</button>
         <button type="button" className="dc-btn" disabled={busy || loading || !hasIdentity || !modified || editor !== undefined} onClick={() => void previewChanges()} data-dc-edit-preview="">生成预览（不执行）</button>
         <span className="dc-muted" data-dc-edit-summary="">{loading ? `正在读取前 ${EDIT_ROWS} 行…` : `已载入 ${rows.length} 行 · 修改单元格 ${changedCells} · 删除 ${deletedCount} · 新增 ${insertedCount}`}</span>
+        <input className="dc-input" style={{ width: 180, padding: '0 6px' }} placeholder="快速筛选已载入行…" aria-label="快速筛选已载入行" value={filter}
+          onChange={(event) => setFilter(event.target.value)} data-dc-edit-filter="" />
+        {filter !== '' && <span className="dc-muted" data-dc-edit-filter-count="">匹配 {visibleRowIndexes.length} / {rows.length} 行</span>}
       </div>
-      {error !== undefined && <div className="dc-error" role="alert" data-dc-edit-error="">{errorText(error)}</div>}
+      {error !== undefined && <div className="dc-error" role="alert" data-dc-edit-error="">{editErrorText(error) ?? errorText(error)}</div>}
       {notice !== '' && <div className="dc-ok" role="status" data-dc-edit-notice="">{notice}</div>}
       {loading && rows.length === 0 ? <div className="dc-muted" style={{ padding: 10 }}>正在读取表数据…</div> : (
         <div style={{ overflow: 'auto', border: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' }} data-dc-edit-grid="">
           <table className="dc-table dc-mono" style={{ width: 'max-content', minWidth: '100%' }}>
-            <thead><tr><th className="dc-th">#</th>{description.columns.map((column) => <th key={column.name} className="dc-th" title={`${column.logicalType} / ${column.nativeType}`}>{column.name}<span className="dc-muted" style={{ marginLeft: 4, fontWeight: 400 }}>{column.logicalType}</span></th>)}</tr></thead>
+            <thead><tr><th className="dc-th">#</th>{description.columns.map((column) => {
+              const lock = columnLock(column)
+              return <th key={column.name} className="dc-th" title={`${column.logicalType} / ${column.nativeType}${lock === undefined ? '' : ` · ${lock}`}`}>{column.name}<span className="dc-muted" style={{ marginLeft: 4, fontWeight: 400 }}>{column.logicalType}</span>{lock !== undefined && <span aria-label={`不可编辑：${lock}`} title={lock} data-dc-edit-lock={column.name} style={{ marginLeft: 4 }}>🔒</span>}</th>
+            })}</tr></thead>
             <tbody>
-              {rows.map((row, rowIndex) => {
+              {visibleRowIndexes.map((rowIndex) => {
+                const row = rows[rowIndex]!
                 const inserted = row.original === undefined
                 const state = row.deleted ? 'deleted' : inserted ? 'inserted' : 'existing'
                 return (
@@ -276,8 +288,29 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
                       const changed = !inserted && !cellEq(row.original?.[columnIndex], cell)
                       return (
                         <td key={column.name} className="dc-td" data-dc-edit-cell={column.name} data-dc-edit-changed={changed ? '' : undefined} data-dc-null={cell?.kind === 'null' ? '' : undefined}
-                          title={canEdit && !editing ? (changed ? '已修改；双击继续编辑' : '双击编辑') : undefined}
+                          title={canEdit && !editing ? (changed ? '已修改；双击或 Enter 继续编辑，Delete 清空' : '双击或 Enter 编辑，Delete 清空') : columnLock(column)}
                           onDoubleClick={() => { if (!canEdit || busy) return; setError(undefined); setEditor({ rowKey: row.key, column: columnIndex, text: inputText(cell) }) }}
+                          tabIndex={canEdit ? 0 : -1}
+                          data-dc-edit-cell-key={`${row.key}:${columnIndex}`}
+                          onKeyDown={(event) => {
+                            if (editing || !canEdit || busy) return
+                            const key = event.key
+                            if (key === 'Enter' || key === 'F2') { event.preventDefault(); setError(undefined); setEditor({ rowKey: row.key, column: columnIndex, text: inputText(cell) }); return }
+                            if (key === 'Delete' || key === 'Backspace') { event.preventDefault(); const cleared = clearedCell(column); if (cleared !== undefined) mutate((current) => current.map((candidate) => candidate.key === row.key ? { ...candidate, values: candidate.values.map((value, at) => at === columnIndex ? cleared : value) } : candidate)); return }
+                            const nav: GridKey | undefined = key === 'ArrowLeft' || key === 'ArrowRight' || key === 'ArrowUp' || key === 'ArrowDown' || key === 'Tab' ? key : undefined
+                            if (nav === undefined) return
+                            // Navigation walks the editable cells of the rows the filter left visible.
+                            const stops = visibleRowIndexes.map((index) => description.columns.map((_, at) => editableSet.has(at) && !(rows[index]?.deleted ?? false)))
+                            // moveCell indexes the visible list, so translate the source row index first.
+                            const at = visibleRowIndexes.indexOf(rowIndex)
+                            const target = moveCell(stops, at, columnIndex, nav, event.shiftKey)
+                            if (target === undefined) return
+                            event.preventDefault()
+                            const targetRow = rows[visibleRowIndexes[target.row]!]
+                            if (targetRow === undefined) return
+                            const element = event.currentTarget.closest('[data-dc-edit-grid]')?.querySelector(`[data-dc-edit-cell-key="${targetRow.key}:${target.column}"]`) as HTMLElement | null
+                            element?.focus()
+                          }}
                           style={{ minWidth: 100, maxWidth: 340, whiteSpace: 'nowrap', background: changed ? 'var(--dsw-alias-interactive-bg-active)' : undefined, cursor: canEdit ? 'text' : undefined }}>
                           {editing ? (
                             <input className="dc-input dc-mono" autoFocus value={editor.text} aria-label={`编辑 ${column.name} 第 ${rowIndex + 1} 行`} aria-invalid={editor.invalid === true || undefined}

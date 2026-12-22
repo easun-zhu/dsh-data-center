@@ -5,7 +5,7 @@ import { toUiError, type UiError } from '../api.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { useTargetSnapshot } from './catalog-hooks.ts'
-import { isSupported, objectKindGlyph, objectKindLabel, targetFromConnection, targetKey } from './helpers.ts'
+import { groupObjectHits, isSupported, objectKindGlyph, objectKindLabel, targetFromConnection, targetKey } from './helpers.ts'
 import { errorText } from './ui.tsx'
 
 const SEARCH_DEBOUNCE_MS = 300
@@ -23,6 +23,7 @@ export function ObjectSearchBox({ query, connectionId }: { readonly query: strin
   const target = useMemo(() => (connection === undefined ? undefined : targetFromConnection(connection, drivers)), [connection, drivers])
   const snapshot = useTargetSnapshot(target)
   const [hits, setHits] = useState<readonly ObjectInfo[]>([])
+  const [active, setActive] = useState(-1)
   const [info, setInfo] = useState<HitInfo>(IDLE)
   const objectQuery = query.trim()
   const canSearch = objectQuery.length >= MIN_QUERY && target !== undefined && session !== undefined && snapshot !== undefined && isSupported(snapshot.capabilities, 'catalog.search')
@@ -32,6 +33,7 @@ export function ObjectSearchBox({ query, connectionId }: { readonly query: strin
 
   useEffect(() => {
     setHits([]); setInfo(IDLE)
+    setActive(-1)
     if (!canSearch || target === undefined) return
     let cancelled = false
     setInfo({ loading: true, text: objectQuery })
@@ -48,6 +50,12 @@ export function ObjectSearchBox({ query, connectionId }: { readonly query: strin
   if (objectQuery === '') return null
   const open = (hit: ObjectInfo, section: 'columns' | 'data'): void => {
     stores.editor.openObjectDetail(connectionId, hit, section, hit.schema === undefined || hit.schema === '' ? undefined : hit.schema)
+  }
+  const groups = groupObjectHits(hits)
+  const flat = groups.flatMap((group) => group.hits)
+  const moveActive = (delta: number): void => {
+    if (flat.length === 0) return
+    setActive((current) => (current + delta + flat.length) % flat.length)
   }
   return (
     <div style={{ borderTop: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' }} data-dc-object-search="" data-dc-object-search-connection={connectionId}>
@@ -66,22 +74,35 @@ export function ObjectSearchBox({ query, connectionId }: { readonly query: strin
       {info.error !== undefined && <div className="dc-error" role="alert" style={{ padding: '2px 10px' }} data-dc-object-search-error="">{errorText(info.error)}</div>}
       {canSearch && !info.loading && info.error === undefined && info.text === objectQuery && hits.length === 0 && <div className="dc-muted" style={{ padding: '2px 10px 6px' }} data-dc-object-search-empty="">没有匹配的对象。</div>}
       {hits.length > 0 && (
-        <div role="listbox" aria-label={`对象搜索结果：${objectQuery}`} data-dc-object-search-results="">
-          {hits.map((hit) => {
+        <div role="listbox" aria-label={`对象搜索结果：${objectQuery}`} data-dc-object-search-results=""
+          onKeyDown={(event) => {
+            if (event.key === 'ArrowDown') { event.preventDefault(); moveActive(1) }
+            else if (event.key === 'ArrowUp') { event.preventDefault(); moveActive(-1) }
+            else if (event.key === 'Enter' && active >= 0 && flat[active] !== undefined) { event.preventDefault(); open(flat[active]!, event.altKey || event.metaKey ? 'data' : 'columns') }
+          }}>
+          {groups.map((group) => (
+            <div key={group.namespace} data-dc-object-search-group={group.namespace}>
+              {group.namespace !== '' && <div className="dc-muted dc-mono" style={{ padding: '2px 10px', fontSize: '0.9em' }} aria-hidden="true">{group.namespace}</div>}
+              {group.hits.map((hit) => {
+                const index = flat.indexOf(hit)
             const hitLabel = hit.schema === undefined || hit.schema === '' ? hit.name : `${hit.schema}.${hit.name}`
             return (
-              <div key={`${hit.schema ?? ''}.${hit.kind}.${hit.name}`} role="option" aria-selected={false} tabIndex={0}
+              <div key={`${hit.schema ?? ''}.${hit.kind}.${hit.name}`} role="option" aria-selected={index === active} tabIndex={index === active || (active < 0 && index === 0) ? 0 : -1}
+                data-dc-hit-active={index === active ? '' : undefined}
                 data-dc-hit={`${hit.schema ?? ''}.${hit.kind}.${hit.name}`} data-dc-object-kind={hit.kind} data-dc-object-name={hit.name}
                 title={`${hitLabel} · ${objectKindLabel(hit.kind)} · 点击查看结构，Alt / ⌘+点击查看数据`}
                 onClick={(event) => open(hit, event.altKey || event.metaKey ? 'data' : 'columns')}
+                onFocus={() => setActive(index)}
                 onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(hit, event.altKey || event.metaKey ? 'data' : 'columns') } }}
-                style={{ padding: '2px 10px 2px 18px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}>
+                style={{ padding: '2px 10px 2px 18px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6, background: index === active ? 'var(--dsw-alias-interactive-bg-hover)' : undefined }}>
                 <span className="dc-muted dc-mono" style={{ width: 10 }} aria-hidden="true">{objectKindGlyph(hit.kind)}</span>
                 <span className="dc-mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{hitLabel}</span>
                 <span className="dc-muted" style={{ marginLeft: 'auto', whiteSpace: 'nowrap' }}>{objectKindLabel(hit.kind)}</span>
               </div>
             )
-          })}
+              })}
+            </div>
+          ))}
         </div>
       )}
     </div>

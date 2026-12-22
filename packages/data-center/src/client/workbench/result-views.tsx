@@ -7,6 +7,8 @@
 import { useState, type ReactNode } from 'react'
 import { formatDuration } from './helpers.ts'
 import { PlanTreeTable } from './PlanTreeTable.tsx'
+import { useWorkbench } from './bridge.ts'
+import { planQuoteText } from './helpers.ts'
 import { ResultGrid } from './ResultGrid.tsx'
 import { type ResultViewContribution, type ResultViewContext, type ResultViewItem } from './resultViewRegistry.ts'
 import type { PlanView } from './view-model.ts'
@@ -36,13 +38,19 @@ const resultTable: ResultViewContribution = {
   close: (item, ctx) => ctx.actions.release(item.key),
 }
 
-function PlanViewPanel({ plan }: { readonly plan: PlanView }): ReactNode {
+function PlanViewPanel({ plan, tabId }: { readonly plan: PlanView; readonly tabId: string }): ReactNode {
+  const { ai, stores } = useWorkbench()
+  const analyzeWithAi = (): void => {
+    const tab = stores.editor.tabOf(tabId)
+    ai.quoteText(tabId, planQuoteText(tab?.text ?? '', plan.analyze, plan.tree, plan.text), '执行计划已放入 AI 对话草稿（尚未发送）。')
+  }
   const [showRaw, setShowRaw] = useState(false)
   return (
     <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: 10 }} data-dc-plan-view="">
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' }}>
         <strong>{plan.analyze ? '实际执行计划' : '估计执行计划'}</strong><span className="dc-muted">生成于 {new Date(plan.at).toLocaleTimeString()}</span>
         {plan.tree !== undefined && <button type="button" className="dc-btn" onClick={() => setShowRaw((value) => !value)} data-dc-plan-toggle-raw="">{showRaw ? '查看计划树' : '查看原始计划'}</button>}
+        <button type="button" className="dc-btn" onClick={analyzeWithAi} title="把 SQL 与这份执行计划作为引用放进这个连接绑定的 AI 对话草稿，不自动发送" data-dc-plan-ask-ai="">让 AI 分析</button>
       </div>
       {plan.summary !== undefined && <pre className="dc-ddl">{plan.summary}</pre>}
       {plan.tree !== undefined && !showRaw
@@ -61,7 +69,7 @@ const planView: ResultViewContribution = {
     kind: 'plan' as const, key: String(ctx.plan.at), dataKind: 'plan',
     label: <span data-dc-result-kind="plan" className="dc-tab-plan">执行计划 · {ctx.plan.analyze ? '实际' : '估计'}</span>, closeLabel: '关闭执行计划',
   }]),
-  render: (_item, ctx) => (ctx.plan === undefined ? null : <PlanViewPanel key={ctx.plan.at} plan={ctx.plan} />),
+  render: (_item, ctx) => (ctx.plan === undefined ? null : <PlanViewPanel key={ctx.plan.at} plan={ctx.plan} tabId={ctx.tabId} />),
 }
 
 const STATE_LABEL: Readonly<Record<string, string>> = { completed: '完成', cancelled: '已取消', failed: '失败' }

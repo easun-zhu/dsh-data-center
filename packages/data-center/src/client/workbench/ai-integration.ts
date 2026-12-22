@@ -27,6 +27,8 @@ export interface AiIntegration {
   /** Present only when the DSH conversation slot and a session provider are both mounted. */
   readonly panel: AiPanelBridge | undefined
   sendToAi(tabId: string): boolean
+  /** Quotes arbitrary text (e.g. a plan analysis ask) into the conversation draft bound to the tab's connection. */
+  quoteText(tabId: string, text: string, note?: string): boolean
 }
 
 interface DraftConversation {
@@ -45,28 +47,33 @@ export function createAiIntegration(deps: AiIntegrationDependencies): AiIntegrat
     }
     : undefined
 
-  const sendToAi = (tabId: string): boolean => {
+  const insertIntoDraft = (tabId: string, text: string, note: string): boolean => {
     const tab = editor.tabOf(tabId)
-    if (tab?.targetRef === undefined || tab.text.trim() === '') return false
+    if (tab?.targetRef === undefined) return false
     const sessionServices = deps.sessionServices
     if (sessionServices === undefined) { ui.notify('DSH 的会话服务尚未挂载，无法发送到 AI。'); return false }
     const sessionId = preferences.store.get().layout[aiSessionLayoutKey(tab.targetRef.connectionId)]
     if (sessionId === undefined || sessionId === '') { ui.notify('这个连接还没有绑定的对话：先在右侧 AI 面板新建一个对话。'); return false }
-    const connection = connections.connectionOf(tab.targetRef.connectionId)
-    const profile = connection === undefined ? undefined : manifestFor(connections.store.get().drivers, connection.driverId, connection.productId)?.authoring
-    const sql = sqlToRun(tab.text, editor.selectionOf(tabId), profile)
     try {
       const scope = sessionServices.sessions.scope?.(sessionId)
       const conversation = scope?.get('conversation') as DraftConversation | undefined
       if (scope === undefined || conversation === undefined) { ui.notify('找不到这个对话的可写草稿。'); return false }
-      if (!conversation.input.for(scope).insertQuote(sql.replace(/\r\n?/g, '\n'))) { ui.notify('对话草稿当前不可写入（可能正在发送）。'); return false }
+      if (!conversation.input.for(scope).insertQuote(text.replace(/\r\n?/g, '\n'))) { ui.notify('对话草稿当前不可写入（可能正在发送）。'); return false }
       preferences.setLayoutValue('aiCollapsed', '0')
-      ui.notify('SQL 已作为引用放入 AI 对话草稿（尚未发送）。')
+      ui.notify(note)
       return true
     } catch (cause) {
       ui.notify(`发送到 AI 失败：${toUiError(cause).message}`)
       return false
     }
   }
-  return { panel, sendToAi }
+  const sendToAi = (tabId: string): boolean => {
+    const tab = editor.tabOf(tabId)
+    if (tab?.targetRef === undefined || tab.text.trim() === '') return false
+    const connection = connections.connectionOf(tab.targetRef.connectionId)
+    const profile = connection === undefined ? undefined : manifestFor(connections.store.get().drivers, connection.driverId, connection.productId)?.authoring
+    const sql = sqlToRun(tab.text, editor.selectionOf(tabId), profile)
+    return insertIntoDraft(tabId, sql, 'SQL 已作为引用放入 AI 对话草稿（尚未发送）。')
+  }
+  return { panel, sendToAi, quoteText: (tabId, text, note = '已放入 AI 对话草稿（尚未发送）。') => insertIntoDraft(tabId, text, note) }
 }

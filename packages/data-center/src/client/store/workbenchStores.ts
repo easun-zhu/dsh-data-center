@@ -115,6 +115,7 @@ export function createWorkbenchStores(deps: WorkbenchStoreDependencies): Workben
 
   let sessionTimer: ReturnType<typeof setInterval> | undefined
   let transactionWatch: AbortController | undefined
+  const pageHide = (): void => { preferences.flush() }
   return {
     api, ui, preferences, connections, editor, catalog, results, runs, transactions, tasks,
     refreshConnection: async (connectionId) => {
@@ -129,10 +130,12 @@ export function createWorkbenchStores(deps: WorkbenchStoreDependencies): Workben
       sessionTimer = setInterval(() => { void connections.refreshSessions() }, SESSION_POLL_MS)
       transactionWatch = new AbortController()
       void transactions.watch(transactionWatch.signal)
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('pagehide', pageHide)
     },
     dispose: () => {
       if (sessionTimer !== undefined) { clearInterval(sessionTimer); sessionTimer = undefined }
       transactionWatch?.abort(); transactionWatch = undefined
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') window.removeEventListener('pagehide', pageHide)
       tasks.stopPolling()
       preferences.dispose()
       for (const tabId of Object.keys(runs.store.get().runs)) runs.dropTab(tabId)

@@ -34,6 +34,7 @@ export interface PreferencesStore {
   clearConfigError(): void
   /** For tests: writes that have not settled yet. */
   pendingWrites(): number
+  flush(): void
   dispose(): void
 }
 
@@ -133,6 +134,11 @@ export function createPreferencesStore(deps: PreferencesStoreDependencies): Pref
     },
     clearConfigError: () => { state.update((current) => (current.configError === undefined ? current : { ...current, configError: undefined })) },
     pendingWrites: () => pending,
+    /** Page hide: write both debounced drafts now instead of waiting for their timers. */
+    flush: () => {
+      if (workspaceTimer !== undefined) { clearTimeout(workspaceTimer); workspaceTimer = undefined; void write({ workspace: deps.workspace() }, '工作区保存失败') }
+      if (layoutTimer !== undefined) { clearTimeout(layoutTimer); layoutTimer = undefined; void write({ layout: state.get().layout }, '布局保存失败') }
+    },
     dispose: () => {
       if (workspaceTimer !== undefined) clearTimeout(workspaceTimer)
       if (layoutTimer !== undefined) clearTimeout(layoutTimer)

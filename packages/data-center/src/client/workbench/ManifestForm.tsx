@@ -5,7 +5,7 @@ import type { ConnectionColor, ConnectionId, ConnectionSaveInput, ConnectionTest
 import { toUiError, type UiError } from '../api.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
-import { defaultOptions, localized, manifestFor } from './helpers.ts'
+import { defaultOptions, localized, manifestFieldIssues, manifestFor } from './helpers.ts'
 import { EnvTag, errorText, Modal, ui } from './ui.tsx'
 
 const COLORS: readonly { readonly id: ConnectionColor; readonly label: string; readonly title: string }[] = [
@@ -22,7 +22,7 @@ export interface ConnectionDraft {
   readonly productId: string
   readonly options: JsonObject
   readonly secrets: Record<string, string>
-  readonly secretSource: Record<string, 'record' | 'env'>
+  readonly secretSource: Record<string, 'record' | 'env' | 'none'>
   readonly envRefs: Record<string, string>
   readonly readOnly: boolean
   readonly environment: string
@@ -40,7 +40,7 @@ export function blankDraft(drivers: DriverCatalogView): ConnectionDraft {
 }
 
 function draftOf(connection: ConnectionView): ConnectionDraft {
-  const secretSource: Record<string, 'record' | 'env'> = {}
+  const secretSource: Record<string, 'record' | 'env' | 'none'> = {}
   for (const status of connection.secretStatus) secretSource[status.slot] = status.source === 'env' ? 'env' : 'record'
   return {
     id: connection.id, name: connection.name, driverId: connection.driverId, productId: connection.productId, options: connection.options,
@@ -60,6 +60,8 @@ export function ManifestForm({ editing, onClose, onSaved }: {
   const [error, setError] = useState<UiError>()
   const [testResult, setTestResult] = useState<ConnectionTestResult>()
   const manifest = manifestFor(drivers, draft.driverId, draft.productId)
+  const fieldIssues = manifest === undefined ? [] : manifestFieldIssues(manifest, draft.options)
+  const issueOf = (key: string): string | undefined => fieldIssues.find((issue) => issue.field === key)?.message
   const driverMissing = editing !== undefined && editing.driverInstalled === false
   const selectableFields = manifest?.fields.filter((field) => field.visibleWhen === undefined || JSON.stringify(draft.options[field.visibleWhen.field]) === JSON.stringify(field.visibleWhen.equals)) ?? []
 
@@ -88,8 +90,10 @@ export function ManifestForm({ editing, onClose, onSaved }: {
     try {
       const secrets: Record<string, string> = {}
       const secretBindings: Record<string, SecretBinding> = {}
+      const clearSecrets: string[] = []
       for (const slot of manifest?.secretSlots ?? []) {
         const source = draft.secretSource[slot.key] ?? 'record'
+        if (source === 'none') { clearSecrets.push(slot.key); continue }
         if (source === 'env') {
           const ref = (draft.envRefs[slot.key] ?? '').trim()
           if (ref !== '') secretBindings[slot.key] = { kind: 'env', ref }
@@ -103,6 +107,7 @@ export function ManifestForm({ editing, onClose, onSaved }: {
         ...(draft.id === undefined ? {} : { id: draft.id }), name: draft.name.trim(), driverId: draft.driverId, productId: draft.productId,
         options: draft.options, readOnly: draft.readOnly, ...(draft.environment.trim() === '' ? {} : { environment: draft.environment.trim() }), color: draft.color,
         ...(Object.keys(secrets).length === 0 ? {} : { secrets }),
+        ...(clearSecrets.length === 0 ? {} : { clearSecrets }),
         ...(Object.keys(secretBindings).length === 0 ? {} : { secretBindings }),
       }
       const saved = await api.saveConnection(input)
@@ -123,13 +128,14 @@ export function ManifestForm({ editing, onClose, onSaved }: {
     } catch (cause) { setError(toUiError(cause)) } finally { setBusy(false) }
   }
 
-  const fieldRow = (label: string, control: ReactNode, required = false, hint?: string): ReactNode => (
+  const fieldRow = (label: string, control: ReactNode, required = false, hint?: string, issue?: string): ReactNode => (
     <div key={label}>
       <div style={{ ...ui.row, alignItems: 'flex-start' }}>
         <span className="dc-label" style={{ width: 108, paddingTop: 6 }}>{label}{required && <span style={ui.required}> *</span>}</span>
         <div style={{ flex: 1, minWidth: 0 }}>{control}</div>
       </div>
       {hint !== undefined && hint !== '' && <div className="dc-muted" style={{ paddingLeft: 116 }}>{hint}</div>}
+      {issue !== undefined && issue !== '' && <div className="dc-error" role="alert" style={{ paddingLeft: 116 }} data-dc-field-error="">{issue}</div>}
     </div>
   )
 
@@ -151,12 +157,13 @@ export function ManifestForm({ editing, onClose, onSaved }: {
             {selectableFields.map((field) => {
               const value = draft.options[field.key]
               const disabled = driverMissing === true
-              const common = { disabled, 'aria-label': fieldText(field.label) }
+              const issue = issueOf(field.key)
+              const common = { disabled, 'aria-label': fieldText(field.label), 'aria-invalid': issue !== undefined ? true : undefined }
               if (field.kind === 'enum') return fieldRow(fieldText(field.label), (
                 <select className="dc-input" {...common} value={typeof value === 'string' ? value : ''} onChange={(event) => setOption(field.key, event.target.value)}>
                   {field.options?.map((option) => <option key={option.value} value={option.value}>{fieldText(option.label)}</option>)}
                 </select>
-              ), field.required === true, fieldText(field.help))
+              ), field.required === true, fieldText(field.help), issue)
               if (field.kind === 'boolean') return (
                 <label key={field.key} style={{ ...ui.row, marginLeft: 116 }} className="dc-check">
                   <input type="checkbox" disabled={disabled} checked={value === true} onChange={(event) => setOption(field.key, event.target.checked)} />
@@ -165,13 +172,13 @@ export function ManifestForm({ editing, onClose, onSaved }: {
               )
               if (field.kind === 'integer') return fieldRow(fieldText(field.label), (
                 <input className="dc-input" {...common} type="number" min={field.min} max={field.max} value={typeof value === 'number' ? value : ''} placeholder={field.placeholder} onChange={(event) => setOption(field.key, event.target.value === '' ? undefined : Number(event.target.value))} />
-              ), field.required === true, fieldText(field.help))
+              ), field.required === true, fieldText(field.help), issue)
               if (field.kind === 'keyValue') return fieldRow(fieldText(field.label), (
                 <input className="dc-input dc-mono" {...common} defaultValue={value === undefined ? '' : JSON.stringify(value)} placeholder={field.placeholder} onChange={(event) => { try { setOption(field.key, JSON.parse(event.target.value) as JsonValue) } catch { /* keep typing */ } }} />
-              ), field.required === true, fieldText(field.help))
+              ), field.required === true, fieldText(field.help), issue)
               return fieldRow(fieldText(field.label), (
                 <input className="dc-input" {...common} type={field.kind === 'url' ? 'url' : 'text'} value={typeof value === 'string' ? value : ''} placeholder={field.placeholder} onChange={(event) => setOption(field.key, event.target.value === '' ? undefined : event.target.value)} />
-              ), field.required === true, fieldText(field.help))
+              ), field.required === true, fieldText(field.help), issue)
             })}
             {manifest.secretSlots.map((slot: SecretSlotSpec) => {
               const source = draft.secretSource[slot.key] ?? 'record'
@@ -181,10 +188,11 @@ export function ManifestForm({ editing, onClose, onSaved }: {
                   <div style={{ ...ui.row, alignItems: 'flex-start' }}>
                     <span className="dc-label" style={{ width: 108, paddingTop: 6 }}>{fieldText(slot.label)}{slot.required && <span style={ui.required}> *</span>}</span>
                     <div style={{ flex: 1, minWidth: 0, display: 'flex', gap: 6 }}>
-                      <select className="dc-input" style={{ width: 98, flex: 'none' }} disabled={driverMissing} aria-label={`${fieldText(slot.label)}来源`} value={source} onChange={(event) => patch({ secretSource: { ...draft.secretSource, [slot.key]: event.target.value as 'record' | 'env' } })}>
-                        <option value="record">凭据保存</option><option value="env">环境变量</option>
+                      <select className="dc-input" style={{ width: 98, flex: 'none' }} disabled={driverMissing} aria-label={`${fieldText(slot.label)}来源`} value={source} onChange={(event) => patch({ secretSource: { ...draft.secretSource, [slot.key]: event.target.value as 'record' | 'env' | 'none' } })}>
+                        <option value="record">凭据保存</option><option value="env">环境变量</option>{!slot.required && <option value="none">无密码</option>}
                       </select>
-                      {source === 'record'
+                      {source === 'none' && <span className="dc-muted" style={{ alignSelf: 'center' }} data-dc-secret-none="">不保存凭据（密码为空）</span>}
+                      {source === 'none' ? null : source === 'record'
                         ? <input className="dc-input" style={{ flex: 1 }} disabled={driverMissing} type="password" autoComplete="new-password" aria-label={fieldText(slot.label)} placeholder={status?.configured === true && status.source === 'record' ? '留空保留现有值，输入则替换' : '输入凭据值'} value={draft.secrets[slot.key] ?? ''} onChange={(event) => patch({ secrets: { ...draft.secrets, [slot.key]: event.target.value } })} />
                         : <input className="dc-input" style={{ flex: 1 }} disabled={driverMissing} aria-label={`${fieldText(slot.label)}环境变量名`} placeholder={status?.source === 'env' ? '留空保留现有环境变量引用' : '环境变量名，如 DB_PASSWORD'} value={draft.envRefs[slot.key] ?? ''} onChange={(event) => patch({ envRefs: { ...draft.envRefs, [slot.key]: event.target.value } })} />}
                     </div>
@@ -208,8 +216,8 @@ export function ManifestForm({ editing, onClose, onSaved }: {
         {error !== undefined && <div className="dc-error" role="alert" data-dc-form-error="">{errorText(error)}</div>}
         <div style={{ ...ui.row, justifyContent: 'flex-end', gap: 6, marginTop: 8 }}>
           <button type="button" className="dc-btn" onClick={onClose} disabled={busy}>取消</button>
-          <button type="button" className="dc-btn" onClick={() => void test()} disabled={busy || manifest === undefined || driverMissing}>测试</button>
-          <button type="button" className="dc-btn dc-btn-primary" onClick={() => void save()} disabled={busy || draft.name.trim() === '' || manifest === undefined && editing === undefined}>{busy ? '处理中…' : editing === undefined ? '保存' : '保存修改'}</button>
+          <button type="button" className="dc-btn" onClick={() => void test()} disabled={busy || manifest === undefined || driverMissing || fieldIssues.length > 0}>测试</button>
+          <button type="button" className="dc-btn dc-btn-primary" onClick={() => void save()} disabled={busy || draft.name.trim() === '' || fieldIssues.length > 0 || manifest === undefined && editing === undefined}>{busy ? '处理中…' : editing === undefined ? '保存' : '保存修改'}</button>
         </div>
       </div>
     </Modal>

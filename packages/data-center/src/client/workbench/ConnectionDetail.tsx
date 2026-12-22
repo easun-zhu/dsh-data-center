@@ -6,7 +6,7 @@ import { toUiError, type UiError } from '../api.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench, type DetailTab } from './bridge.ts'
 import { useDescription, useNamespaces, useObjects, useTargetSnapshot } from './catalog-hooks.ts'
-import { connectionAddress, featureReason, isSupported, manifestFor, objectKindLabel, targetFromConnection, targetKey } from './helpers.ts'
+import { connectionAddress, featureReason, filterObjects, isSupported, manifestFor, objectKindLabel, targetFromConnection, targetKey } from './helpers.ts'
 import { ConfirmDialog, copyText, errorText, panelProps, TabList, ui } from './ui.tsx'
 import { previewSelect } from './sql.ts'
 import { TableDataEditor } from './TableDataEditor.tsx'
@@ -205,7 +205,7 @@ export function ConnectionDetail({ tab }: { readonly tab: DetailTab }): ReactNod
 
   if (connection === undefined || target === undefined) return <div className="dc-panel" style={{ padding: 16 }}><div className="dc-error">该连接已被删除，无法浏览对象。</div></div>
   const supported = snapshot !== undefined && isSupported(snapshot.capabilities, 'catalog.browse')
-  const displayedObjects = (objects.value?.items ?? []).filter((object) => objectFilter.trim() === '' || object.name.toLowerCase().includes(objectFilter.trim().toLowerCase()))
+  const displayedObjects = filterObjects(objects.value?.items ?? [], objectFilter)
   const objectsTruncated = objects.value?.truncated === true
   const objectsError = namespaces.error ?? objects.error
   const objectsLoading = namespaces.loading || objects.loading

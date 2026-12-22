@@ -5,7 +5,7 @@ import { selectActiveDetail, selectActiveSqlTab } from '../store/editorStore.ts'
 import { selectActiveForTab } from '../store/transactionStore.ts'
 import { sameArray } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
-import { connectionAddress, formatDuration } from './helpers.ts'
+import { connectionAddress, formatDuration, transactionErrorForTab } from './helpers.ts'
 import { statementsOf, terminalOf } from '../store/runStore.ts'
 
 const STATE_LABEL: Readonly<Record<string, string>> = { completed: '已完成', failed: '失败', cancelled: '已取消', queued: '排队中', stopping: '正在停止…', running: '执行中' }
@@ -28,6 +28,7 @@ export function StatusBar(): ReactNode {
   const connection = connectionList.find((candidate) => candidate.id === (sqlTab?.targetRef?.connectionId ?? selectedConnectionId))
   const terminal = run === undefined ? undefined : terminalOf(run)
   const transaction = selectActiveForTab(transactionList, sqlTab?.id)
+  const txError = transactionErrorForTab(transactionList, sqlTab?.id)
   const manual = sqlTab !== undefined && manualTabs[sqlTab.id] === true
   const statements = statementsOf(run)
   const duration = terminal !== undefined ? statements.reduce((sum, statement) => sum + (statement.durationMs ?? 0), 0) : undefined
@@ -40,6 +41,7 @@ export function StatusBar(): ReactNode {
       <span data-dc-status-connection="">{connection === undefined ? '未选择连接' : `${connection.name} · ${connectionAddress(connection, drivers)}`}</span>
       {transaction !== undefined && <span data-dc-status-tx="">事务：{transaction.statementCount} 条语句{transaction.busy ? ' · busy' : ''}</span>}
       {transaction === undefined && manual && sqlTab !== undefined && <span className="dc-muted" data-dc-status-tx="manual">手动提交</span>}
+      {txError?.error !== undefined && <span className="dc-error" data-dc-status-tx-error="" title={txError.error.message}>事务错误：{txError.error.message}</span>}
       {stateLabel !== undefined && <span data-dc-run-state={run?.state}>{stateLabel}</span>}
       {duration !== undefined && duration > 0 && <span className="dc-muted" data-dc-status-duration="">耗时 {formatDuration(duration)}</span>}
       {run !== undefined && <span className="dc-muted" data-dc-status-rows="">已取回 {rows} 行{expected > rows ? ` / 首轮 ${expected} 行` : ''}</span>}

@@ -13,7 +13,7 @@ import { selectActiveForTab } from '../store/transactionStore.ts'
 import { aiSessionLayoutKey } from '../store/preferencesStore.ts'
 import { useWorkbench } from './bridge.ts'
 import { useNamespaces, useTargetSnapshot } from './catalog-hooks.ts'
-import { featureReason, isSupported, manifestFor, targetFromConnection, targetKey } from './helpers.ts'
+import { featureReason, isMemoryDatabase, isSupported, manifestFor, targetFromConnection, targetKey } from './helpers.ts'
 import { executeDisabledReason, targetBinding, targetProblemText } from './target-binding.ts'
 import { formatSqlText } from './sql.ts'
 import { isRunLive } from './view-model.ts'
@@ -112,6 +112,9 @@ export function Toolbar(): ReactNode {
           {connectionList.map((item) => <option key={item.id} value={item.id}>{item.name}{item.environment === undefined || item.environment === '' ? '' : ` · ${item.environment}`}{item.readOnly ? ' · 只读' : ''}</option>)}
         </select>
         {workingConnection !== undefined && <EnvTag environment={workingConnection.environment} color={workingConnection.color} />}
+        {workingConnection !== undefined && isMemoryDatabase(workingConnection.options) && (
+          <span className="dc-warn" title="内存数据库：会话关闭、连接断开或插件卸载后数据会丢失" data-dc-memory-hint="">内存库：断开后数据丢失</span>
+        )}
         {capsule !== undefined && target !== undefined && (
           <span className="dc-pill" data-dc-tab-target="" data-dc-tab-target-problem={binding.kind} title="这个 SQL 标签的目标已失效或已变更；连接选择器只影响新建标签，不会悄悄改写它。" style={{ color: 'var(--dsw-alias-state-warn-primary)' }}>{capsule} · {targetConnection?.name ?? target.connectionId} · rev {target.expectedRevision ?? '?'}</span>
         )}

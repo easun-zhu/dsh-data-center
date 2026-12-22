@@ -21,10 +21,11 @@ test('restored editor resolves the selected or caret statement with the same bou
 test('restored formatter only re-cases profile keywords and never rewrites numbers, operators or literals', () => {
   const sql = "select x+1, 'Mixed Case' as label from t where x >= 350 and y <> 'a;b' -- keep\nor z=1;"
   const formatted = formatSqlText(sql, profile, { keywordCase: 'upper', indent: 2 })
-  assert.equal(formatted, "SELECT x+1, 'Mixed Case' AS label\nFROM t\nWHERE x >= 350 AND y <> 'a;b' -- keep\nOR z=1;")
+  // The full formatter breaks a SELECT list item per line and keeps two spaces before a trailing comment.
+  assert.equal(formatted, "SELECT\n  x+1,\n  'Mixed Case' AS label\nFROM t\nWHERE x >= 350 AND y <> 'a;b'  -- keep\nOR z=1;")
   assert.equal(formatted.includes('350 AND'), true)
   const nested = 'select * from (select x from t) as s'
-  assert.equal(formatSqlText(nested, profile, { keywordCase: 'lower', indent: 4 }), 'select *\nfrom (select x\n    from t) as s')
-  assert.equal(formatSqlText(nested, profile, { keywordCase: 'lower', indent: 2 }), 'select *\nfrom (select x\n  from t) as s')
-  assert.equal(formatSqlText(sql, profile, { keywordCase: 'preserve' }), "select x+1, 'Mixed Case' as label\nfrom t\nwhere x >= 350 and y <> 'a;b' -- keep\nor z=1;")
+  assert.equal(formatSqlText(nested, profile, { keywordCase: 'lower', indent: 4 }), 'select * from (select x from t) as s', 'a statement that fits the line limit stays on one line')
+  assert.equal(formatSqlText(nested, profile, { keywordCase: 'lower', indent: 2 }), 'select * from (select x from t) as s')
+  assert.equal(formatSqlText(sql, profile, { keywordCase: 'preserve' }), "select\n  x+1,\n  'Mixed Case' as label\nfrom t\nwhere x >= 350 and y <> 'a;b'  -- keep\nor z=1;")
 })
