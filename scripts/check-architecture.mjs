@@ -14,6 +14,7 @@
  *   R8  every persisted table schema declares schemaVersion
  *   R9  the closed Engine/Flavor/SqlDialect vocabulary and the old domain literal are forbidden
  *   R10 generated RPC bindings are current and the shipped bundle kept wire parameter names
+ *   R11 cordis Service subclasses declare no `#private` member (cordis calls their methods with a Proxy `this`)
  */
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
@@ -195,6 +196,30 @@ for (const file of files(core).concat(files('packages/driver-sdk/src'))) {
 for (const file of files(`${core}/host`)) {
   if (isGenerated(file)) continue
   if (/dsh_data_center(?!_)/.test(stripComments(read(file)))) problems.push(`${show(file)}: the old dsh_data_center domain is not part of v2 (only dsh_data_center_* domains exist)`)
+}
+
+// ---- R11: cordis Service subclasses keep `#private` out of their methods ----------------------------
+// cordis 4 wraps every Service (TypertRemoteService included) in a traceable Proxy and hands each method a
+// shadow Proxy as `this` (createShadowMethod), so a `#member` access fails V8's brand check on every
+// context-mediated call: the workbench mounted fine and every RPC failed with "Receiver must be an instance
+// of class anonymous". TypeScript `private` compiles to prototype methods and survives that receiver.
+const SERVICE_CLASS = /class\s+([A-Za-z_$][\w$]*)\s+extends\s+(?:TypertRemoteService|Service|DatabaseRemoteBase)\b/g
+function braceBody(text, start) {
+  let depth = 0
+  let index = text.indexOf('{', start)
+  for (; index < text.length; index += 1) {
+    if (text[index] === '{') depth += 1
+    else if (text[index] === '}') { depth -= 1; if (depth === 0) break }
+  }
+  return text.slice(start, index + 1)
+}
+for (const file of files(`${core}/host`).concat(drivers.flatMap((dir) => files(`${dir}/src`)))) {
+  if (isGenerated(file)) continue
+  const text = stripComments(read(file))
+  for (const match of text.matchAll(SERVICE_CLASS)) {
+    const member = braceBody(text, match.index).match(/^[ \t]*(?:static[ \t]+)?(?:get[ \t]+|set[ \t]+)?#[A-Za-z_]\w*/m)
+    if (member) problems.push(`${show(file)}: ${match[1]} extends a cordis Service and declares "${member[0].trim()}"; cordis calls Service methods with a Proxy as this, so use TypeScript private instead`)
+  }
 }
 
 if (problems.length > 0) {

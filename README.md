@@ -76,6 +76,7 @@ npm run stage         # 输出可安装 folder：stage/dsh-data-center 及四个
 - Client 不得 import SDK `./runtime`、DriverPack、Host 或 Node 内置；只可用 `./wire` 类型和 `./cells` 纯运算层。
 - RPC 方法、参数 schema、返回 schema、Client descriptor 全部由 `packages/data-center/src/shared/api.ts` 生成；生成物过期是构建失败。
 - 旧 `Engine` / `Flavor` / `SqlDialect` 封闭词汇、旧 `dsh_data_center` 域字面量在 v2 源码中被禁止。
+- cordis Service 子类（Remote 控制器）不得声明 `#` 私有成员：cordis 通过上下文调用服务方法时以 Proxy 作为 `this`，`#` 成员会触发 V8 品牌检查（`Receiver must be an instance of class anonymous`）；用 TypeScript `private`（R11，`test/remote-receiver.test.ts` 守护）。
 
 ## 使用
 

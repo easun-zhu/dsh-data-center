@@ -24,6 +24,13 @@ function remoteError(code: string, message: string, details: unknown): RemoteErr
   return new RemoteError(code as never, message, details as never)
 }
 
+/**
+ * Base of the generated Remote controller. cordis 4 hands every Service method a shadow Proxy as `this`
+ * (createShadowMethod in @deepseek-ai/cordis: a method fetched through a context sees the caller's context),
+ * so this class and its subclasses must never declare `#private` members: the brand check on a Proxy
+ * receiver throws "Receiver must be an instance of class anonymous" on every context-mediated call.
+ * TypeScript `private` compiles to prototype methods and is safe; check-architecture R11 enforces this.
+ */
 export abstract class DatabaseRemoteBase extends TypertRemoteService {
   protected readonly routes: Promise<RemoteRoutes>
 
@@ -31,14 +38,14 @@ export abstract class DatabaseRemoteBase extends TypertRemoteService {
     super(ctx, 'database')
     this.routes = openRemoteRoutes(ctx, config)
     void this.routes.catch((error) => {
-      this.#log(`database: runtime open failed: ${error instanceof Error ? error.message : String(error)}`, 'error')
+      this.logRuntime(`database: runtime open failed: ${error instanceof Error ? error.message : String(error)}`, 'error')
     })
-    ctx.effect(() => () => this.routes.then((routes) => routes.shutdown()).catch((error) => { this.#log(`database: runtime shutdown failed: ${String(error)}`, 'warn') }), 'database: remote runtime shutdown')
+    ctx.effect(() => () => this.routes.then((routes) => routes.shutdown()).catch((error) => { this.logRuntime(`database: runtime shutdown failed: ${String(error)}`, 'warn') }), 'database: remote runtime shutdown')
   }
 
   get kernel(): Promise<RuntimeKernelLike> { return this.routes.then((routes) => routes.kernel) }
 
-  #log(message: string, level: 'warn' | 'error'): void {
+  private logRuntime(message: string, level: 'warn' | 'error'): void {
     try {
       const logger = (this.ctx as unknown as { logger?: Record<string, (message: string) => void> }).logger
       logger?.[level]?.(message)
@@ -53,17 +60,17 @@ export abstract class DatabaseRemoteBase extends TypertRemoteService {
   }
 
   /** One audit record per audited route: actor, action, outcome (ok/failed/denied/cancelled), duration, error kind. */
-  async #audit(spec: RouteSpec, caller: OwnerRef, outcome: AuditRecord['outcome'], startedAt: number, error?: unknown): Promise<void> {
+  private async audit(spec: RouteSpec, caller: OwnerRef, outcome: AuditRecord['outcome'], startedAt: number, error?: unknown): Promise<void> {
     if (spec.audit === undefined) return
     const record: AuditRecord = {
       at: Date.now(), actor: caller, action: spec.audit, outcome, durationMs: Math.max(0, Date.now() - startedAt),
       ...(error === undefined ? {} : { errorKind: error instanceof DomainError ? error.code : 'database/internal' }),
     }
-    try { (await this.routes).kernel.audit.append(record).catch((writeError) => { this.#log(`db.audit.write-failed: ${String(writeError)}`, 'warn') }) }
-    catch (error) { this.#log(`db.audit.write-failed: ${String(error)}`, 'warn') }
+    try { (await this.routes).kernel.audit.append(record).catch((writeError) => { this.logRuntime(`db.audit.write-failed: ${String(writeError)}`, 'warn') }) }
+    catch (error) { this.logRuntime(`db.audit.write-failed: ${String(error)}`, 'warn') }
   }
 
-  #outcomeOf(error: unknown): AuditRecord['outcome'] {
+  private outcomeOf(error: unknown): AuditRecord['outcome'] {
     if (error instanceof DomainError) return DENIED_CODES.has(error.code) ? 'denied' : error.code === 'database/cancelled' ? 'cancelled' : 'failed'
     return 'failed'
   }
@@ -95,10 +102,10 @@ export abstract class DatabaseRemoteBase extends TypertRemoteService {
       if (!checked.success) {
         throw new DomainError('database/internal', `Route "${key}" returned an invalid value: ${checked.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ')}`)
       }
-      await this.#audit(spec, caller, 'ok', startedAt)
+      await this.audit(spec, caller, 'ok', startedAt)
       return checked.data
     } catch (error) {
-      if (caller !== undefined && spec?.audit !== undefined) await this.#audit(spec, caller, this.#outcomeOf(error), startedAt, error)
+      if (caller !== undefined && spec?.audit !== undefined) await this.audit(spec, caller, this.outcomeOf(error), startedAt, error)
       throw toRemoteError(error)
     }
   }
@@ -124,7 +131,7 @@ export abstract class DatabaseRemoteBase extends TypertRemoteService {
       routes = await this.routes
       caller = this.caller()
     } catch (error) {
-      if (caller !== undefined && found?.audit !== undefined) await this.#audit(found, caller, this.#outcomeOf(error), startedAt, error)
+      if (caller !== undefined && found?.audit !== undefined) await this.audit(found, caller, this.outcomeOf(error), startedAt, error)
       throw toRemoteError(error)
     }
     // The try block above threw unless `found` is a stream route.
@@ -140,11 +147,11 @@ export abstract class DatabaseRemoteBase extends TypertRemoteService {
         yield checked.data
       }
     } catch (error) {
-      await this.#audit(spec, caller, this.#outcomeOf(error), startedAt, error)
+      await this.audit(spec, caller, this.outcomeOf(error), startedAt, error)
       audited = true
       throw toRemoteError(error)
     } finally {
-      if (!audited) { await this.#audit(spec, caller, signal.aborted ? 'cancelled' : 'ok', startedAt); audited = true }
+      if (!audited) { await this.audit(spec, caller, signal.aborted ? 'cancelled' : 'ok', startedAt); audited = true }
     }
   }
 }
