@@ -102,7 +102,7 @@ function SettingsEntry(props: EntryProps): ReactNode {
     return store
   }, [api])
   useEffect(() => { void preferences.load() }, [preferences])
-  return createElement(ErrorBoundary, { report: props.report }, createElement(SettingsView, { preferences }))
+  return createElement(ErrorBoundary, { report: props.report }, createElement(SettingsView, { preferences, api }))
 }
 function ConversationEntry(props: Parameters<typeof EmbeddedConversationEntry>[0]): ReactNode {
   return createElement(ErrorBoundary, { report: props.report }, createElement(EmbeddedConversationEntry, props))

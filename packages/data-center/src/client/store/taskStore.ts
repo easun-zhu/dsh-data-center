@@ -38,7 +38,7 @@ export interface TaskStore {
   cancelTask(taskId: string): Promise<void>
   deleteArtifact(artifact: TaskArtifact): Promise<void>
   downloadArtifact(artifact: TaskArtifact): Promise<void>
-  startExport(tabId: string, format: ExportTaskRequest['format'], sqlOverride?: string): Promise<void>
+  startExport(tabId: string, format: ExportTaskRequest['format'], sqlOverride?: string, options?: { readonly table?: string; readonly rowsPerInsert?: number }): Promise<void>
 }
 
 const POLL_MS = 1000
@@ -112,13 +112,13 @@ export function createTaskStore(deps: TaskStoreDependencies): TaskStore {
         deps.saveFile(merged, artifact.mime, artifact.filename)
       } catch (cause) { state.update((current) => ({ ...current, error: toUiError(cause) })) }
     },
-    startExport: async (tabId, format, sqlOverride) => {
+    startExport: async (tabId, format, sqlOverride, options) => {
       const source = deps.exportTarget(tabId)
       if (source === undefined) { deps.onError(tabId, { code: 'client/no-target', message: '请先给这个 SQL 标签绑定连接目标。' }); return }
       const sql = sqlOverride ?? source.sql
       if (sql.trim() === '') { deps.onError(tabId, { code: 'client/validation', message: '没有可导出的 SQL。' }); return }
       try {
-        const task = await deps.api.startExport({ target: source.target, sql, format })
+        const task = await deps.api.startExport({ target: source.target, sql, format, ...(options?.table === undefined ? {} : { table: options.table }), ...(options?.rowsPerInsert === undefined ? {} : { rowsPerInsert: options.rowsPerInsert }) })
         state.update((current) => ({ ...current, tasks: [task, ...current.tasks.filter((candidate) => candidate.id !== task.id)], error: undefined }))
         deps.ui.setOverlay('tasks')
         deps.ui.notify(`已创建导出任务 ${task.id}`)

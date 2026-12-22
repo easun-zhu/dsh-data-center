@@ -44,6 +44,11 @@ driver-{mysql,postgres,sqlite,oracle}  (independent bundles)
 - **权威目标**：Client 只发 `TargetRequest`。Host 由当前连接记录、凭据和绑定重建 `TargetScope` 与 generation；改连接/凭据/驱动/策略会 fence 旧 generation，使审批、表编辑预览和结果续取失效。
 - **受管运行时**：一次租约对应一条专用物理会话；v2 不做通用连接池。`LeaseTable` 是租约的唯一账本（容量预留即入账，所有计数都是派生视图）；对会话与 facet 的每一次调用都经 `ConnectionManager.use()`——busy 相位、可用性守卫与错误分类只在这一处。执行 worker 与 RPC 流、工具调用解耦，事件有 seq 的有界 journal；取消必须等驱动确认或超过宽限后销毁会话才终态。`session.close()`、游标关闭、事务控制与 shutdown 全部有 deadline（`connections.closeTimeoutMs`）：挂起的驱动被放弃到 zombie 列表，永远钉不住 run、槽位或卸载。所有定时器归 `DeadlineScheduler` 一处，卸载时统一清理。
 - **任务只有一条执行路径**：导出任务的 SQL 作为 supervisor 的 stream run（`sink` 逐批写入产物文件）执行，`TaskCenter` 只管准入、状态、事件与产物，不再自己持有租约、取消或 grace 逻辑。
+- **namespace 作用于运行连接**：`target.namespace` 不只是目录过滤——MySQL 以该库打开物理连接（`packages/driver-mysql/src/config.ts`），PostgreSQL 连接后 `SET search_path`（`driver-postgres/src/runtime.ts`），Oracle `ALTER SESSION SET CURRENT_SCHEMA`（`driver-oracle/src/runtime.ts`）；未限定的表名在目录、SQL 标签与 Agent 绑定三处解析到同一位置。
+- **语句切分只有一份**：`packages/data-center/src/shared/sql-boundaries.ts` 由 Host（`host/application/query-rules.ts`）与 Client（当前语句高亮、格式化词法）共用；按括号深度切分，Oracle 匿名块与 `q'[…]'`、`CREATE <例程>` 体的 `BEGIN…END` 嵌套（manifest `routineObjectKeywords`）整体为一条，未闭合注释/字面量与全角 `；` fail-closed 为 `database/bad-request`。`WITH` 按体分类：纯 CTE 读为 read，体内含 INSERT/UPDATE/DELETE/MERGE 归入对应 DML。
+- **表编辑乐观并发**：`EditOperation.expected` 把原行值加进 UPDATE/DELETE 的 WHERE（`packages/driver-sdk/src/edit.ts`），方言可声明 `comparable`（Oracle 排除 LOB）；零影响行报 `database/edit-conflict` 并回滚（`host/application/edit.ts`）。
+- **Remote 只接受 owner**：`host/remote/base.ts` 拒绝非 owner principal（Agent 走 `db_*` 工具与审批门）；`ROUTES` 声明 `audit` 的路由由 Remote 层统一记录 actor/outcome/时长/错误码与 `detail`（仅 id/name/kind/role 等标识，不含 SQL、选项或秘密）；非 DomainError 的路由失败把堆栈写入 Host 日志。info 级事件 `db.connection.open / db.run.finish / db.run.cancel / db.task.transition / db.kernel.open / db.shutdown.done`。
+- **AI 工具预算**：四工具各自声明 `required` 与参数白名单（`host/agent-tools.ts`）；`db_read.maxRows`（1–500，默认 200）冻结进 `PreparedManifest` 并同时作为 run 与 fetch 预算；结果单元格超过 2048 字裁剪（`cellsClipped`），`hasMore` 含预算截断。
 - **可保留的浏览会话**：显式连接只保留一条 `pinned-browse` 给短元数据读取，默认空闲 15 分钟释放、全局上限 4 条，计入现有会话配额；运行、事务、游标、导出仍各自按需开关。断开是连接级取消，不删除保存的连接，也不改变它的 generation id。
 - **结果所有权**：只有自动提交 run 的最后一条语句可以保留游标；终态前把租约交给 `ResultSourceManager`，事件标 `held-for-result-feed`。结果 TTL 固定，读缓冲页不续期；结果源空闲只关闭源并释放连接。
 - **持久化**：`dsh_data_center_control`、`_workspace`、`_history`、`_tasks` 四个新域；域 version 1，每条记录 `schemaVersion: 1`，用户导入导出格式 version 2。旧 `dsh_data_center` 域不被打开或读取。
@@ -51,7 +56,7 @@ driver-{mysql,postgres,sqlite,oracle}  (independent bundles)
 - **长任务**：导出由 `TaskCenter` 的 worker 执行，产物是 `TaskArtifact`；重开页面按 task id 继续看，终态产物可重新下载，取消/失败删除半成品；重启把非终态任务标为 `interrupted` 而不重放 SQL。
 - **审计/历史/日志/指标分离**：用户历史可清空/关闭；日志使用 `ctx.logger` 字段；指标为快照（含 zombie 会话与各计数器）；审计是 append-only JSONL，三类来源都会落盘——run/任务终态、凭据变更元事件，以及 `ROUTES` 里声明了 `audit` 的安全相关 RPC（连接增删测/导入导出、kill 会话、事务提交回滚、explain、表编辑应用、AI 策略、会话绑定、导出任务、产物下载/删除）由 Remote 层统一记录 actor/outcome/时长/错误码，应用服务无法遗漏。无旧诊断域写入和 `clientTrace` 写入口。
 
-更详细的契约、默认值和阶段划分见 [架构改造方案](<docs/dsh-data-center-架构改造方案.md>)。
+更详细的契约、默认值和阶段划分见 [架构改造方案](<docs/dsh-data-center-架构改造方案.md>)；每产品 × 能力的支持情况、Client 能力清单、Config 默认值与 RPC 方法表见 [支持矩阵 v2](<docs/数据库管理插件-支持矩阵-v2.md>)。
 
 ## 开发
 
@@ -83,21 +88,26 @@ npm run stage         # 输出可安装 folder：stage/dsh-data-center 及四个
 ### 连接与查询
 
 1. 打开数据工作台，在连接页新建连接。表单完全由已安装驱动的 `ProductManifest.fields/secretSlots` 渲染；端口默认值、认证方式与产品字段不在 Client 中写死。
-2. 新建 SQL 标签时它继承当前连接为**显式 `targetRef`**（`connectionId / namespace / expectedRevision`）。以后切换连接选择器不会改变它。连接被改名/改库/轮换凭据/卸载驱动后，标签保留文本并提示目标已变更，由用户显式重绑。
+2. 新建 SQL 标签时它继承当前连接为**显式 `targetRef`**（`connectionId / namespace / expectedRevision`）。以后切换连接选择器不会改变它。连接被改名/改库/轮换凭据/卸载驱动后，标签保留文本并提示目标已变更，由用户显式重绑。**`namespace` 作用于执行连接**：MySQL 以该库打开连接、PostgreSQL 连接后 `SET search_path`、Oracle `ALTER SESSION SET CURRENT_SCHEMA`，所以未限定的表名在该标签的执行、对象浏览和 Agent 绑定里都解析到同一处（AI 输入框的 `@连接名/命名空间` 走同一机制）。
 3. 结果网格只消费规范 `ColumnMetadata` 与 `CellValue`；“继续获取”受 `result.continue` 能力与预算约束，过期/失效源显示关闭原因。
 4. 工具栏入口按 `EffectiveCapabilities` 显示/禁用；未知或不可用能力不能靠 UI 绕过，Host 仍会拒绝。
+5. `startRun` 接受 `stopOnError`（默认 `true`）：一条语句失败即停止，后续语句标 `skipped`；设为 `false` 则每条语句自己的失败（语法、约束等）被记录后继续执行剩余语句并逐条报告——取消、超时与会话级致命错误仍会终止整个 run。
 
 ### 事务
 
-事务由 Host 持有并通过 `beginTransaction` 以 SQL tab 的 `owner` 绑定。同一事务租约是 FIFO 互斥队列；`commitTransaction` / `rollbackTransaction` 在 busy 时返回 `database/tx-busy`。取消、超时或断连导致状态不明时事务进入 `lost`，不会继续宣称仍可提交。事务内不保留交互式游标。
+事务由 Host 持有并通过 `beginTransaction` 以 SQL tab 的 `owner` 绑定。同一事务租约是 FIFO 互斥队列；`commitTransaction` / `rollbackTransaction` 在 busy 时返回 `database/tx-busy`。取消、超时或断连导致状态不明时事务进入 `lost`，不会继续宣称仍可提交。事务内不保留交互式游标。`watchTransactions(afterSeq)` 以带 seq 的事件流推送每条受管事务的状态变化（settled / lost / idle-rolled-back / disposed），刷新或重开页面可从 `afterSeq` 重放对账。
+
+### 历史与诊断
+
+手动执行的 SQL 进入本机历史（默认开、设置里可关），按连接过滤、分页读取；可放回新标签、重跑、复制、`deleteHistory(id)` 删单条或 `clearHistory()` 清空；AI 工具运行不记历史。设置/诊断页读取 `diagnostics()`：运行时指标快照（会话 / 活跃与排队 run / 结果源 / 事务 / 任务队列 / zombie 会话 / 各计数器）、生效 Config 及其范围与来源、驱动目录与版本。
 
 ### 导出任务与产物
 
-“导出 CSV / JSONL”创建 `TaskCenter` 的 export 任务：独立租约从头流式消费 SQL，先写临时文件，成功后原子改名并登记 `TaskArtifact`。下载通过可取消的 `downloadArtifact` 流分块读取；过期/删除后返回 `database/artifact-expired` 或 `not-found`。任务不依赖页面是否仍打开。
+结果上方「导出」菜单创建 `TaskCenter` 的 export 任务，格式 `csv | jsonl | json | insert`（Host 侧已全部支持；结果区下拉当前列出 CSV / JSONL，`json` / `insert` 的入口与表名、行数输入框正在接线）：独立租约从头流式消费 SQL，先写临时文件，成功后原子改名并登记 `TaskArtifact`。CSV 带 UTF-8 BOM 并使用 CRLF 行尾（Excel 直接识别为 UTF-8）；`insert` 需填目标表名，按方言自己的字面量渲染，`rowsPerInsert` 1–1000（默认 100）。格式写入器在 `packages/data-center/src/host/runtime/export-writer.ts`。下载通过可取消的 `downloadArtifact` 流分块读取；过期/删除后返回 `database/artifact-expired` 或 `not-found`。任务不依赖页面是否仍打开。另有本地即时导出（不经任务）的 7 种格式：CSV（BOM + CRLF）/ JSON / Markdown / INSERT / HTML / XML / XLSX，作用于当前视图或全部已取回行（`client/workbench/exporters.ts`）。
 
 ### DBA 工具（`database-dba` 预设）
 
-`dsh-data-center/tools` 只在该预设中挂载 `db_inspect`、`db_read`、`db_explain`、`db_execute`。会话的目标来自 Host 的 `SessionBinding`（primary 或只读 comparison），不由模型参数伪造授权。写工具只在 `tools/pre-execute` 冻结一次 `PreparedManifest`（完整 scope/generation、binding revision、policy revision、SQL 切片与摘要）；通过标准 DSH 审批的 `ask` 后，execute 体只消费同一调用标识的 manifest 一次。体内没有第二个 `approval.request`，也不复制 DSH `approval policy = never` 判断。目标、策略或 SQL 任何变化都返回 `approval-stale`。
+`dsh-data-center/tools` 只在该预设中挂载 `db_inspect`、`db_read`、`db_explain`、`db_execute`。会话的目标来自 Host 的 `SessionBinding`（primary 或只读 comparison），不由模型参数伪造授权；模型也不能用参数覆盖 Host 绑定的 namespace。四个工具各自声明 `required` 与参数白名单（`additionalProperties: false`）：`db_inspect` 读元数据（`kind: 'objects' | 'routines' | 'sessions'` 选择分区，可带 `object` 看结构/DDL）；`db_read` 只接受分类为 read 的语句，`maxRows`（1–500，默认 200）冻结进 manifest 并同时作为 run 与 fetch 预算，单元格超过 2048 字裁剪并标 `cellsClipped`；`db_explain` 恰一条语句，`analyze` 只对只读语句放行；`db_execute` 逐条过 AI 策略且拒绝事务控制；`db_read` / `db_execute` 都接受 `stopOnError`（默认 true，false 时逐条报告结果）。写工具只在 `tools/pre-execute` 冻结一次 `PreparedManifest`（完整 scope/generation、binding revision、policy revision、SQL 切片、`maxRows` 与摘要）；通过标准 DSH 审批的 `ask` 后，execute 体只消费同一调用标识的 manifest 一次。体内没有第二个 `approval.request`，也不复制 DSH `approval policy = never` 判断。目标、策略或 SQL 任何变化都返回 `approval-stale`。
 
 ## 配置
 
@@ -133,7 +143,8 @@ npm run stage         # 输出可安装 folder：stage/dsh-data-center 及四个
 ## 测试与限制
 
 - `test/runtime-*.test.ts` 使用假驱动/内存存储验证：提前退流、取消确认宽限、超时、generation 失效、事务 FIFO 与 busy、结果续取/释放、表编辑 digest 重放、凭据轮换/中文连接名、导出任务/产物等。`test/runtime-contract.test.ts` 覆盖方案 §12.2 的其余场景：多语句游标与 held-for-result-feed 交接、配额/排队/取消 queued、容量等待者取消后不饿死、事件 ring 淘汰后的 resync、不可取消语句下的 shutdown、`close()` 挂起的 zombie 会话、断连销毁、拨号超时、事务按 generation 绑定与空闲回滚、导出取消不留半成品文件。
+- `test/query-rules.test.ts` 钉住共用切分器与分类规则：字符串/注释/标识符内的 `;`、CTE 按体分类、Oracle 匿名块与例程体不被内部 `;` 切断、`q'[…]'` 与括号内分号、未闭合/全角 `；` fail-closed、风险正则只读词法骨架。`test/edit.test.ts` 覆盖乐观并发（`expected` 进 WHERE、零影响行 → `edit-conflict`）。`test/agent-tools.test.ts` 覆盖审批门端到端（manifest 只消费一次、`maxRows` 冻结、参数白名单）。`test/remote-receiver.test.ts` 守护 cordis Proxy `this` 下 Remote 控制器不得声明 `#` 私有成员。
 - 四项恢复能力另有纯模型与 Host 测试：连接 pin 的去重/复用/idle/断开/配额，MySQL/OceanBase、PostgreSQL、Oracle 计划归一化，唯一键确认与 apply 重核，工具元数据有界投影和卡片降级。
 - 四个 DriverPack 各自接入 SDK 的 `runContractSuite`（每个声明的能力必须有对应 facet 且 probe 为 supported/带 reason 的 unavailable，不可用能力调用必须返回带 `featureId` 的 `unsupported`，返回值逐项 zod 校验）并有自己的单元测试；SQLite 的测试直接用真实 `node:sqlite` 子进程验证执行、取消、游标、事务、catalog 与编辑 DDL。
-- 真实 MySQL/PostgreSQL/Oracle 服务器矩阵不在默认 CI 中强依赖；没有真实库凭证时，这些驱动的单元测试用 mock/纯算法覆盖 manifest、SQL、类型与错误分类。部署到真实库前应按各包 README/测试运行对应集成测试。
+- 真实服务器矩阵是**环境变量门控**的 `test/integration/*.integration.test.ts`：`DC_MYSQL_URL`（MySQL 8.x）、`DC_PG14_URL`（PostgreSQL 14，下限）、`DC_PG17_URL`（PostgreSQL 17）、`DC_ORACLE_URL`（Oracle Thin）、`DC_OB_URL`（OceanBase MySQL 模式）、`DC_OB_ORACLE_URL`（OceanBase Oracle 模式，形如 `oracle://USER%40TENANT%23CLUSTER@host:2883/service`）。未设置的变量对应的测试文件会**显式 skip**，skip 原因写明缺失的变量名；因此默认 `npm test` 不依赖任何真实库，设了变量就会跑对应的真库矩阵。没有变量时，四个驱动的单元测试用 mock/纯算法覆盖 manifest、SQL、类型与错误分类（`test/drivers/*.test.ts`），SQLite 的测试始终用真实 `node:sqlite` 子进程。
 - 已明确不在 v2：通用连接池、第三方不受信 DriverPack、DSH `ctx.jobs` 式持久重放、自动兼容旧 profile 数据或旧 import。数据编辑仅对驱动给出稳定 row identity 且列可编辑的对象开放；未知/opaque 类型只读。

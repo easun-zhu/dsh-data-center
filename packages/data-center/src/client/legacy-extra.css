@@ -73,3 +73,10 @@
   .dc-toolbar { padding-left: 6px; padding-right: 6px; }
   .dc-header { padding-left: 6px; padding-right: 6px; }
 }
+
+/* Settings → 运行状态（诊断）: stacked compact tables; numbers right-aligned in tabular digits. */
+.dc-diag { display: flex; flex-direction: column; gap: 4px; }
+.dc-diag-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.dc-diag-caption { padding-top: 6px; }
+.dc-diag-num { text-align: right; font-variant-numeric: tabular-nums; }
+.dc-diag-wrap { white-space: normal; overflow-wrap: anywhere; }

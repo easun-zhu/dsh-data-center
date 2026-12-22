@@ -1,4 +1,4 @@
-import type { OwnerRef, TargetRequest, TransactionId, TransactionView } from '../../shared/types.ts'
+import type { OwnerRef, TargetRequest, TransactionEvent, TransactionId, TransactionView } from '../../shared/types.ts'
 import { DomainError } from '../errors.ts'
 import type { ConnectionResolver } from './connections.ts'
 import type { CapabilityService } from './capabilities.ts'
@@ -19,6 +19,7 @@ export class TransactionService {
   }
   get(id: TransactionId): TransactionView | undefined { return this.#transactions.get(id) }
   list(): readonly TransactionView[] { return this.#transactions.list() }
+  watch(afterSeq: number, signal: AbortSignal): AsyncIterable<TransactionEvent> { return this.#transactions.watch(afterSeq, signal) }
   commit(id: TransactionId): Promise<TransactionView> { return this.#transactions.commit(id) }
   rollback(id: TransactionId): Promise<TransactionView> { return this.#transactions.rollback(id) }
 }

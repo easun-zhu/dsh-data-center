@@ -24,10 +24,13 @@ export class TaskService {
     const slices = splitSql(request.sql, definition.manifest.authoring)
     if (slices.length !== 1) throw new DomainError('database/bad-request', 'An export accepts exactly one read statement.')
     if (slices[0]!.risk !== 'read') throw new DomainError('database/permission-denied', 'Only read statements can be exported.')
+    if (request.format === 'insert' && (request.table === undefined || request.table.trim() === '')) throw new DomainError('database/bad-request', 'An INSERT export needs the target table name.')
     return this.#tasks.startExport({
       definition, owner: actor, sql: slices[0]!.sql, format: request.format,
       ...(request.filename === undefined ? {} : { filename: request.filename }),
       ...(request.maxRows === undefined ? {} : { maxRows: request.maxRows }),
+      ...(request.table === undefined ? {} : { table: request.table }),
+      ...(request.rowsPerInsert === undefined ? {} : { rowsPerInsert: request.rowsPerInsert }),
       title: `Export ${request.format.toUpperCase()}`,
     })
   }

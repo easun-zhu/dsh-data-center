@@ -34,6 +34,8 @@ export class PreferencesService {
     return this.get()
   }
   listHistory(request: HistoryListRequest): HistoryList { return this.#history.list(request) }
+  /** User history is the user's: one entry may be removed without touching the rest or the audit log. */
+  async deleteHistory(id: string): Promise<void> { await this.#history.delete(id) }
   async clearHistory(): Promise<void> { await this.#history.clear() }
   async flush(): Promise<void> { await this.#writes }
 }

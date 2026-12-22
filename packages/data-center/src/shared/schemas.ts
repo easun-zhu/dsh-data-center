@@ -77,6 +77,14 @@ export const connectionsExportSchema = z.object({
     secretBindings: z.record(z.string(), secretBindingSchema), readOnly: z.boolean(), environment: z.string().optional(), color: connectionColorSchema,
   })),
 }) as unknown as z.ZodType<T.ConnectionsExport>
+export const connectionsImportOptionsSchema = z.object({ overwrite: z.boolean().optional() }) as unknown as z.ZodType<T.ConnectionsImportOptions>
+export const connectionsImportResultSchema = z.object({
+  imported: z.array(connectionViewSchema),
+  skipped: z.array(z.object({
+    index: z.number().int().nonnegative(), name: z.string(), detail: z.string().optional(),
+    reason: z.enum(['driver-missing', 'product-missing', 'invalid', 'duplicate-name']),
+  })),
+}) as unknown as z.ZodType<T.ConnectionsImportResult>
 
 /* targets */
 export const targetRequestSchema = z.object({
@@ -158,6 +166,10 @@ export const transactionViewSchema = z.object({
 }) as unknown as z.ZodType<T.TransactionView>
 export const transactionBeginRequestSchema = z.object({ target: targetRequestSchema, owner: actorSchema, label: z.string().optional() }) as unknown as z.ZodType<T.TransactionBeginRequest>
 export const transactionRefSchema = z.object({ transactionId: z.string() }) as unknown as z.ZodType<T.TransactionRef>
+export const transactionEventSchema = z.object({
+  seq: z.number().int().nonnegative(), at: z.number(), type: z.literal('tx/state'), transactionId: z.string(),
+  state: z.enum(['active', 'settling', 'disposed', 'lost']), action: z.enum(['begin', 'commit', 'rollback', 'idle-rollback', 'lost']), error: failureSchema.optional(),
+}) as unknown as z.ZodType<T.TransactionEvent>
 
 /* catalog */
 export const catalogListRequestSchema = z.object({ target: targetRequestSchema }) as unknown as z.ZodType<T.CatalogListRequest>
@@ -293,7 +305,10 @@ export const taskEventSchema = z.union([
   z.object({ ...taskEventBase, type: z.literal('task/terminal'), state: z.enum(['succeeded', 'failed', 'cancelled', 'interrupted']), error: failureSchema.optional(), artifacts: z.array(z.object({}).passthrough()) }),
 ]) as unknown as z.ZodType<T.TaskEvent>
 export const taskStatusViewSchema = z.object({ task: taskViewSchema, events: z.array(taskEventSchema), nextSeq: z.number(), minSeq: z.number(), resyncRequired: z.boolean().optional() }) as unknown as z.ZodType<T.TaskStatusView>
-export const exportTaskRequestSchema = z.object({ target: targetRequestSchema, sql: z.string().min(1), format: z.enum(['csv', 'jsonl']), filename: z.string().max(120).optional(), maxRows: z.number().int().positive().optional() }) as unknown as z.ZodType<T.ExportTaskRequest>
+export const exportTaskRequestSchema = z.object({
+  target: targetRequestSchema, sql: z.string().min(1), format: z.enum(['csv', 'jsonl', 'json', 'insert']), filename: z.string().max(120).optional(),
+  maxRows: z.number().int().positive().optional(), table: z.string().max(256).optional(), rowsPerInsert: z.number().int().min(1).max(1000).optional(),
+}) as unknown as z.ZodType<T.ExportTaskRequest>
 export const taskRequestSchema = z.object({ taskId: z.string() }) as unknown as z.ZodType<T.TaskRequest>
 export const taskListSchema = z.object({ tasks: z.array(taskViewSchema) }) as unknown as z.ZodType<T.TaskList>
 export const taskArtifactListSchema = z.object({ items: taskViewRawSchema.shape.artifacts }) as unknown as z.ZodType<T.TaskArtifactList>
@@ -306,7 +321,7 @@ export const downloadArtifactRequestSchema = z.object({ artifactId: z.string(), 
 
 /* observability */
 export const metricsSnapshotSchema = z.object({
-  at: z.number(), openSessions: z.number(), busySessions: z.number(), idleSessions: z.number(), activeRuns: z.number(),
+  at: z.number(), openSessions: z.number(), busySessions: z.number(), idleSessions: z.number(), zombieSessions: z.number(), activeRuns: z.number(),
   queuedRuns: z.number(), resultSources: z.number(), activeTransactions: z.number(), taskQueue: z.number(),
   generations: z.array(z.object({ id: z.string(), connectionId: z.string(), state: z.string(), leases: z.number() })),
   counters: z.record(z.string(), z.number()),

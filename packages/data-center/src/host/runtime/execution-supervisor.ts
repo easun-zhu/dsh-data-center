@@ -267,6 +267,7 @@ export class ExecutionSupervisor {
 
       for (let index = 0; index < run.plan.statements.length; index += 1) {
         if (run.cancelReason !== undefined) throw new CancellationSignal()
+        try {
         const planned = run.plan.statements[index]!
         const summary = run.statements[index]!
         const lease = run.lease
@@ -359,6 +360,13 @@ export class ExecutionSupervisor {
           })
         }
         if (run.plan.transactionId !== undefined) this.#transactions.noteStatement(run.plan.transactionId, 1)
+        } catch (error) {
+          // stopOnError=false: a statement's own failure (syntax, constraint, …) is recorded and the batch
+          // continues; cancellation and session-fatal failures still end the run here.
+          const failure = failureOf(error)
+          if (run.plan.options.stopOnError !== false || run.cancelReason !== undefined || error instanceof CancellationSignal || isFatalDriverFailure(failure)) throw error
+          this.#markCurrentFailed(run, failure)
+        }
       }
     } catch (error) {
       if (run.cancelReason !== undefined) {

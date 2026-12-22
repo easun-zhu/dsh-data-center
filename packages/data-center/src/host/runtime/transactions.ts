@@ -9,7 +9,7 @@
 import { randomUUID } from 'node:crypto'
 import type { TransactionFacet } from '@dsh-data-center/driver-sdk/runtime'
 import type {
-  OwnerRef, RunFailure, TargetScope, TransactionId, TransactionState, TransactionView,
+  OwnerRef, RunFailure, TargetScope, TransactionEvent, TransactionId, TransactionState, TransactionView,
 } from '../../shared/types.ts'
 import { DomainError, driverFailure, errorMessage } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
@@ -76,6 +76,10 @@ export class TransactionManager {
   readonly #byOwner = new Map<string, TransactionId>()
   /** begin() calls in flight per owner, so two concurrent begins never open two transactions. */
   readonly #opening = new Map<string, Promise<TransactionView>>()
+  /** Ordered journal of every state change (begin, settle, idle rollback, lost); replayed by watchers. */
+  readonly #journal: TransactionEvent[] = []
+  readonly #watchers = new Set<() => void>()
+  #nextSeq = 1
   readonly #connections: ConnectionManager
   readonly #config: () => RuntimeConfig
   readonly #now: () => number
@@ -104,6 +108,41 @@ export class TransactionManager {
     if (entry !== undefined && entry.state === 'active') {
       entry.statementCount += count
       entry.lastUsedAt = this.#now()
+    }
+  }
+
+  #emit(entry: TransactionEntry, action: TransactionEvent['action'], error?: RunFailure): void {
+    const event: TransactionEvent = {
+      seq: this.#nextSeq++, at: this.#now(), type: 'tx/state', transactionId: entry.id, state: entry.state, action,
+      ...(error === undefined ? {} : { error }),
+    }
+    this.#journal.push(event)
+    while (this.#journal.length > this.#config().query.eventLogEntries) this.#journal.shift()
+    for (const wake of this.#watchers) wake()
+  }
+
+  /** Events after `afterSeq`; `resyncRequired` when that position was already evicted (reconcile with list()). */
+  status(afterSeq = 0): { readonly events: readonly TransactionEvent[]; readonly minSeq: number; readonly nextSeq: number; readonly resyncRequired: boolean } {
+    const minSeq = this.#journal[0]?.seq ?? this.#nextSeq
+    return { events: this.#journal.filter((event) => event.seq > afterSeq), minSeq, nextSeq: this.#nextSeq, resyncRequired: afterSeq < minSeq - 1 }
+  }
+
+  /** Replays the journal from `afterSeq`, then follows live changes until `signal` aborts or the manager closes. */
+  async *watch(afterSeq = 0, signal: AbortSignal): AsyncIterable<TransactionEvent> {
+    let cursor = afterSeq
+    while (!signal.aborted && !this.#closed) {
+      const status = this.status(cursor)
+      if (status.resyncRequired) throw new DomainError('database/events-resync-required', 'Some transaction events were evicted; reconcile with listTransactions.', { minSeq: status.minSeq })
+      for (const event of status.events) {
+        cursor = event.seq
+        yield event
+        if (signal.aborted) return
+      }
+      await new Promise<void>((resolve) => {
+        const wake = (): void => { this.#watchers.delete(wake); signal.removeEventListener('abort', wake); resolve() }
+        this.#watchers.add(wake)
+        signal.addEventListener('abort', wake, { once: true })
+      })
     }
   }
   activeCount(): number { return [...this.#entries.values()].filter((entry) => entry.state === 'active' && !entry.held).length }
@@ -163,6 +202,7 @@ export class TransactionManager {
       }
       this.#entries.set(entry.id, entry)
       this.#byOwner.set(key, entry.id)
+      this.#emit(entry, 'begin')
       return this.#view(entry)
     } catch (error) {
       await this.#connections.destroy(lease, 'shutdown')
@@ -225,6 +265,7 @@ export class TransactionManager {
     if (entry === undefined || entry.state === 'disposed' || entry.state === 'lost') return
     entry.state = 'lost'
     entry.error = reason
+    this.#emit(entry, 'lost', reason)
     rejectWaiters(entry, new DomainError('database/tx-lost', reason.message, { transactionId: id }))
     await this.#connections.destroy(entry.lease, fence)
     this.#cleanup(entry)
@@ -245,7 +286,7 @@ export class TransactionManager {
   async commit(id: TransactionId): Promise<TransactionView> { return this.#settle(id, 'commit') }
   async rollback(id: TransactionId): Promise<TransactionView> { return this.#settle(id, 'rollback') }
 
-  async #settle(id: TransactionId, action: 'commit' | 'rollback'): Promise<TransactionView> {
+  async #settle(id: TransactionId, action: 'commit' | 'rollback', reason: 'user' | 'idle' = 'user'): Promise<TransactionView> {
     const entry = this.#require(id)
     if (entry.state !== 'active') throw this.#notActive(entry)
     if (entry.held) throw new DomainError('database/tx-busy', 'The transaction is busy; wait for the current operation to finish.', { transactionId: id })
@@ -263,6 +304,7 @@ export class TransactionManager {
       })
       entry.state = 'disposed'
       await this.#connections.release(entry.lease, action === 'commit' ? 'released' : 'rolled-back')
+      this.#emit(entry, reason === 'idle' ? 'idle-rollback' : action)
       const view = this.#view(entry)
       this.#cleanup(entry)
       return view
@@ -272,6 +314,7 @@ export class TransactionManager {
         : (() => { const classified = this.#connections.classifyError(entry.lease, error); return { code: 'database/tx-lost', message: classified.message, kind: classified.kind, retryable: classified.retryable } })()
       entry.state = 'lost'
       entry.error = failure
+      this.#emit(entry, 'lost', failure)
       rejectWaiters(entry, new DomainError('database/tx-lost', failure.message, { transactionId: id }))
       // Best-effort rollback on a session that is destroyed right after; never trusted, never awaited unbounded.
       const rollbackAbort = new AbortController()
@@ -301,6 +344,7 @@ export class TransactionManager {
       if (entry.state === 'active' || entry.state === 'settling') {
         entry.state = 'lost'
         entry.error = { code: 'database/tx-lost', message: 'The connection changed while the transaction was open.' }
+        this.#emit(entry, 'lost', entry.error)
         rejectWaiters(entry, new DomainError('database/tx-lost', entry.error.message))
         await this.#connections.destroy(entry.lease, 'target-invalidated')
         this.#failureCount += 1
@@ -315,7 +359,7 @@ export class TransactionManager {
       if (entry.state === 'active' && !entry.held && now - entry.lastUsedAt >= idleMs) {
         // Reuse the same strict idle check and settling path; callers of commit/rollback race
         // through the single held flag at the top of #settle.
-        await this.#settle(entry.id, 'rollback').catch((error) => this.#logger.warn?.(`db.tx.idle-rollback-failed: ${errorMessage(error)}`))
+        await this.#settle(entry.id, 'rollback', 'idle').catch((error) => this.#logger.warn?.(`db.tx.idle-rollback-failed: ${errorMessage(error)}`))
       }
     }
   }
@@ -325,10 +369,14 @@ export class TransactionManager {
     this.#closed = true
     const entries = [...this.#entries.values()]
     await Promise.allSettled(entries.map(async (entry) => {
+      entry.state = entry.state === 'active' || entry.state === 'settling' ? 'lost' : entry.state
+      entry.error ??= { code: 'database/shutdown', message: 'The database runtime shut down.' }
+      this.#emit(entry, 'lost', entry.error)
       rejectWaiters(entry, new DomainError('database/shutdown', 'The database runtime is shutting down.'))
       await this.#connections.destroy(entry.lease, 'shutdown')
       this.#cleanup(entry)
     }))
+    for (const wake of this.#watchers) wake()
   }
 
   counters(): Readonly<Record<string, number>> { return { transactionFailures: this.#failureCount } }

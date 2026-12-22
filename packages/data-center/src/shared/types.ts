@@ -133,6 +133,21 @@ export interface ConnectionExportItem {
   readonly environment?: string
   readonly color: ConnectionColor
 }
+/** One connection of an import file that was not imported, with the reason the user can act on. */
+export interface ConnectionImportSkip {
+  readonly index: number
+  readonly name: string
+  readonly reason: 'driver-missing' | 'product-missing' | 'invalid' | 'duplicate-name'
+  readonly detail?: string
+}
+export interface ConnectionsImportResult {
+  readonly imported: readonly ConnectionView[]
+  readonly skipped: readonly ConnectionImportSkip[]
+}
+export interface ConnectionsImportOptions {
+  /** Replace an existing connection of the same name (its revision bumps, old generations drain); default skip it. */
+  readonly overwrite?: boolean
+}
 
 /* -------------------------------- targets -------------------------------- */
 
@@ -174,6 +189,8 @@ export interface QueryRunRequest {
   readonly maxMb?: number
   /** UI subscriptions disconnect -> cancel. Tools/tasks can explicitly choose background. */
   readonly cancelOnDetach?: boolean
+  /** Stop at the first failed statement (default) or run every statement and report each outcome. */
+  readonly stopOnError?: boolean
 }
 
 export interface QueryRunOptions {
@@ -184,6 +201,8 @@ export interface QueryRunOptions {
   readonly runTimeoutMs: number
   readonly cancelGraceMs: number
   readonly cancelOnDetach: boolean
+  /** Stop at the first failed statement (default) or record each failure and run the rest. */
+  readonly stopOnError?: boolean
 }
 
 export type RunState = 'queued' | 'running' | 'stopping' | 'completed' | 'failed' | 'cancelled'
@@ -312,6 +331,17 @@ export interface TransactionView {
 }
 export interface TransactionBeginRequest { readonly target: TargetRequest; readonly owner: OwnerRef; readonly label?: string }
 export interface TransactionRef { readonly transactionId: TransactionId }
+/** Ordered state changes of every managed transaction, replayable from `afterSeq` like run events. */
+export interface TransactionEvent {
+  readonly seq: number
+  readonly at: number
+  readonly type: 'tx/state'
+  readonly transactionId: TransactionId
+  readonly state: TransactionState
+  /** What caused the state: a user commit/rollback, the idle sweeper, an invalidation or a failure. */
+  readonly action: 'begin' | 'commit' | 'rollback' | 'idle-rollback' | 'lost'
+  readonly error?: RunFailure
+}
 
 /* -------------------------------- catalog -------------------------------- */
 
@@ -511,9 +541,13 @@ export interface TaskStatusView {
 export interface ExportTaskRequest {
   readonly target: TargetRequest
   readonly sql: string
-  readonly format: 'csv' | 'jsonl'
+  readonly format: 'csv' | 'jsonl' | 'json' | 'insert'
   readonly filename?: string
   readonly maxRows?: number
+  /** INSERT target as typed by the user; required when `format` is `insert`. */
+  readonly table?: string
+  /** Rows per INSERT statement (1–1000, default 100). */
+  readonly rowsPerInsert?: number
 }
 export interface TaskRequest { readonly taskId: TaskId }
 export interface TaskList { readonly tasks: readonly TaskView[] }
@@ -538,6 +572,8 @@ export interface MetricsSnapshot {
   readonly openSessions: number
   readonly busySessions: number
   readonly idleSessions: number
+  /** Sessions whose driver never confirmed close; abandoned, counted until shutdown releases them. */
+  readonly zombieSessions: number
   readonly activeRuns: number
   readonly queuedRuns: number
   readonly resultSources: number

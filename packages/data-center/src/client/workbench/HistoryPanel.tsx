@@ -25,6 +25,7 @@ export function HistoryPanel({ onClose }: { readonly onClose: () => void }): Rea
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<UiError>()
   const [confirming, setConfirming] = useState(false)
+  const [deleting, setDeleting] = useState<HistoryRecord>()
   const [copied, setCopied] = useState('')
   const tick = useRef(historyTick)
 
@@ -43,6 +44,13 @@ export function HistoryPanel({ onClose }: { readonly onClose: () => void }): Rea
   const confirmClear = async (): Promise<void> => {
     setConfirming(false)
     try { await preferences.clearHistory(); setEntries([]); setNextBefore(undefined) } catch (cause) { setError(toUiError(cause)) }
+  }
+  const confirmDelete = async (): Promise<void> => {
+    const entry = deleting
+    setDeleting(undefined)
+    if (entry === undefined) return
+    try { await api.deleteHistory(entry.id); setEntries((current) => current.filter((candidate) => candidate.id !== entry.id)) }
+    catch (cause) { setError(toUiError(cause)) }
   }
   const outcomeClass = (entry: HistoryRecord): string => entry.outcome === 'failed' ? 'dc-error' : entry.outcome === 'cancelled' ? 'dc-muted' : 'dc-ok'
   const outcomeLabel = (entry: HistoryRecord): string => entry.outcome === 'completed' ? '完成' : entry.outcome === 'cancelled' ? '已取消' : '失败'
@@ -74,6 +82,7 @@ export function HistoryPanel({ onClose }: { readonly onClose: () => void }): Rea
               <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => { editor.openSqlInTab(entry.sql, undefined, entry.connectionId); onClose() }} data-dc-history-open="">放到新标签</button>
               <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => { runs.rerun(entry.connectionId, entry.sql); onClose() }} data-dc-history-rerun="">重新运行</button>
               <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => void copy(entry)} data-dc-history-copy="">{copied === entry.id ? '已复制' : '复制'}</button>
+              <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => setDeleting(entry)} data-dc-history-delete="" title="只删除这一条历史记录（不影响其他记录与审计）">删除</button>
             </span>
           </div>
         ))}
@@ -86,6 +95,11 @@ export function HistoryPanel({ onClose }: { readonly onClose: () => void }): Rea
       {confirming && (
         <ConfirmDialog title="清空执行历史" confirmLabel="清空历史" cancelLabel="取消" danger onConfirm={() => void confirmClear()} onCancel={() => setConfirming(false)}>
           <div>删除全部 {entries.length} 条已加载的历史记录？此操作不可撤销。关闭历史后若还有更早记录，清空会清空全部用户历史。</div>
+        </ConfirmDialog>
+      )}
+      {deleting !== undefined && (
+        <ConfirmDialog title="删除历史记录" confirmLabel="删除" cancelLabel="取消" danger onConfirm={() => void confirmDelete()} onCancel={() => setDeleting(undefined)}>
+          <div>删除这条历史记录？{firstLineOf(deleting.sql)}</div>
         </ConfirmDialog>
       )}
     </div>

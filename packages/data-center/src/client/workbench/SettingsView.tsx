@@ -1,10 +1,12 @@
-/** Settings section in the old card-less layout: live AI policy first, then workbench preferences and results. */
+/** Settings section in the old card-less layout: live AI policy first, then workbench preferences, results and runtime diagnostics. */
 import { useEffect, useState, type ReactNode } from 'react'
 import type { AiPolicySettings, FormatPreferences } from '../../shared/types.ts'
 import { useStoreSelector } from '../store/react.ts'
 import type { PreferencesStore } from '../store/preferencesStore.ts'
 import { ConfirmDialog, errorText, ui } from './ui.tsx'
 import { toUiError, type UiError } from '../api.ts'
+import { DIAGNOSTICS_POLL_MS, diagnosticsRows, useDiagnostics, type DiagnosticsApi, type DiagnosticsFeed } from './workbench-hooks.ts'
+import { formatClock } from './helpers.ts'
 
 const SWITCHES: readonly { readonly key: keyof AiPolicySettings; readonly label: string }[] = [
   { key: 'allowInsert', label: '允许 AI 执行 INSERT' }, { key: 'allowUpdate', label: '允许 AI 执行 UPDATE' }, { key: 'allowDelete', label: '允许 AI 执行 DELETE' },
@@ -33,8 +35,63 @@ function NumberField(props: { readonly label: string; readonly value: number; re
   )
 }
 
+/**
+ * "运行状态（诊断）": Host gauges, generations, sorted counters, driver catalog and version. Polls
+ * while mounted; the last good snapshot stays on screen when a poll fails.
+ */
+function DiagnosticsSection({ feed }: { readonly feed: DiagnosticsFeed }): ReactNode {
+  const { view, error, loading, refresh } = feed
+  const rows = view === undefined ? undefined : diagnosticsRows(view)
+  return (
+    <div className="dc-diag" data-dc-diagnostics="">
+      <div className="dc-diag-toolbar">
+        <span className="dc-muted" data-dc-diagnostics-sampled="">
+          {rows === undefined ? (loading ? '正在读取诊断…' : '尚无诊断快照') : `采样于 ${formatClock(rows.sampledAt)} · 每 ${DIAGNOSTICS_POLL_MS / 1000} 秒自动刷新`}
+        </span>
+        <button type="button" className="dc-btn dc-btn-ghost" onClick={refresh} disabled={loading} data-dc-diagnostics-refresh="">{loading ? '刷新中…' : '刷新'}</button>
+      </div>
+      {error !== undefined && <div className="dc-error" role="alert" data-dc-diagnostics-error="">诊断读取失败{rows === undefined ? '' : '（以下为上一次快照）'}：{errorText(error)}</div>}
+      {rows !== undefined && (
+        <>
+          <table className="dc-table" data-dc-diagnostics-metrics=""><thead><tr><th className="dc-th">分类</th><th className="dc-th">指标</th><th className="dc-th dc-diag-num">值</th></tr></thead><tbody>
+            {rows.metrics.map((row) => <tr key={row.key} data-dc-diag-metric={row.key}><td className="dc-td dc-muted">{row.group}</td><td className="dc-td">{row.label}</td><td className="dc-td dc-mono dc-diag-num">{row.value}</td></tr>)}
+          </tbody></table>
+          <div className="dc-muted dc-diag-caption">工作台版本：<span className="dc-mono" data-dc-diagnostics-version="">{rows.version}</span></div>
+          <div className="dc-muted dc-diag-caption">Generation（{rows.generations.length}）</div>
+          <table className="dc-table" data-dc-diagnostics-generations=""><thead><tr><th className="dc-th">ID</th><th className="dc-th">连接</th><th className="dc-th">状态</th><th className="dc-th dc-diag-num">租约</th></tr></thead><tbody>
+            {rows.generations.length === 0
+              ? <tr><td className="dc-td dc-muted" colSpan={4}>没有活动的 generation</td></tr>
+              : rows.generations.map((generation) => <tr key={generation.id} data-dc-diag-generation={generation.id}><td className="dc-td dc-mono">{generation.id}</td><td className="dc-td dc-mono">{generation.connectionId}</td><td className="dc-td">{generation.state}</td><td className="dc-td dc-mono dc-diag-num">{generation.leases}</td></tr>)}
+          </tbody></table>
+          <div className="dc-muted dc-diag-caption">计数器（{rows.counters.length}，按键排序）</div>
+          <table className="dc-table" data-dc-diagnostics-counters=""><thead><tr><th className="dc-th">计数器</th><th className="dc-th dc-diag-num">值</th></tr></thead><tbody>
+            {rows.counters.length === 0
+              ? <tr><td className="dc-td dc-muted" colSpan={2}>没有计数器</td></tr>
+              : rows.counters.map((row) => <tr key={row.key} data-dc-diag-counter={row.key}><td className="dc-td dc-mono">{row.key}</td><td className="dc-td dc-mono dc-diag-num">{row.value}</td></tr>)}
+          </tbody></table>
+          <div className="dc-muted dc-diag-caption">驱动（{rows.drivers.length}）</div>
+          <table className="dc-table" data-dc-diagnostics-drivers=""><thead><tr><th className="dc-th">ID</th><th className="dc-th">版本</th><th className="dc-th">名称</th><th className="dc-th">产品</th></tr></thead><tbody>
+            {rows.drivers.length === 0
+              ? <tr><td className="dc-td dc-muted" colSpan={4}>没有已安装的驱动</td></tr>
+              : rows.drivers.map((row) => <tr key={row.id} data-dc-diag-driver={row.id}><td className="dc-td dc-mono">{row.id}</td><td className="dc-td dc-mono">{row.version}</td><td className="dc-td">{row.label}</td><td className="dc-td dc-diag-wrap">{row.products}</td></tr>)}
+          </tbody></table>
+        </>
+      )}
+    </div>
+  )
+}
+
+export interface SettingsViewProps {
+  readonly preferences: PreferencesStore
+  /**
+   * Diagnostics source for the "运行状态（诊断）" section. Pass the same object on every render (as
+   * `createDatabaseApi` returns): a new identity restarts the poll. Omitted → section not rendered.
+   */
+  readonly api?: DiagnosticsApi
+}
+
 /** Mounted by the workbench and by the standalone settings entry; both drive the same single preferences writer. */
-export function SettingsView({ preferences }: { readonly preferences: PreferencesStore }): ReactNode {
+export function SettingsView({ preferences, api }: SettingsViewProps): ReactNode {
   const prefs = useStoreSelector(preferences.store, (state) => state.prefs)
   const policy = useStoreSelector(preferences.store, (state) => state.policy)
   const configError = useStoreSelector(preferences.store, (state) => state.configError)
@@ -42,6 +99,9 @@ export function SettingsView({ preferences }: { readonly preferences: Preference
   const [confirmingClear, setConfirmingClear] = useState(false)
   const [storageOpen, setStorageOpen] = useState(false)
   const [historyError, setHistoryError] = useState<UiError>()
+  // Open by default so the section is useful on arrival; collapsing it also stops the poll.
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(true)
+  const diagnostics = useDiagnostics(api, diagnosticsOpen)
   const clear = async (): Promise<void> => { setConfirmingClear(false); setHistoryError(undefined); try { await preferences.clearHistory() } catch (cause) { setHistoryError(toUiError(cause)) } }
   if (prefs === undefined || policy === undefined) return <section data-dc-settings="" className="dc-panel dc-muted" style={{ padding: 12 }}>正在读取设置…</section>
   return (
@@ -100,6 +160,12 @@ export function SettingsView({ preferences }: { readonly preferences: Preference
       </>}
       {configError !== undefined && <div className="dc-error" role="alert">{configError}</div>}
       {historyError !== undefined && <div className="dc-error" role="alert">清空历史失败：{errorText(historyError)}</div>}
+      {api !== undefined && (
+        <>
+          <h4 className="dc-header" style={{ paddingLeft: 0, paddingTop: 10, cursor: 'pointer' }} onClick={() => setDiagnosticsOpen((value) => !value)} data-dc-diagnostics-toggle="">运行状态（诊断） {diagnosticsOpen ? '▾' : '▸'}</h4>
+          {diagnosticsOpen && <DiagnosticsSection feed={diagnostics} />}
+        </>
+      )}
       {confirmingClear && (
         <ConfirmDialog title="清空执行历史" confirmLabel="清空历史" cancelLabel="取消" danger onConfirm={() => void clear()} onCancel={() => setConfirmingClear(false)}>
           <div>删除全部手动执行历史？此操作不可撤销。审计日志不受影响。</div>

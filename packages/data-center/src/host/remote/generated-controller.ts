@@ -73,8 +73,8 @@ export class DatabaseController extends DatabaseRemoteBase {
   }
 
   @Remote
-  importConnections(file: Parameters<ApiFunctions['importConnections']>[0]): ReturnType<ApiFunctions['importConnections']> {
-    return this.unaryRoute('importConnections', [file]) as ReturnType<ApiFunctions['importConnections']>
+  importConnections(file: Parameters<ApiFunctions['importConnections']>[0], options: Parameters<ApiFunctions['importConnections']>[1]): ReturnType<ApiFunctions['importConnections']> {
+    return this.unaryRoute('importConnections', [file, options]) as ReturnType<ApiFunctions['importConnections']>
   }
 
   @Remote
@@ -192,6 +192,11 @@ export class DatabaseController extends DatabaseRemoteBase {
     return this.unaryRoute('listTransactions', []) as ReturnType<ApiFunctions['listTransactions']>
   }
 
+  @Remote({ mode: 'stream' })
+  watchTransactions(afterSeq: Parameters<ApiFunctions['watchTransactions']>[0], signal: AbortSignal): ReturnType<ApiFunctions['watchTransactions']> {
+    return this.streamRoute('watchTransactions', [afterSeq], signal) as ReturnType<ApiFunctions['watchTransactions']>
+  }
+
   @Remote
   explain(req: Parameters<ApiFunctions['explain']>[0]): ReturnType<ApiFunctions['explain']> {
     return this.unaryRoute('explain', [req]) as ReturnType<ApiFunctions['explain']>
@@ -225,6 +230,11 @@ export class DatabaseController extends DatabaseRemoteBase {
   @Remote
   listHistory(req: Parameters<ApiFunctions['listHistory']>[0]): ReturnType<ApiFunctions['listHistory']> {
     return this.unaryRoute('listHistory', [req]) as ReturnType<ApiFunctions['listHistory']>
+  }
+
+  @Remote
+  deleteHistory(id: Parameters<ApiFunctions['deleteHistory']>[0]): ReturnType<ApiFunctions['deleteHistory']> {
+    return this.unaryRoute('deleteHistory', [id]) as ReturnType<ApiFunctions['deleteHistory']>
   }
 
   @Remote

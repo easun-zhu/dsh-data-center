@@ -40,6 +40,8 @@ interface PreparedManifest {
   readonly analyze: boolean
   /** Rows returned per result set; frozen at preparation so the body never reads a raw argument. */
   readonly maxRows: number
+  /** db_execute/db_read: whether a failed statement ends the batch. */
+  readonly stopOnError: boolean
   readonly decision: 'allow' | 'ask'
   readonly digest: string
   readonly policyRevision: number
@@ -79,6 +81,8 @@ const PROPERTIES = {
   object: { type: 'string', description: 'db_inspect only: optional object name to describe.' },
   namespace: { type: 'array', items: { type: 'string' }, description: 'db_inspect only: optional namespace path.' },
   maxRows: { type: 'integer', minimum: 1, maximum: TOOL_MAX_ROWS, description: `db_read only: rows to return per result set (1–${TOOL_MAX_ROWS}, default ${TOOL_DEFAULT_ROWS}). Narrow the query with WHERE/LIMIT instead of raising it.` },
+  stopOnError: { type: 'boolean', description: 'db_read/db_execute: false records each failed statement and still runs the rest (default true stops at the first failure).' },
+  kind: { type: 'string', enum: ['objects', 'routines', 'sessions'], description: 'db_inspect only: what to list besides namespaces — objects (default), routines (procedures/functions) or server sessions.' },
 } as const
 
 /** Each tool advertises exactly the arguments it reads, with the ones it cannot run without required. */
@@ -86,10 +90,10 @@ function parametersOf(keys: readonly (keyof typeof PROPERTIES)[], required: read
   return { type: 'object', additionalProperties: false, properties: Object.fromEntries(keys.map((key) => [key, PROPERTIES[key]])), required: [...required] }
 }
 const PARAMETERS = {
-  db_inspect: parametersOf(['target', 'object', 'namespace']),
-  db_read: parametersOf(['target', 'sql', 'maxRows'], ['sql']),
+  db_inspect: parametersOf(['target', 'object', 'namespace', 'kind']),
+  db_read: parametersOf(['target', 'sql', 'maxRows', 'stopOnError'], ['sql']),
   db_explain: parametersOf(['target', 'sql', 'analyze'], ['sql']),
-  db_execute: parametersOf(['target', 'sql'], ['sql']),
+  db_execute: parametersOf(['target', 'sql', 'stopOnError'], ['sql']),
 } as const
 
 /** Clips one cell for the model: text-like values are cut at the cap, bulk values become a sized summary. */
@@ -222,6 +226,7 @@ export class AgentToolSet {
     const sql = stringArg(args, 'sql') ?? ''
     const analyze = boolArg(args, 'analyze')
     const maxRows = intArg(args, 'maxRows', TOOL_DEFAULT_ROWS, 1, TOOL_MAX_ROWS)
+    const stopOnError = args.stopOnError === undefined ? true : boolArg(args, 'stopOnError')
     let slices: SqlSlice[] = []
     let decision: 'allow' | 'ask' = 'allow'
     let reason: string | undefined
@@ -247,7 +252,7 @@ export class AgentToolSet {
     }
     const generationId = generationIdFor(definition)
     const core = {
-      tool, actor, target, binding: found.binding, definition: { ...definition, secrets: Object.freeze({}) }, sql, slices, analyze, maxRows, policyRevision: policy.revision, generationId,
+      tool, actor, target, binding: found.binding, definition: { ...definition, secrets: Object.freeze({}) }, sql, slices, analyze, maxRows, stopOnError, policyRevision: policy.revision, generationId,
     }
     // Digest only the security-relevant, stable fields. Never feed plaintext secrets (the definition
     // carries them for connect) into a value that may later be written to audit or logs.
@@ -288,7 +293,7 @@ export class AgentToolSet {
     const kernel = await this.#kernel()
     // The run itself stops at the frozen row budget (one batch), so the model never waits for rows it will not see.
     const started = await kernel.query.startRun(
-      { target: manifest.target, sql: manifest.sql, cancelOnDetach: false, maxRows: manifest.maxRows, fetchSize: manifest.maxRows },
+      { target: manifest.target, sql: manifest.sql, cancelOnDetach: false, maxRows: manifest.maxRows, fetchSize: manifest.maxRows, stopOnError: manifest.stopOnError },
       manifest.actor, { bindingRole: manifest.binding.role, approvalDigest: manifest.digest },
     )
     const snapshot = await kernel.supervisor.waitForTerminal(started.runId)
@@ -332,6 +337,15 @@ export class AgentToolSet {
     const objectName = stringArg(args, 'object')
     const namespaceArg = Array.isArray(args.namespace) ? args.namespace.filter((value): value is string => typeof value === 'string') : undefined
     const namespace = namespaceArg ?? (manifest.definition.scope.namespace.length > 0 ? manifest.definition.scope.namespace : namespaces.items[0] === undefined ? [] : [namespaces.items[0]])
+    const kind = stringArg(args, 'kind') ?? 'objects'
+    if (kind === 'routines') {
+      const routines = await kernel.catalogService.listRoutines({ target: manifest.target })
+      return { binding: { role: manifest.binding.role, namespace: manifest.definition.scope.namespace }, scope: snapshot.scope, generationId: snapshot.generationId, routines: routines.items }
+    }
+    if (kind === 'sessions') {
+      const sessions = await kernel.catalogService.listServerSessions({ target: manifest.target })
+      return { binding: { role: manifest.binding.role, namespace: manifest.definition.scope.namespace }, scope: snapshot.scope, generationId: snapshot.generationId, sessions: sessions.items }
+    }
     const objects = await kernel.catalogService.listObjects({ target: manifest.target, namespace, limit: 2_000 }).catch(() => ({ items: [] }))
     let object: unknown
     if (objectName !== undefined) {

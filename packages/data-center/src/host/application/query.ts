@@ -102,6 +102,7 @@ export class QueryService {
         maxRows, fetchSize, maxBytes: maxMb * 1024 * 1024,
         statementTimeoutMs: cfg.query.statementTimeoutMs, runTimeoutMs: cfg.query.runTimeoutMs, cancelGraceMs: cfg.query.cancelGraceMs,
         cancelOnDetach: request.cancelOnDetach ?? actor.kind === 'user',
+        ...(request.stopOnError === undefined ? {} : { stopOnError: request.stopOnError }),
       },
       ...(request.transactionId === undefined ? {} : { transactionId: request.transactionId }),
       ...(options.approvalDigest === undefined ? {} : { approvalDigest: options.approvalDigest }),

@@ -31,7 +31,8 @@ export interface ApiFunctions {
   deleteConnection(connectionId: T.ConnectionRecord['id']): Promise<void>
   testConnection(input: T.ConnectionTestInput): Promise<T.ConnectionTestResult>
   exportConnections(): Promise<T.ConnectionsExport>
-  importConnections(file: T.ConnectionsExport): Promise<readonly T.ConnectionView[]>
+  /** `overwrite` replaces an existing connection with the same name (bumping its revision); otherwise duplicates are skipped. */
+  importConnections(file: T.ConnectionsExport, options?: T.ConnectionsImportOptions): Promise<T.ConnectionsImportResult>
   getCapabilities(target: T.TargetRequest): Promise<EffectiveCapabilities>
   getTargetSnapshot(target: T.TargetRequest): Promise<T.TargetSnapshot>
 
@@ -58,6 +59,8 @@ export interface ApiFunctions {
   commitTransaction(ref: T.TransactionRef): Promise<T.TransactionView>
   rollbackTransaction(ref: T.TransactionRef): Promise<T.TransactionView>
   listTransactions(): Promise<readonly T.TransactionView[]>
+  /** Ordered transaction state changes (settled, lost, idle-rolled-back, disposed), replayable from `afterSeq`. */
+  watchTransactions(afterSeq: number, signal: AbortSignal): AsyncIterable<T.TransactionEvent>
   explain(req: T.ExplainRequest): Promise<T.ExplainResult>
   previewEdit(req: T.TableEditRequest): Promise<T.TableEditPreview>
   previewEditBatch(req: T.TableEditBatchRequest): Promise<T.TableEditPreview>
@@ -66,6 +69,7 @@ export interface ApiFunctions {
   getPreferences(): Promise<T.PreferencesView>
   savePreferences(patch: T.PreferencesPatch): Promise<T.PreferencesView>
   listHistory(req: T.HistoryListRequest): Promise<T.HistoryList>
+  deleteHistory(id: T.HistoryRecord['id']): Promise<void>
   clearHistory(): Promise<void>
   aiPolicy(): Promise<T.AiPolicy>
   updateAiPolicy(patch: Partial<T.AiPolicySettings>): Promise<T.AiPolicy>
@@ -126,7 +130,7 @@ export const ROUTES = [
   { key: 'deleteConnection', method: 'deleteConnection', audit: 'connection.delete', params: [{ name: 'connectionId', schema: idSchema() }], result: z.undefined() },
   { key: 'testConnection', method: 'testConnection', audit: 'connection.test', params: [{ name: 'input', schema: s.connectionTestInputSchema }], result: s.connectionTestResultSchema },
   { key: 'exportConnections', method: 'exportConnections', audit: 'connection.export', params: [], result: s.connectionsExportSchema },
-  { key: 'importConnections', method: 'importConnections', audit: 'connection.import', params: [{ name: 'file', schema: s.connectionsExportSchema }], result: z.array(s.connectionViewSchema) },
+  { key: 'importConnections', method: 'importConnections', audit: 'connection.import', params: [{ name: 'file', schema: s.connectionsExportSchema }, { name: 'options', schema: s.connectionsImportOptionsSchema.optional() }], result: s.connectionsImportResultSchema },
   { key: 'getCapabilities', method: 'getCapabilities', params: [{ name: 'target', schema: s.targetRequestSchema }], result: s.effectiveCapabilitiesSchema },
   { key: 'getTargetSnapshot', method: 'getTargetSnapshot', params: [{ name: 'target', schema: s.targetRequestSchema }], result: s.targetSnapshotSchema },
 
@@ -153,6 +157,7 @@ export const ROUTES = [
   { key: 'commitTransaction', method: 'commitTransaction', audit: 'transaction.commit', params: [{ name: 'ref', schema: s.transactionRefSchema }], result: s.transactionViewSchema },
   { key: 'rollbackTransaction', method: 'rollbackTransaction', audit: 'transaction.rollback', params: [{ name: 'ref', schema: s.transactionRefSchema }], result: s.transactionViewSchema },
   { key: 'listTransactions', method: 'listTransactions', params: [], result: z.array(s.transactionViewSchema) },
+  { key: 'watchTransactions', method: 'watchTransactions', stream: true, params: [{ name: 'afterSeq', schema: afterSeqSchema() }], result: s.transactionEventSchema },
   { key: 'explain', method: 'explain', audit: 'explain', params: [{ name: 'req', schema: s.explainRequestSchema }], result: s.explainResultSchema },
   { key: 'previewEdit', method: 'previewEdit', params: [{ name: 'req', schema: s.tableEditRequestSchema }], result: s.tableEditPreviewSchema },
   { key: 'previewEditBatch', method: 'previewEditBatch', params: [{ name: 'req', schema: s.tableEditBatchRequestSchema }], result: s.tableEditPreviewSchema },
@@ -161,6 +166,7 @@ export const ROUTES = [
   { key: 'getPreferences', method: 'getPreferences', params: [], result: s.preferencesViewSchema },
   { key: 'savePreferences', method: 'savePreferences', params: [{ name: 'patch', schema: s.preferencesPatchSchema }], result: s.preferencesViewSchema },
   { key: 'listHistory', method: 'listHistory', params: [{ name: 'req', schema: s.historyListRequestSchema }], result: s.historyListSchema },
+  { key: 'deleteHistory', method: 'deleteHistory', params: [{ name: 'id', schema: idSchema() }], result: z.undefined() },
   { key: 'clearHistory', method: 'clearHistory', params: [], result: z.undefined() },
   { key: 'aiPolicy', method: 'aiPolicy', params: [], result: s.aiPolicySchema },
   { key: 'updateAiPolicy', method: 'updateAiPolicy', audit: 'policy.update', params: [{ name: 'patch', schema: s.aiPolicyPatchSchema }], result: s.aiPolicySchema },

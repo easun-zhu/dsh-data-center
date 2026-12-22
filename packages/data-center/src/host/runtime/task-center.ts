@@ -8,7 +8,6 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, promises as fs } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
-import { clipboardValue } from '@dsh-data-center/driver-sdk/cells'
 import type {
   ArtifactChunk, DownloadArtifactRequest, ExportTaskRequest, OwnerRef, PersistedTaskRecord, RunFailure,
   RunId, TaskArtifact, TaskEvent, TaskId, TaskList, TaskState, TaskStatusView, TaskView,
@@ -19,6 +18,7 @@ import type { TaskRepository } from '../storage/repositories.ts'
 import { generationIdFor, type ResolvedConnection } from './connection-manager.ts'
 import type { DeadlineHandle, DeadlineScheduler } from './deadline.ts'
 import type { ExecutionSupervisor } from './execution-supervisor.ts'
+import { createExportWriter } from './export-writer.ts'
 
 const MB = 1024 * 1024
 const CHUNK = 64 * 1024
@@ -33,6 +33,9 @@ export interface ExportPlan {
   readonly filename?: string
   readonly maxRows?: number
   readonly title?: string
+  /** INSERT target as typed by the user; required for `insert`. */
+  readonly table?: string
+  readonly rowsPerInsert?: number
 }
 
 interface TaskEntry {
@@ -201,7 +204,8 @@ export class TaskCenter {
     let tempPath: string | undefined
     let finalPath: string | undefined
     const artifactId = `art_${randomUUID()}`
-    const safeName = sanitizeFilename(plan.filename ?? `export-${entry.view.id}.${plan.format === 'csv' ? 'csv' : 'jsonl'}`)
+    const writer = createExportWriter(plan.format, plan.definition.runtime.dialect, { ...(plan.table === undefined ? {} : { table: plan.table }), ...(plan.rowsPerInsert === undefined ? {} : { rowsPerInsert: plan.rowsPerInsert }) })
+    const safeName = sanitizeFilename(plan.filename ?? `export-${entry.view.id}.${writer.extension}`)
     const taskId = entry.view.id
     try {
       if (entry.cancelRequested) throw new TaskCancelled()
@@ -225,18 +229,11 @@ export class TaskCenter {
       const sink = {
         kind: 'stream' as const,
         write: async (rows: readonly (readonly CellValue[])[], columns: readonly ColumnMetadata[]): Promise<boolean> => {
-          const names = columns.map((column) => column.name)
-          if (plan.format === 'csv' && !headerWritten) { await write(`${names.map((name) => csvCell(name)).join(',')}\n`); headerWritten = true }
+          if (!headerWritten) { await write(writer.head(columns)); headerWritten = true }
           let wrote = 0
           for (const row of rows) {
             if (rowsWritten >= maxRows) break
-            if (plan.format === 'csv') {
-              await write(`${row.map((cell, index) => csvCell(clipboardValue(cell), names[index] ?? '', columns[index]?.logicalType)).join(',')}\n`)
-            } else {
-              const object: Record<string, CellValue> = {}
-              row.forEach((cell, index) => { object[names[index] ?? `column_${index + 1}`] = cell })
-              await write(`${JSON.stringify(object)}\n`)
-            }
+            await write(writer.row(row, columns, rowsWritten))
             rowsWritten += 1
             wrote += 1
           }
@@ -266,6 +263,7 @@ export class TaskCenter {
       } else if (rowsWritten === 0) {
         throw new DomainError('database/bad-request', 'An export needs a statement that returns rows.')
       } else {
+        await write(writer.tail(rowsWritten))
         await file.close(); file = undefined
         if (bytes > cfg.tasks.artifactMaxMb * MB) throw new DomainError('database/artifact-quota', 'The export exceeded the per-artifact size limit.')
         if (this.#artifactBytes() + bytes > cfg.tasks.artifactTotalMb * MB) throw new DomainError('database/artifact-quota', 'The artifact storage quota is full.')
@@ -274,7 +272,7 @@ export class TaskCenter {
         const now = this.#now()
         const artifact: TaskArtifact = {
           id: artifactId as TaskArtifact['id'], taskId, kind: 'export', filename: safeName,
-          mime: plan.format === 'csv' ? 'text/csv;charset=utf-8' : 'application/x-ndjson;charset=utf-8',
+          mime: writer.mime,
           bytes, createdAt: now, expiresAt: now + cfg.tasks.artifactTtlMs, state: 'ready',
         }
         this.#artifacts.set(artifact.id, { taskId, artifact, path: finalPath })
@@ -481,10 +479,6 @@ class TaskCancelled extends Error {}
 
 function isTerminal(state: TaskState): boolean {
   return state === 'succeeded' || state === 'failed' || state === 'cancelled' || state === 'interrupted'
-}
-
-function csvCell(value: string, _name = '', _type?: ColumnMetadata['logicalType']): string {
-  return /[",\r\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value
 }
 
 function sanitizeFilename(value: string): string {

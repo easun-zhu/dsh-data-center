@@ -17,7 +17,7 @@ export interface TransactionState {
 }
 
 export interface TransactionStoreDependencies {
-  readonly api: Pick<DatabaseApi, 'beginTransaction' | 'commitTransaction' | 'rollbackTransaction' | 'listTransactions'>
+  readonly api: Pick<DatabaseApi, 'beginTransaction' | 'commitTransaction' | 'rollbackTransaction' | 'listTransactions' | 'watchTransactions'>
   readonly ui: Pick<UiStore, 'notify'>
   readonly onError: (tabId: string, error: UiError) => void
 }
@@ -36,6 +36,8 @@ export interface TransactionStore {
   rollback(tabId: string): Promise<boolean>
   /** Drops the tab's manual flag (closed tab); its transaction, if any, was settled by the close flow. */
   forgetTab(tabId: string): void
+  /** Follows the Host's transaction journal (settled, lost, idle rollback) until `signal` aborts. */
+  watch(signal: AbortSignal): Promise<void>
 }
 
 export function selectActiveForTab(transactions: readonly TransactionView[], tabId: string | undefined): TransactionView | undefined {
@@ -96,5 +98,23 @@ export function createTransactionStore(deps: TransactionStoreDependencies): Tran
     commit: (tabId) => settle(tabId, (transactionId) => deps.api.commitTransaction({ transactionId }), '事务已提交。'),
     rollback: (tabId) => settle(tabId, (transactionId) => deps.api.rollbackTransaction({ transactionId }), '事务已回滚。'),
     forgetTab: (tabId) => { state.update((current) => ({ ...current, manualTabs: withoutKey(current.manualTabs, tabId) })) },
+    watch: async (signal) => {
+      let cursor = 0
+      while (!signal.aborted) {
+        try {
+          for await (const event of deps.api.watchTransactions(cursor, signal)) {
+            cursor = event.seq
+            // The event says a transaction changed; the list RPC is the authoritative view.
+            await reload()
+          }
+        } catch (cause) {
+          if (signal.aborted) return
+          // The journal evicted events behind the cursor (events-resync-required): reconcile and start over.
+          await reload()
+          cursor = 0
+          await new Promise((resolve) => setTimeout(resolve, 1_000))
+        }
+      }
+    },
   }
 }

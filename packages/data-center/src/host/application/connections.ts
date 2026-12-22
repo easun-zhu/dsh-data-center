@@ -6,8 +6,8 @@ import { createHmac, randomBytes } from 'node:crypto'
 import type { ConnectionDraft, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import { localized, type FieldSpec, type JsonObject, type JsonValue, type ProductManifest } from '@dsh-data-center/driver-sdk/wire'
 import type {
-  ConnectionExportItem, ConnectionRecord, ConnectionSaveInput, ConnectionTestInput, ConnectionTestResult,
-  ConnectionView, ConnectionsExport, DriverCatalogView, EffectiveCapabilities, OwnerRef, TargetRequest, TargetScope,
+  ConnectionExportItem, ConnectionImportSkip, ConnectionRecord, ConnectionSaveInput, ConnectionTestInput, ConnectionTestResult,
+  ConnectionView, ConnectionsExport, ConnectionsImportOptions, ConnectionsImportResult, DriverCatalogView, EffectiveCapabilities, OwnerRef, TargetRequest, TargetScope,
 } from '../../shared/types.ts'
 import { DomainError, errorMessage } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
@@ -292,26 +292,42 @@ export class ConnectionService {
     return { format: 'dsh-data-center/connections', version: 2, exportedAt: Date.now(), connections }
   }
 
-  async importConnections(file: ConnectionsExport): Promise<ConnectionView[]> {
+  async importConnections(file: ConnectionsExport, options: ConnectionsImportOptions = {}): Promise<ConnectionsImportResult> {
     if (file.format !== 'dsh-data-center/connections' || file.version !== 2) throw new DomainError('database/bad-request', 'Only connection export format version 2 is accepted.')
     const imported: ConnectionView[] = []
-    for (const item of file.connections) {
-      const names = new Set(this.#records.list().map((record) => record.name.toLowerCase()))
-      let name = item.name
-      let suffix = 1
-      while (names.has(name.toLowerCase())) { name = `${item.name} (${++suffix})` }
+    const skipped: ConnectionImportSkip[] = []
+    for (const [index, item] of file.connections.entries()) {
+      const existing = this.#records.list().find((record) => record.name.toLowerCase() === item.name.toLowerCase())
+      if (existing !== undefined && options.overwrite !== true) { skipped.push({ index, name: item.name, reason: 'duplicate-name' }); continue }
+      try {
+        await this.#catalog.load(item.driverId, item.productId)
+      } catch (error) {
+        const code = error instanceof DomainError ? error.code : 'database/internal'
+        skipped.push({
+          index, name: item.name, reason: code === 'database/product-not-found' ? 'product-missing' : 'driver-missing',
+          ...(error instanceof DomainError ? { detail: error.message } : {}),
+        })
+        continue
+      }
       // An import file is not the user naming an environment variable: only record bindings travel, and
       // they arrive unconfigured. A file claiming `env` refs would otherwise send a host variable to
       // whatever server the file points at the moment the user tests the connection.
       const secretBindings = Object.fromEntries(Object.entries(item.secretBindings).filter(([, binding]) => binding.kind === 'record'))
-      const record = await this.save({
-        name, driverId: item.driverId, productId: item.productId, options: item.options, readOnly: item.readOnly,
-        ...(item.environment === undefined ? {} : { environment: item.environment }), color: item.color,
-        secretBindings,
-      })
-      imported.push(record)
+      try {
+        // Overwrite keeps the record id, so its credential records (keyed by id + slot) survive the new definition.
+        const record = await this.save({
+          ...(existing === undefined ? {} : { id: existing.id }),
+          name: item.name, driverId: item.driverId, productId: item.productId, options: item.options, readOnly: item.readOnly,
+          ...(item.environment === undefined ? {} : { environment: item.environment }), color: item.color,
+          secretBindings,
+        })
+        imported.push(record)
+      } catch (error) {
+        if (!(error instanceof DomainError)) throw error
+        skipped.push({ index, name: item.name, reason: 'invalid', detail: error.message })
+      }
     }
-    return imported
+    return { imported, skipped }
   }
 
   /**

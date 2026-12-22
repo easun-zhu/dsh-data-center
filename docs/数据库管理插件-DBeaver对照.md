@@ -1,4 +1,4 @@
-> **历史文档（v1 / 0.2.0-m4）**：仅记录当时的架构、功能与验证，不是 v2 的规范或接口依据。v2 以 README.md 与 [架构改造方案](./dsh-data-center-架构改造方案.md) 为准。
+> **历史文档（v1 / 0.2.0-m4）**：仅记录当时的架构、功能与验证，不是 v2 的规范或接口依据。现行矩阵见 [支持矩阵 v2](./数据库管理插件-支持矩阵-v2.md)；架构依据见 README.md 与 [架构改造方案](./dsh-data-center-架构改造方案.md)。文末"v2 状态对照"一节逐项标注各项在 v2 中的现状。
 
 # 数据库管理插件 — DBeaver 常用功能对照（M3 退出标准之一）
 
@@ -97,3 +97,67 @@
 ## 8. 结论
 
 DBeaver 的高频路径——连接、对象树、DDL、编辑器（含执行当前语句、格式化）、结果（排序 / 过滤 / 值查看器 / 导出七种格式 / 执行历史）、数据编辑（含多行值编辑）、事务模式、会话、计划、对象搜索、环境标签、键盘操作——在本插件里都有落点（M4 第一至十轮，2026-12-20；浏览器半边的逐项实测与截图评审见 [M4 验证记录](数据库管理插件-M4验证记录.md)）；剩下的 ⏳ 是 **ER 图、模板 / 变量 / 书签、剪贴板粘贴多行、分组统计面板、按最近使用排序**，排在其后或按需。刻意不做的是驱动管理、隧道 / 代理、维护任务 UI、数据传输——它们要么是宿主或运维层的职责，要么超出首发的"工作台 + AI"定位。
+
+## 9. v2 状态对照（2026-12-22，分支 `refactor/v2-architecture`）
+
+ 上面第 1–8 节记录的是 v1（`0.2.0-m4`）。v2 是破坏性重写，Client 按 v2 DTO 重建；本节逐项标注各项在 v2 中的现状：✅ 已恢复 · 🟡 部分 / 进行中 · ❌ 尚未恢复（排在后续阶段）。依据是 `packages/data-center/src/client/workbench/` 与 Host 的现行代码，能力矩阵见 [支持矩阵 v2](数据库管理插件-支持矩阵-v2.md)。
+
+| 功能（对应上文节号） | v2 状态 | 说明 |
+|---|---|---|
+| 新建 / 编辑连接（表单） | ✅ | 表单完全由 manifest `fields/secretSlots` 渲染（`ManifestForm.tsx`），含只读开关、环境标签与颜色 |
+| 测试连接 | ✅ | `testConnection` 显示产品 / 版本 / 只读强制来源（`server` / `policy-only`） |
+| 连接 / 断开 / 删除 | ✅ | 显式连接保留一条 `pinned-browse` 会话（`browse.idleMs` 15 min、`browse.maxPinned` 4）；断开是连接级取消，不删记录 |
+| 驱动管理 | ✗（不变） | 四个第一方 DriverPack 独立 bundle，不下载驱动 |
+| SSH 隧道 / 代理 | ✗（不变） | 宿主或系统层职责 |
+| SSL 配置 | 🟡 | MySQL / OceanBase-MySQL / PostgreSQL / Oracle 三档（`disabled/prefer/require`）；SQLite 无 |
+| 连接类型（环境标签 + 颜色） | ✅ | `environment` + `color` 字段；列表 / 工具栏 / AI 面板 / 工具卡 / 审批摘要行都显示 `EnvTag` |
+| 导入 / 导出连接 | ✅ | v2 格式（version 2）；`importConnections(file, { overwrite })` 返回 `{ imported, skipped }`，`skipped` 带 `driver-missing / product-missing / invalid / duplicate-name` 原因；导入预览对话框 `ConnectionImportDialog.tsx` |
+| 凭据存储 | ✅ | 只经 `CredentialStorePort` 进 DSH record，键由稳定连接 id + slot 派生；显式 env 引用 |
+| 最近连接 / 搜索 | 🟡 | 连接搜索框（名称 / 环境 / 产品 / 地址 / id，多词 AND，↑ ↓ Home End）；仍无「按最近使用排序」 |
+| 对象树（库 → 表 → 列 / 索引 / 外键 / DDL / 数据 / 过程 / 会话） | ✅ | `ConnectionDetail.tsx`；目标 `namespace` 现在同时作用于**运行连接**（MySQL 以该库打开、PG `SET search_path`、Oracle `CURRENT_SCHEMA`） |
+| 懒加载 / 刷新 / 失效 | ✅ | `catalogStore` 按 `generation|catalogEpoch|kind|key` 缓存并合并并发请求；DDL / 事务提交后 epoch 失效 |
+| 行数 / 大小估算 | ✅ | 随 `listObjects` 由各驱动给出（SQLite 不估算） |
+| 表结构 / 行身份 | ✅ | `describeObject` 返回 `rowIdentity` / `rowIdentityCandidates`；Client 不再猜可编辑键 |
+| DDL 查看 / 复制 | ✅ | `catalog.ddl` 能力门禁 |
+| 存储过程 / 函数 / 源码 | 🟡 | MySQL / PG / Oracle 可用（`catalog.routines`）；SQLite 未声明 |
+| 全局对象搜索 | ✅ | `ObjectSearchBox.tsx`（Host 下推 `searchObjects`，命中进补全；Alt/⌘ 点落数据分区） |
+| ER 图 | ❌ | 后续阶段 |
+| 对象计数 / 依赖视图 | ❌（不做） | |
+| 多标签编辑器 | ✅ | `EditorArea.tsx`；SQL 标签与连接详情标签都持久化（workspace 域） |
+| 自动补全 | ✅ | CodeMirror 6；方言按 `editorLanguageId` 精确注册表选择，表 / 列名来自 `catalogStore` |
+| 执行当前语句 / 全部 | ✅ | 切分器与 Host 共用 `shared/sql-boundaries.ts`（括号深度、Oracle 匿名块 / `q'[…]'`、`CREATE <例程>` 体的 `BEGIN…END`、未闭合 fail-closed） |
+| 执行计划 | ✅ | 工具栏 EXPLAIN / EXPLAIN ANALYZE → `PlanTreeTable.tsx`（归一化树 + 原文）；AI `db_explain` 同源 |
+| 格式化 SQL | 🟡 | 当前是保守词法打印器（`client/workbench/sql.ts` `formatSqlText`：只改关键字大小写、断顶层子句、缩进）；完整版正在移植 |
+| 模板 / 变量 / 书签 | ❌ | 后续阶段 |
+| 生成 SQL（SELECT / INSERT / UPDATE / DELETE） | ❌ | v2 只恢复「查看数据」= 在新标签生成 `SELECT * FROM …`（`ConnectionDetail.tsx`），下拉的 INSERT / UPDATE / DELETE 尚未恢复 |
+| ```sql 围栏「在工作台打开」 | ✅ | `SqlFenceLayer.tsx` |
+| 取消正在运行的查询 | ✅ | `cancelRun`；`query.cancel` 能力（SQLite 为 `destroy-session`） |
+| 结果 tab / 虚拟滚动 / 预算 | ✅ | `ResultGrid.tsx` 按可视窗口渲染；预算是用户偏好（`fetchSize/maxRows/maxMb`），Host 按硬上限 clamp |
+| Fetch next / Fetch all | 🟡 | 「继续获取」/「查看全部」受 `result.continue` 能力与预算约束；仍没有「上一页」 |
+| 消息 / 统计面板 | ✅ | 逐语句状态 / 耗时 / 影响行数 / 错误 / 租约处置 |
+| 执行历史 | ✅ | `HistoryPanel.tsx` + `listHistory / deleteHistory / clearHistory`（阶段 2 新增单条删除） |
+| 导出（本地 7 格式） | ✅ | `exporters.ts`：CSV（BOM + CRLF）/ JSON / Markdown / INSERT / HTML / XML / XLSX；当前视图或全部已取回行 |
+| 导出（Host 流式任务） | ✅ | 阶段 2 目标：`csv`（BOM + CRLF）/ `jsonl` / `json` / `insert`（`host/runtime/export-writer.ts`）；产物可在任务面板重新下载 |
+| 网格排序 / 过滤 / 列显示隐藏 / 拖宽 | ✅ | 本地视图（不重新查询），按 `resultId` 缓存 |
+| 分组统计面板 | ❌ | 可选项 |
+| 单元格查看器 | ✅ | `ValueViewer.tsx`：文本（换行 / 行号）/ JSON 树 + 路径复制 / 十六进制 / 图片 |
+| 复制行 / 列 | ✅ | 列 `tsv/csv/json`；行 `tsv/csv/json/insert/markdown` |
+| 键盘操作 | 🟡 | 列表 roving、网格方向键 / Home / End、Esc 关闭、标签页方向键；浏览器端五条流程走查待用户实测 |
+| 网格编辑 / 插入 / 删除 / 保存 | ✅ | `TableDataEditor.tsx`（前 200 行）→ `previewEditBatch` → `applyEdit` 同一 Host 事务；**乐观并发**：`expected` 原行值进 WHERE，零影响行 → `database/edit-conflict` 回滚 |
+| 编辑前 SQL 预览 | ✅ | 预览绑定 sql + params 的 digest；apply 时重核行身份与 generation |
+| 无主键表 | ✅ | 须显式确认一个唯一键（`row-key-required`），Host 在预览与 apply 前各核一次 |
+| 过滤 / 排序后再编辑 | 🟡 | 仍只编辑加载到的前 200 行 |
+| 事务模式 | ✅ | Host 持有（`TransactionManager`，FIFO 互斥，busy → `tx-busy`）；阶段 2 新增 `watchTransactions(afterSeq)` 事件流 |
+| 二进制 / LOB 多行编辑器 | ✅ | 长值编辑器（多行文本 / 完整 JSON） |
+| 剪贴板粘贴多行 | ❌ | 后续阶段 |
+| 会话列表 / 结束 | ✅ | `session.list` / `session.kill` 门禁；拒绝结束当前工作台会话 |
+| 变量 / 状态 / 用户权限管理 | ✗（不做） | |
+| 维护任务 | 🟡（不变） | 手动 SQL 或 AI `db_execute` 的 `maintain` 开关 |
+| 任务调度 | ✗（不做） | |
+| 数据传输 | ✗（不做） | |
+| AI 四工具 + 一行审批 | ✅ | `db_inspect`（阶段 2 新增 `kind: objects\|routines\|sessions`）/ `db_read`（`maxRows` 1–500，默认 200；单元格 2048 字裁剪）/ `db_explain` / `db_execute`；四工具各自 `required` 与参数白名单；审批 manifest 只消费一次 |
+| 主连接 + 只读对比连接 | ✅ | `SessionBinding`（`primary` / `comparison`）；模型不能用参数覆盖 Host 绑定的 namespace |
+| AI 危险操作多开关 | ✅ | `aiPolicy / updateAiPolicy`（审计 `policy.update`） |
+| 唯一执行路径 | ✅ | 只有 `ExecutionSupervisor` 能启动 `DriverSession.execute`；导出任务也走 supervisor stream run |
+| 编辑器 → AI | ✅ | 工具栏「⤴ 发给 AI」经 `insertQuote` 进绑定对话草稿，不自动发送 |
+| 界面语言（i18n） | ❌ | v2 界面文案目前中英混排（Host 错误信息英文、Client 文案中文），`locale/*.json` 仅覆盖标题；恢复排在后续阶段 |

@@ -1,8 +1,42 @@
 # dsh-data-center 架构改造方案（v2）
 
-> 状态：待实施的设计基线 · 2026-12-21
+> 状态：已实施（v2，提交 `65ed274` 阶段 0–3 → `5bbcbe3` 阶段 1 六项修复；阶段 2 进行中）· 2026-12-22
 > 评审基线：工作区 `F:\workspaces\github\dsh-data-center`，版本 `0.2.0-m4`，HEAD `0ec8182`；运行中的 DeepSeek Harness `0.3.0-rc.4`。
 > 定位：项目仍在开发期，本方案是一次**破坏性的彻底重构**。不保留旧连接记录、旧导入文件、旧 RPC、旧 store 或旧类型别名，不写双读双写和兼容层。旧的《总体设计》中关于 Engine/Flavor、端口与客户端的章节由本文取代；历史验证记录仍保留为历史材料，不再是新实现的依据。
+>
+> 现行能力/配置/路由矩阵见 [数据库管理插件-支持矩阵-v2](数据库管理插件-支持矩阵-v2.md)（由代码校对生成）。
+
+## 实施结果与偏差（2026-12-22）
+
+下文第 1–13 节保持设计基线原文；本节记录落地后**与原文不同或原文未写明**的实现结果。代码为准；与描述不一致处已在校对时指出。
+
+**已落地（阶段 0–3 + 阶段 1）**
+
+1. **`target.namespace` 作用于运行连接**（§6.1 的补充）：不只是目录过滤范围。MySQL 以 `namespace[0]` 作为物理连接打开的库（无 namespace 回落记录的 `database` 选项；`driver-mysql/src/config.ts`）；PostgreSQL 连接后 `SET search_path TO <schema>`（`driver-postgres/src/runtime.ts`）；Oracle 连接后 `ALTER SESSION SET CURRENT_SCHEMA = "<schema>"`（`driver-oracle/src/runtime.ts`）；SQLite 固定 `main`。
+2. **`WITH` 分类**：四个 manifest 都声明 `WITH: 'read'`；核心 `classifySql`（`application/query-rules.ts`）在词法骨架上扫描 CTE 体——纯 CTE 读为 `read`，体内含 `INSERT/UPDATE/DELETE/MERGE` 归入对应 DML（`MERGE`→`update`），策略与只读门禁据此视为写。
+3. **语句切分器唯一实现**：`packages/data-center/src/shared/sql-boundaries.ts`，Host（`splitSql`）与 Client（当前语句高亮、格式化词法）共用。规则：括号深度（只在深度 0 切）、Oracle 匿名块（`anonymousBlock`）与 `q'[…]'`（`supportsQQuote`）、`CREATE <例程>` 体的 `BEGIN…END` 嵌套（manifest 新增 `routineObjectKeywords`；`PACKAGE`/`TYPE BODY` 的 `AS…END` 多计一层；`END IF/LOOP/CASE/REPEAT` 按种类闭合；MySQL `IF()` 函数不算块）、批分隔符（`batchSeparator`，当前四驱动均未设；Oracle `/` 刻意不设）、未闭合注释/字面量与全角 `；` **fail-closed** → `database/bad-request`（带 `position`）。风险正则在"词法骨架"（注释→空白、字面量内容→空白、定界符保留）上匹配，`EXPLAIN ANALY[zs]E` 判为 `write`。
+4. **AI 工具**（`host/agent-tools.ts`）：四工具各自声明 `required` 与参数白名单（`additionalProperties: false`）；`db_read` 新增 `maxRows`（1–500，默认 200），冻结进 `PreparedManifest` 并同时作为 run 与 fetch 预算；结果单元格 2048 字裁剪（`clipCellForTool`，结果带 `cellsClipped`）；`hasMore = info.hasMore || rowCount > rows.length || truncated.length > 0`。
+5. **表编辑乐观并发**：`EditOperation.expected`（update/delete）把原行值加进 WHERE（`driver-sdk/src/edit.ts` `expectedPredicates`）；方言可声明 `comparable`（默认排除 bytes/unknown；Oracle `dialect.ts` 排除 CLOB/BLOB/BFILE/JSON/XMLTYPE）；`applyEdit` 发现 update/delete 语句零影响行 → `database/edit-conflict` 并回滚整个事务。
+6. **Remote 与审计**：Remote 只接受 owner principal（`remote/base.ts` `caller()`；Agent 必须走 `db_*` 工具与审批门）；审计记录新增 `detail`（仅 `*id / sessionId / name / kind / role / format / analyze / action` 等标识字段，不含 SQL、选项袋、秘密）；非 `DomainError` 的路由失败把堆栈写入 Host 日志（peer 只收 message）；新增 info 级事件 `db.connection.open / db.run.finish / db.run.cancel / db.task.transition / db.kernel.open / db.shutdown.done`；审计轮转/写入失败经 `db.audit.rotate-failed / write-failed` 上报。
+7. **阶段 0–3 其它落地**：`DeadlineScheduler`（所有定时器单一所有者）、`LeaseTable`（租约唯一账本）、`ExecutionSupervisor` 的 `sink` 抽象（导出任务作为 stream run，TaskCenter 不再自己 acquire/execute/cancel）、`ERROR_CODES` 移到无 zod 的 `shared/error-codes.ts`、`ROUTES` 声明 `audit` 由 Remote 层统一审计、九个 feature store、`runContractSuite` 真实合约套件、十类重复逻辑提到 `driver-sdk/runtime`。
+
+**阶段 2 目标状态（进行中，以代码合入为准）**
+
+8. 导出任务格式扩为 `csv | jsonl | json | insert`，CSV 带 UTF-8 BOM + CRLF（`host/runtime/export-writer.ts`；`insert` 需 `table`，`rowsPerInsert` 1–1000 默认 100）；新增 `deleteHistory(id)` 路由；新增 `watchTransactions(afterSeq, signal)` 事件流路由；`QueryRunRequest.stopOnError`（默认 true）；`db_inspect` 新增 `kind: 'objects' | 'routines' | 'sessions'`；`importConnections(file, { overwrite })` 返回 `{ imported, skipped }`（`skipped[].reason` ∈ `driver-missing | product-missing | invalid | duplicate-name`）。
+9. 真库矩阵：`test/integration/*.integration.test.ts` 由 `DC_MYSQL_URL / DC_PG14_URL / DC_PG17_URL / DC_ORACLE_URL / DC_OB_URL / DC_OB_ORACLE_URL` 门控，未设置时显式 skip 并写明缺失变量。
+
+**方案明确推迟、仍为后续的项（未实施，不在阶段 2）**
+
+- `catalog.snapshot` 能力与 Schema Diff 用例（§5.3、§7.2）；`dataCenterUi` 可选 UI 包（§12.4）。
+- savepoint / 隔离级别 facet（§6.4、`transaction.savepoints` 未注册）；通用连接池（§13 第 5 条、§6.2）。
+- 新驱动反向验证（§11 阶段 F 的 SQL Server/DuckDB 原型）。
+- Client：i18n 恢复、生成 SQL 下拉的 INSERT/UPDATE/DELETE、完整版 SQL 格式化（当前为保守词法打印器）。
+
+**与方案原文的偏差（已按代码写入本节或修正表格）**
+
+- §5.3 能力表：原文 `data.edit` 行重复、`catalog.snapshot` 段落插在表格中间，已修复；实际注册 13 个 id，`transaction.savepoints` 未注册（表中标注为后续）。
+- §13.1 Config 表：原文 `runtime.maxActiveRuns` 等键在实现中是 `query.maxActiveRuns / maxQueuedRuns / queueWaitTimeoutMs / maxSessionsPerConnection / maxOpenSessions / eventLogEntries / eventLogTtlMs`，另有 `browse.maxPinned`、`tasks.queueMax / queueWaitTimeoutMs / artifactMaxMb / artifactTotalMb`；已按 `host/config.ts` 的 `CONFIG_RANGES` 改正。
+- §8.1 方法命名：原文示例 `connections.* / query.start` 为点分命名；实现为单一 DSH Remote namespace `database` 下的扁平方法名（`listConnections / startRun / …`），由 `shared/api.ts` 生成。
 
 ## 0. 结论
 
@@ -219,13 +253,14 @@ interface DriverContribution {
 | `catalog.ddl` | 返回数据库原始 DDL | 可选 |
 | `catalog.routines` | 过程/函数和源码 | 可选 |
 | `catalog.search` | 对象名搜索 | 可选 |
-| `data.edit` | 提供可定位行身份、参数绑定和 INSERT/UPDATE/DELETE 构建；缺失时 UI 不显示编辑网格 | 可选 |
-
-`catalog.snapshot`（规范化结构快照，供 Schema Diff）是**后续能力**：它随 Schema Diff 用例一起以新 facet 注册，v2 首版不注册占位 id。
+| `data.edit` | 提供可定位行身份、参数绑定和 INSERT/UPDATE/DELETE 构建；缺失时 UI 不显示编辑网格。实施时加入乐观并发：`EditOperation.expected` 把原行可比列加进 WHERE，零影响行报 `database/edit-conflict` | 可选 |
 | `planner.estimated` | 预估计划；返回格式由 planner 归一 | 可选 |
 | `planner.analyze` | 实际执行计划；仅允许核心判定为安全只读的语句 | 可选 |
 | `session.list` / `session.kill` | 服务端会话管理 | 可选 |
-| `data.edit` | 提供可定位行身份、参数绑定和 INSERT/UPDATE/DELETE 构建；缺失时 UI 不显示编辑网格 | 可选 |
+
+上表即实施后注册的全部 13 个 `FeatureId`（`packages/data-center/src/host/features.ts`；`session.list` 与 `session.kill` 各占一个 id）。`transaction.savepoints` 未注册（随 savepoint 用例一起加入）。
+
+`catalog.snapshot`（规范化结构快照，供 Schema Diff）是**后续能力**：它随 Schema Diff 用例一起以新 facet 注册，v2 首版不注册占位 id。
 
 每个功能返回统一状态，不合用几个全局布尔：
 
@@ -702,32 +737,39 @@ type SecretBinding = { kind: 'record' } | { kind: 'env'; ref: string }
 
 ### 13.1 数值默认值、范围与生效规则
 
-以下为 v2 初始默认值，全部随 `Config` schema 校验并显示在设置/诊断页；不再散落为常量。标“热”的项由 `RuntimeConfig.current()` 在**下一次操作边界**读取：新建 run/事务/fetch/task 步骤/租约获取时使用新值；已经开始的单个驱动调用不追溯截断，但下一个语句、下一批 fetch 或下一次获取立即按新值判定。调低并发上限不杀正在跑的活动调用（空闲的多余会话被关闭，新获取等待/受限直至低于上限）；需要立即停止用取消或 shutdown。用户偏好只能把请求值调低到其范围内，并再被 Config 硬上限 clamp。
+以下为 v2 初始默认值，全部随 `Config` schema 校验并显示在设置/诊断页；不再散落为常量。键名与范围以 `packages/data-center/src/host/config.ts` 的 `CONFIG_RANGES` 为准（`[min, max, default]`）。标“热”的项在下一次操作边界读取（`runtimeOf(config)` 取 volatile 对象的当前值）：新建 run/事务/fetch/task 步骤/租约获取时使用新值；已经开始的单个驱动调用不追溯截断，但下一个语句、下一批 fetch 或下一次获取立即按新值判定。调低并发上限不杀正在跑的活动调用（空闲的多余会话被关闭，新获取等待/受限直至低于上限）；需要立即停止用取消或 shutdown。用户偏好只能把请求值调低到其范围内，并再被 Config 硬上限 clamp。
 
-| Config 项（建议键） | 初始默认 | 允许范围 | 生效 | 超限/触发结果 |
+| Config 项（实际键） | 初始默认 | 允许范围 | 生效 | 超限/触发结果 |
 |---|---:|---:|---|---|
 | `connections.connectTimeoutMs` | 15 s | 1–120 s | 热 | 连接阶段报 `database/timeout`，不留下半开会话 |
 | `connections.closeTimeoutMs` | 3 s | 0.1–30 s | 热 | `session.close()` 超过即放弃等待：租约关闭、句柄进 zombie 列表，shutdown 再试一次后记录并放手；挂起的驱动永远不能钉住 run、槽位或卸载 |
 | `query.statementTimeoutMs` | 60 s | 0.1–3,600 s | 热 | 取消该语句；run 终态 `failed(error=timeout)`，状态不明则销毁会话 |
 | `query.runTimeoutMs` | 300 s | 1–3,600 s | 热，随 run 创建快照 | 到总 deadline 取消当前语句并终态 failed(timeout)；不继续后续语句 |
 | `query.cancelGraceMs` | 5 s | 0.1–30 s | 热，随取消创建快照 | 驱动未在该时间内确认结束则销毁会话，再发唯一终态；`release=destroyed` |
-| `runtime.maxActiveRuns` | 8 | 1–64 | 热 | 超过则进入 queue（若还有位置）；无位置立刻 `failed(database/busy)` |
-| `runtime.maxQueuedRuns` | 16 | 0–256 | 热 | 只能对新建 run 生效；满则立刻 `failed(database/busy)`，不占连接 |
-| `runtime.queueWaitTimeoutMs` | 10 s | 0.1–120 s | 热，随排队创建快照 | queued 超时 → 未执行、终态 `failed(database/busy)`；显式取消则 `cancelled` |
-| `runtime.maxSessionsPerConnection` | 4 | 1–32 | 热 | 获取租约在 queueWait 内等待空位；超时 `database/busy` |
-| `runtime.maxOpenSessions` | 32 | 1–256 | 热 | 全局同上；当前活动连接不因调低被强杀 |
-| `browse.idleMs` | 15 min | 1 min–24 h | 热 | idle browse 会话关闭；下次浏览重新打开 |
+| `query.maxActiveRuns` | 8 | 1–64 | 热 | 超过则进入 queue（若还有位置）；无位置立刻 `failed(database/busy)` |
+| `query.maxQueuedRuns` | 16 | 0–256 | 热 | 只能对新建 run 生效；满则立刻 `failed(database/busy)`，不占连接 |
+| `query.queueWaitTimeoutMs` | 10 s | 0.1–120 s | 热，随排队创建快照 | queued 超时 → 未执行、终态 `failed(database/busy)`；显式取消则 `cancelled` |
+| `query.maxSessionsPerConnection` | 4 | 1–32 | 热 | 获取租约在 queueWait 内等待空位；超时 `database/busy` |
+| `query.maxOpenSessions` | 32 | 1–256 | 热 | 全局同上；当前活动连接不因调低被强杀 |
+| `query.eventLogEntries` | 2,048 | 128–16,384 | 热；按最旧淘汰 | seq 不再可用就发 `events-resync-required` |
+| `query.eventLogTtlMs` | 30 min | 1 min–24 h | 热 | 终态事件至少保留到 `results.ttlMs`（TTL 取两者较大值） |
+| `browse.idleMs` | 15 min | 1 min–24 h | 热 | idle browse（`pinned-browse`）会话关闭；下次浏览重新打开 |
+| `browse.maxPinned` | 4 | 1–16 | 热 | 显式连接保留的可复用浏览会话全局上限；计入 `query.maxOpenSessions` |
 | `transactions.idleMs` | 5 min | 30 s–1 h | 热 | 无 busy 的 idle 事务自动回滚；busy 不计 idle，结束后重新计时 |
 | `results.ttlMs` | 30 min | 1 min–24 h | 热；创建结果时快照 | 结果与其 source 过期关闭；读缓冲页不续期 |
 | `results.sourceIdleMs` | 5 min | 30 s–1 h | 热 | 无 fetch 的 source 关闭并释放会话；已缓冲结果仍可读到 TTL |
-| `results.fetchSize` / `maxRows` / `maxMb` | 200 / 100,000 / 64 | 50–5,000 / 1,000–1,000,000 / 8–4,096 | **用户偏好**（workspace 域），创建 run 时快照；受 Config 硬上限 clamp | 行数/编码后字节任一先到即截断，续取 count 再被硬上限限制 |
+| `results.fetchSize` / `maxRows` / `maxMb` | 200 / 100,000 / 64 | 50–5,000 / 1,000–1,000,000 / 8–4,096 | **用户偏好**（workspace 域，不在 Config 中），创建 run 时快照；受 Config 硬上限 clamp | 行数/编码后字节任一先到即截断，续取 count 再被硬上限限制 |
 | `results.maxTotalMb` | 16,384 | 32–65,536 | 热；每个结果创建时算生效上限 | store 生效总预算 = `min(maxTotalMb, max(32 MB, 4 × 该结果生效的单结果 maxMb))`；总预算满时后续 append 被截断并标 `total-bytes`，不驱逐其他 tab 的结果；低于单结果上限时设置页明确提示 |
 | `catalog.listCacheTtlMs` | 30 s | 0–1 h | 热；读取缓存时判断 | 过期后下次访问重新读取；手动刷新/epoch 失效立即生效 |
-| `tasks.maxConcurrent` | 2 | 1–16 | 热 | 多余任务排队，受任务 queue 上限/等待限制（同 `runtime` 语义的 task 队列，默认 16/10 s） |
+| `tasks.maxConcurrent` | 2 | 1–16 | 热 | 多余任务排队，受 `tasks.queueMax` / `tasks.queueWaitTimeoutMs` 限制 |
+| `tasks.queueMax` | 16 | 0–256 | 热 | 任务队列满则拒绝新任务（`database/busy`） |
+| `tasks.queueWaitTimeoutMs` | 10 s | 0.1–120 s | 热 | 排队任务超时 → 终态 failed(busy)；显式取消则 cancelled |
 | `tasks.logBytes` | 256 KiB/任务 | 16 KiB–4 MiB | 热；任务创建时快照 | 环形保留最早可淘汰的日志并标 `lossy`，绝不无限增长 |
 | `tasks.artifactTtlMs` | 24 h | 1 min–7 d | 热；产物完成时快照 | 到期后台清理文件与 registry；过期再下载返回 artifact-expired |
-| `tasks.artifactMaxBytes` / 总容量 | 1 GiB / 5 GiB | 1 MiB–16 GiB / 64 MiB–64 GiB | 热 | 超过单文件上限任务失败并删除半成品；总容量满时拒绝新任务产物配额，不淘汰未过期产物 |
-| `runtime.eventLogEntries` / `eventLogTtlMs` | 2,048 / 30 min | 128–16,384 / 1 min–24 h | 热；按最旧淘汰 | seq 不再可用就发 `events-resync-required`；终态至少保留到 `results.ttlMs`（TTL 取两者较大值） |
+| `tasks.artifactMaxMb` | 1,024（1 GiB） | 1–16,384 | 热 | 超过单文件上限任务失败并删除半成品 |
+| `tasks.artifactTotalMb` | 5,120（5 GiB） | 64–65,536 | 热 | 总容量满时拒绝新任务产物配额，不淘汰未过期产物 |
+
+与设计稿的差别：设计稿把运行限额写在 `runtime.*` 前缀下，实现按 `connections / query / browse / transactions / results / catalog / tasks` 分组（顶层 volatile 对象是 `runtime`，键是 `runtime.query.maxActiveRuns` 这种两级形式）；`tasks.artifactMaxBytes` 改为以 MiB 计的 `tasks.artifactMaxMb` / `tasks.artifactTotalMb`；`query.eventLogEntries` / `query.eventLogTtlMs` 归入 `query` 组。Agent 工具 `db_read.maxRows`（1–500，默认 200）是独立的工具级预算，不属于 Config。
 
 日志级别/日志 sink 是普通启动期 Config（改后按 DSH 重载语义）；上述运行时限额热更新。任务并发/产物默认值是 v2 的最低运维合同，变更默认值须同步改本表、schema 和测试，不在代码中硬编码第二套数字。
 

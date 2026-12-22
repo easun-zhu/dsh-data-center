@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import type { TaskArtifact } from '../packages/data-center/src/shared/types.ts'
 import { createTestKernel } from './helpers/kernel.ts'
 
 async function waitTask(env: Awaited<ReturnType<typeof createTestKernel>>, id: string) {
@@ -34,15 +35,46 @@ test('export task streams from a continuation, writes an artifact, and can be do
     for await (const chunk of env.kernel.tasks.download({ artifactId: artifact.id }, owner, controller.signal)) {
       text += Buffer.from(chunk.base64, 'base64').toString('utf8')
     }
-    const lines = text.trimEnd().split('\n')
-    assert.equal(lines.length, 12_001)
-    assert.equal(lines[0], 'n')
-    assert.equal(lines.at(-1), '11999')
+    const lines = text.split('\r\n')
+    // CSV carries a UTF-8 BOM and CRLF line endings: Excel on Windows reads it as UTF-8.
+    assert.equal(lines.length, 12_002)
+    assert.equal(lines[0], '\uFEFFn')
+    assert.equal(lines.at(-2), '11999')
+    assert.equal(lines.at(-1), '')
     assert.equal(env.kernel.connections.metrics().openSessions, 0)
 
     await env.kernel.tasks.deleteArtifact(artifact.id)
     assert.equal(env.kernel.tasks.artifacts(started.id).length, 0)
     await assert.rejects(() => (async () => { for await (const _ of env.kernel.tasks.download({ artifactId: artifact.id }, owner, controller.signal)) { /* empty */ } })(), (error: { code?: string }) => error.code === 'database/artifact-not-found')
+  } finally { await env.close() }
+})
+
+async function downloadText(env: Awaited<ReturnType<typeof createTestKernel>>, artifact: TaskArtifact): Promise<string> {
+  let text = ''
+  for await (const chunk of env.kernel.tasks.download({ artifactId: artifact.id }, { kind: 'user', id: 'local' }, new AbortController().signal)) text += Buffer.from(chunk.base64, 'base64').toString('utf8')
+  return text
+}
+
+test('export formats: json array, grouped INSERT statements through the dialect literal, and insert needs a table', async () => {
+  const env = await createTestKernel({ behavior: { rows: 5 } })
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '导出库', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const target = { connectionId: saved.id }
+    await assert.rejects(() => env.kernel.tasks.startExport({ target, sql: 'SELECT MANY', format: 'insert' }), (error: { code?: string }) => error.code === 'database/bad-request')
+
+    const json = await env.kernel.tasks.startExport({ target, sql: 'SELECT MANY', format: 'json' })
+    assert.equal((await waitTask(env, json.id)).state, 'succeeded')
+    const jsonArtifact = env.kernel.tasks.artifacts(json.id)[0]!
+    assert.equal(jsonArtifact.mime, 'application/json;charset=utf-8')
+    assert.ok(jsonArtifact.filename.endsWith('.json'))
+    const parsed = JSON.parse(await downloadText(env, jsonArtifact)) as { n: { kind: string; value: string } }[]
+    assert.equal(parsed.length, 5)
+    assert.deepEqual(parsed[0], { n: { kind: 'int64', value: '0' } })
+
+    const insert = await env.kernel.tasks.startExport({ target, sql: 'SELECT MANY', format: 'insert', table: 'nums', rowsPerInsert: 3 })
+    assert.equal((await waitTask(env, insert.id)).state, 'succeeded')
+    const sql = await downloadText(env, env.kernel.tasks.artifacts(insert.id)[0]!)
+    assert.equal(sql, '-- 3 row(s) per statement\nINSERT INTO "nums" ("n") VALUES\n(0),\n(1),\n(2);\nINSERT INTO "nums" ("n") VALUES\n(3),\n(4);\n')
   } finally { await env.close() }
 })
 

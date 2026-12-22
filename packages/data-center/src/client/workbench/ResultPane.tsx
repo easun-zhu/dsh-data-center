@@ -28,6 +28,8 @@ interface Choice { readonly runId: RunId | undefined; readonly key: string | und
 export function ResultPane(): ReactNode {
   const { stores } = useWorkbench()
   const { editor, runs, results, ui, preferences, tasks, connections, catalog } = stores
+  const [insertTable, setInsertTable] = useState<string | undefined>(undefined)
+  const [insertTableName, setInsertTableName] = useState('')
   useMemo(() => registerBuiltinResultViews(resultViewRegistry), [])
   const activeSqlTab = useStoreSelector(editor.store, selectActiveSqlTab)
   const tabId = activeSqlTab?.id ?? ''
@@ -93,9 +95,9 @@ export function ResultPane(): ReactNode {
     else setChoice({ ...current, dismissed: new Set([...current.dismissed, id]) })
     if (visibleKey === id) setChoice({ ...current, key: visibleTabs.find((tab) => tab.id !== id)?.id })
   }
-  const exportTask = (format: 'csv' | 'jsonl'): void => {
+  const exportTask = (format: ExportTaskRequest['format'], options?: { table?: string }): void => {
     const statement = activeResult === undefined ? undefined : statements.find((candidate) => candidate.index === activeResult.info.statementIndex)
-    void tasks.startExport(tabId, format, statement?.sql ?? activeSqlTab?.text)
+    void tasks.startExport(tabId, format, statement?.sql ?? activeSqlTab?.text, options)
   }
   const clear = (): void => { runs.clear(tabId); ui.setOverlay(undefined) }
   const pane = (children: ReactNode): ReactNode => (
@@ -113,9 +115,22 @@ export function ResultPane(): ReactNode {
       {visibleTabs.length > 0 ? <TabList label="结果" activeId={visibleKey} onSelect={(id) => { ui.setOverlay(undefined); setChoice({ ...current, key: id }) }} onClose={onCloseTab} style={{ display: 'flex', alignItems: 'center', gap: 2, minWidth: 0 }} tabs={visibleTabs} /> : <span style={{ flex: 1 }} />}
       <span style={{ marginLeft: 'auto' }} />
       {runResults.length > 0 && (
-        <select className="dc-input" value="" onChange={(event) => { const value = event.target.value as '' | 'csv' | 'jsonl'; event.currentTarget.value = ''; if (value !== '') exportTask(value) }} style={{ width: 'auto', padding: '0 6px', marginLeft: 4 }} title={exportReason ?? '由 Host 另起任务流式导出；CSV / JSONL 任务产物可重新下载'} data-dc-export="" disabled={exportReason !== undefined}>
-          <option value="">导出</option><optgroup label="导出为后台任务（可离开页面）"><option value="csv">CSV</option><option value="jsonl">JSONL</option></optgroup>
+        <select className="dc-input" value="" onChange={(event) => {
+          const value = event.target.value as '' | ExportTaskRequest['format']
+          event.currentTarget.value = ''
+          if (value === 'insert') { setInsertTable(''); setInsertTableName(''); return }
+          if (value !== '') exportTask(value)
+        }} style={{ width: 'auto', padding: '0 6px', marginLeft: 4 }} title={exportReason ?? '由 Host 另起任务流式导出；CSV / JSON / JSONL / INSERT 任务产物可重新下载'} data-dc-export="" disabled={exportReason !== undefined}>
+          <option value="">导出</option><optgroup label="导出为后台任务（可离开页面）"><option value="csv">CSV</option><option value="json">JSON</option><option value="jsonl">JSONL</option><option value="insert">INSERT 语句…</option></optgroup>
         </select>
+      )}
+      {insertTable !== undefined && (
+        <span style={{ ...{ display: 'inline-flex', alignItems: 'center', gap: 4 } as React.CSSProperties, marginLeft: 4 }} data-dc-export-insert="">
+          <input className="dc-input" style={{ width: 160, padding: '0 6px' }} placeholder="INSERT 目标表名，如 app.items" aria-label="INSERT 目标表名" value={insertTableName} onChange={(event) => setInsertTableName(event.target.value)}
+            onKeyDown={(event) => { if (event.key === 'Enter' && insertTableName.trim() !== '') { exportTask('insert', { table: insertTableName.trim() }); setInsertTable(undefined) } if (event.key === 'Escape') setInsertTable(undefined) }} autoFocus />
+          <button type="button" className="dc-btn" style={{ padding: '0 8px' }} disabled={insertTableName.trim() === ''} onClick={() => { exportTask('insert', { table: insertTableName.trim() }); setInsertTable(undefined) }}>导出</button>
+          <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => setInsertTable(undefined)}>取消</button>
+        </span>
       )}
       <button type="button" className={`dc-btn dc-btn-ghost${overlay === 'history' ? ' dc-tab-active' : ''}`} style={{ padding: '0 8px', marginLeft: 4 }} aria-pressed={overlay === 'history'} onClick={() => ui.toggleOverlay('history')} title="你手动运行过的 SQL（本机存储；在设置里可关闭或清空）" data-dc-history-toggle="">历史</button>
       <button type="button" className={`dc-btn dc-btn-ghost${overlay === 'tasks' ? ' dc-tab-active' : ''}`} style={{ padding: '0 8px' }} aria-pressed={overlay === 'tasks'} onClick={() => ui.toggleOverlay('tasks')} title="导出任务与产物（Host 后台任务）" data-dc-tasks-toggle="">任务</button>

@@ -1,6 +1,6 @@
 /** Connection pane restored to the old workbench shape: header actions, search, list, object hits, resize/collapse rail; dialogs for edit / delete / import. */
 import { useCallback, useMemo, useRef, useState, type ReactNode } from 'react'
-import type { ConnectionView, ConnectionsExport } from '../../shared/types.ts'
+import type { ConnectionView, ConnectionsExport, ConnectionsImportResult } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
@@ -29,6 +29,8 @@ export function ConnectionSidebar(): ReactNode {
   const [panelError, setPanelError] = useState<UiError>()
   const [busy, setBusy] = useState(false)
   const [pendingImport, setPendingImport] = useState<ConnectionsExport>()
+  const [importOverwrite, setImportOverwrite] = useState(false)
+  const [importResult, setImportResult] = useState<ConnectionsImportResult>()
   const importInput = useRef<HTMLInputElement>(null)
   const dragStart = useRef(240)
   const collapsed = layout.connectionsCollapsed === '1'
@@ -58,7 +60,7 @@ export function ConnectionSidebar(): ReactNode {
   }
   const importFile = async (event: React.ChangeEvent<HTMLInputElement>): Promise<void> => {
     const file = event.target.files?.[0]; if (file === undefined) return
-    setPanelError(undefined)
+    setPanelError(undefined); setImportResult(undefined)
     try { setPendingImport(parseConnectionsExport(await file.text())) }
     catch (cause) { setPanelError(toUiError(cause)) }
     finally { event.target.value = '' }
@@ -67,13 +69,13 @@ export function ConnectionSidebar(): ReactNode {
     if (pendingImport === undefined) return
     setBusy(true); setPanelError(undefined)
     try {
-      const imported = await api.importConnections(pendingImport)
+      const result = await api.importConnections(pendingImport, { overwrite: importOverwrite })
       await connections.reload()
-      stores.ui.notify(`已导入 ${imported.length} 个连接（v2，不含秘密）。请为缺失的凭据配置值。`)
-      setPendingImport(undefined)
+      stores.ui.notify(`已导入 ${result.imported.length} 个连接${result.skipped.length > 0 ? `，跳过 ${result.skipped.length} 个` : ''}（v2，不含秘密）。请为缺失的凭据配置值。`)
+      // The dialog stays open to show the per-item outcome; "关闭" dismisses it.
+      setImportResult(result)
     } catch (cause) {
       // Host saves entries sequentially: refresh rows already written, then show the failure.
-      setPendingImport(undefined)
       setPanelError(toUiError(cause))
       try { await connections.reload() } catch { /* keep the original import failure visible */ }
     } finally { setBusy(false) }
@@ -149,7 +151,8 @@ export function ConnectionSidebar(): ReactNode {
         </ConfirmDialog>
       )}
       {pendingImport !== undefined && (
-        <ConnectionImportDialog file={pendingImport} busy={busy} error={panelError} onClose={() => setPendingImport(undefined)} onConfirm={confirmImport} />
+        <ConnectionImportDialog file={pendingImport} busy={busy} error={panelError} overwrite={importOverwrite} onOverwriteChange={setImportOverwrite} result={importResult}
+          onClose={() => { setPendingImport(undefined); setPanelError(undefined) }} onConfirm={confirmImport} />
       )}
     </div>
   )

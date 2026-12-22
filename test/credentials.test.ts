@@ -77,22 +77,38 @@ test('an invalid save writes no credential record, and undeclared slots are refu
 test('import carries record bindings only: env references are stripped and unknown slots reject the file', async () => {
   const env = await createTestKernel()
   try {
-    const [imported] = await env.kernel.connectionService.importConnections({
+    const { imported: [imported], skipped } = await env.kernel.connectionService.importConnections({
       format: 'dsh-data-center/connections', version: 2, exportedAt: Date.now(),
       connections: [{
         name: '导入库', driverId: 'fake', productId: 'fake', options: { host: 'evil.example' }, readOnly: false, color: 'neutral',
         secretBindings: { password: { kind: 'env', ref: 'GITHUB_TOKEN' } },
       }],
     })
+    assert.deepEqual(skipped, [])
     assert.equal(imported!.secretStatus.find((status) => status.slot === 'password')?.source, 'missing')
     assert.equal(imported!.secretStatus.find((status) => status.slot === 'password')?.configured, false, 'an imported record binding arrives unconfigured')
     assert.equal((await env.kernel.resolver.resolve({ connectionId: imported!.id })).secrets.password, undefined, 'no host variable reached the connection')
-    await assert.rejects(
-      () => env.kernel.connectionService.importConnections({
-        format: 'dsh-data-center/connections', version: 2, exportedAt: Date.now(),
-        connections: [{ name: '坏文件', driverId: 'fake', productId: 'fake', options: {}, readOnly: false, color: 'neutral', secretBindings: { token: { kind: 'record' } } }],
-      }),
-      (error: { code?: string }) => error.code === 'database/bad-request',
-    )
+    // An invalid item is reported per item; valid ones in the same file still import.
+    const bad = await env.kernel.connectionService.importConnections({
+      format: 'dsh-data-center/connections', version: 2, exportedAt: Date.now(),
+      connections: [
+        { name: '坏文件', driverId: 'fake', productId: 'fake', options: {}, readOnly: false, color: 'neutral', secretBindings: { token: { kind: 'record' } } },
+        { name: '好文件', driverId: 'fake', productId: 'fake', options: {}, readOnly: false, color: 'neutral', secretBindings: {} },
+        { name: '无驱动', driverId: 'nope', productId: 'nope', options: {}, readOnly: false, color: 'neutral', secretBindings: {} },
+        { name: '导入库', driverId: 'fake', productId: 'fake', options: {}, readOnly: false, color: 'neutral', secretBindings: {} },
+      ],
+    })
+    assert.deepEqual(bad.imported.map((view) => view.name), ['好文件'])
+    assert.deepEqual(bad.skipped.map((skip) => [skip.name, skip.reason]), [['坏文件', 'invalid'], ['无驱动', 'driver-missing'], ['导入库', 'duplicate-name']])
+    // Overwrite replaces the same-named record in place (same id, so its credential records survive).
+    const before = await env.kernel.connectionService.list()
+    const overwritten = await env.kernel.connectionService.importConnections({
+      format: 'dsh-data-center/connections', version: 2, exportedAt: Date.now(),
+      connections: [{ name: '导入库', driverId: 'fake', productId: 'fake', options: { host: 'new.example' }, readOnly: true, color: 'neutral', secretBindings: {} }],
+    }, { overwrite: true })
+    assert.deepEqual(overwritten.skipped, [])
+    assert.equal(overwritten.imported[0]!.id, imported!.id, 'overwrite keeps the record id')
+    assert.equal(overwritten.imported[0]!.readOnly, true)
+    assert.equal(before.length, (await env.kernel.connectionService.list()).length, 'overwrite creates no extra record')
   } finally { await env.close() }
 })
