@@ -7,6 +7,7 @@ import { WORKBENCH_STYLES, WORKBENCH_STYLE_ID } from './styles.ts'
 import { Workbench } from './workbench/Workbench.tsx'
 import { ErrorBoundary } from './workbench/ErrorBoundary.tsx'
 import { SettingsView } from './workbench/SettingsView.tsx'
+import { registerLocale, type LocaleLike } from './i18n.ts'
 import { EmbeddedConversationEntry, type AiSessionServices, type RenderConversationSlot, type SessionProviderLike, type SessionReferenceLike, type WorkspaceItem } from './workbench/AiPanel.tsx'
 import {
   COLUMN_COPY_FORMATS, ROW_COPY_FORMATS, connectionMenuActions, gridMenuActionsFor, type ContextMenusLike, type ContextMenuTargetMap, type MenuAction, type OpenContextMenu,
@@ -122,6 +123,7 @@ export async function apply(ctx: Context): Promise<void> {
   const slots = scope.get('slots') as SlotsLike
   const remote = scope.get('remote') as RemoteLike
   const remoteAccess = scope.get('remoteAccess') as RemoteAccessLike
+  const t = registerLocale(scope.get('locale') as LocaleLike | undefined)
   const unmountRemote = await remote.$mount(databaseContribution)
   scope.effect(() => unmountRemote, 'database: remote mount')
   scope.effect(() => {
@@ -153,13 +155,13 @@ export async function apply(ctx: Context): Promise<void> {
         if (grid === undefined) return []
         const direction = grid.sortDirection(target.column)
         return [
-          { id: 'sort-asc', label: `${mark(direction === 'asc')}升序`, run: () => grid.sort(target.column, 'asc') },
-          { id: 'sort-desc', label: `${mark(direction === 'desc')}降序`, run: () => grid.sort(target.column, 'desc') },
-          ...(direction === null ? [] : [{ id: 'sort-none', label: '不排序', run: () => grid.sort(target.column, null) }]),
-          { id: 'filter', label: '按此列过滤…', separatorBefore: true, run: () => grid.filter(target.column) },
-          { id: 'autofit', label: '列宽自适应', run: () => grid.autofit(target.column) },
-          { id: 'hide', label: '隐藏此列', run: () => grid.hide(target.column) },
-          { id: 'columns', label: '列…', run: () => grid.openColumnList() },
+          { id: 'sort-asc', label: `${mark(direction === 'asc')}${t('ui.menu.sortAsc')}`, run: () => grid.sort(target.column, 'asc') },
+          { id: 'sort-desc', label: `${mark(direction === 'desc')}${t('ui.menu.sortDesc')}`, run: () => grid.sort(target.column, 'desc') },
+          ...(direction === null ? [] : [{ id: 'sort-none', label: t('ui.menu.sortNone'), run: () => grid.sort(target.column, null) }]),
+          { id: 'filter', label: t('ui.menu.filter'), separatorBefore: true, run: () => grid.filter(target.column) },
+          { id: 'autofit', label: t('ui.menu.autofit'), run: () => grid.autofit(target.column) },
+          { id: 'hide', label: t('ui.menu.hide'), run: () => grid.hide(target.column) },
+          { id: 'columns', label: t('ui.menu.columns'), run: () => grid.openColumnList() },
           ...COLUMN_COPY_FORMATS.map((format, index) => ({
             id: `copy-${format}`, label: `复制为 ${format === 'tsv' ? 'TSV（可粘贴到 Excel）' : format.toUpperCase()}`, separatorBefore: index === 0,
             run: () => grid.copyColumn(target.column, format),
@@ -222,11 +224,11 @@ export async function apply(ctx: Context): Promise<void> {
       }, SqlFenceLayer as (props: never) => ReactNode))
     }) as unknown as Iterator<unknown>, 'database: sql fence slot')
     child.effect(() => remoteAccess.whenAccess('database/getPreferences', function* () {
-      yield slots.inject('settings.section', () => slots.register({ name: 'settings.section', id: 'database', order: 80, locale: NS, label: () => '数据库工作台', inject: entry }, SettingsEntry as (props: never) => ReactNode))
+      yield slots.inject('settings.section', () => slots.register({ name: 'settings.section', id: 'database', order: 80, locale: NS, label: () => t('ui.slot.settings'), inject: entry }, SettingsEntry as (props: never) => ReactNode))
     }) as unknown as Iterator<unknown>, 'database: settings slot')
     child.effect(() => remoteAccess.whenAccess('database/listConnections', function* () {
       yield slots.inject('main', () => slots.register({ name: 'main', key: 'database', locale: NS, inject: entry, children: { [CONVERSATION_SLOT]: { kind: 'single', scope: 'session' } } }, MainEntry as (props: never) => ReactNode))
-      yield slots.inject('sidebar.panellist', () => slots.register({ name: 'sidebar.panellist', id: 'database', order: 1, locale: NS, label: () => '数据库' }, PanelIcon))
+      yield slots.inject('sidebar.panellist', () => slots.register({ name: 'sidebar.panellist', id: 'database', order: 1, locale: NS, label: () => t('ui.slot.sidebar') }, PanelIcon))
       yield slots.inject(CONVERSATION_SLOT, () => slots.register({ name: CONVERSATION_SLOT, locale: NS, inject: entry }, ConversationEntry as (props: never) => ReactNode))
     }) as unknown as Iterator<unknown>, 'database: workbench slots')
   })

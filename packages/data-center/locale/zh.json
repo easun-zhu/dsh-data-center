@@ -5,5 +5,19 @@
     "detail": "docs/DETAIL.md"
   },
   "app": { "title": "数据库工作台" },
-  "settings": { "title": "数据库工作台设置" }
+  "settings": { "title": "数据库工作台设置" },
+  "ui": {
+    "slot.settings": "数据库工作台",
+    "slot.sidebar": "数据库",
+    "menu.sortAsc": "升序",
+    "menu.sortDesc": "降序",
+    "menu.sortNone": "不排序",
+    "menu.filter": "按此列过滤…",
+    "menu.autofit": "列宽自适应",
+    "menu.hide": "隐藏此列",
+    "menu.columns": "列…",
+    "menu.viewValue": "查看值…",
+    "menu.copy": "复制为 {format}",
+    "menu.copyInsert": "复制为 INSERT 语句…"
+  }
 }
