@@ -31,6 +31,12 @@ export interface EditDialectHooks {
   readonly literal: (value: CellValue, column?: ColumnMetadata) => string
   /** Wraps the bound text of a key comparison (`?` or its preview literal) when the server needs a cast. */
   readonly keyComparison?: (column: ColumnMetadata | undefined, bound: string) => string
+  /**
+    * Whether an optimistic-concurrency comparison `column = ?` is valid for this column. Default:
+    * every column except binary and unclassified ones (opaque cells never compare). Oracle excludes
+    * LOBs (`=` on a CLOB is ORA-00932).
+    */
+  readonly comparable?: (column: ColumnMetadata) => boolean
   readonly summarize?: EditSummaries
 }
 
@@ -56,6 +62,7 @@ export function buildSimpleEdit(request: EditBuildRequest, hooks: EditDialectHoo
   const quote = hooks.quoteIdentifier
   const summaries = { ...defaultSummaries, ...hooks.summarize }
   const wrap = hooks.keyComparison ?? ((_column, bound) => bound)
+  const comparable = hooks.comparable ?? ((column: ColumnMetadata) => column.logicalType !== 'bytes' && column.logicalType !== 'unknown')
   const params: CellValue[] = []
   const sqlParts: string[] = []
   const previewParts: string[] = []
@@ -113,6 +120,24 @@ export function buildSimpleEdit(request: EditBuildRequest, hooks: EditDialectHoo
       previewParts[previewParts.length - 1] = wrap(column, previewParts[previewParts.length - 1]!)
     })
   }
+  /** Optimistic concurrency: the row must still carry every comparable value the editor saw. */
+  const expectedPredicates = (expected: Readonly<Record<string, CellValue>> | undefined, identityColumns: readonly string[]): void => {
+    if (expected === undefined) return
+    for (const [name, cell] of Object.entries(expected)) {
+      if (identityColumns.includes(name)) continue
+      const column = byName.get(name)
+      if (column === undefined) throw new DriverFault('protocol', `Expected column "${name}" does not exist in the described table.`, { driverCode: CODE.unknownColumn })
+      if (!comparable(column)) continue
+      raw(' AND ')
+      const quoted = quote(name)
+      if (cell.kind === 'null') { raw(`${quoted} IS NULL`); continue }
+      raw(`${quoted} = `)
+      const startSql = sqlParts.length
+      bind(cell, column)
+      sqlParts[startSql] = wrap(column, sqlParts[startSql]!)
+      previewParts[previewParts.length - 1] = wrap(column, previewParts[previewParts.length - 1]!)
+    }
+  }
 
   const operation: EditOperation = request.operation
   let summary: string
@@ -140,6 +165,7 @@ export function buildSimpleEdit(request: EditBuildRequest, hooks: EditDialectHoo
       })
       raw(' WHERE ')
       keyPredicates(identityColumns, operation.key)
+      expectedPredicates(operation.expected, identityColumns)
       summary = summaries.update(target, names, identityColumns)
       break
     }
@@ -147,6 +173,7 @@ export function buildSimpleEdit(request: EditBuildRequest, hooks: EditDialectHoo
       const identityColumns = requireExactKey(operation.key)
       raw(`DELETE FROM ${table} WHERE `)
       keyPredicates(identityColumns, operation.key)
+      expectedPredicates(operation.expected, identityColumns)
       summary = summaries.delete(target, identityColumns)
       break
     }

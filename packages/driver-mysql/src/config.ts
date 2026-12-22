@@ -37,8 +37,14 @@ function tlsOf(value: unknown): TlsMode {
 }
 
 /** Parse validated connection options into the runtime configuration (defaults mirror the manifest). */
-export function resolveConnectConfig(request: Pick<ConnectRequest, 'options' | 'secrets' | 'timeouts' | 'access'>): MysqlConnectConfig {
+/**
+ * The target's namespace is the database the physical connection opens on, so unqualified names in a
+ * run resolve where the catalog, the SQL tab and the Agent binding say they do. Without a namespace
+ * the record's default `database` option applies.
+ */
+export function resolveConnectConfig(request: Pick<ConnectRequest, 'options' | 'secrets' | 'timeouts' | 'access'> & { readonly namespace?: readonly string[] }): MysqlConnectConfig {
   const options: JsonObject = request.options ?? {}
+  if (request.namespace !== undefined && request.namespace.length > 1) throw invalid('MySQL object names have one namespace level: the database.')
   const hostValue = options.host
   const host = hostValue === undefined || hostValue === null ? 'localhost' : hostValue
   if (typeof host !== 'string' || host.trim() === '') throw invalid('host must be a non-empty string.')
@@ -52,7 +58,8 @@ export function resolveConnectConfig(request: Pick<ConnectRequest, 'options' | '
   }
   const user = options.user
   if (typeof user !== 'string' || user.trim() === '') throw invalid('user is required.')
-  const databaseValue = options.database
+  const namespaceDatabase = request.namespace?.[0]
+  const databaseValue = namespaceDatabase !== undefined && namespaceDatabase !== '' ? namespaceDatabase : options.database
   let database: string | undefined
   if (databaseValue !== undefined && databaseValue !== null) {
     if (typeof databaseValue !== 'string') throw invalid('database must be a string.')

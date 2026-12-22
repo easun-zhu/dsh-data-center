@@ -143,7 +143,7 @@ export class ExecutionSupervisor {
   readonly #transactions: TransactionManager
   readonly #config: () => RuntimeConfig
   readonly #now: () => number
-  readonly #logger: { warn?(message: string): void; error?(message: string): void }
+  readonly #logger: { warn?(message: string): void; error?(message: string): void; info?(message: string): void }
   readonly #scheduler: DeadlineScheduler
   readonly #runs = new Map<RunId, RunRecord>()
   readonly #queue: RunRecord[] = []
@@ -154,7 +154,7 @@ export class ExecutionSupervisor {
   /** Application hooks (history/audit) attach here; failures never affect the terminal transition. */
   onTerminal?: (snapshot: RunSnapshot) => void | Promise<void>
 
-  constructor(connections: ConnectionManager, store: ResultStore, sources: ResultSourceManager, transactions: TransactionManager, config: () => RuntimeConfig, scheduler: DeadlineScheduler, logger: { warn?(message: string): void; error?(message: string): void } = {}, now: () => number = Date.now) {
+  constructor(connections: ConnectionManager, store: ResultStore, sources: ResultSourceManager, transactions: TransactionManager, config: () => RuntimeConfig, scheduler: DeadlineScheduler, logger: { warn?(message: string): void; error?(message: string): void; info?(message: string): void } = {}, now: () => number = Date.now) {
     this.#connections = connections
     this.#store = store
     this.#sources = sources
@@ -476,6 +476,8 @@ export class ExecutionSupervisor {
     if (state === 'completed') this.#counters.completed += 1
     else if (state === 'cancelled') this.#counters.cancelled += 1
     else this.#counters.failed += 1
+    const rows = terminal.statements.reduce((sum, statement) => sum + (statement.rowCount ?? 0), 0)
+    this.#logger.info?.(`db.run.finish: run=${run.id} state=${state} lease=${leaseDisposition} statements=${terminal.statements.length} rows=${rows} durationMs=${Math.max(0, (run.finishedAt ?? this.#now()) - run.createdAt)}${failure === undefined ? '' : ` error=${failure.code}`}`)
     if (run.launched) this.#activeWorkers = Math.max(0, this.#activeWorkers - 1)
     const snapshot = this.#snapshot(run)
     run.resolveTerminal(snapshot)
@@ -546,6 +548,7 @@ export class ExecutionSupervisor {
     const run = this.#runs.get(runId)
     if (run === undefined) throw new DomainError('database/run-not-found', `Run "${runId}" was not found.`, { runId })
     if (run.terminal !== undefined) return { accepted: false, state: run.state }
+    this.#logger.info?.(`db.run.cancel: run=${runId} reason=${reason} state=${run.state}`)
     if (run.inQueue && run.state === 'queued') {
       const index = this.#queue.indexOf(run)
       if (index >= 0) this.#queue.splice(index, 1)

@@ -7,7 +7,7 @@ import { raceAbort } from '@dsh-data-center/driver-sdk/runtime'
 import { closeClientQuietly, destroyClientStream } from './async-util.ts'
 import { CANCEL_TIMEOUT_MS, type PostgresClientConfig, type PostgresClientFactory, type PostgresClientLike, type PostgresQueryResult } from './client.ts'
 import { postgresQueryTypes, postgresValueCodec } from './codec.ts'
-import { postgresDialect } from './dialect.ts'
+import { postgresDialect, quoteIdentifier } from './dialect.ts'
 import { cancelledError, classifyError, makeDriverError } from './errors.ts'
 import { PRODUCT_ID } from './manifest.ts'
 import { PostgresSession } from './session.ts'
@@ -134,6 +134,11 @@ export function createPostgresProductRuntime(deps: PostgresRuntimeDeps = {}): Pr
       if (!Number.isInteger(pid) || pid <= 0) throw makeDriverError('protocol', 'PostgreSQL did not return a backend PID.', { driverCode: 'DC_NO_BACKEND_PID', retryable: false })
       if (request.access === 'read-only') {
         await setupQuery(client, 'SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY', [], request.signal, deadline)
+      }
+      // The target's schema is where unqualified names of a run resolve, as the catalog and the SQL tab show it.
+      const schema = request.namespace[0]
+      if (schema !== undefined && schema.trim() !== '') {
+        await setupQuery(client, `SET search_path TO ${quoteIdentifier(schema)}`, [], request.signal, deadline)
       }
       const createCancelClient = (): PostgresClientLike => createClient(
         clientConfig(values, request.secrets, Math.min(connectMs, cancelTimeoutMs), 'dsh-data-center-cancel'),

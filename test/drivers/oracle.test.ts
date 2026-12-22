@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { validateManifest, type ContinueRequest, type DriverContribution, type EditBuildRequest } from '@dsh-data-center/driver-sdk/runtime'
 import { runContractSuite } from '../../packages/driver-sdk/src/contract.ts'
-import type { CellValue, ColumnMetadata, ObjectDescription, ProductManifest } from '@dsh-data-center/driver-sdk/wire'
+import { driverId, productId, type CellValue, type ColumnMetadata, type ObjectDescription, type ProductManifest } from '@dsh-data-center/driver-sdk/wire'
 import { oracleManifest } from '../../packages/driver-oracle/src/manifest.ts'
 import { apply, contribution, inject, name } from '../../packages/driver-oracle/src/index.ts'
 import { createOracleRuntime } from '../../packages/driver-oracle/src/runtime.ts'
@@ -58,7 +58,7 @@ test('manifest: first-party Oracle DriverPack with both products', () => {
     assert.deepEqual(a.blockComments, [{ start: '/*', end: '*/' }])
     assert.equal(a.statementCategories.SELECT, 'read')
     assert.equal(a.statementCategories.EXPLAIN, 'explain')
-    assert.equal(a.statementCategories.WITH, 'unknown')
+    assert.equal(a.statementCategories.WITH, 'read')
     assert.equal(a.statementCategories.BEGIN, 'maintain')
     assert.equal(a.statementCategories.DECLARE, 'maintain')
     assert.equal(a.statementCategories.COMMIT, 'transaction')
@@ -581,6 +581,24 @@ function contractConnection(version: string): FakeConnection {
   }
   return conn
 }
+
+test('oracle runtime connect: the target schema becomes CURRENT_SCHEMA of the session', async () => {
+  const conns: FakeConnection[] = []
+  const runtime = createOracleRuntime('oracle', {
+    getConnection: async () => { const conn = new FakeConnection(); conn.handler = (sql) => sql.includes('CURRENT_SCHEMA') ? { rows: [{ SCHEMA_NAME: 'SCOTT', SID: 7 }] } : {}; conns.push(conn); return conn },
+  })
+  const request = (namespace: string[]): Parameters<typeof runtime.connect>[0] => ({
+    connectionId: 'c1', revision: 1, driverId: driverId('oracledb'), productId: productId('oracle'), namespace, access: 'read-write', signal: new AbortController().signal,
+    options: { host: 'localhost', port: 1521, user: 'scott', service: 'XEPDB1', tls: 'disabled' }, secrets: { password: 'tiger' },
+    timeouts: { connectMs: 1000, statementMs: 1000 },
+  })
+  const narrowed = await runtime.connect(request(['app "q"']))
+  assert.ok(conns[0]!.calls.some((call) => call.sql === 'ALTER SESSION SET CURRENT_SCHEMA = "app ""q"""'), conns[0]!.calls.map((call) => call.sql).join(' | '))
+  await narrowed.close()
+  const plain = await runtime.connect(request([]))
+  assert.equal(conns[1]!.calls.some((call) => call.sql.includes('CURRENT_SCHEMA') && call.sql.startsWith('ALTER')), false, 'no namespace: the login default schema applies')
+  await plain.close()
+})
 
 test('driver contract suite: both products honour their manifest, and absent planner features refuse with their featureId', async () => {
   const sessions: OracleSession[] = []

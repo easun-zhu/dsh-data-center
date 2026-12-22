@@ -1,6 +1,6 @@
 import type { ConnectionDraft, ConnectionIssue, DriverSession, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import { raceAbort } from '@dsh-data-center/driver-sdk/runtime'
-import type { OraConnection } from './oracledb-types.ts'
+import type { OraConnection, OracleModule } from './oracledb-types.ts'
 import { oracle as oracledb } from './oracledb.ts'
 import { connectStringFor, readOracleConfig, tlsProtocols, validateOracleConnection, type OracleConnectionConfig } from './config.ts'
 import { classifyOracleError, fault, oraNumber } from './errors.ts'
@@ -13,14 +13,19 @@ function connectTimeoutMs(value: number): number {
   return Number.isFinite(value) && value > 0 ? Math.max(1, Math.trunc(value)) : 15_000
 }
 
+export interface OracleRuntimeDeps {
+  /** Test seam: replaces `oracledb.getConnection`; never used in production code. */
+  readonly getConnection?: OracleModule['getConnection']
+}
+
 /** Resolves the physical connection, committing to close a connection that arrives after abort/timeout. */
-async function openOnce(config: OracleConnectionConfig, protocol: 'tcp' | 'tcps' | 'try', timeoutMs: number, signal: AbortSignal): Promise<OraConnection> {
+async function openOnce(getConnection: OracleModule['getConnection'], config: OracleConnectionConfig, protocol: 'tcp' | 'tcps' | 'try', timeoutMs: number, signal: AbortSignal): Promise<OraConnection> {
   const protocols: readonly ('tcp' | 'tcps')[] = protocol === 'try' ? tlsProtocols(config.tls) : [protocol]
   let lastError: unknown
   for (let index = 0; index < protocols.length; index += 1) {
     if (signal.aborted) throw fault('cancelled', 'DC-CONNECT-CANCELLED', 'Connecting was cancelled.')
     try {
-      return await connectAttempt(config, protocols[index]!, timeoutMs, signal)
+      return await connectAttempt(getConnection, config, protocols[index]!, timeoutMs, signal)
     } catch (error) {
       lastError = error
       if (signal.aborted) throw error
@@ -33,8 +38,8 @@ async function openOnce(config: OracleConnectionConfig, protocol: 'tcp' | 'tcps'
   throw lastError
 }
 
-function connectAttempt(config: OracleConnectionConfig, protocol: 'tcp' | 'tcps', timeoutMs: number, signal: AbortSignal): Promise<OraConnection> {
-  const pending = oracledb.getConnection({
+function connectAttempt(getConnection: OracleModule['getConnection'], config: OracleConnectionConfig, protocol: 'tcp' | 'tcps', timeoutMs: number, signal: AbortSignal): Promise<OraConnection> {
+  const pending = getConnection({
     user: config.user,
     ...(config.password === undefined ? {} : { password: config.password }),
     connectString: connectStringFor(config, protocol),
@@ -77,7 +82,8 @@ async function setupConnection(conn: OraConnection, profile: OracleProfile): Pro
   return probeCurrentSchema(conn)
 }
 
-function createRuntime(profile: OracleProfile): ProductRuntime {
+function createRuntime(profile: OracleProfile, deps: OracleRuntimeDeps): ProductRuntime {
+  const getConnection = deps.getConnection ?? ((options) => oracledb.getConnection(options))
   const runtime: ProductRuntime = {
     async validateConnection(input: ConnectionDraft): Promise<ConnectionIssue[]> {
       return validateOracleConnection(input)
@@ -92,7 +98,7 @@ function createRuntime(profile: OracleProfile): ProductRuntime {
       const timeoutMs = connectTimeoutMs(request.timeouts.connectMs)
       let conn: OraConnection
       try {
-        conn = await openOnce(config, 'try', timeoutMs, request.signal)
+        conn = await openOnce(getConnection, config, 'try', timeoutMs, request.signal)
       } catch (error) {
         throw error
       }
@@ -100,6 +106,10 @@ function createRuntime(profile: OracleProfile): ProductRuntime {
         const info = await setupConnection(conn, profile)
         if (request.signal.aborted) throw fault('cancelled', 'DC-CONNECT-CANCELLED', 'Connecting was cancelled.')
         const requestedNamespace = request.namespace[0]?.trim()
+        // The target's schema is where unqualified names of a run resolve, as the catalog and the SQL tab show it.
+        if (requestedNamespace !== undefined && requestedNamespace !== '') {
+          await conn.execute(`ALTER SESSION SET CURRENT_SCHEMA = ${oracleDialect.quoteIdentifier(requestedNamespace)}`, [], { outFormat: oracledb.OUT_FORMAT_OBJECT })
+        }
         const defaultSchema = requestedNamespace !== undefined && requestedNamespace !== '' ? requestedNamespace : (info.schema ?? config.user.toUpperCase())
         return new OracleSession(conn, {
           profile, config, defaultSchema, readOnly: request.access === 'read-only',
@@ -117,10 +127,10 @@ function createRuntime(profile: OracleProfile): ProductRuntime {
   return runtime
 }
 
-export function createOracleRuntime(productId: string): ProductRuntime {
+export function createOracleRuntime(productId: string, deps: OracleRuntimeDeps = {}): ProductRuntime {
   const profile = profileOf(productId)
   if (profile === undefined) throw new Error(`The Oracle DriverPack has no product "${productId}".`)
-  return createRuntime(profile)
+  return createRuntime(profile, deps)
 }
 
 export { oracleManifest as manifest } from './manifest.ts'

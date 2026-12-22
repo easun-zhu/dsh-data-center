@@ -19,6 +19,9 @@ export const oracleAuthoring: SqlAuthoringProfile = {
   lineComments: ['--'],
   blockComments: [{ start: '/*', end: '*/' }],
   supportsDollarQuote: false,
+  supportsQQuote: true,
+  anonymousBlock: true,
+  routineObjectKeywords: ['PROCEDURE', 'FUNCTION', 'PACKAGE', 'TRIGGER', 'TYPE', 'LIBRARY'],
   statementCategories: {
     SELECT: 'read', SHOW: 'read', DESCRIBE: 'read', DESC: 'read', TABLE: 'read', VALUES: 'read',
     EXPLAIN: 'explain',
@@ -31,7 +34,8 @@ export const oracleAuthoring: SqlAuthoringProfile = {
     COMMIT: 'transaction', ROLLBACK: 'transaction', SAVEPOINT: 'transaction',
     ANALYZE: 'maintain', AUDIT: 'maintain', COMMENT: 'maintain', LOCK: 'maintain', PURGE: 'maintain',
     FLASHBACK: 'maintain', SET: 'maintain',
-    WITH: 'unknown',
+    // A CTE is a read unless its body contains a data-modifying statement; core scans the CTE body.
+    WITH: 'read',
   } satisfies Record<string, StatementCategory>,
   keywords: [
     'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'FROM', 'WHERE', 'GROUP', 'BY', 'HAVING', 'ORDER',

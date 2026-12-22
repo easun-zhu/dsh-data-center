@@ -3,6 +3,7 @@
  * SELECT yields generated rows, commands yield affectedRows, and special markers simulate slow,
  * hanging, failing and cancellable drivers.
  */
+import { buildSimpleEdit, type EditDialectHooks } from '@dsh-data-center/driver-sdk/runtime'
 import type {
   CatalogFacet, ConnectionDraft, ConnectRequest, ContinueRequest, DialectRuntime, DriverContribution, DriverError,
   DriverManifest, DriverSession, EditBuildRequest, EditPlan, ExecuteRequest, PlanOutcome, ProbeResult, ProductRuntime,
@@ -26,6 +27,8 @@ export interface FakeBehavior {
   readonly failWithCode?: string
   readonly describe?: Partial<ObjectDescription>
   readonly plan?: PlanOutcome
+  /** UPDATE/DELETE report zero affected rows: the located row no longer matches (optimistic conflict). */
+  readonly editAffectsZero?: boolean
 }
 
 const AUTHORING = {
@@ -33,7 +36,7 @@ const AUTHORING = {
   stringEscape: 'standard' as const, lineComments: ['--'], blockComments: [{ start: '/*', end: '*/' }],
   supportsDollarQuote: false,
   statementCategories: {
-    SELECT: 'read' as const, VALUES: 'read' as const, SHOW: 'read' as const, EXPLAIN: 'explain' as const,
+    SELECT: 'read' as const, VALUES: 'read' as const, SHOW: 'read' as const, WITH: 'read' as const, EXPLAIN: 'explain' as const,
     INSERT: 'insert' as const, UPDATE: 'update' as const, DELETE: 'delete' as const, CREATE: 'create' as const,
     ALTER: 'alter' as const, DROP: 'drop' as const, BEGIN: 'transaction' as const, COMMIT: 'transaction' as const, ROLLBACK: 'transaction' as const,
   },
@@ -183,7 +186,7 @@ export class FakeSession implements DriverSession {
       explain: async (sql: string, opts: { analyze: boolean }): Promise<PlanOutcome> => this.behavior.plan ?? ({ format: 'text', text: `plan(${opts.analyze ? 'analyze' : 'estimate'}): ${sql}`, summary: { text: 'fake plan', estimatedRows: 1 } }),
     }
     this.edit = {
-      build: async (build: EditBuildRequest): Promise<EditPlan> => buildFakeEdit(build, undefined as never, this.dialect()),
+      build: async (build: EditBuildRequest): Promise<EditPlan> => buildFakeEdit(build, this.dialect()),
     }
     this.sessions = {
       list: async () => [...(behavior.serverSessions ?? [
@@ -226,6 +229,10 @@ export class FakeSession implements DriverSession {
     }
     const upper = sql.toUpperCase()
     if (upper.startsWith('SELECT')) {
+      if (sql.includes('LONGCELL')) {
+        const columns: ColumnMetadata[] = [{ name: 'body', ordinal: 0, nativeType: 'TEXT', logicalType: 'text', nullable: true, editable: false, generated: false, identity: false }]
+        return { columns, rows: [[{ kind: 'text', value: 'x'.repeat(5_000) }]], hasMore: false, continuation: false }
+      }
       const total = sql.includes('MANY') ? (this.behavior.rows ?? 10) : (sql.includes('ONE') ? 1 : 0)
       const columns: ColumnMetadata[] = [{ name: 'n', ordinal: 0, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false }]
       const rows = Array.from({ length: Math.min(total, request.maxRows) }, (_, index) => [this.value(index)])
@@ -235,7 +242,8 @@ export class FakeSession implements DriverSession {
       return { columns, rows, hasMore, continuation: hasMore && request.continuable }
     }
     if (upper.startsWith('INSERT') || upper.startsWith('UPDATE') || upper.startsWith('DELETE')) {
-      return { columns: [], rows: [], affectedRows: 1, hasMore: false, continuation: false }
+      const affectedRows = this.behavior.editAffectsZero === true && !upper.startsWith('INSERT') ? 0 : 1
+      return { columns: [], rows: [], affectedRows, hasMore: false, continuation: false }
     }
     return { columns: [], rows: [], hasMore: false, continuation: false }
   }
@@ -263,25 +271,13 @@ function fakeDescription(ref: ObjectRef): ObjectDescription {
   }
 }
 
-function buildFakeEdit(build: EditBuildRequest, _codec: ValueCodec, dialect: DialectRuntime | undefined): EditPlan {
-  const q = dialect ?? { quoteIdentifier: (name: string) => `"${name}"`, qualify: (ref: ObjectRef) => [...ref.namespace, ref.name].map((part) => `"${part}"`).join('.'), placeholder: (index: number) => `$${index + 1}`, literal: (value: CellValue) => value.kind === 'text' ? `'${value.value.replaceAll("'", "''")}'` : value.kind === 'int64' ? value.value : 'NULL' }
-  const table = q.qualify(build.table)
-  const operation = build.operation
-  if (operation.kind === 'insert') {
-    const names = Object.keys(operation.values)
-    const params = names.map((name) => operation.values[name]!)
-    const sql = `INSERT INTO ${table} (${names.map((name) => q.quoteIdentifier(name)).join(', ')}) VALUES (${names.map((_, index) => q.placeholder(index)).join(', ')})`
-    return { statements: [{ sql, params, preview: `${sql} -- ${params.length} values`, summary: 'Insert one row' }] }
+/** The fake edits exactly like a real driver: through the SDK's one parameterised builder. */
+function buildFakeEdit(build: EditBuildRequest, dialect: DialectRuntime | undefined): EditPlan {
+  const hooks: EditDialectHooks = dialect ?? {
+    quoteIdentifier: (name) => `"${name}"`,
+    qualify: (ref) => [...ref.namespace, ref.name].map((part) => `"${part}"`).join('.'),
+    placeholder: (index) => `$${index}`,
+    literal: (value) => value.kind === 'text' ? `'${value.value.replaceAll("'", "''")}'` : value.kind === 'int64' ? value.value : 'NULL',
   }
-  const keys = build.rowIdentity.columns
-  const where = keys.map((name, index) => `${q.quoteIdentifier(name)} = ${q.placeholder(index)}`).join(' AND ')
-  if (operation.kind === 'delete') {
-    const params = keys.map((name) => operation.key[name]!)
-    return { statements: [{ sql: `DELETE FROM ${table} WHERE ${where}`, params, preview: `DELETE FROM ${table} WHERE ${where}`, summary: 'Delete one row' }] }
-  }
-  const names = Object.keys(operation.values)
-  const params = [...names.map((name) => operation.values[name]!), ...keys.map((name) => operation.key[name]!)]
-  const sets = names.map((name, index) => `${q.quoteIdentifier(name)} = ${q.placeholder(index)}`).join(', ')
-  const whereShifted = keys.map((name, index) => `${q.quoteIdentifier(name)} = ${q.placeholder(names.length + index)}`).join(' AND ')
-  return { statements: [{ sql: `UPDATE ${table} SET ${sets} WHERE ${whereShifted}`, params, preview: `UPDATE ${table} SET ${sets} WHERE ${whereShifted}`, summary: 'Update one row' }] }
+  return buildSimpleEdit(build, hooks)
 }

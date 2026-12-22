@@ -21,14 +21,24 @@ export interface AuditRecord {
 export class FileAuditSink {
   readonly #path: string
   readonly #maxBytes: number
+  readonly #onError: (message: string) => void
   #chain: Promise<void> = Promise.resolve()
-  constructor(path: string, maxBytes = 64 * 1024 * 1024) { this.#path = path; this.#maxBytes = maxBytes }
+  constructor(path: string, maxBytes = 64 * 1024 * 1024, onError: (message: string) => void = () => undefined) { this.#path = path; this.#maxBytes = maxBytes; this.#onError = onError }
 
-  /** Records ordered writes; failures reject the returned promise so callers can log them. */
+  /**
+   * Records ordered writes; failures reject the returned promise so callers can log them. At the size
+   * cap the file is rotated to `<path>.1` (one generation kept); a failed rotation is reported, never
+   * swallowed, and the record is still appended.
+   */
   append(record: AuditRecord): Promise<void> {
     const next = this.#chain.catch(() => undefined).then(async () => {
       await mkdir(dirname(this.#path), { recursive: true })
-      try { const info = await stat(this.#path); if (info.size >= this.#maxBytes) await rename(this.#path, `${this.#path}.1`).catch(() => undefined) } catch { /* first write */ }
+      try {
+        const info = await stat(this.#path)
+        if (info.size >= this.#maxBytes) {
+          await rename(this.#path, `${this.#path}.1`).catch((error: unknown) => { this.#onError(`db.audit.rotate-failed: ${error instanceof Error ? error.message : String(error)}`) })
+        }
+      } catch { /* first write */ }
       await appendFile(this.#path, `${JSON.stringify(record)}\n`, 'utf8')
     })
     this.#chain = next.catch(() => undefined)

@@ -65,7 +65,7 @@ export class TaskCenter {
   readonly #scheduler: DeadlineScheduler
   readonly #artifactDir: string
   readonly #now: () => number
-  readonly #logger: { warn?(message: string): void; error?(message: string): void }
+  readonly #logger: { warn?(message: string): void; error?(message: string): void; info?(message: string): void }
   readonly #tasks = new Map<TaskId, TaskEntry>()
   readonly #queue: TaskEntry[] = []
   readonly #plans = new Map<TaskId, ExportPlan>()
@@ -77,7 +77,7 @@ export class TaskCenter {
   /** Application hook (audit) invoked after a terminal state is persisted. */
   onTerminal?: (task: TaskView) => void | Promise<void>
 
-  constructor(repo: TaskRepository, supervisor: ExecutionSupervisor, config: () => RuntimeConfig, scheduler: DeadlineScheduler, artifactDir: string, logger: { warn?(message: string): void; error?(message: string): void } = {}, now: () => number = Date.now) {
+  constructor(repo: TaskRepository, supervisor: ExecutionSupervisor, config: () => RuntimeConfig, scheduler: DeadlineScheduler, artifactDir: string, logger: { warn?(message: string): void; error?(message: string): void; info?(message: string): void } = {}, now: () => number = Date.now) {
     this.#repo = repo
     this.#supervisor = supervisor
     this.#config = config
@@ -330,6 +330,7 @@ export class TaskCenter {
   #emit(entry: TaskEntry, event: TaskEventInput): void {
     const full = { ...event, seq: entry.nextSeq++, taskId: entry.view.id, at: this.#now() } as TaskEvent
     entry.events.push(full)
+    if (full.type === 'task/state') this.#logger.info?.(`db.task.transition: task=${entry.view.id} kind=${entry.view.kind} state=${full.state} progress=${full.progress}`)
     const cfg = this.#config()
     // Bounded by entries and bytes: whichever limit is hit first drops the oldest event and marks the log lossy.
     entry.logBytes += JSON.stringify(full).length

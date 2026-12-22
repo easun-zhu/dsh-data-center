@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { DriverCatalog } from './catalog.ts'
 import { runtimeOf, type Config, type RuntimeConfig } from './config.ts'
-import { openDataCenterDomains, type DataCenterStores } from './storage/spec.ts'
+import { DATA_CENTER_DOMAIN_NAMES, openDataCenterDomains, type DataCenterStores } from './storage/spec.ts'
 import { BindingRepository, ConnectionRepository, HistoryRepository, PolicyRepository, TaskRepository, WorkspaceRepository } from './storage/repositories.ts'
 import { DshCredentialStoreAdapter, credentialRecordKey, type CredentialStorePort } from './storage/credentials.ts'
 import { ConnectionManager, type RuntimeLogger } from './runtime/connection-manager.ts'
@@ -136,7 +136,7 @@ export class RuntimeKernel {
     this.policy = new PolicyService(this.policyRepo)
     this.bindings = new BindingService(this.bindingsRepo, this.records)
     this.tasks = new TaskService(this.resolver, this.capabilities, this.taskCenter)
-    this.audit = new FileAuditSink(join(artifactRoot(ctx), '..', 'audit.jsonl'))
+    this.audit = new FileAuditSink(join(artifactRoot(ctx), '..', 'audit.jsonl'), 64 * 1024 * 1024, (message) => { logger.warn?.(message) })
     this.#unsubscribe = []
     this.connectionService.onChanged = (connectionId) => this.invalidateConnection(connectionId, 'target-invalidated')
     this.supervisor.onTerminal = async (snapshot) => {
@@ -163,6 +163,7 @@ export class RuntimeKernel {
       const credentials = new DshCredentialStoreAdapter(ctx)
       const kernel = new RuntimeKernel(ctx, config, catalog, stores, credentials)
       await kernel.taskCenter.restore()
+      loggerOf(ctx).info?.(`db.kernel.open: domains=${DATA_CENTER_DOMAIN_NAMES.length} drivers=${catalog.list().packs.length}`)
       return kernel
     } catch (error) {
       await stores.close().catch((closeError) => { loggerOf(ctx).warn?.(`db.open.rollback-failed: ${errorMessage(closeError)}`) })
@@ -273,5 +274,6 @@ export class RuntimeKernel {
     }
     try { await this.#stores.close() } catch (error) { this.#logger.warn?.(`db.shutdown.storage-close-failed: ${errorMessage(error)}`) }
     this.#scheduler.dispose()
+    this.#logger.info?.('db.shutdown.done')
   }
 }

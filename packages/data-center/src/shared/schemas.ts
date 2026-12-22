@@ -199,8 +199,8 @@ export const explainResultSchema = z.object({
 /* editing */
 export const editOperationSchema = z.union([
   z.object({ kind: z.literal('insert'), values: z.record(z.string(), cellSchema) }),
-  z.object({ kind: z.literal('update'), key: z.record(z.string(), cellSchema), values: z.record(z.string(), cellSchema) }),
-  z.object({ kind: z.literal('delete'), key: z.record(z.string(), cellSchema) }),
+  z.object({ kind: z.literal('update'), key: z.record(z.string(), cellSchema), values: z.record(z.string(), cellSchema), expected: z.record(z.string(), cellSchema).optional() }),
+  z.object({ kind: z.literal('delete'), key: z.record(z.string(), cellSchema), expected: z.record(z.string(), cellSchema).optional() }),
 ]) as unknown as z.ZodType<T.EditOperation>
 const confirmedKeySchema = z.array(z.string().min(1)).min(1).max(64).optional()
 export const tableEditRequestSchema = z.object({ target: targetRequestSchema, object: z.object({ namespace: z.array(z.string()), name: z.string(), kind: z.string().optional() }), operation: editOperationSchema, confirmedKey: confirmedKeySchema }) as unknown as z.ZodType<T.TableEditRequest>

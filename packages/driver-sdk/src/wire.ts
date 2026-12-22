@@ -364,8 +364,13 @@ export const serverSessionSchema: z.ZodType<ServerSession> = z.object({
 
 export type EditOperation =
   | { readonly kind: 'insert'; readonly values: Readonly<Record<string, CellValue>> }
-  | { readonly kind: 'update'; readonly key: Readonly<Record<string, CellValue>>; readonly values: Readonly<Record<string, CellValue>> }
-  | { readonly kind: 'delete'; readonly key: Readonly<Record<string, CellValue>> }
+  /**
+   * `expected` is the row as the editor read it (any subset of its columns). It widens the WHERE
+   * clause so a row changed in between matches nothing: the apply reports zero affected rows and
+   * the caller raises a conflict instead of overwriting. Columns the dialect cannot compare are skipped.
+   */
+  | { readonly kind: 'update'; readonly key: Readonly<Record<string, CellValue>>; readonly values: Readonly<Record<string, CellValue>>; readonly expected?: Readonly<Record<string, CellValue>> }
+  | { readonly kind: 'delete'; readonly key: Readonly<Record<string, CellValue>>; readonly expected?: Readonly<Record<string, CellValue>> }
 
 export interface EditBuildRequest {
   readonly table: ObjectRef
@@ -417,6 +422,15 @@ export interface SqlAuthoringProfile {
   readonly blockComments: readonly { readonly start: string; readonly end: string }[]
   readonly supportsDollarQuote: boolean
   readonly batchSeparator?: string
+  /** Oracle `q'[…]'` literals: the body may contain quotes and semicolons. */
+  readonly supportsQQuote?: boolean
+  /** `BEGIN … END` / `DECLARE … BEGIN … END` at statement start is one PL/SQL block, never split at an inner `;`. */
+  readonly anonymousBlock?: boolean
+  /**
+   * Words after `CREATE` that make the statement a routine body (`CREATE PROCEDURE … BEGIN … END`): the
+   * body's inner `;` never ends the statement. Bodies written inside dollar quotes need no entry.
+   */
+  readonly routineObjectKeywords?: readonly string[]
   /** Lexical classification facts. Policy and risk decisions stay in core. */
   readonly statementCategories: Readonly<Record<string, StatementCategory>>
   /** Extra words for syntax highlight, upper-case. */
@@ -428,6 +442,7 @@ export const sqlAuthoringProfileSchema: z.ZodType<SqlAuthoringProfile> = z.objec
   identifierQuote: z.enum(['"', '`']), stringQuote: z.literal("'"), stringEscape: z.enum(['standard', 'backslash']),
   lineComments: z.array(z.string()), blockComments: z.array(z.object({ start: z.string(), end: z.string() })),
   supportsDollarQuote: z.boolean(), batchSeparator: z.string().optional(),
+  supportsQQuote: z.boolean().optional(), anonymousBlock: z.boolean().optional(), routineObjectKeywords: z.array(z.string().min(1)).optional(),
   statementCategories: z.record(z.string(), z.enum(['read', 'insert', 'update', 'delete', 'create', 'alter', 'drop', 'grant', 'call', 'maintain', 'transaction', 'explain', 'unknown'])),
   keywords: z.array(z.string()),
   literals: z.object({

@@ -18,6 +18,46 @@ async function setup() {
   return { env, saved, tools, exec, definition }
 }
 
+test('db_read results are bounded for the model: maxRows is clamped and frozen, long cells are clipped', async () => {
+  const { createTestKernel } = await import('./helpers/kernel.ts')
+  const env = await createTestKernel({ behavior: { rows: 2_000 } })
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '主库', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    await env.kernel.bindings.bind({ sessionId: 'agent-1', connectionId: saved.id })
+    const tools = new AgentToolSet({ kernel: () => Promise.resolve(env.kernel) })
+    const exec = (name: string, args: Record<string, unknown>, callId: string): ToolExecLike =>
+      ({ name, callId, agent: { id: 'agent-1' }, arguments: args, signal: new AbortController().signal })
+    const definition = tools.definitions.find((candidate) => candidate.name === 'db_read')!
+    const parameters = definition.parameters as { required?: string[]; properties: Record<string, { maximum?: number }> }
+    assert.deepEqual(parameters.required, ['sql'])
+    assert.equal(parameters.properties.maxRows?.maximum, 500)
+    for (const name of ['db_inspect', 'db_explain', 'db_execute']) {
+      assert.equal((tools.definitions.find((candidate) => candidate.name === name)!.parameters as { properties: Record<string, unknown> }).properties.maxRows, undefined, `${name} does not advertise maxRows`)
+    }
+
+    const capped = exec('db_read', { sql: 'SELECT MANY', maxRows: 5_000 }, 'capped')
+    assert.equal((await tools.preExecute(capped, pass)).kind, 'allow')
+    const result = await definition.execute(capped.arguments, capped as never) as { results: { rows: unknown[][]; hasMore: boolean; truncated: string[]; cellsClipped?: boolean }[] }
+    assert.equal(result.results[0]!.rows.length, 500, 'above the cap the run returns the hard maximum')
+    assert.equal(result.results[0]!.hasMore, true)
+
+    const small = exec('db_read', { sql: 'SELECT MANY', maxRows: 5 }, 'small')
+    await tools.preExecute(small, pass)
+    const smallResult = await definition.execute(small.arguments, small as never) as { results: { rows: unknown[][] }[] }
+    assert.equal(smallResult.results[0]!.rows.length, 5)
+
+    const long = exec('db_read', { sql: 'SELECT LONGCELL' }, 'long')
+    await tools.preExecute(long, pass)
+    const longResult = await definition.execute(long.arguments, long as never) as { results: { rows: { kind: string; value?: string }[][]; cellsClipped?: boolean }[] }
+    const cell = longResult.results[0]!.rows[0]![0]!
+    assert.equal(cell.kind, 'text')
+    assert.equal(cell.value!.length, 2049)
+    assert.ok(cell.value!.endsWith('…'))
+    assert.equal(longResult.results[0]!.cellsClipped, true)
+    assert.equal(env.driver.runtime.opened.length > 0, true)
+  } finally { await env.close() }
+})
+
 test('db_read refuses every executing EXPLAIN spelling before any session executes a statement', async () => {
   const { env, tools, exec } = await setup()
   try {

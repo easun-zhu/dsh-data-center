@@ -54,7 +54,8 @@ const statementCategories: Readonly<Record<string, StatementCategory>> = {
   CHECKPOINT: 'maintain', DISCARD: 'maintain', LOAD: 'maintain', IMPORT: 'maintain', REASSIGN: 'maintain', SECURITY: 'maintain',
   BEGIN: 'transaction', START: 'transaction', COMMIT: 'transaction', END: 'transaction', ROLLBACK: 'transaction', ABORT: 'transaction',
   SAVEPOINT: 'transaction', RELEASE: 'transaction',
-  WITH: 'unknown',
+  // A CTE is a read unless its body contains a data-modifying statement; core scans the CTE body.
+  WITH: 'read',
 }
 
 const keywords: readonly string[] = [
@@ -83,6 +84,8 @@ const authoring: SqlAuthoringProfile = {
   lineComments: ['--'],
   blockComments: [{ start: '/*', end: '*/' }],
   supportsDollarQuote: true,
+  // Most bodies live in dollar quotes; `BEGIN ATOMIC` (SQL-standard) bodies do not.
+  routineObjectKeywords: ['PROCEDURE', 'FUNCTION', 'TRIGGER'],
   statementCategories,
   keywords,
   literals: { booleanLiteral: 'keywords', bytesLiteral: { kind: 'backslash-hex', cast: 'bytea' }, arrayLiteral: 'brace-list' },

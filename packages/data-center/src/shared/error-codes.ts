@@ -9,7 +9,7 @@ export const ERROR_CODES = [
   'database/product-not-found', 'database/target-stale', 'database/connection-not-found',
   'database/credentials-api-incompatible', 'database/secret-missing', 'database/unsupported',
   'database/feature-unavailable', 'database/approval-required', 'database/approval-stale',
-  'database/policy-denied', 'database/tx-busy', 'database/tx-lost', 'database/events-resync-required',
+  'database/policy-denied', 'database/tx-busy', 'database/tx-lost', 'database/events-resync-required', 'database/edit-conflict',
   'database/result-source-closed', 'database/result-busy', 'database/result-not-found', 'database/run-not-found',
   'database/task-not-found', 'database/artifact-not-found', 'database/artifact-expired', 'database/artifact-quota',
   'database/invalid-connection', 'database/already-exists', 'database/shutdown',

@@ -16,19 +16,19 @@ const driverLabel = { zh: 'SQLite 驱动', en: 'SQLite driver' }
 const productLabel = { zh: 'SQLite 数据库', en: 'SQLite database' }
 
 /**
- * SQLite's lexical statement families. WITH is deliberately `unknown`: a CTE can introduce a
- * SELECT or an INSERT/UPDATE/DELETE, so a lexer that only saw WITH cannot decide. PRAGMA,
- * ATTACH/DETACH, VACUUM and ANALYZE are maintenance, not plain reads (some PRAGMAs write).
+ * SQLite's lexical statement families. WITH is a read unless core finds a data-modifying statement
+ * in the CTE body. PRAGMA, ATTACH/DETACH, VACUUM and ANALYZE are maintenance, not plain reads
+ * (some PRAGMAs write).
  */
 export const statementCategories: Readonly<Record<string, StatementCategory>> = Object.freeze({
   SELECT: 'read',
+  WITH: 'read',
   VALUES: 'read',
   TABLE: 'read',
   SHOW: 'read',
   DESCRIBE: 'read',
   DESC: 'read',
   EXPLAIN: 'explain',
-  WITH: 'unknown',
   INSERT: 'insert',
   REPLACE: 'insert',
   UPDATE: 'update',
@@ -84,6 +84,8 @@ export const authoring: SqlAuthoringProfile = Object.freeze({
   lineComments: ['--'],
   blockComments: [{ start: '/*', end: '*/' }],
   supportsDollarQuote: false,
+  // `CREATE TRIGGER … BEGIN … END` bodies carry `;` between their statements.
+  routineObjectKeywords: ['TRIGGER'],
   statementCategories,
   keywords,
   literals: { booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text' } as const,

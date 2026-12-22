@@ -79,7 +79,7 @@ test('postgres manifest: authoring facts and statement categories', () => {
   assert.deepEqual(authoring.blockComments, [{ start: '/*', end: '*/' }])
   assert.equal(authoring.supportsDollarQuote, true)
   const categories = authoring.statementCategories
-  assert.equal(categories.WITH, 'unknown')
+  assert.equal(categories.WITH, 'read')
   assert.equal(categories.SELECT, 'read')
   assert.equal(categories.SHOW, 'read')
   assert.equal(categories.TABLE, 'read')

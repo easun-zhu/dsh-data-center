@@ -34,6 +34,8 @@ export interface ToolCardResult {
   readonly rowCount: number
   readonly truncated: boolean
   readonly hasMore?: boolean
+  /** Cell text shown to the model was cut at the tool cap; the full value is in the workbench result. */
+  readonly cellsClipped?: boolean
 }
 
 export interface DbRunMeta {

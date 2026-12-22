@@ -354,7 +354,7 @@ test('postgres runtime connect: pg.Client config, PID query, read-only server se
   })
   assert.equal(clients[0]!.connectCalls, 1)
   assert.deepEqual(clients[0]!.queries.map((query) => query.text), [
-    'SELECT pg_backend_pid()', 'SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY',
+    'SELECT pg_backend_pid()', 'SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY', 'SET search_path TO "public"',
   ])
   assert.equal(clients[0]!.queries[0]!.rowMode, 'array')
   assert.equal(clients[0]!.queries[0]!.queryMode, 'extended')
@@ -367,10 +367,24 @@ test('postgres runtime connect: pg.Client config, PID query, read-only server se
   const rwRuntime = createPostgresProductRuntime({
     createClient: (config) => { const client = new FakeClient((query) => query.text === 'SELECT pg_backend_pid()' ? result([[77]]) : emptyResult()); rwClients.push(client); return client },
   })
-  const rw = await rwRuntime.connect(connectRequest({ access: 'read-write', options: { host: 'h', port: 6543, user: 'u', database: 'd', ssl: 'disabled' } }))
+  const rw = await rwRuntime.connect(connectRequest({ access: 'read-write', namespace: [], options: { host: 'h', port: 6543, user: 'u', database: 'd', ssl: 'disabled' } }))
   assert.deepEqual(rwClients[0]!.queries.map((query) => query.text), ['SELECT pg_backend_pid()'])
   assert.equal((rwClients[0] as unknown as { lastConfig?: unknown }).lastConfig, undefined)
   await rw.close()
+
+  // The target's schema becomes the session search_path, so unqualified names resolve where the tab says.
+  const nsClients: FakeClient[] = []
+  const nsRuntime = createPostgresProductRuntime({
+    createClient: () => { const client = new FakeClient((query) => query.text === 'SELECT pg_backend_pid()' ? result([[79]]) : emptyResult()); nsClients.push(client); return client },
+  })
+  const ns = await nsRuntime.connect(connectRequest({ access: 'read-write', namespace: ['app "quoted"'] }))
+  assert.deepEqual(nsClients[0]!.queries.map((query) => query.text), ['SELECT pg_backend_pid()', 'SET search_path TO "app ""quoted"""'])
+  await ns.close()
+  const plainClients: FakeClient[] = []
+  const plainRuntime = createPostgresProductRuntime({ createClient: () => { const client = new FakeClient((query) => query.text === 'SELECT pg_backend_pid()' ? result([[80]]) : emptyResult()); plainClients.push(client); return client } })
+  const plain = await plainRuntime.connect(connectRequest({ access: 'read-write', namespace: [] }))
+  assert.deepEqual(plainClients[0]!.queries.map((query) => query.text), ['SELECT pg_backend_pid()'], 'no namespace: the server default search_path applies')
+  await plain.close()
   assert.deepEqual(sslOption('prefer'), { rejectUnauthorized: false })
   assert.equal(sslOption('disabled'), false)
   assert.equal(sslOption('require'), true)

@@ -3,6 +3,7 @@ import test from 'node:test'
 import { validateManifest } from '../../packages/driver-sdk/src/runtime.ts'
 import type { CellValue, ColumnMetadata } from '../../packages/driver-sdk/src/wire.ts'
 import { columnsFromFields, decodeRows, isGeneratedExtra, logicalTypeForDataType, valueCodec } from '../../packages/driver-mysql/src/codec.ts'
+import { resolveConnectConfig } from '../../packages/driver-mysql/src/config.ts'
 import { buildEdit, dialectRuntime, literal, quoteIdentifier } from '../../packages/driver-mysql/src/dialect.ts'
 import { classifyMysqlError, DriverFault } from '../../packages/driver-mysql/src/errors.ts'
 import * as plugin from '../../packages/driver-mysql/src/index.ts'
@@ -75,7 +76,7 @@ test('mysql manifest: shared connection fields, Chinese labels, authoring facts 
     assert.equal(product.authoring.stringEscape, 'backslash')
     assert.equal(product.authoring.supportsDollarQuote, false)
     assert.equal(product.authoring.editorLanguageId, 'mysql')
-    assert.equal(product.authoring.statementCategories['WITH'], 'unknown')
+    assert.equal(product.authoring.statementCategories['WITH'], 'read')
     assert.equal(product.authoring.statementCategories['SELECT'], 'read')
     assert.equal(product.authoring.statementCategories['SHOW'], 'read')
     assert.equal(product.authoring.statementCategories['EXPLAIN'], 'explain')
@@ -417,6 +418,17 @@ function contractSession(product: ProductManifest, version: string): DriverSessi
     host: 'localhost', port: 3306, user: 'root', tls: 'disabled', connectTimeout: 1000, readOnly: false,
   }, MYSQL_PROFILES[product.id as keyof typeof MYSQL_PROFILES], {} as never)
 }
+
+test('mysql connect config: the target namespace is the database the connection opens on', () => {
+  const base = { secrets: {}, timeouts: { connectMs: 1000, statementMs: 1000 }, access: 'read-write' as const }
+  const options = { host: 'h', port: 3306, user: 'root', database: 'default_db' }
+  assert.equal(resolveConnectConfig({ ...base, options }).database, 'default_db', 'without a namespace the record default applies')
+  assert.equal(resolveConnectConfig({ ...base, options, namespace: ['chosen'] }).database, 'chosen')
+  assert.equal(resolveConnectConfig({ ...base, options: { ...options, database: '' }, namespace: ['chosen'] }).database, 'chosen')
+  assert.equal(resolveConnectConfig({ ...base, options, namespace: [] }).database, 'default_db')
+  assert.throws(() => resolveConnectConfig({ ...base, options, namespace: ['a', 'b'] }), /one namespace level/)
+  assert.equal(resolveConnectConfig({ ...base, options: { host: 'h', user: 'root' }, namespace: ['chosen'] }).database, 'chosen')
+})
 
 test('driver contract suite: manifest, probe and facets agree for both products', async () => {
   const report = await runContractSuite(plugin.contribution, {

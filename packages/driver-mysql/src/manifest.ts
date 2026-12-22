@@ -7,6 +7,8 @@ export const MYSQL_DRIVER_VERSION = '1.0.0'
 
 const statementCategories: Readonly<Record<string, StatementCategory>> = Object.freeze({
   SELECT: 'read', SHOW: 'read', DESCRIBE: 'read', DESC: 'read', TABLE: 'read', VALUES: 'read', HANDLER: 'read',
+  // A CTE is a read unless its body contains a data-modifying statement; core scans the CTE body.
+  WITH: 'read',
   EXPLAIN: 'explain',
   INSERT: 'insert', REPLACE: 'insert', LOAD: 'insert',
   UPDATE: 'update',
@@ -21,7 +23,7 @@ const statementCategories: Readonly<Record<string, StatementCategory>> = Object.
   INSTALL: 'maintain', UNINSTALL: 'maintain', SHUTDOWN: 'maintain', PURGE: 'maintain', CHANGE: 'maintain',
   BEGIN: 'transaction', START: 'transaction', COMMIT: 'transaction', ROLLBACK: 'transaction',
   SAVEPOINT: 'transaction', RELEASE: 'transaction', XA: 'transaction',
-  WITH: 'unknown', PREPARE: 'unknown', EXECUTE: 'unknown', DEALLOCATE: 'unknown',
+  PREPARE: 'unknown', EXECUTE: 'unknown', DEALLOCATE: 'unknown',
 })
 
 const keywords: readonly string[] = Object.freeze([
@@ -55,6 +57,8 @@ export const mysqlAuthoring: SqlAuthoringProfile = {
   lineComments: ['--', '#'],
   blockComments: [{ start: '/*', end: '*/' }],
   supportsDollarQuote: false,
+  // Routine bodies are plain `BEGIN … END` text (no dollar quotes); their inner `;` never ends the statement.
+  routineObjectKeywords: ['PROCEDURE', 'FUNCTION', 'TRIGGER', 'EVENT'],
   statementCategories: { ...statementCategories },
   keywords: keywords.filter((word, index) => !word.includes(' ') && keywords.indexOf(word) === index),
   literals: { booleanLiteral: 'integers', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text' },

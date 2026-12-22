@@ -3,6 +3,7 @@
  * SqlAuthoringProfile (never a product name); the Host still re-splits and gates every submitted text.
  */
 import type { SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
+import { SqlBoundaryError, splitSqlBoundaries } from '../../shared/sql-boundaries.ts'
 
 export interface StatementRange {
   readonly start: number
@@ -83,8 +84,14 @@ export function lexTokens(sql: string, profile: SqlAuthoringProfile): Token[] {
   return out
 }
 
-/** Mirrors the v2 Host splitter so "current statement" selects exactly what the user sees. */
+/**
+ * The Host splitter, shared verbatim (shared/sql-boundaries), so "current statement" selects exactly
+ * what the Host will execute — blocks and routine bodies included. While the user is still typing an
+ * unfinished literal the splitter refuses the text; the highlight then falls back to a plain `;` split
+ * of the lexer's view, and the Host rejects the text when it is run.
+ */
 export function statementRanges(sql: string, profile: SqlAuthoringProfile): StatementRange[] {
+  try { return splitSqlBoundaries(sql, profile) } catch (error) { if (!(error instanceof SqlBoundaryError)) throw error }
   const ranges: StatementRange[] = []
   let segmentStart = 0
   const push = (from: number, to: number): void => {

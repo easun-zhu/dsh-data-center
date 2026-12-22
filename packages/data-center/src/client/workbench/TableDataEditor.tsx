@@ -127,6 +127,12 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
     }
     return key
   }
+  /** The row exactly as it was read; Host adds it to WHERE so a row changed in between matches nothing. */
+  const expectedOf = (original: readonly CellValue[]): Record<string, CellValue> => {
+    const expected: Record<string, CellValue> = {}
+    description.columns.forEach((column, index) => { const cell = original[index]; if (cell !== undefined) expected[column.name] = cell })
+    return expected
+  }
   const operations = (): EditOperation[] | undefined => {
     const result: EditOperation[] = []
     for (const row of rows) {
@@ -139,10 +145,10 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
       }
       const key = keyOf(row.original)
       if (key === undefined) { setError({ code: 'client/validation', message: '原始行的行标识为空，无法生成修改语句。' }); return undefined }
-      if (row.deleted) { result.push({ kind: 'delete', key }); continue }
+      if (row.deleted) { result.push({ kind: 'delete', key, expected: expectedOf(row.original) }); continue }
       const values: Record<string, CellValue> = {}
       for (const { column, index } of editableIndexes) { const cell = row.values[index]; if (cell !== undefined && !cellEq(row.original[index], cell)) values[column.name] = cell }
-      if (Object.keys(values).length > 0) result.push({ kind: 'update', key, values })
+      if (Object.keys(values).length > 0) result.push({ kind: 'update', key, values, expected: expectedOf(row.original) })
     }
     return result
   }
@@ -173,6 +179,8 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
     } catch (cause) {
       const uiError = toUiError(cause); setError(uiError)
       if (uiError.code.endsWith('approval-stale') || uiError.code.endsWith('approval-required')) setPreview(undefined)
+      // A conflict leaves the edits in place: the user compares with the fresh row and re-applies or discards.
+      if (uiError.code.endsWith('edit-conflict')) { setPreview(undefined); setError({ ...uiError, message: `${uiError.message} 点「刷新数据」查看最新行；当前修改仍保留，可重新预览或放弃。` }) }
       if (uiError.code.endsWith('row-key-required') || uiError.code.endsWith('row-key-invalid')) { setConfirmedKey(undefined); setPreview(undefined) }
     } finally { setBusy(false) }
   }

@@ -54,6 +54,8 @@ const editHooks: EditDialectHooks = {
   quoteIdentifier, qualify,
   placeholder: (position) => oracleDialect.placeholder(position - 1),
   literal: (cell) => literal(cell),
+  // `=` on a LOB raises ORA-00932; such columns take no part in the optimistic comparison.
+  comparable: (column) => !/CLOB|BLOB|BFILE|JSON|XMLTYPE/i.test(column.nativeType.toUpperCase()),
   summarize: {
     insert: (target, columns) => `INSERT ${columns.length} value${columns.length === 1 ? '' : 's'} into ${target.qualified}`,
     update: (target, columns, key) => `UPDATE ${target.qualified} · ${columns.length} value${columns.length === 1 ? '' : 's'} · key ${key.join(', ')}`,

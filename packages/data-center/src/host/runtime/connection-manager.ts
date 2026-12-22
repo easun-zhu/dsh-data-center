@@ -164,6 +164,7 @@ export class ConnectionManager {
         get lastUsedAt() { return state.lastUsedAt }, get phase() { return state.phase }, get fenced() { return state.fenced },
       }
       this.#metrics.opened += 1
+      this.#logger.info?.(`db.connection.open: connection=${definition.connectionId} lease=${leaseId} kind=${kind} driver=${scope.driverId} namespace=${JSON.stringify(scope.namespace)} access=${scope.access} connectMs=${Date.now() - state.createdAt}`)
       return state.lease
     } catch (error) {
       this.#table.remove(leaseId)

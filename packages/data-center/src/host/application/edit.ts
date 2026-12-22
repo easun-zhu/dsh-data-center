@@ -149,6 +149,13 @@ export class EditService {
         const failure = terminal.terminal?.error
         throw new DomainError(failure?.code ?? 'database/tx-lost', failure?.message ?? 'The edit failed and was rolled back.')
       }
+      // A located row that no longer carries its key (or the values the editor saw) matches nothing:
+      // servers report zero affected rows for it. That is a conflict, never a silent no-op.
+      const unmatched = terminal.statements.findIndex((statement, index) =>
+        (preview.statementKinds[index] === 'update' || preview.statementKinds[index] === 'delete') && statement.affectedRows === 0)
+      if (unmatched >= 0) {
+        throw new DomainError('database/edit-conflict', 'The row no longer matches what was previewed: it was changed or deleted in the meantime. Reload the data and apply the change again.', { statement: unmatched })
+      }
       const settled = await this.#transactions.commit(tx.id)
       if (settled.state !== 'disposed') throw new DomainError('database/tx-lost', settled.error?.message ?? 'The edit transaction could not be committed.')
       committed = true
@@ -221,5 +228,10 @@ function validateOperation(operation: EditOperation, columns: readonly ColumnMet
   if (operation.kind === 'update') {
     if (Object.keys(operation.values).length === 0) throw new DomainError('database/bad-request', 'An update needs at least one changed value.')
     for (const [name, cell] of Object.entries(operation.values)) checkCell(name, cell, true)
+  }
+  // Expected values only take part in the comparison, so they must name existing columns; whether a
+  // column can be compared at all is the dialect's decision (SDK builder).
+  for (const name of Object.keys(operation.expected ?? {})) {
+    if (!byName.has(name)) throw new DomainError('database/bad-request', `Column "${name}" does not exist.`, { column: name })
   }
 }

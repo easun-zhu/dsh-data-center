@@ -70,7 +70,7 @@ test('manifest, contribution, plugin registration and connection validation', as
   assert.equal(product.authoring.supportsDollarQuote, false)
   assert.equal(product.authoring.editorLanguageId, 'sqlite')
   assert.equal(product.authoring.statementCategories['SELECT'], 'read')
-  assert.equal(product.authoring.statementCategories['WITH'], 'unknown')
+  assert.equal(product.authoring.statementCategories['WITH'], 'read')
   assert.equal(product.authoring.statementCategories['PRAGMA'], 'maintain')
   assert.equal(product.authoring.statementCategories['REPLACE'], 'insert')
   assert.equal(product.authoring.statementCategories['END'], 'transaction')

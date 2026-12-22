@@ -1,10 +1,11 @@
 /**
- * Pure SQL rules shared by manual execution, Agent tools and prepared approval: splitting,
- * lexical classification, read-only gates and AI policy. No product ids appear here; all lexical
- * facts come from the product's SqlAuthoringProfile.
+ * Pure SQL rules shared by manual execution, Agent tools and prepared approval: splitting
+ * (shared/sql-boundaries), lexical classification, read-only gates and AI policy. No product ids
+ * appear here; all lexical facts come from the product's SqlAuthoringProfile.
  */
 import type { SqlAuthoringProfile, StatementCategory } from '@dsh-data-center/driver-sdk/wire'
 import type { AiPolicySettings, RiskLevel } from '../../shared/types.ts'
+import { SqlBoundaryError, scanComment, scanQQuote, scanLexicalRun, splitSqlBoundaries } from '../../shared/sql-boundaries.ts'
 import { DomainError } from '../errors.ts'
 
 export interface SqlSlice {
@@ -22,10 +23,8 @@ function skipLeading(profile: SqlAuthoringProfile, text: string, from: number): 
   while (i < text.length) {
     const ch = text[i]!
     if (/\s/.test(ch) || ch === '(') { i += 1; continue }
-    const line = profile.lineComments.find((marker) => text.startsWith(marker, i))
-    if (line !== undefined) { const end = text.indexOf('\n', i + line.length); i = end < 0 ? text.length : end + 1; continue }
-    const block = profile.blockComments.find((candidate) => text.startsWith(candidate.start, i))
-    if (block !== undefined) { const end = text.indexOf(block.end, i + block.start.length); i = end < 0 ? text.length : end + block.end.length; continue }
+    const scan = scanComment(profile, text, i)
+    if (scan !== undefined) { i = scan.end; continue }
     break
   }
   return i
@@ -37,43 +36,10 @@ function firstKeyword(profile: SqlAuthoringProfile, sql: string): string | undef
   return match?.[0].toUpperCase()
 }
 
-function commentEnd(profile: SqlAuthoringProfile, sql: string, from: number): number | undefined {
-  const line = profile.lineComments.find((marker) => sql.startsWith(marker, from))
-  if (line !== undefined) { const end = sql.indexOf('\n', from + line.length); return end < 0 ? sql.length : end }
-  const block = profile.blockComments.find((candidate) => sql.startsWith(candidate.start, from))
-  if (block !== undefined) { const end = sql.indexOf(block.end, from + block.start.length); return end < 0 ? sql.length : end + block.end.length }
-  return undefined
-}
-
-/** Index just past the comment, string, identifier or dollar-quoted run that starts at `from`; `from` when none does. */
-function skipToken(profile: SqlAuthoringProfile, sql: string, from: number): number {
-  const comment = commentEnd(profile, sql, from)
-  if (comment !== undefined) return comment
-  const ch = sql[from]!
-  if (ch === profile.stringQuote || ch === profile.identifierQuote) {
-    const backslash = ch === profile.stringQuote && profile.stringEscape === 'backslash'
-    let i = from + 1
-    while (i < sql.length) {
-      if (sql[i] === ch) {
-        if (sql[i + 1] === ch) { i += 2; continue }
-        return i + 1
-      }
-      if (backslash && sql[i] === '\\') { i += 2; continue }
-      i += 1
-    }
-    return sql.length
-  }
-  if (profile.supportsDollarQuote && ch === '$') {
-    const tag = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(from))?.[0]
-    if (tag !== undefined) { const end = sql.indexOf(tag, from + tag.length); return end < 0 ? sql.length : end + tag.length }
-  }
-  return from
-}
-
 /**
- * Keyword skeleton of one statement: comments and the bodies of string, quoted-identifier and
- * dollar-quoted literals become spaces (their delimiters stay); everything else is kept and the
- * length is preserved.
+ * Keyword skeleton of one statement: comments and the bodies of string, quoted-identifier,
+ * dollar-quoted and q-quoted literals become spaces (delimiters of the first three stay); everything
+ * else is kept and the length is preserved.
  * Risk regexes must run on this, never on the raw text, because the server lexer treats a comment as
  * whitespace and never looks inside a literal: a FOR followed by a comment then UPDATE locks; an
  * identifier split by a comment is two identifiers (not the ANALYZE modifier); `SELECT 'FOR UPDATE'`
@@ -83,12 +49,17 @@ export function lexicalSkeleton(profile: SqlAuthoringProfile, sql: string): stri
   const chars: string[] = []
   let i = 0
   while (i < sql.length) {
-    const stop = skipToken(profile, sql, i)
-    if (stop === i) { chars.push(sql[i]!); i += 1; continue }
-    const comment = commentEnd(profile, sql, i) !== undefined
-    const closed = !comment && sql[stop - 1] === sql[i]
-    const from = comment ? i : i + 1
-    const to = closed ? stop - 1 : stop
+    const comment = scanComment(profile, sql, i)
+    const qQuote = comment === undefined ? scanQQuote(profile, sql, i) : undefined
+    const scan = comment ?? qQuote ?? scanLexicalRun(profile, sql, i)
+    if (scan === undefined) { chars.push(sql[i]!); i += 1; continue }
+    const stop = Math.min(scan.end, sql.length)
+    // Comments and q-quotes are blanked entirely; quoted runs keep their delimiters (an unterminated
+    // run only its opening one), so `'  ' AS x` still reads as a literal followed by a keyword.
+    const keepsFirst = comment === undefined && qQuote === undefined
+    const keepsLast = keepsFirst && scan.closed && stop - 1 > i && sql[stop - 1] === sql[i]
+    const from = keepsFirst ? i + 1 : i
+    const to = keepsLast ? stop - 1 : stop
     for (let k = i; k < stop; k += 1) chars.push(k < from || k >= to ? sql[k]! : sql[k] === '\n' ? '\n' : ' ')
     i = stop
   }
@@ -101,10 +72,20 @@ export interface SqlClassification {
   readonly noWhere: boolean
 }
 
+/** Data-modifying statements a CTE body may contain (PostgreSQL, MySQL 8, SQLite 3.34 all allow `WITH … AS (DELETE … RETURNING)`). */
+const CTE_DML = /\b(INSERT|UPDATE|DELETE|MERGE)\b/i
+
 export function classifySql(profile: SqlAuthoringProfile, sql: string): SqlClassification {
   const keyword = firstKeyword(profile, sql)
-  const category = keyword === undefined ? 'unknown' : (profile.statementCategories[keyword] ?? 'unknown')
+  let category: StatementCategory = keyword === undefined ? 'unknown' : (profile.statementCategories[keyword] ?? 'unknown')
   const skeleton = lexicalSkeleton(profile, sql)
+  if (keyword === 'WITH') {
+    // A CTE is whatever its body does: a plain `WITH … SELECT` is a read; a data-modifying CTE is
+    // classified as the DML it contains so policy and the read-only gate see it as a write.
+    const dml = CTE_DML.exec(skeleton)?.[1]?.toUpperCase()
+    if (dml !== undefined) category = dml === 'MERGE' ? 'update' : (profile.statementCategories[dml] ?? 'unknown')
+    else category = 'read'
+  }
   let risk: RiskLevel
   switch (category) {
     case 'read': risk = 'read'; break
@@ -121,46 +102,18 @@ export function classifySql(profile: SqlAuthoringProfile, sql: string): SqlClass
   return { category, risk, noWhere }
 }
 
-/** Splits on top-level statement separators while respecting strings, quoted identifiers and comments. */
+/**
+ * Splits on top-level statement separators while respecting strings, quoted identifiers, comments,
+ * dollar quotes, Oracle q-quotes and parentheses; blocks and routine bodies are one piece (see
+ * shared/sql-boundaries). Text whose boundaries cannot be known is rejected, never split at a guess.
+ */
 export function splitSql(sql: string, profile: SqlAuthoringProfile): SqlSlice[] {
-  const slices: SqlSlice[] = []
-  let segmentStart = 0
-  let i = 0
-  const push = (from: number, to: number): void => {
-    const raw = sql.slice(from, to)
-    const leading = raw.search(/\S/)
-    if (leading < 0) return
-    const trailing = raw.replace(/\s+$/, '').length
-    const text = raw.slice(leading, trailing)
-    const start = from + leading
-    const end = start + text.length
-    const classified = classifySql(profile, text)
-    slices.push({ sql: text, start, end, ...classified })
+  let ranges
+  try { ranges = splitSqlBoundaries(sql, profile) } catch (error) {
+    if (error instanceof SqlBoundaryError) throw new DomainError('database/bad-request', error.message, { position: error.position })
+    throw error
   }
-  while (i < sql.length) {
-    const atLineStart = i === 0 || sql[i - 1] === '\n' || sql[i - 1] === '\r'
-    if (profile.batchSeparator !== undefined && atLineStart) {
-      const newline = sql.indexOf('\n', i)
-      const lineEnd = newline < 0 ? sql.length : newline
-      if (sql.slice(i, lineEnd).trim().toUpperCase() === profile.batchSeparator.toUpperCase()) {
-        push(segmentStart, i)
-        i = newline < 0 ? sql.length : newline + 1
-        segmentStart = i
-        continue
-      }
-    }
-    const skip = skipToken(profile, sql, i)
-    if (skip !== i) { i = skip; continue }
-    if (sql[i] === ';') {
-      push(segmentStart, i)
-      i += 1
-      segmentStart = i
-      continue
-    }
-    i += 1
-  }
-  push(segmentStart, sql.length)
-  return slices
+  return ranges.map((range) => ({ ...range, ...classifySql(profile, range.sql) }))
 }
 
 export function assertReadOnlyAllowed(slices: readonly SqlSlice[]): void {

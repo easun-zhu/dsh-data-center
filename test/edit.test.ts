@@ -28,6 +28,42 @@ test('edit preview is digest-bound, applies parameterised DML in one transaction
   } finally { await env.close() }
 })
 
+test('optimistic concurrency: expected row values widen WHERE, and a row that no longer matches is a conflict', async () => {
+  const env = await createTestKernel()
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '编辑库', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const target = { connectionId: saved.id }
+    const operation: EditOperation = {
+      kind: 'update', key: { id: { kind: 'int64', value: '1' } }, values: { name: { kind: 'text', value: 'renamed' } },
+      expected: { name: { kind: 'text', value: 'old' }, id: { kind: 'int64', value: '1' } },
+    }
+    const preview = await env.kernel.edit.preview({ target, object: { namespace: ['main'], name: 'items' }, operation })
+    assert.equal(preview.statements[0]!.sql, 'UPDATE "main"."items" SET "name" = $1 WHERE "id" = $2 AND "name" = $3', 'key columns are not compared twice')
+    const nullPreview = await env.kernel.edit.preview({
+      target, object: { namespace: ['main'], name: 'items' },
+      operation: { kind: 'delete', key: { id: { kind: 'int64', value: '3' } }, expected: { name: { kind: 'null' } } },
+    })
+    assert.equal(nullPreview.statements[0]!.sql, 'DELETE FROM "main"."items" WHERE "id" = $1 AND "name" IS NULL', 'a NULL expectation renders IS NULL')
+    const applied = await env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest })
+    assert.equal(applied.affectedRows, 1)
+    // An unknown expected column is a client error, never silently ignored.
+    await assert.rejects(() => env.kernel.edit.preview({
+      target, object: { namespace: ['main'], name: 'items' },
+      operation: { kind: 'delete', key: { id: { kind: 'int64', value: '2' } }, expected: { nope: { kind: 'text', value: 'x' } } },
+    }), (error: { code?: string }) => error.code === 'database/bad-request')
+  } finally { await env.close() }
+
+  const conflicting = await createTestKernel({ behavior: { editAffectsZero: true } })
+  try {
+    const saved = await conflicting.kernel.connectionService.save({ name: '编辑库', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const target = { connectionId: saved.id }
+    const preview = await conflicting.kernel.edit.preview({ target, object: { namespace: ['main'], name: 'items' }, operation: { kind: 'delete', key: { id: { kind: 'int64', value: '9' } } } })
+    await assert.rejects(() => conflicting.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest }), (error: { code?: string; details?: { statement?: number } }) =>
+      error.code === 'database/edit-conflict' && error.details?.statement === 0)
+    assert.equal(conflicting.kernel.transactionsManager.activeCount(), 0, 'the conflict rolled the edit transaction back')
+  } finally { await conflicting.close() }
+})
+
 test('edit preview rejects an opaque column and tables without row identity', async () => {
   const env = await createTestKernel()
   try {

@@ -23,6 +23,8 @@ export interface CanonicalRunResult {
   readonly results: readonly {
     readonly resultId: string; readonly columns: readonly ColumnMetadata[]; readonly rows: readonly (readonly CellValue[])[]
     readonly rowCount: number; readonly hasMore: boolean; readonly truncated: readonly string[]; readonly affectedRows?: number
+    /** Some cell text was cut at the tool cap; the full value stays in the workbench result. */
+    readonly cellsClipped?: boolean
   }[]
 }
 
@@ -52,7 +54,7 @@ export function runPresentationMeta(value: unknown): DbRunMeta {
     results: (result.results ?? []).map((set) => ({
       columns: set.columns.map((column) => ({ name: column.name, type: column.logicalType })),
       rows: set.rows.slice(0, CARD_MAX_ROWS).map((row) => row.map((cell) => clipCardText(displayValue(cell), CARD_MAX_CELL_CHARS))),
-      rowCount: set.rowCount, truncated: set.truncated.length > 0, hasMore: set.hasMore,
+      rowCount: set.rowCount, truncated: set.truncated.length > 0, hasMore: set.hasMore, ...(set.cellsClipped === true ? { cellsClipped: true } : {}),
     })),
     ...(result.error == null ? {} : {
       error: errorText(result.error),
