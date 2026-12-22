@@ -119,7 +119,7 @@ export interface DriverCatalogView {
 
 export interface ConnectionsExport {
   readonly format: 'dsh-data-center/connections'
-  readonly version: 2
+  readonly version: 3
   readonly exportedAt: number
   readonly connections: readonly ConnectionExportItem[]
 }
@@ -128,7 +128,8 @@ export interface ConnectionExportItem {
   readonly driverId: string
   readonly productId: string
   readonly options: JsonObject
-  readonly secretBindings: Readonly<Record<string, SecretBinding>>
+  /** Slots the imported connection needs configured; credentials and Host references never travel. */
+  readonly secretSlots: readonly string[]
   readonly readOnly: boolean
   readonly environment?: string
   readonly color: ConnectionColor
@@ -329,7 +330,7 @@ export interface TransactionView {
   readonly idleExpiresAt: number
   readonly error?: RunFailure
 }
-export interface TransactionBeginRequest { readonly target: TargetRequest; readonly owner: OwnerRef; readonly label?: string }
+export interface TransactionBeginRequest { readonly target: TargetRequest; readonly label?: string }
 export interface TransactionRef { readonly transactionId: TransactionId }
 /** Ordered state changes of every managed transaction, replayable from `afterSeq` like run events. */
 export interface TransactionEvent {

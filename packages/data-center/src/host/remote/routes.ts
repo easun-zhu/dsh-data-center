@@ -32,11 +32,11 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
   const kernel = await RuntimeKernel.open(ctx, config, catalog)
   const {
     connectionService, query, transactions, catalogService, explain, edit, preferences, policy, bindings, tasks,
-    supervisor, resultStore, sources, transactionsManager, taskCenter, connections, connectionSessions,
+    supervisor, resultStore, sources, transactionsManager, taskCenter, sessionRuntime, connectionSessions,
   } = kernel
 
   const diagnostics = async () => {
-    const connectionMetrics = connections.metrics()
+    const connectionMetrics = sessionRuntime.metrics()
     return {
       at: Date.now(),
       openSessions: connectionMetrics.openSessions, busySessions: connectionMetrics.busySessions, idleSessions: connectionMetrics.idleSessions,
@@ -86,30 +86,29 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
     killServerSession(_caller, request) { return catalogService.killServerSession(request) },
 
     startRun(caller, request) { return query.startRun(request, actor(caller)) },
-    watchRun(_caller, runId, afterSeq, signal) { return query.watch(runId, afterSeq, signal) },
-    async runStatus(_caller, runId, afterSeq) { return query.status(runId, afterSeq) },
-    async cancelRun(_caller, runId) { return query.cancel(runId) },
-    async resultPage(_caller, request) { return query.page(request) },
-    async fetchMore(_caller, request) { return query.fetchMore(request) },
-    releaseResult(_caller, request) { return query.releaseResult(request) },
-    releaseRunResults(_caller, runId) { return query.releaseRunResults(runId) },
+    watchRun(caller, runId, afterSeq, signal) { return query.watch(runId, afterSeq, signal, actor(caller)) },
+    async runStatus(caller, runId, afterSeq) { return query.status(runId, afterSeq, actor(caller)) },
+    async cancelRun(caller, runId) { return query.cancel(runId, actor(caller)) },
+    async resultPage(caller, request) { return query.page(request, actor(caller)) },
+    async fetchMore(caller, request) { return query.fetchMore(request, actor(caller)) },
+    releaseResult(caller, request) { return query.releaseResult(request, actor(caller)) },
+    releaseRunResults(caller, runId) { return query.releaseRunResults(runId, actor(caller)) },
 
     beginTransaction(caller, request) {
-      const owner: OwnerRef = { kind: 'tab', id: request.owner?.id ?? `${actor(caller).kind}-${actor(caller).id}` }
-      return transactions.begin(request.target, owner)
+      return transactions.begin(request.target, actor(caller))
     },
-    async commitTransaction(_caller, ref) {
-      const view = await transactions.commit(ref.transactionId)
+    async commitTransaction(caller, ref) {
+      const view = await transactions.commit(ref.transactionId, actor(caller))
       if (view.state === 'disposed') catalogService.invalidateConnection(view.target.connectionId)
       return view
     },
-    rollbackTransaction(_caller, ref) { return transactions.rollback(ref.transactionId) },
-    async listTransactions() { return transactions.list() },
-    watchTransactions(_caller, afterSeq, signal) { return transactions.watch(afterSeq, signal) },
+    rollbackTransaction(caller, ref) { return transactions.rollback(ref.transactionId, actor(caller)) },
+    async listTransactions(caller) { return transactions.list(actor(caller)) },
+    watchTransactions(caller, afterSeq, signal) { return transactions.watch(afterSeq, signal, actor(caller)) },
     explain(_caller, request) { return explain.explain(request) },
-    previewEdit(_caller, request) { return edit.preview(request) },
-    previewEditBatch(_caller, request) { return edit.previewBatch(request) },
-    applyEdit(_caller, request) { return edit.apply(request) },
+    previewEdit(caller, request) { return edit.preview(request, actor(caller)) },
+    previewEditBatch(caller, request) { return edit.previewBatch(request, actor(caller)) },
+    applyEdit(caller, request) { return edit.apply(request, actor(caller)) },
 
     async getPreferences() { return preferences.get() },
     savePreferences(_caller, patch) { return preferences.save(patch) },
@@ -124,12 +123,12 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
     removeSessionBinding(_caller, sessionId, connectionId) { return bindings.remove(sessionId, connectionId) },
 
     startExport(caller, request) { return tasks.startExport(request, actor(caller)) },
-    async listTasks() { return tasks.list() },
-    async getTask(_caller, request) { return tasks.get(request.taskId) },
-    watchTask(_caller, request, signal) { return tasks.watch(request.taskId, request.afterSeq, signal) },
-    cancelTask(_caller, request) { return tasks.cancel(request.taskId) },
-    async listTaskArtifacts(_caller, request) { return { items: tasks.artifacts(request.taskId) } },
-    deleteArtifact(_caller, request) { return tasks.deleteArtifact(request.artifactId) },
+    async listTasks(caller) { return tasks.list(actor(caller)) },
+    async getTask(caller, request) { return tasks.get(request.taskId, actor(caller)) },
+    watchTask(caller, request, signal) { return tasks.watch(request.taskId, request.afterSeq, signal, actor(caller)) },
+    cancelTask(caller, request) { return tasks.cancel(request.taskId, actor(caller)) },
+    async listTaskArtifacts(caller, request) { return { items: tasks.artifacts(request.taskId, actor(caller)) } },
+    deleteArtifact(caller, request) { return tasks.deleteArtifact(request.artifactId, actor(caller)) },
     downloadArtifact(caller, request, signal) { return tasks.download(request, caller, signal) },
     diagnostics() { return diagnosticsView() },
   }

@@ -9,7 +9,7 @@ import type { CellValue } from '@dsh-data-center/driver-sdk/wire'
 import { DomainError, errorMessage } from './errors.ts'
 import type { RuntimeKernel } from './kernel.ts'
 import type { ConnectionView, OwnerRef, RunSnapshot, SessionBindingRecord, StatementCategory, TargetRequest } from '../shared/types.ts'
-import { generationIdFor, type ResolvedConnection } from './runtime/connection-manager.ts'
+import type { ResolvedConnection } from './runtime/lease-table.ts'
 import { policyDecision, splitSql, summarizeSql, type SqlSlice } from './application/query-rules.ts'
 import { presentationMetaFor, type CanonicalExplainResult, type CanonicalRunResult } from './tool-presentation.ts'
 import type { ToolConnectionMeta } from '../shared/tool-presentation.ts'
@@ -79,7 +79,6 @@ const PROPERTIES = {
   sql: { type: 'string', description: 'One or more SQL statements (db_read/db_execute), or one statement (db_explain).' },
   analyze: { type: 'boolean', description: 'db_explain only: request EXPLAIN ANALYZE for a safe read.' },
   object: { type: 'string', description: 'db_inspect only: optional object name to describe.' },
-  namespace: { type: 'array', items: { type: 'string' }, description: 'db_inspect only: optional namespace path.' },
   maxRows: { type: 'integer', minimum: 1, maximum: TOOL_MAX_ROWS, description: `db_read only: rows to return per result set (1–${TOOL_MAX_ROWS}, default ${TOOL_DEFAULT_ROWS}). Narrow the query with WHERE/LIMIT instead of raising it.` },
   stopOnError: { type: 'boolean', description: 'db_read/db_execute: false records each failed statement and still runs the rest (default true stops at the first failure).' },
   kind: { type: 'string', enum: ['objects', 'routines', 'sessions'], description: 'db_inspect only: what to list besides namespaces — objects (default), routines (procedures/functions) or server sessions.' },
@@ -90,7 +89,7 @@ function parametersOf(keys: readonly (keyof typeof PROPERTIES)[], required: read
   return { type: 'object', additionalProperties: false, properties: Object.fromEntries(keys.map((key) => [key, PROPERTIES[key]])), required: [...required] }
 }
 const PARAMETERS = {
-  db_inspect: parametersOf(['target', 'object', 'namespace', 'kind']),
+  db_inspect: parametersOf(['target', 'object', 'kind']),
   db_read: parametersOf(['target', 'sql', 'maxRows', 'stopOnError'], ['sql']),
   db_explain: parametersOf(['target', 'sql', 'analyze'], ['sql']),
   db_execute: parametersOf(['target', 'sql', 'stopOnError'], ['sql']),
@@ -250,7 +249,7 @@ export class AgentToolSet {
       if (analyze && slices[0]!.risk !== 'read') throw new PolicyDeny('database/policy-denied', 'EXPLAIN ANALYZE is only allowed for a statement classified as read-only.')
       if (analyze && policy.confirmBeforeRun) { decision = 'ask'; reason = 'Confirm EXPLAIN ANALYZE on the bound connection.' }
     }
-    const generationId = generationIdFor(definition)
+    const generationId = kernel.sessionRuntime.generationId(definition)
     const core = {
       tool, actor, target, binding: found.binding, definition: { ...definition, secrets: Object.freeze({}) }, sql, slices, analyze, maxRows, stopOnError, policyRevision: policy.revision, generationId,
     }
@@ -296,15 +295,15 @@ export class AgentToolSet {
       { target: manifest.target, sql: manifest.sql, cancelOnDetach: false, maxRows: manifest.maxRows, fetchSize: manifest.maxRows, stopOnError: manifest.stopOnError },
       manifest.actor, { bindingRole: manifest.binding.role, approvalDigest: manifest.digest },
     )
-    const snapshot = await kernel.supervisor.waitForTerminal(started.runId)
+    const snapshot = await kernel.queryRuntime.waitForTerminal(started.runId, manifest.actor)
     return this.#runResult(kernel, snapshot, manifest)
   }
 
   async #runResult(kernel: RuntimeKernel, snapshot: RunSnapshot, manifest: PreparedManifest): Promise<CanonicalRunResult> {
     const results: CanonicalRunResult['results'][number][] = []
     for (const resultId of snapshot.resultIds) {
-      const info = kernel.resultStore.info(resultId)
-      const page = kernel.resultStore.page(resultId, 0, manifest.maxRows)
+      const info = kernel.queryRuntime.resultInfo(resultId, manifest.actor)
+      const page = kernel.queryRuntime.page({ resultId, offset: 0, limit: manifest.maxRows }, manifest.actor)
       let cellsClipped = false
       const rows = page.rows.map((row) => row.map((cell) => { const clipped = clipCellForTool(cell); cellsClipped ||= clipped.clipped; return clipped.cell }))
       results.push({
@@ -335,8 +334,11 @@ export class AgentToolSet {
     const snapshot = await kernel.query.getTargetSnapshot(manifest.target, manifest.binding.role)
     const namespaces = await kernel.catalogService.listNamespaces({ target: manifest.target }).catch(() => ({ items: [] }))
     const objectName = stringArg(args, 'object')
-    const namespaceArg = Array.isArray(args.namespace) ? args.namespace.filter((value): value is string => typeof value === 'string') : undefined
-    const namespace = namespaceArg ?? (manifest.definition.scope.namespace.length > 0 ? manifest.definition.scope.namespace : namespaces.items[0] === undefined ? [] : [namespaces.items[0]])
+    // Namespace is a Host binding capability, not a model argument. Raw tool arguments may contain
+    // arbitrary extra data when called in-process, so never inspect args.namespace here.
+    const namespace = manifest.definition.scope.namespace.length > 0
+      ? [...manifest.definition.scope.namespace]
+      : namespaces.items[0] === undefined ? [] : [namespaces.items[0]]
     const kind = stringArg(args, 'kind') ?? 'objects'
     if (kind === 'routines') {
       const routines = await kernel.catalogService.listRoutines({ target: manifest.target })

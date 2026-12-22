@@ -4,8 +4,10 @@ import type {
   OwnerRef, TableEditApplyRequest, TableEditApplyResult, TableEditBatchRequest, TableEditPreview, TableEditRequest,
 } from '../../shared/types.ts'
 import { DomainError, errorMessage } from '../errors.ts'
+import { assertOwner, LOCAL_ACTOR } from '../ownership.ts'
 import type { RuntimeConfig } from '../config.ts'
-import { generationIdFor, type ConnectionManager, type ResolvedConnection } from '../runtime/connection-manager.ts'
+import type { ResolvedConnection } from '../runtime/lease-table.ts'
+import type { SessionRuntimePort } from '../runtime/session-runtime-port.ts'
 import type { ExecutionSupervisor } from '../runtime/execution-supervisor.ts'
 import type { TransactionManager } from '../runtime/transactions.ts'
 import type { WorkspaceRepository } from '../storage/repositories.ts'
@@ -16,6 +18,7 @@ interface StoredPreview {
   readonly previewId: string
   readonly expiresAt: number
   readonly digest: string
+  readonly owner: OwnerRef
   readonly definition: ResolvedConnection
   readonly generationId: string
   readonly table: ObjectRef
@@ -24,13 +27,13 @@ interface StoredPreview {
   readonly rowIdentity: RowIdentity
   readonly built: EditPlan
   readonly statementKinds: readonly EditOperation['kind'][]
-  used: boolean
+  state: 'prepared' | 'claimed'
 }
 
 export class EditService {
   readonly #resolver: ConnectionResolver
   readonly #capabilities: CapabilityService
-  readonly #connections: ConnectionManager
+  readonly #connections: SessionRuntimePort
   readonly #transactions: TransactionManager
   readonly #supervisor: ExecutionSupervisor
   readonly #workspace: WorkspaceRepository
@@ -38,35 +41,34 @@ export class EditService {
   readonly #logger: { warn?(message: string): void }
   readonly #previews = new Map<string, StoredPreview>()
 
-  constructor(deps: { resolver: ConnectionResolver; capabilities: CapabilityService; connections: ConnectionManager; transactions: TransactionManager; supervisor: ExecutionSupervisor; workspace: WorkspaceRepository; config: () => RuntimeConfig; logger?: { warn?(message: string): void } }) {
+  constructor(deps: { resolver: ConnectionResolver; capabilities: CapabilityService; connections: SessionRuntimePort; transactions: TransactionManager; supervisor: ExecutionSupervisor; workspace: WorkspaceRepository; config: () => RuntimeConfig; logger?: { warn?(message: string): void } }) {
     this.#resolver = deps.resolver; this.#capabilities = deps.capabilities; this.#connections = deps.connections
     this.#transactions = deps.transactions; this.#supervisor = deps.supervisor; this.#workspace = deps.workspace; this.#config = deps.config
     this.#logger = deps.logger ?? {}
   }
 
-  async preview(request: TableEditRequest): Promise<TableEditPreview> {
-    return this.#preview(request.target, request.object, [request.operation], request.confirmedKey)
+  async preview(request: TableEditRequest, requester: OwnerRef = LOCAL_ACTOR): Promise<TableEditPreview> {
+    return this.#preview(request.target, request.object, [request.operation], request.confirmedKey, requester)
   }
 
-  async previewBatch(request: TableEditBatchRequest): Promise<TableEditPreview> {
+  async previewBatch(request: TableEditBatchRequest, requester: OwnerRef = LOCAL_ACTOR): Promise<TableEditPreview> {
     if (request.operations.length === 0) throw new DomainError('database/bad-request', 'A batch edit needs at least one operation.')
     if (request.operations.length > 1_000) throw new DomainError('database/bad-request', 'A batch edit is limited to 1000 operations; split the change into smaller previews.')
-    return this.#preview(request.target, request.object, request.operations, request.confirmedKey)
+    return this.#preview(request.target, request.object, request.operations, request.confirmedKey, requester)
   }
 
-  async #preview(target: TableEditRequest['target'], object: ObjectRef, operations: readonly EditOperation[], confirmedKey?: readonly string[]): Promise<TableEditPreview> {
+  async #preview(target: TableEditRequest['target'], object: ObjectRef, operations: readonly EditOperation[], confirmedKey: readonly string[] | undefined, requester: OwnerRef): Promise<TableEditPreview> {
     this.#sweep()
     const definition = await this.#resolver.resolve(target)
     const capabilities = await this.#capabilities.get(definition)
     this.#capabilities.assertSupported(capabilities, 'data.edit')
     this.#capabilities.assertSupported(capabilities, 'catalog.browse')
     if (definition.scope.access !== 'read-write') throw new DomainError('database/permission-denied', 'This connection is read-only; data editing is unavailable.')
-    const lease = await this.#connections.acquire(definition, 'browse', { kind: 'user', id: 'data-edit' })
     const statements: BuiltStatement[] = []
     const statementKinds: EditOperation['kind'][] = []
-    let rowIdentity: RowIdentity | undefined
-    try {
-      rowIdentity = (await this.#connections.use(lease, async (session) => {
+    const rowIdentity = (await this.#connections.withSession(
+      definition, 'browse', { kind: 'user', id: 'data-edit' },
+      async (session) => {
         const catalog = session.catalog
         const edit = session.edit
         if (catalog === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide catalog metadata.', { featureId: 'catalog.browse', reason: 'unsupported' })
@@ -82,42 +84,45 @@ export class EditService {
           for (let index = 0; index < built.statements.length; index += 1) statementKinds.push(operation.kind)
         }
         return { rowIdentity }
-      })).rowIdentity
-    } finally { await this.#connections.release(lease, this.#connections.isBroken(lease) ? 'destroyed' : 'released').catch(() => undefined) }
-    if (rowIdentity === undefined) throw new DomainError('database/internal', 'Edit planning produced no row identity.')
+      },
+    )).rowIdentity
     const scope = definition.scope
-    const generationId = generationIdFor(definition)
+    const generationId = this.#connections.generationId(definition)
     const built: EditPlan = { statements }
     // The digest binds what will actually execute (sql + bound params), not only the human preview text.
     const digest = createHash('sha256').update(JSON.stringify({ scope, generationId, table: object, operations, rowIdentity, statements: statements.map((statement) => ({ sql: statement.sql, params: statement.params ?? null })) })).digest('hex')
     const previewId = `edit_${randomUUID()}`
     const expiresAt = Date.now() + Math.max(60_000, Math.min(this.#config().transactions.idleMs, 300_000))
-    this.#previews.set(previewId, { previewId, expiresAt, digest, definition, generationId, table: object, operations, ...(confirmedKey === undefined ? {} : { confirmedKey: [...confirmedKey] }), rowIdentity, built, statementKinds, used: false })
+    this.#previews.set(previewId, { previewId, expiresAt, digest, owner: requester, definition, generationId, table: object, operations, ...(confirmedKey === undefined ? {} : { confirmedKey: [...confirmedKey] }), rowIdentity, built, statementKinds, state: 'prepared' })
     return {
       previewId, expiresAt, scope, generationId, digest,
       statements: statements.map((statement) => ({ sql: statement.sql, preview: statement.preview, summary: statement.summary })),
     }
   }
 
-  async apply(request: TableEditApplyRequest): Promise<TableEditApplyResult> {
+  async apply(request: TableEditApplyRequest, requester: OwnerRef = LOCAL_ACTOR): Promise<TableEditApplyResult> {
     this.#sweep()
     const preview = this.#previews.get(request.previewId)
     if (preview === undefined) throw new DomainError('database/approval-required', 'The edit preview is missing, expired or already used; preview again.')
-    if (preview.used) throw new DomainError('database/approval-stale', 'This edit preview was already consumed.')
+    assertOwner(preview.owner, requester, 'edit preview', request.previewId)
+    if (preview.state !== 'prepared') throw new DomainError('database/approval-stale', 'This edit preview was already claimed or consumed.')
     if (preview.digest !== request.digest) throw new DomainError('database/approval-stale', 'The edit preview digest does not match.')
+    // Claim synchronously, before the first await. Two simultaneous apply calls can never both
+    // pass this gate. A failed execution deliberately stays claimed: the owner must preview again.
+    preview.state = 'claimed'
     const current = await this.#resolver.resolve({
       connectionId: preview.definition.scope.connectionId, namespace: preview.definition.scope.namespace,
       expectedRevision: preview.definition.scope.connectionRevision,
     })
-    if (generationIdFor(current) !== preview.generationId) throw new DomainError('database/approval-stale', 'The target generation changed; preview the edit again.')
+    if (this.#connections.generationId(current) !== preview.generationId) throw new DomainError('database/approval-stale', 'The target generation changed; preview the edit again.')
     const capabilities = await this.#capabilities.get(current)
     this.#capabilities.assertSupported(capabilities, 'data.edit')
     // The key was valid at preview time. Schema changes can invalidate it without touching the
     // connection record, so re-describe immediately before the transaction and fence the preview if
     // the owner's chosen identity is no longer eligible.
-    const verifyLease = await this.#connections.acquire(current, 'browse', { kind: 'user', id: 'data-edit-verify' })
-    try {
-      await this.#connections.use(verifyLease, async (session) => {
+    await this.#connections.withSession(
+      current, 'browse', { kind: 'user', id: 'data-edit-verify' },
+      async (session) => {
         const catalog = session.catalog
         if (catalog === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide catalog metadata.', { featureId: 'catalog.browse', reason: 'unsupported' })
         const described = await catalog.describe(preview.table, AbortSignal.timeout(this.#config().query.statementTimeoutMs))
@@ -125,9 +130,8 @@ export class EditService {
         if (fresh.kind !== preview.rowIdentity.kind || fresh.columns.length !== preview.rowIdentity.columns.length || !fresh.columns.every((name, index) => name === preview.rowIdentity.columns[index])) {
           throw new DomainError('database/approval-stale', 'The row identity changed after preview; preview the edit again.')
         }
-      })
-    } finally { await this.#connections.release(verifyLease, this.#connections.isBroken(verifyLease) ? 'destroyed' : 'released').catch(() => undefined) }
-    preview.used = true
+      },
+    )
     const owner: OwnerRef = { kind: 'tab', id: preview.previewId }
     const tx = await this.#transactions.begin(current, owner)
     let committed = false
@@ -156,7 +160,7 @@ export class EditService {
       if (unmatched >= 0) {
         throw new DomainError('database/edit-conflict', 'The row no longer matches what was previewed: it was changed or deleted in the meantime. Reload the data and apply the change again.', { statement: unmatched })
       }
-      const settled = await this.#transactions.commit(tx.id)
+      const settled = await this.#transactions.commit(tx.id, owner)
       if (settled.state !== 'disposed') throw new DomainError('database/tx-lost', settled.error?.message ?? 'The edit transaction could not be committed.')
       committed = true
       const affectedRows = terminal.statements.reduce((sum, statement) => sum + (statement.affectedRows ?? 0), 0)
@@ -164,8 +168,8 @@ export class EditService {
     } catch (error) {
       // Any failure before the commit — a failed run, a busy supervisor, an unexpected throw — rolls
       // the transaction back now instead of leaving it to the idle sweeper.
-      if (!committed && this.#transactions.get(tx.id)?.state === 'active') {
-        await this.#transactions.rollback(tx.id).catch((rollbackError) => { this.#logger.warn?.(`db.edit.rollback-failed: ${errorMessage(rollbackError)}`) })
+      if (!committed && this.#transactions.get(tx.id, owner)?.state === 'active') {
+        await this.#transactions.rollback(tx.id, owner).catch((rollbackError) => { this.#logger.warn?.(`db.edit.rollback-failed: ${errorMessage(rollbackError)}`) })
       }
       if (error instanceof DomainError) throw error
       throw new DomainError('database/tx-lost', `The edit could not be applied: ${errorMessage(error)}`)
@@ -177,7 +181,7 @@ export class EditService {
     for (const [id, preview] of this.#previews) if (preview.definition.scope.connectionId === connectionId) this.#previews.delete(id)
   }
   invalidateAll(): void { this.#previews.clear() }
-  #sweep(): void { const now = Date.now(); for (const [id, preview] of this.#previews) if (preview.expiresAt <= now || preview.used) this.#previews.delete(id) }
+  #sweep(): void { const now = Date.now(); for (const [id, preview] of this.#previews) if (preview.expiresAt <= now) this.#previews.delete(id) }
 }
 
 /** Only a primary key or driver-reported rowid is implicitly trusted. Every non-primary unique key needs the owner's choice. */

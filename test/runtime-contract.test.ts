@@ -46,7 +46,7 @@ test('multi-statement run: only the last statement keeps a cursor; the handed-of
     const more = await env.kernel.query.fetchMore({ resultId: terminal.resultIds[1]!, count: 100 })
     assert.equal(more.result.hasMore, false)
     assert.equal(session.closed, true, 'exhausting the source releases the session')
-    assert.equal(env.kernel.connections.metrics().openSessions, 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
     assert.equal(env.kernel.sources.activeCount(), 0)
   } finally { await env.close() }
 })
@@ -77,19 +77,19 @@ test('capacity: a waiter cancelled while queued is skipped and the next waiter g
     const saved = await connection(env)
     const definition = await env.kernel.resolver.resolve({ connectionId: saved.id })
     const owner = { kind: 'user' as const, id: 'u' }
-    const held = await env.kernel.connections.acquire(definition, 'ephemeral-run', owner)
+    const held = await env.kernel.sessionRuntime.acquire(definition, 'ephemeral-run', owner)
     const cancelB = new AbortController()
-    const waitingB = env.kernel.connections.acquire(definition, 'ephemeral-run', owner, cancelB.signal)
-    const waitingC = env.kernel.connections.acquire(definition, 'ephemeral-run', owner)
+    const waitingB = env.kernel.sessionRuntime.acquire(definition, 'ephemeral-run', owner, cancelB.signal)
+    const waitingC = env.kernel.sessionRuntime.acquire(definition, 'ephemeral-run', owner)
     await tick()
     cancelB.abort()
     await assert.rejects(waitingB, (error: { code?: string }) => error.code === 'database/cancelled')
-    await env.kernel.connections.release(held, 'released')
+    await env.kernel.sessionRuntime.release(held, 'released')
     const outcome = await Promise.race([waitingC.then(() => 'served' as const), tick(400).then(() => 'starved' as const)])
     assert.equal(outcome, 'served', 'a dead waiter must not consume the wake-up')
     const leaseC = await waitingC
-    await env.kernel.connections.release(leaseC, 'released')
-    assert.equal(env.kernel.connections.metrics().openSessions, 0)
+    await env.kernel.sessionRuntime.release(leaseC, 'released')
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
   } finally { await env.close() }
 })
 
@@ -119,7 +119,7 @@ test('shutdown during an unstoppable statement terminates within the grace + clo
     await env.kernel.shutdown()
     const elapsed = Date.now() - t0
     assert.ok(elapsed < 4_000, `shutdown must be bounded (took ${elapsed} ms)`)
-    assert.equal(env.kernel.connections.metrics().openSessions, 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
     const run = env.kernel.supervisor.status(started.runId).run
     assert.ok(run.terminal !== undefined)
     assert.equal(run.terminal.leaseDisposition, 'destroyed')
@@ -135,8 +135,8 @@ test('a driver whose close() hangs cannot pin a run, a slot or the shutdown (zom
     const terminal = await env.kernel.supervisor.waitForTerminal(first.runId)
     assert.ok(Date.now() - t0 < 2_000, 'the run reaches a terminal state although close() never returns')
     assert.equal(terminal.state, 'completed')
-    assert.equal(env.kernel.connections.metrics().zombieSessions, env.driver.runtime.opened.length, 'every session whose close hung is accounted for as a zombie')
-    assert.equal(env.kernel.connections.metrics().openSessions, 0, 'the slot is freed even though the handle is a zombie')
+    assert.equal(env.kernel.sessionRuntime.metrics().zombieSessions, env.driver.runtime.opened.length, 'every session whose close hung is accounted for as a zombie')
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0, 'the slot is freed even though the handle is a zombie')
     const second = await env.kernel.query.startRun({ target: { connectionId: saved.id }, sql: 'SELECT ONE' }, { kind: 'user', id: 'u' })
     assert.equal((await env.kernel.supervisor.waitForTerminal(second.runId)).state, 'completed', 'the supervisor is not saturated by zombies')
     const t1 = Date.now()
@@ -149,13 +149,13 @@ test('a run that fails with a disconnect destroys its session and reports the dr
   const env = await createTestKernel({ behavior: { failOnExecuteCall: 1, failWithCode: '08006' } })
   try {
     const saved = await connection(env)
-    const before = env.kernel.connections.metrics().counters.destroyed
+    const before = env.kernel.sessionRuntime.metrics().counters.destroyed
     const started = await env.kernel.query.startRun({ target: { connectionId: saved.id }, sql: 'SELECT ONE' }, { kind: 'user', id: 'u' })
     const terminal = await env.kernel.supervisor.waitForTerminal(started.runId)
     assert.equal(terminal.state, 'failed')
     assert.equal(terminal.terminal?.error?.kind, 'disconnect')
     assert.equal(terminal.terminal?.leaseDisposition, 'destroyed')
-    assert.equal(env.kernel.connections.metrics().counters.destroyed, before + 1)
+    assert.equal(env.kernel.sessionRuntime.metrics().counters.destroyed, before + 1)
     assert.equal(env.driver.runtime.opened.at(-1)?.closed, true)
   } finally { await env.close() }
 })
@@ -165,8 +165,8 @@ test('a dial that never settles times out as database/timeout and leaves no rese
   try {
     const saved = await connection(env)
     await assert.rejects(() => env.kernel.query.startRun({ target: { connectionId: saved.id }, sql: 'SELECT ONE' }, { kind: 'user', id: 'u' }), (error: { code?: string }) => error.code === 'database/timeout')
-    assert.equal(env.kernel.connections.metrics().openSessions, 0)
-    assert.equal(env.kernel.connections.metrics().generations.length, 0, 'a generation without leases is retired')
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().generations.length, 0, 'a generation without leases is retired')
   } finally { await env.close() }
 })
 
@@ -200,7 +200,7 @@ test('transactions: one begin per owner, another namespace is another target, a 
     const idle = await env.kernel.transactionsManager.begin(definition, { kind: 'tab', id: 'tab-2' })
     await env.kernel.transactionsManager.sweep(Date.now() + 1_000)
     assert.equal(env.kernel.transactionsManager.get(idle.id), undefined, 'an idle transaction is rolled back and disposed by the sweep')
-    assert.equal(env.kernel.connections.metrics().openSessions, 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
   } finally { await env.close() }
 })
 
@@ -216,7 +216,7 @@ test('export tasks: cancellation removes the half-written file, maxRows stops th
     assert.equal(done.state, 'cancelled')
     assert.equal(done.artifacts.length, 0)
     assert.deepEqual(readdirSync(artifactsDir(slow)).filter((name) => name.endsWith('.tmp')), [], 'no half-written file survives a cancel')
-    assert.equal(slow.kernel.connections.metrics().openSessions, 0)
+    assert.equal(slow.kernel.sessionRuntime.metrics().openSessions, 0)
   } finally { await slow.close() }
 
   const limited = await createTestKernel({ behavior: { rows: 5_000 } })
@@ -226,7 +226,7 @@ test('export tasks: cancellation removes the half-written file, maxRows stops th
     const done = await waitTask(limited.kernel, started.id)
     assert.equal(done.state, 'succeeded')
     assert.equal(done.counters.rows, 1_234, 'the sink stops the stream at maxRows')
-    assert.equal(limited.kernel.connections.metrics().openSessions, 0)
+    assert.equal(limited.kernel.sessionRuntime.metrics().openSessions, 0)
   } finally { await limited.close() }
 })
 
@@ -286,8 +286,8 @@ test('deleting a connection and unloading a driver both settle every live resour
     assert.equal(env.kernel.connectionSessions.list().length, 0, 'the warm pin is fenced with its driver')
     assert.equal(env.kernel.transactionsManager.get(tx.id), undefined, 'the transaction is lost and disposed')
     assert.equal(pinnedSession.closed, true)
-    assert.equal(env.kernel.connections.metrics().openSessions, 0)
-    assert.equal(env.kernel.connections.metrics().generations.length, 0, 'every generation of the evicted driver is closed')
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().generations.length, 0, 'every generation of the evicted driver is closed')
     const view = (await env.kernel.connectionService.list()).find((candidate) => candidate.id === pinned.id)
     assert.equal(view?.driverInstalled, false, 'the record survives; the UI learns the driver is gone')
   } finally { await env.close() }

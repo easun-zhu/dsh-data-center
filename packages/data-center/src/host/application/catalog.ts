@@ -2,7 +2,6 @@
  * Catalog use cases over a short-lived browse lease. Results are cached per connection generation
  * for a bounded TTL and dropped on connection invalidation or successful DDL.
  */
-import type { CatalogFacet } from '@dsh-data-center/driver-sdk/runtime'
 import type { ObjectRef, ObjectInfo, RoutineSource } from '@dsh-data-center/driver-sdk/wire'
 import type {
   CatalogDescription, CatalogDdl, CatalogList, CatalogListRequest, CatalogObjects, CatalogObjectsRequest,
@@ -12,21 +11,22 @@ import { DomainError } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
 import type { ConnectionResolver } from './connections.ts'
 import type { CapabilityService } from './capabilities.ts'
-import { generationIdFor, type ConnectionManager } from '../runtime/connection-manager.ts'
 import type { ConnectionSessions } from '../runtime/connection-sessions.ts'
+import type { SessionOperations } from '../runtime/session-operations.ts'
+import type { SessionRuntimePort } from '../runtime/session-runtime-port.ts'
 
 interface CacheEntry { readonly expiresAt: number; readonly connectionId: string; readonly value: unknown }
 
 export class CatalogService {
   readonly #resolver: ConnectionResolver
   readonly #capabilities: CapabilityService
-  readonly #connections: ConnectionManager
+  readonly #connections: SessionRuntimePort
   readonly #sessions: ConnectionSessions
   readonly #config: () => RuntimeConfig
   readonly #cache = new Map<string, CacheEntry>()
   readonly #epochs = new Map<string, number>()
 
-  constructor(resolver: ConnectionResolver, capabilities: CapabilityService, connections: ConnectionManager, sessions: ConnectionSessions, config: () => RuntimeConfig) {
+  constructor(resolver: ConnectionResolver, capabilities: CapabilityService, connections: SessionRuntimePort, sessions: ConnectionSessions, config: () => RuntimeConfig) {
     this.#resolver = resolver; this.#capabilities = capabilities; this.#connections = connections; this.#sessions = sessions; this.#config = config
   }
 
@@ -50,11 +50,11 @@ export class CatalogService {
     }
   }
 
-  async #withCatalog<T>(target: CatalogListRequest['target'], bindingRole: 'primary' | 'comparison' | undefined, feature: string, work: (facet: CatalogFacet, definition: Awaited<ReturnType<ConnectionResolver['resolve']>>) => Promise<T>): Promise<T> {
+  async #withCatalog<T>(target: CatalogListRequest['target'], bindingRole: 'primary' | 'comparison' | undefined, feature: string, work: (catalog: NonNullable<SessionOperations['catalog']>, definition: Awaited<ReturnType<ConnectionResolver['resolve']>>) => Promise<T>): Promise<T> {
     const definition = await this.#resolver.resolve(target, bindingRole === undefined ? {} : { bindingRole })
     const capabilities = await this.#capabilities.get(definition)
     this.#capabilities.assertSupported(capabilities, feature)
-    // Every metadata read runs through ConnectionManager.use(): the lease is busy while it runs and
+    // Every metadata read runs through SessionRuntime.use(): the lease is busy while it runs and
     // a raw driver failure is classified (and retires a warm pin) in exactly one place.
     return this.#sessions.browse(definition, async (session) => {
       const facet = session.catalog
@@ -76,7 +76,7 @@ export class CatalogService {
 
   async listNamespaces(request: CatalogListRequest): Promise<CatalogList> {
     const definition = await this.#resolver.resolve(request.target)
-    const key = `${generationIdFor(definition)}|namespaces`
+    const key = `${this.#connections.generationId(definition)}|namespaces`
     return this.#cached(key, definition.connectionId, async () => {
       const items = await this.#withCatalog(request.target, undefined, 'catalog.browse', (facet) => facet.namespaces(this.#signal()))
       return { items: items.map((item) => item.name) }
@@ -86,7 +86,7 @@ export class CatalogService {
   async listObjects(request: CatalogObjectsRequest): Promise<CatalogObjects> {
     const definition = await this.#resolver.resolve(request.target)
     const namespace = request.namespace ?? definition.scope.namespace
-    const key = `${generationIdFor(definition)}|objects|${JSON.stringify(namespace)}`
+    const key = `${this.#connections.generationId(definition)}|objects|${JSON.stringify(namespace)}`
     return this.#cached(key, definition.connectionId, async () => {
       const items = await this.#withCatalog(request.target, undefined, 'catalog.browse', (facet) => facet.objects(namespace, this.#signal()))
       const limit = Math.max(1, Math.min(request.limit ?? 5_000, 10_000))
@@ -159,9 +159,9 @@ export class CatalogService {
     this.#capabilities.assertSupported(capabilities, 'session.kill')
     if (definition.scope.access === 'read-only') throw new DomainError('database/permission-denied', 'This connection is read-only; it cannot end server sessions.')
     // Killing a session is an administration write, so it never borrows the warm browse pin.
-    const lease = await this.#connections.acquire(definition, 'browse', { kind: 'user', id: 'server-sessions' })
-    try {
-      await this.#connections.use(lease, async (session) => {
+    await this.#connections.withSession(
+      definition, 'browse', { kind: 'user', id: 'server-sessions' },
+      async (session) => {
         const facet = session.sessions
         if (facet === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide session administration.', { featureId: 'session.kill', reason: 'unsupported' })
         const sessions = await facet.list(this.#signal())
@@ -169,8 +169,8 @@ export class CatalogService {
           throw new DomainError('database/permission-denied', 'The current workbench session cannot end itself.')
         }
         await facet.kill(request.sessionId, this.#signal())
-      })
-    } finally { await this.#connections.release(lease, this.#connections.isBroken(lease) ? 'destroyed' : 'released').catch(() => undefined) }
+      },
+    )
   }
 }
 

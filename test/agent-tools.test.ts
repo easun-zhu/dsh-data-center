@@ -128,3 +128,17 @@ test('the model cannot narrow the target namespace; only the Host binding decide
     assert.deepEqual(opened.at(-1)?.request.namespace, ['bound_ns'], 'the run opened on the bound namespace')
   } finally { await env.close() }
 })
+
+test('db_inspect ignores a model-supplied namespace and keeps metadata inside the Host binding', async () => {
+  const { env, tools, exec, definition } = await setup()
+  try {
+    const call = exec('db_inspect', { namespace: ['escaped_ns'] }, 'inspect-bound')
+    assert.equal((await tools.preExecute(call, pass)).kind, 'allow')
+    const result = await definition('db_inspect').execute(call.arguments, call as never) as {
+      binding: { namespace: string[] }
+      objects: { schema?: string }[]
+    }
+    assert.deepEqual(result.binding.namespace, ['bound_ns'])
+    assert.deepEqual(result.objects.map((object) => object.schema), ['bound_ns'], 'the model argument never reaches catalog.objects')
+  } finally { await env.close() }
+})

@@ -2,7 +2,7 @@
  * Narrow credential port and the DSH rc.4 adapter. Secret values never enter connection records,
  * options, logs or audit; record keys derive from the immutable connection id and slot only.
  */
-import { createHash } from 'node:crypto'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { JsonObject } from '@dsh-data-center/driver-sdk/wire'
 import type { SecretBinding, SecretStatus } from '../../shared/types.ts'
@@ -101,8 +101,21 @@ export interface ResolvedSecrets {
 }
 
 /**
+ * Process-local credential fingerprint used only for target equality and rotation detection.
+ * The key never leaves the Host process, so a fingerprint cannot be used as an offline password
+ * verifier even if an internal log or diagnostic accidentally includes it.
+ */
+const SECRET_FINGERPRINT_KEY = randomBytes(32)
+export function secretFingerprint(values: Readonly<Record<string, string>>): string {
+  const mac = createHmac('sha256', SECRET_FINGERPRINT_KEY)
+  for (const key of Object.keys(values).sort()) mac.update(key).update('\0').update(values[key]!).update('\0')
+  return mac.digest('hex')
+}
+
+/**
  * Resolves all declared slots. `requiredSlots` decides whether an absent value fails the operation.
- * The fingerprint is a SHA-256 of presented slot/value pairs; it is safe to keep in memory.
+ * The fingerprint is a process-keyed digest of presented slot/value pairs and is only kept in
+ * memory. It is never a public generation identifier.
  */
 export async function resolveSecrets(
   port: CredentialStorePort,
@@ -111,7 +124,6 @@ export async function resolveSecrets(
   options: { readonly allowMissing?: boolean } = {},
 ): Promise<ResolvedSecrets> {
   const values: Record<string, string> = {}
-  const hash = createHash('sha256')
   for (const slot of slots) {
     const binding = connection.secretBindings[slot.key]
     let value: string | undefined
@@ -128,13 +140,11 @@ export async function resolveSecrets(
       if (slot.required && options.allowMissing !== true) {
         throw new DomainError('database/secret-missing', `Secret slot "${slot.key}" is not configured.`, { slot: slot.key })
       }
-      hash.update(`${slot.key}\0<missing>\0${source}\0`)
       continue
     }
     values[slot.key] = value
-    hash.update(`${slot.key}\0${value}\0${source}\0`)
   }
-  return { values, fingerprint: hash.digest('hex') }
+  return { values, fingerprint: secretFingerprint(values) }
 }
 
 export async function secretStatuses(

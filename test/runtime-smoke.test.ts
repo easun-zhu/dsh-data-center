@@ -40,7 +40,7 @@ test('kernel: save connection, probe capabilities, run multi-batch result and re
     assert.equal(last.result.hasMore, false)
     assert.equal(last.result.sourceClosed, true)
     assert.equal(env.kernel.sources.activeCount(), 0)
-    assert.equal(env.kernel.connections.metrics().openSessions, 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
 
     const history = env.kernel.preferences.listHistory({ limit: 10 })
     assert.equal(history.items.length, 1)

@@ -2,18 +2,19 @@
  * Bounded result sets with canonical CellValue rows. Result TTL is fixed at creation; reading a
  * buffered page never extends it. The store never evicts other results when a budget is full.
  */
-import { randomUUID } from 'node:crypto'
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
 import { rowBytes } from '@dsh-data-center/driver-sdk/cells'
 import type {
-  ResultId, ResultPage, ResultSetInfo, RunId, TargetScope, TruncatedReason,
+  OwnerRef, ResultId, ResultPage, ResultSetInfo, RunId, TargetScope, TruncatedReason,
 } from '../../shared/types.ts'
 import { DomainError } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
+import type { RuntimeEnvironment } from './environment.ts'
 
 interface InternalResult {
   readonly id: ResultId
   readonly runId: RunId
+  readonly owner: OwnerRef
   readonly statementIndex: number
   readonly columns: readonly ColumnMetadata[]
   readonly scope: TargetScope
@@ -36,6 +37,7 @@ interface InternalResult {
 
 export interface CreateResultInput {
   readonly runId: RunId
+  readonly owner: OwnerRef
   readonly statementIndex: number
   readonly columns: readonly ColumnMetadata[]
   readonly scope: TargetScope
@@ -58,19 +60,19 @@ const MB = 1024 * 1024
 export class ResultStore {
   readonly #results = new Map<ResultId, InternalResult>()
   readonly #config: () => RuntimeConfig
-  readonly #now: () => number
+  readonly #environment: RuntimeEnvironment
   #totalBytes = 0
 
-  constructor(config: () => RuntimeConfig, now: () => number = Date.now) {
+  constructor(config: () => RuntimeConfig, environment: RuntimeEnvironment) {
     this.#config = config
-    this.#now = now
+    this.#environment = environment
   }
 
   create(input: CreateResultInput): ResultSetInfo {
-    const createdAt = input.now ?? this.#now()
-    const id = `res_${randomUUID()}` as ResultId
+    const createdAt = input.now ?? this.#environment.clock.now()
+    const id = this.#environment.ids.next('res') as ResultId
     const result: InternalResult = {
-      id, runId: input.runId, statementIndex: input.statementIndex, columns: input.columns, scope: input.scope,
+      id, runId: input.runId, owner: input.owner, statementIndex: input.statementIndex, columns: input.columns, scope: input.scope,
       generationId: input.generationId, ...(input.affectedRows === undefined ? {} : { affectedRows: input.affectedRows }),
       createdAt, expiresAt: createdAt + input.ttlMs, maxRows: input.maxRows, maxBytes: input.maxBytes,
       totalLimitBytes: input.totalLimitBytes, rows: [], byteCount: 0, hasMore: false, sourceClosed: true,
@@ -105,6 +107,7 @@ export class ResultStore {
   }
 
   info(id: ResultId): ResultSetInfo { return this.#info(this.require(id)) }
+  ownerOf(id: ResultId): OwnerRef { return this.require(id).owner }
 
   /**
    * Appends as many leading rows as the per-result row/byte and global total budgets allow.
@@ -186,7 +189,7 @@ export class ResultStore {
   }
 
   /** Expire results whose fixed TTL has elapsed. Returns the ids removed. */
-  sweep(now = this.#now()): ResultId[] {
+  sweep(now = this.#environment.clock.now()): ResultId[] {
     const expired: ResultId[] = []
     for (const result of this.#results.values()) {
       if (result.expiresAt <= now) {

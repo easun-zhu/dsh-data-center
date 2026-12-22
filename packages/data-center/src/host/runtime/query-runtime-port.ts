@@ -1,0 +1,50 @@
+import type {
+  OwnerRef, QueryRunOptions, ResultFetchRequest, ResultId, ResultPage, ResultPageRequest, ResultReleaseRequest,
+  ResultSetInfo, RiskLevel, RunCancelResult, RunEvent, RunId, RunSnapshot, RunStart, RunStatusView,
+  StatementCategory, TransactionId,
+} from '../../shared/types.ts'
+import type { ResolvedConnection } from './lease-table.ts'
+
+export interface QueryRuntimeStatement {
+  readonly sql: string
+  readonly category: StatementCategory
+  readonly risk: RiskLevel
+}
+
+export interface QueryRuntimePlan {
+  readonly definition: ResolvedConnection
+  readonly owner: OwnerRef
+  readonly statements: readonly QueryRuntimeStatement[]
+  readonly options: QueryRunOptions
+  readonly transactionId?: TransactionId
+  readonly approvalDigest?: string
+}
+
+export interface QueryResultStats {
+  readonly rows: number
+  readonly bytes: number
+  readonly truncated: boolean
+}
+
+/**
+ * Complete application-facing query/result runtime boundary.
+ *
+ * It owns cross-manager orchestration that must not leak into services: transaction target
+ * validation before a run, result ownership checks, source release plus buffer deletion, and
+ * terminal result statistics. Services describe the desired operation and never hold a runtime
+ * manager or mutate a result/source pair independently.
+ */
+export interface QueryRuntimePort {
+  generationId(definition: ResolvedConnection): string
+  startRun(plan: QueryRuntimePlan): Promise<RunStart>
+  status(runId: RunId, afterSeq: number, requester?: OwnerRef): RunStatusView
+  watch(runId: RunId, afterSeq: number, signal: AbortSignal, requester?: OwnerRef): AsyncIterable<RunEvent>
+  cancel(runId: RunId, requester?: OwnerRef): RunCancelResult
+  waitForTerminal(runId: RunId, requester?: OwnerRef): Promise<RunSnapshot>
+  resultInfo(resultId: ResultId, requester?: OwnerRef): ResultSetInfo
+  page(request: ResultPageRequest, requester?: OwnerRef): ResultPage
+  fetchMore(request: ResultFetchRequest, requester?: OwnerRef): Promise<ResultPage>
+  releaseResult(request: ResultReleaseRequest, requester?: OwnerRef): Promise<void>
+  releaseRunResults(runId: RunId, requester?: OwnerRef): Promise<void>
+  resultStats(resultIds: readonly ResultId[]): QueryResultStats
+}

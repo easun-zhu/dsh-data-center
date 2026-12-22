@@ -3,19 +3,18 @@
  * autocommit, continuable result. A result has at most one in-flight fetch; its idle TTL closes
  * only the source and releases the session, while already-buffered rows stay until the result TTL.
  */
-import type { ContinuationFacet } from '@dsh-data-center/driver-sdk/runtime'
 import type { CellValue } from '@dsh-data-center/driver-sdk/wire'
 import type { ResultId, ResultPage, ResultSetInfo, TruncatedReason } from '../../shared/types.ts'
 import { DomainError, driverFailure, errorMessage } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
-import type { ConnectionManager, Lease } from './connection-manager.ts'
+import type { Lease } from './lease-table.ts'
+import type { SessionRuntime } from './session-runtime.ts'
 import type { ResultStore } from './result-store.ts'
-import type { DeadlineScheduler } from './deadline.ts'
+import type { RuntimeEnvironment } from './environment.ts'
 
 interface SourceEntry {
   readonly resultId: ResultId
   readonly lease: Lease
-  readonly facet: ContinuationFacet
   lastActivityAt: number
   inFlight: boolean
   closed: boolean
@@ -26,28 +25,28 @@ export interface SourceMetrics { readonly active: number }
 
 export class ResultSourceManager {
   readonly #sources = new Map<ResultId, SourceEntry>()
-  readonly #connections: ConnectionManager
+  readonly #sessionRuntime: SessionRuntime
   readonly #store: ResultStore
   readonly #config: () => RuntimeConfig
   readonly #now: () => number
   readonly #logger: { warn?(message: string): void }
-  readonly #scheduler: DeadlineScheduler
+  readonly #scheduler: RuntimeEnvironment['scheduler']
   #closed = false
 
-  constructor(connections: ConnectionManager, store: ResultStore, config: () => RuntimeConfig, scheduler: DeadlineScheduler, logger: { warn?(message: string): void } = {}, now: () => number = Date.now) {
-    this.#connections = connections
+  constructor(sessionRuntime: SessionRuntime, store: ResultStore, config: () => RuntimeConfig, environment: RuntimeEnvironment) {
+    this.#sessionRuntime = sessionRuntime
     this.#store = store
     this.#config = config
-    this.#logger = logger
-    this.#now = now
-    this.#scheduler = scheduler
+    this.#logger = environment.logger
+    this.#now = () => environment.clock.now()
+    this.#scheduler = environment.scheduler
   }
 
   /** Called exactly once by the supervisor when it transfers its lease to this manager. */
-  attach(resultId: ResultId, lease: Lease, facet: ContinuationFacet, mode: 'cursor' | 'offset'): void {
+  attach(resultId: ResultId, lease: Lease, mode: 'cursor' | 'offset'): void {
     if (this.#closed) throw new DomainError('database/shutdown', 'The result source manager is shutting down.')
     this.#sources.set(resultId, {
-      resultId, lease, facet, lastActivityAt: this.#now(), inFlight: false, closed: false,
+      resultId, lease, lastActivityAt: this.#now(), inFlight: false, closed: false,
     })
     this.#store.setSource(resultId, { hasMore: true, sourceClosed: false, sourceState: 'open', continuationMode: mode, activeFetch: false })
   }
@@ -81,7 +80,11 @@ export class ResultSourceManager {
         return { result: this.#store.info(resultId), rows: [], offset: info.rowCount }
       }
       const startOffset = info.rowCount
-      const chunk = await this.#connections.use(source.lease, () => source.facet.fetch({ maxRows: limit, fetchSize: limit, signal: abort.signal }))
+      const chunk = await this.#sessionRuntime.use(source.lease, (session) => {
+        const continuation = session.continuation
+        if (continuation === undefined) throw new DomainError('database/feature-unavailable', 'The driver did not provide a continuation source.', { featureId: 'result.continue', reason: 'unsupported' })
+        return continuation.fetch({ maxRows: limit, fetchSize: limit, signal: abort.signal })
+      })
       this.#store.append(resultId, chunk.rows)
       let hasMore = chunk.hasMore
       if (hasMore && !this.#store.hasRowRoom(resultId)) {
@@ -97,7 +100,7 @@ export class ResultSourceManager {
       }
       return { result: this.#store.info(resultId), rows: this.#store.rowsSlice(resultId, startOffset, chunk.rows.length), offset: startOffset }
     } catch (error) {
-      const domain = error instanceof DomainError ? error : driverFailure(this.#connections.classifyError(source.lease, error))
+      const domain = error instanceof DomainError ? error : driverFailure(this.#sessionRuntime.classifyError(source.lease, error))
       this.#store.addTruncated(resultId, 'statement-limit')
       await this.#finish(source, 'closed', 'destroyed').catch(() => undefined)
       throw domain
@@ -126,21 +129,15 @@ export class ResultSourceManager {
         this.#store.setSource(source.resultId, { hasMore: false, sourceClosed: true, sourceState: state, activeFetch: false })
       }
       try {
-        if (disposition === 'destroyed') await this.#connections.destroy(source.lease, 'shutdown')
+        if (disposition === 'destroyed') await this.#sessionRuntime.destroy(source.lease, 'shutdown')
         else {
-          // Closing the cursor is bounded by the cancel grace; a driver that cannot close its cursor
-          // in time loses the session rather than keeping it pinned.
-          const closed = await this.#scheduler.race(source.facet.close(), this.#config().query.cancelGraceMs)
-          if (!closed.ok) {
-            this.#logger.warn?.('db.result.cursor-close-timeout: the driver did not close the cursor in time; the session was destroyed')
-            await this.#connections.destroy(source.lease, 'shutdown')
-            return
-          }
-          await this.#connections.release(source.lease, disposition)
+          // Cursor close is a bounded driver call; timeout destroys the lease inside SessionRuntime.
+          await this.#sessionRuntime.closeContinuation(source.lease)
+          await this.#sessionRuntime.release(source.lease, disposition)
         }
       } catch (error) {
         this.#logger.warn?.(`db.result.release-failed: ${errorMessage(error)}`)
-        await this.#connections.destroy(source.lease, 'shutdown').catch(() => undefined)
+        await this.#sessionRuntime.destroy(source.lease, 'shutdown').catch(() => undefined)
       }
     })()
     await source.closePromise

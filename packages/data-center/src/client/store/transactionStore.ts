@@ -23,7 +23,7 @@ export interface TransactionStoreDependencies {
   readonly onError: (tabId: string, error: UiError) => void
 }
 
-export interface BeginForTab { readonly target: TargetRequest; readonly owner: { readonly kind: 'tab'; readonly id: string }; readonly label?: string }
+export interface BeginForTab { readonly target: TargetRequest; readonly label?: string }
 
 /**
  * `toUiError` keeps `details`, but a transport may wrap the DatabaseClientError as a `cause`.
@@ -119,7 +119,7 @@ export function createTransactionStore(deps: TransactionStoreDependencies): Tran
       const active = activeForTab(tabId)
       if (active !== undefined) return active
       if (!state.get().manualTabs[tabId]) return undefined
-      const transaction = await deps.api.beginTransaction({ target, owner: { kind: 'tab', id: tabId }, label: title })
+      const transaction = await deps.api.beginTransaction({ target, label: title })
       upsert(transaction)
       return transaction
     },

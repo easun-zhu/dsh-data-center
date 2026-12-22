@@ -4,17 +4,17 @@
  * accepted only while no run holds the permit; otherwise callers get `database/tx-busy`.
  *
  * `held` is the permit mutex (a run owns the lease between checkout and finish); it is distinct from
- * the lease's own busy phase, which only the ConnectionManager sets while a driver call runs.
+ * the lease's own busy phase, which only SessionRuntime sets while a driver call runs.
  */
-import { randomUUID } from 'node:crypto'
-import type { TransactionFacet } from '@dsh-data-center/driver-sdk/runtime'
 import type {
   OwnerRef, RunFailure, TargetScope, TransactionEvent, TransactionId, TransactionState, TransactionView,
 } from '../../shared/types.ts'
 import { DomainError, driverFailure, errorMessage } from '../errors.ts'
+import { assertOwner, ownerKey, sameOwner } from '../ownership.ts'
 import type { RuntimeConfig } from '../config.ts'
-import type { DeadlineScheduler } from './deadline.ts'
-import { generationIdFor, type ConnectionManager, type FenceReason, type Lease, type ResolvedConnection } from './connection-manager.ts'
+import type { RuntimeEnvironment } from './environment.ts'
+import type { FenceReason, Lease, ResolvedConnection } from './lease-table.ts'
+import type { SessionRuntime } from './session-runtime.ts'
 
 interface Waiter {
   readonly resolve: (permit: TransactionPermitImpl) => void
@@ -31,7 +31,6 @@ interface TransactionEntry {
   readonly scope: TargetScope
   readonly generationId: string
   readonly lease: Lease
-  readonly facet: TransactionFacet
   readonly createdAt: number
   lastUsedAt: number
   statementCount: number
@@ -61,7 +60,6 @@ class TransactionPermitImpl implements TransactionPermit {
   }
 }
 
-function ownerKey(owner: OwnerRef): string { return `${owner.kind}:${owner.id}` }
 function rejectWaiters(entry: TransactionEntry, error: DomainError): void {
   for (const waiter of entry.waiters.splice(0)) {
     if (waiter.done) continue
@@ -74,34 +72,41 @@ function rejectWaiters(entry: TransactionEntry, error: DomainError): void {
 export class TransactionManager {
   readonly #entries = new Map<TransactionId, TransactionEntry>()
   readonly #byOwner = new Map<string, TransactionId>()
-  /** begin() calls in flight per owner, so two concurrent begins never open two transactions. */
-  readonly #opening = new Map<string, Promise<TransactionView>>()
+  /** begin() calls in flight per owner; a concurrent request for another target is a conflict. */
+  readonly #opening = new Map<string, { readonly generationId: string; readonly promise: Promise<TransactionView> }>()
   /** Ordered journal of every state change (begin, settle, idle rollback, lost); replayed by watchers. */
   readonly #journal: TransactionEvent[] = []
+  readonly #journalOwners = new Map<TransactionId, OwnerRef>()
   readonly #watchers = new Set<() => void>()
   #nextSeq = 1
-  readonly #connections: ConnectionManager
+  readonly #sessionRuntime: SessionRuntime
   readonly #config: () => RuntimeConfig
   readonly #now: () => number
   readonly #logger: { warn?(message: string): void }
-  readonly #scheduler: DeadlineScheduler
+  readonly #scheduler: RuntimeEnvironment['scheduler']
+  readonly #ids: RuntimeEnvironment['ids']
   #closed = false
   #failureCount = 0
 
-  constructor(connections: ConnectionManager, config: () => RuntimeConfig, scheduler: DeadlineScheduler, logger: { warn?(message: string): void } = {}, now: () => number = Date.now) {
-    this.#connections = connections
+  constructor(sessionRuntime: SessionRuntime, config: () => RuntimeConfig, environment: RuntimeEnvironment) {
+    this.#sessionRuntime = sessionRuntime
     this.#config = config
-    this.#logger = logger
-    this.#now = now
-    this.#scheduler = scheduler
+    this.#logger = environment.logger
+    this.#now = () => environment.clock.now()
+    this.#scheduler = environment.scheduler
+    this.#ids = environment.ids
   }
 
-  list(): readonly TransactionView[] {
-    return [...this.#entries.values()].filter((entry) => entry.state === 'active' || entry.state === 'settling').map((entry) => this.#view(entry))
+  list(requester?: OwnerRef): readonly TransactionView[] {
+    return [...this.#entries.values()]
+      .filter((entry) => (entry.state === 'active' || entry.state === 'settling') && (requester === undefined || sameOwner(entry.owner, requester)))
+      .map((entry) => this.#view(entry))
   }
-  get(id: TransactionId): TransactionView | undefined {
+  get(id: TransactionId, requester?: OwnerRef): TransactionView | undefined {
     const entry = this.#entries.get(id)
-    return entry === undefined ? undefined : this.#view(entry)
+    if (entry === undefined) return undefined
+    if (requester !== undefined) assertOwner(entry.owner, requester, 'transaction', id)
+    return this.#view(entry)
   }
   noteStatement(id: TransactionId, count = 1): void {
     const entry = this.#entries.get(id)
@@ -117,7 +122,13 @@ export class TransactionManager {
       ...(error === undefined ? {} : { error }),
     }
     this.#journal.push(event)
-    while (this.#journal.length > this.#config().query.eventLogEntries) this.#journal.shift()
+    this.#journalOwners.set(entry.id, entry.owner)
+    while (this.#journal.length > this.#config().query.eventLogEntries) {
+      const dropped = this.#journal.shift()
+      if (dropped !== undefined && !this.#journal.some((candidate) => candidate.transactionId === dropped.transactionId)) {
+        this.#journalOwners.delete(dropped.transactionId)
+      }
+    }
     for (const wake of this.#watchers) wake()
   }
 
@@ -128,7 +139,7 @@ export class TransactionManager {
   }
 
   /** Replays the journal from `afterSeq`, then follows live changes until `signal` aborts or the manager closes. */
-  async *watch(afterSeq = 0, signal: AbortSignal): AsyncIterable<TransactionEvent> {
+  async *watch(afterSeq = 0, signal: AbortSignal, requester?: OwnerRef): AsyncIterable<TransactionEvent> {
     let cursor = afterSeq
     let cleanup: (() => void) | undefined
     try {
@@ -150,10 +161,11 @@ export class TransactionManager {
           if (status.events.length > 0) {
             for (const event of status.events) {
               cursor = event.seq
-              yield event
+              const owner = this.#journalOwners.get(event.transactionId)
+              if (requester === undefined || (owner !== undefined && sameOwner(owner, requester))) yield event
               if (signal.aborted) return
             }
-            continue
+            if (cursor < status.nextSeq - 1) continue
           }
           if (signal.aborted || this.#closed) return
           await notified
@@ -182,16 +194,19 @@ export class TransactionManager {
     if (this.#closed) throw new DomainError('database/shutdown', 'The transaction manager is shutting down.')
     const key = ownerKey(owner)
     const inFlight = this.#opening.get(key)
-    if (inFlight !== undefined) return inFlight
-    const opening = this.#begin(definition, owner, key)
-    this.#opening.set(key, opening)
-    try { return await opening } finally { if (this.#opening.get(key) === opening) this.#opening.delete(key) }
+    const generationId = this.#sessionRuntime.generationId(definition)
+    if (inFlight !== undefined) {
+      if (inFlight.generationId === generationId) return inFlight.promise
+      throw new DomainError('database/tx-busy', 'This owner is already opening a transaction on another target.')
+    }
+    const opening = this.#begin(definition, owner, key, generationId)
+    this.#opening.set(key, { generationId, promise: opening })
+    try { return await opening } finally { if (this.#opening.get(key)?.promise === opening) this.#opening.delete(key) }
   }
 
-  async #begin(definition: ResolvedConnection, owner: OwnerRef, key: string): Promise<TransactionView> {
+  async #begin(definition: ResolvedConnection, owner: OwnerRef, key: string, generationId: string): Promise<TransactionView> {
     // An owner holds at most one transaction, and it must be on exactly this target (generation):
     // a different namespace, access mode or revision is another target, never silently reused.
-    const generationId = generationIdFor(definition)
     const existingId = this.#byOwner.get(key)
     if (existingId !== undefined) {
       const existing = this.#entries.get(existingId)
@@ -199,25 +214,26 @@ export class TransactionManager {
       else if (existing.state === 'active' && existing.generationId === generationId) return this.#view(existing)
       else if (existing.state === 'active') throw new DomainError('database/tx-busy', 'This owner already holds a transaction on another target.', { transactionId: existing.id })
     }
-    const lease = await this.#connections.acquire(definition, 'transaction', owner)
+    const lease = await this.#sessionRuntime.acquire(definition, 'transaction', owner)
     try {
-      const facet = this.#connections.transactionFacet(lease)
-      if (facet === undefined) {
-        await this.#connections.release(lease, 'released')
+      if (!this.#sessionRuntime.hasTransaction(lease)) {
+        await this.#sessionRuntime.release(lease, 'released')
         throw new DomainError('database/feature-unavailable', 'This product does not support managed transactions.', { featureId: 'transaction.managed' })
       }
       const timeout = this.#config().query.statementTimeoutMs
       const abort = new AbortController()
       const timer = this.#scheduler.setTimeout(() => abort.abort(), timeout)
       try {
-        await this.#connections.use(lease, async (session) => {
-          await facet.begin(abort.signal)
-          if (!await session.transaction!.inTransaction()) throw new DomainError('database/driver', 'The driver did not confirm BEGIN.', {})
+        await this.#sessionRuntime.use(lease, async (session) => {
+          const transaction = session.transaction
+          if (transaction === undefined) throw new DomainError('database/feature-unavailable', 'This product does not support managed transactions.', { featureId: 'transaction.managed' })
+          await transaction.begin(abort.signal)
+          if (!await transaction.inTransaction()) throw new DomainError('database/driver', 'The driver did not confirm BEGIN.', {})
         })
       } finally { timer.clear() }
       const now = this.#now()
       const entry: TransactionEntry = {
-        id: `tx_${randomUUID()}` as TransactionId, owner, definition, scope: definition.scope, generationId, lease, facet,
+        id: this.#ids.next('tx') as TransactionId, owner, definition, scope: definition.scope, generationId, lease,
         createdAt: now, lastUsedAt: now, statementCount: 0, state: 'active', held: false,
         idleExpiresAt: now + this.#config().transactions.idleMs, waiters: [],
       }
@@ -226,9 +242,9 @@ export class TransactionManager {
       this.#emit(entry, 'begin')
       return this.#view(entry)
     } catch (error) {
-      await this.#connections.destroy(lease, 'shutdown')
+      await this.#sessionRuntime.destroy(lease, 'shutdown')
       if (error instanceof DomainError) throw error
-      throw driverFailure(this.#connections.classifyError(lease, error), 'begin failed')
+      throw driverFailure(this.#sessionRuntime.classifyError(lease, error), 'begin failed')
     }
   }
 
@@ -236,8 +252,9 @@ export class TransactionManager {
    * Take the fixed-slot FIFO mutex for a run. The returned permit must be finish()ed in a finally.
    * Queued operations can be cancelled via signal and never execute after cancellation.
    */
-  checkout(id: TransactionId, signal?: AbortSignal): Promise<TransactionPermit> {
+  checkout(id: TransactionId, signal?: AbortSignal, requester?: OwnerRef): Promise<TransactionPermit> {
     const entry = this.#require(id)
+    if (requester !== undefined) assertOwner(entry.owner, requester, 'transaction', id)
     if (entry.state !== 'active') return Promise.reject(this.#notActive(entry))
     if (signal?.aborted) return Promise.reject(new DomainError('database/cancelled', 'Waiting for the transaction was cancelled.'))
     if (!entry.held) {
@@ -288,7 +305,7 @@ export class TransactionManager {
     entry.error = reason
     this.#emit(entry, 'lost', reason)
     rejectWaiters(entry, new DomainError('database/tx-lost', reason.message, { transactionId: id }))
-    await this.#connections.destroy(entry.lease, fence)
+    await this.#sessionRuntime.destroy(entry.lease, fence)
     this.#cleanup(entry)
     this.#failureCount += 1
   }
@@ -304,11 +321,12 @@ export class TransactionManager {
     return entry
   }
 
-  async commit(id: TransactionId): Promise<TransactionView> { return this.#settle(id, 'commit') }
-  async rollback(id: TransactionId): Promise<TransactionView> { return this.#settle(id, 'rollback') }
+  async commit(id: TransactionId, requester?: OwnerRef): Promise<TransactionView> { return this.#settle(id, 'commit', 'user', requester) }
+  async rollback(id: TransactionId, requester?: OwnerRef): Promise<TransactionView> { return this.#settle(id, 'rollback', 'user', requester) }
 
-  async #settle(id: TransactionId, action: 'commit' | 'rollback', reason: 'user' | 'idle' = 'user'): Promise<TransactionView> {
+  async #settle(id: TransactionId, action: 'commit' | 'rollback', reason: 'user' | 'idle' = 'user', requester?: OwnerRef): Promise<TransactionView> {
     const entry = this.#require(id)
+    if (requester !== undefined) assertOwner(entry.owner, requester, 'transaction', id)
     if (entry.state !== 'active') throw this.#notActive(entry)
     if (entry.held) throw new DomainError('database/tx-busy', 'The transaction is busy; wait for the current operation to finish.', { transactionId: id })
     entry.held = true
@@ -317,14 +335,15 @@ export class TransactionManager {
     const abort = new AbortController()
     const timer = this.#scheduler.setTimeout(() => abort.abort(), timeout)
     try {
-      await this.#connections.use(entry.lease, async (session) => {
-        const facet = session.transaction!
-        if (action === 'commit') await facet.commit(abort.signal)
-        else await facet.rollback(abort.signal)
-        if (await facet.inTransaction()) throw new Error(`The driver still reports a transaction after ${action === 'commit' ? 'COMMIT' : 'ROLLBACK'}.`)
+      await this.#sessionRuntime.use(entry.lease, async (session) => {
+        const transaction = session.transaction
+        if (transaction === undefined) throw new DomainError('database/feature-unavailable', 'This product does not support managed transactions.', { featureId: 'transaction.managed' })
+        if (action === 'commit') await transaction.commit(abort.signal)
+        else await transaction.rollback(abort.signal)
+        if (await transaction.inTransaction()) throw new Error(`The driver still reports a transaction after ${action === 'commit' ? 'COMMIT' : 'ROLLBACK'}.`)
       })
       entry.state = 'disposed'
-      await this.#connections.release(entry.lease, action === 'commit' ? 'released' : 'rolled-back')
+      await this.#sessionRuntime.release(entry.lease, action === 'commit' ? 'released' : 'rolled-back')
       this.#emit(entry, reason === 'idle' ? 'idle-rollback' : action)
       const view = this.#view(entry)
       this.#cleanup(entry)
@@ -332,16 +351,15 @@ export class TransactionManager {
     } catch (error) {
       const failure: RunFailure = error instanceof DomainError
         ? { code: error.code, message: error.message }
-        : (() => { const classified = this.#connections.classifyError(entry.lease, error); return { code: 'database/tx-lost', message: classified.message, kind: classified.kind, retryable: classified.retryable } })()
+        : (() => { const classified = this.#sessionRuntime.classifyError(entry.lease, error); return { code: 'database/tx-lost', message: classified.message, kind: classified.kind, retryable: classified.retryable } })()
       entry.state = 'lost'
       entry.error = failure
       this.#emit(entry, 'lost', failure)
       rejectWaiters(entry, new DomainError('database/tx-lost', failure.message, { transactionId: id }))
-      // Best-effort rollback on a session that is destroyed right after; never trusted, never awaited unbounded.
-      const rollbackAbort = new AbortController()
-      const rollbackTimer = this.#scheduler.setTimeout(() => rollbackAbort.abort(), Math.min(timeout, 2_000))
-      try { await entry.facet.rollback(rollbackAbort.signal) } catch (rollbackError) { this.#logger.warn?.(`db.tx.rollback-failed: ${errorMessage(rollbackError)}`) } finally { rollbackTimer.clear() }
-      await this.#connections.destroy(entry.lease, 'shutdown')
+      // Never issue an untracked second facet call after settle failed. Destroying the physical
+      // session is the only safe rollback when COMMIT/ROLLBACK timed out, was cancelled, or threw;
+      // the server rolls back an uncommitted transaction when the connection closes.
+      await this.#sessionRuntime.destroy(entry.lease, 'shutdown')
       this.#failureCount += 1
       const view = this.#view(entry)
       this.#cleanup(entry)
@@ -367,7 +385,7 @@ export class TransactionManager {
         entry.error = { code: 'database/tx-lost', message: 'The connection changed while the transaction was open.' }
         this.#emit(entry, 'lost', entry.error)
         rejectWaiters(entry, new DomainError('database/tx-lost', entry.error.message))
-        await this.#connections.destroy(entry.lease, 'target-invalidated')
+        await this.#sessionRuntime.destroy(entry.lease, 'target-invalidated')
         this.#failureCount += 1
       }
       this.#cleanup(entry)
@@ -394,7 +412,7 @@ export class TransactionManager {
       entry.error ??= { code: 'database/shutdown', message: 'The database runtime shut down.' }
       this.#emit(entry, 'lost', entry.error)
       rejectWaiters(entry, new DomainError('database/shutdown', 'The database runtime is shutting down.'))
-      await this.#connections.destroy(entry.lease, 'shutdown')
+      await this.#sessionRuntime.destroy(entry.lease, 'shutdown')
       this.#cleanup(entry)
     }))
     for (const wake of this.#watchers) wake()

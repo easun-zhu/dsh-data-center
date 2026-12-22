@@ -15,6 +15,8 @@
  *   R9  the closed Engine/Flavor/SqlDialect vocabulary and the old domain literal are forbidden
  *   R10 generated RPC bindings are current and the shipped bundle kept wire parameter names
  *   R11 cordis Service subclasses declare no `#private` member (cordis calls their methods with a Proxy `this`)
+ *   R12 raw DriverSession/facet types stay inside SessionRuntime's private adapter files
+ *   R13 query use cases cross QueryRuntimePort instead of coordinating individual runtime managers
  */
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
@@ -88,6 +90,29 @@ for (const file of files(`${core}/host`)) {
   const text = stripComments(read(file))
   if (PRODUCT.test(text)) problems.push(`${show(file)}: core Host contains a product id/branch; product facts belong in a DriverPack manifest`)
 }
+
+// ---- R12: the raw driver session and facets never cross the SessionRuntime boundary -----------
+// SessionOperations wraps each facet method for one busy lease. Keeping the raw SDK interfaces out
+// of every other file prevents an application service from retaining a facet or bypassing the
+// capacity, deadline, broken-session and ownership checks.
+const SESSION_INTERNALS = new Set([
+  `${core}/host/runtime/session-runtime.ts`,
+  `${core}/host/runtime/session-operations.ts`,
+  `${core}/host/runtime/lease-table.ts`,
+])
+const RAW_SESSION_TYPES = /\b(?:DriverSession|ContinueRequest|RowsChunk|CatalogFacet|ContinuationFacet|EditFacet|PlannerFacet|SessionAdminFacet|TransactionFacet)\b/
+for (const file of files(core)) {
+  if (SESSION_INTERNALS.has(show(file))) continue
+  if (RAW_SESSION_TYPES.test(stripComments(read(file)))) problems.push(`${show(file)}: raw DriverSession/facet types may only be used inside SessionRuntime`)
+}
+
+// ---- R13: query use cases cannot coordinate individual runtime managers ------------------------
+const QUERY_RUNTIME_MANAGERS = /\b(?:ExecutionSupervisor|ResultStore|ResultSourceManager|TransactionManager)\b/
+for (const file of [`${core}/host/application/query.ts`, `${core}/host/agent-tools.ts`]) {
+  if (QUERY_RUNTIME_MANAGERS.test(stripComments(read(file)))) {
+    problems.push(`${show(file)}: query use cases must go through QueryRuntimePort, not coordinate runtime managers directly`)
+  }
+}
 for (const file of files(`${core}/shared`)) {
   if (PRODUCT.test(stripComments(read(file)))) problems.push(`${show(file)}: shared contracts contain a product id; product facts belong in a DriverPack manifest`)
 }
@@ -114,7 +139,7 @@ for (const file of files(`${core}/host`)) {
   if (!show(file).startsWith(`${core}/host/runtime/`)) {
     if (/\bDriverSession\b/.test(text) && !/import\s+type/.test(text.slice(0, text.indexOf('DriverSession')))) problems.push(`${show(file)}: only host/runtime/ may reference DriverSession`)
     if (/\bruntime\.connect\(/.test(text)) problems.push(`${show(file)}: only host/runtime/ may call ProductRuntime.connect`)
-    // Facets may be read inside a ConnectionManager.use() callback; the base methods are the gate itself.
+    // SessionOperations is the controlled per-call boundary; raw base methods remain runtime-only.
     if (/\bsession\.(?:execute|probe|cancel|close)\s*\(/.test(text)) problems.push(`${show(file)}: only host/runtime/ may call DriverSession.execute/probe/cancel/close`)
   }
 }

@@ -13,7 +13,7 @@ test('explicit connect keeps one warm browse lease, metadata reuses it, and idle
     assert.equal(view.connectionId, saved.id)
     assert.equal(view.busy, false)
     assert.equal(env.kernel.connectionSessions.list().length, 1)
-    assert.equal(env.kernel.connections.metrics().openSessions, 1)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 1)
 
     const namespaces = await env.kernel.catalogService.listNamespaces({ target })
     assert.deepEqual(namespaces.items, ['main'])
@@ -22,15 +22,15 @@ test('explicit connect keeps one warm browse lease, metadata reuses it, and idle
     const objects = await env.kernel.catalogService.listObjects({ target, namespace: ['main'] })
     assert.equal(objects.items.length, 1)
     assert.equal(env.driver.runtime.opened.length, openedAfterCapabilityProbe)
-    assert.equal(env.kernel.connections.metrics().openSessions, 1)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 1)
 
     await env.kernel.sweep(Date.now() + 1_000)
     assert.equal(env.kernel.connectionSessions.list().length, 0)
-    assert.equal(env.kernel.connections.metrics().openSessions, 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
     // An idle release is not a connection revision/generation change: reconnect succeeds immediately.
     const again = await env.kernel.connectionSessions.connect(saved.id, saved.revision)
     assert.equal(again.state, 'connected')
-    assert.equal(env.kernel.connections.metrics().openSessions, 1)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 1)
   } finally { await env.close() }
 })
 
@@ -42,19 +42,19 @@ test('explicit disconnect settles the warm lease and active transactions, then a
     await env.kernel.connectionSessions.connect(saved.id, saved.revision)
     await env.kernel.transactions.begin(target, { kind: 'tab', id: 't1' })
     assert.equal(env.kernel.transactionsManager.activeCount(), 1)
-    assert.equal(env.kernel.connections.metrics().openSessions, 2)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 2)
 
     await env.kernel.disconnectConnection(saved.id)
     assert.equal(env.kernel.connectionSessions.list().length, 0)
     assert.equal(env.kernel.transactionsManager.activeCount(), 0)
-    assert.equal(env.kernel.connections.metrics().openSessions, 0)
-    assert.equal(env.kernel.connections.metrics().generations.every((generation) => generation.state !== 'closed'), true)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().generations.every((generation) => generation.state !== 'closed'), true)
     // Disconnect does not delete or revoke the saved connection.
     assert.notEqual(env.kernel.records.get(saved.id), undefined)
     const reconnected = await env.kernel.connectionSessions.connect(saved.id, saved.revision)
     assert.equal(reconnected.state, 'connected')
     await env.kernel.disconnectConnection(saved.id)
-    assert.equal(env.kernel.connections.metrics().openSessions, 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
   } finally { await env.close() }
 })
 
@@ -66,10 +66,10 @@ test('connection definition changes invalidate a pin, and the retained-session c
     await env.kernel.connectionSessions.connect(first.id, first.revision)
     await env.kernel.connectionSessions.connect(second.id, second.revision)
     assert.deepEqual(env.kernel.connectionSessions.list().map((view) => view.connectionId), [second.id])
-    assert.equal(env.kernel.connections.metrics().openSessions, 1)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 1)
     const saved = await env.kernel.connectionService.save({ id: second.id, name: '第二个（已改）', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
     assert.equal(env.kernel.connectionSessions.list().length, 0)
-    assert.equal(env.kernel.connections.metrics().openSessions, 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
     const view = await env.kernel.connectionSessions.connect(saved.id, saved.revision)
     assert.equal(view.state, 'connected')
   } finally { await env.close() }
@@ -86,7 +86,7 @@ test('concurrent connect gestures share one dial and one warm lease', async () =
     ])
     assert.equal(left.generationId, right.generationId)
     assert.equal(env.driver.runtime.opened.length - before, 1)
-    assert.equal(env.kernel.connections.metrics().openSessions, 1)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 1)
   } finally { await env.close() }
 })
 
@@ -97,12 +97,12 @@ test('explicit disconnect cancels the connection’s dedicated run lease and lea
     await env.kernel.connectionSessions.connect(saved.id, saved.revision)
     const run = await env.kernel.query.startRun({ target: { connectionId: saved.id, expectedRevision: saved.revision }, sql: 'SELECT SLOW' }, { kind: 'user', id: 'u' })
     await new Promise((resolve) => setTimeout(resolve, 20))
-    assert.equal(env.kernel.connections.metrics().openSessions, 2)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 2)
     await env.kernel.disconnectConnection(saved.id)
     const terminal = await env.kernel.supervisor.waitForTerminal(run.runId)
     assert.equal(terminal.state, 'cancelled')
     assert.equal(env.kernel.connectionSessions.list().length, 0)
-    assert.equal(env.kernel.connections.metrics().openSessions, 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
     assert.equal(env.driver.runtime.opened.filter((session) => !session.closed).length, 0)
   } finally { await env.close() }
 })

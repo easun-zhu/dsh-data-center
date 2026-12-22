@@ -15,26 +15,21 @@ export function importEntryIssue(item: unknown): string | undefined {
   if (typeof entry.name !== 'string' || entry.name.trim() === '') return t('缺少名称')
   if (typeof entry.driverId !== 'string' || entry.driverId === '' || typeof entry.productId !== 'string' || entry.productId === '') return t('缺少驱动 / 产品标识')
   if (typeof entry.options !== 'object' || entry.options === null || Array.isArray(entry.options)) return t('连接选项不是对象')
-  if (typeof entry.secretBindings !== 'object' || entry.secretBindings === null || Array.isArray(entry.secretBindings)) return t('凭据绑定不是对象')
-  for (const binding of Object.values(entry.secretBindings as Record<string, unknown>)) {
-    if (typeof binding !== 'object' || binding === null) return t('凭据绑定无效')
-    const kind = (binding as Record<string, unknown>).kind
-    if (kind !== 'record' && kind !== 'env') return t('凭据绑定类型无效')
-    if (kind === 'env' && typeof (binding as Record<string, unknown>).ref !== 'string') return t('环境变量引用无效')
-  }
+  if (!Array.isArray(entry.secretSlots) || entry.secretSlots.some((slot) => typeof slot !== 'string' || slot.length === 0)) return t('凭据槽位列表无效')
+  if (new Set(entry.secretSlots).size !== entry.secretSlots.length) return t('凭据槽位重复')
   if (typeof entry.readOnly !== 'boolean') return t('只读标记无效')
   if (typeof entry.color !== 'string' || !COLORS.includes(entry.color)) return t('环境颜色无效')
   if (entry.environment !== undefined && typeof entry.environment !== 'string') return t('环境标签无效')
   return undefined
 }
 
-/** Parses and validates a v2 export file text; throws a `UiError`-compatible Error when it is not one. */
+/** Parses and validates a v3 export file text; throws a `UiError`-compatible Error when it is not one. */
 export function parseConnectionsExport(text: string): ConnectionsExport {
   let parsed: unknown
   try { parsed = JSON.parse(text) } catch (cause) { throw new Error(t('文件不是合法的 JSON：{message}', { message: cause instanceof Error ? cause.message : String(cause) })) }
   const record = typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : undefined
-  if (record === undefined || record.format !== 'dsh-data-center/connections' || record.version !== 2 || !Array.isArray(record.connections) || typeof record.exportedAt !== 'number') {
-    throw new Error(t('这不是 dsh-data-center 的 v2 连接导出文件（需要 format=dsh-data-center/connections、version=2 与 connections 数组）。'))
+  if (record === undefined || record.format !== 'dsh-data-center/connections' || record.version !== 3 || !Array.isArray(record.connections) || typeof record.exportedAt !== 'number') {
+    throw new Error(t('这不是 dsh-data-center 的 v3 连接导出文件（需要 format=dsh-data-center/connections、version=3 与 connections 数组）。'))
   }
   return parsed as ConnectionsExport
 }
@@ -44,7 +39,7 @@ export function downloadConnections(file: ConnectionsExport): void {
   const url = URL.createObjectURL(new Blob([JSON.stringify(file, null, 2)], { type: 'application/json' }))
   const anchor = document.createElement('a')
   anchor.href = url
-  anchor.download = `dsh-data-center-connections-v2-${new Date().toISOString().slice(0, 10)}.json`
+  anchor.download = `dsh-data-center-connections-v3-${new Date().toISOString().slice(0, 10)}.json`
   anchor.click()
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
@@ -63,7 +58,7 @@ export function ConnectionImportDialog({ file, busy, error, overwrite, onOverwri
   readonly file: ConnectionsExport
   readonly busy: boolean
   readonly error: UiError | undefined
-  /** Replace same-named records (same id, credentials kept) instead of skipping them. */
+  /** Replace same-named records; credentials survive only when the endpoint identity is unchanged. */
   readonly overwrite: boolean
   readonly onOverwriteChange: (value: boolean) => void
   readonly result: ConnectionsImportResult | undefined
@@ -92,8 +87,8 @@ export function ConnectionImportDialog({ file, busy, error, overwrite, onOverwri
     return { text: duplicate ? (overwrite ? t('同名 → 覆盖') : t('同名 → 跳过')) : t('新增'), error: false }
   }
   return (
-    <Modal title={t('导入连接（v2）')} onClose={() => { if (!busy) onClose() }} wide>
-      <div style={{ lineHeight: 1.6 }}>{t('将导入 {count} 个连接定义；文件不含密码，凭据记录型槽位需要导入后重新填写（覆盖同名连接时保留其已配置的凭据记录）。', { count: file.connections.length })}</div>
+    <Modal title={t('导入连接（v3）')} onClose={() => { if (!busy) onClose() }} wide>
+      <div style={{ lineHeight: 1.6 }}>{t('将导入 {count} 个连接定义；文件只声明凭据槽位，不包含密码、凭据记录或环境变量引用。', { count: file.connections.length })}</div>
       {result === undefined && (
         <label style={{ ...ui.row, gap: 6, marginBottom: 4 }}>
           <input type="checkbox" checked={overwrite} onChange={(event) => onOverwriteChange(event.target.checked)} data-dc-import-overwrite="" />

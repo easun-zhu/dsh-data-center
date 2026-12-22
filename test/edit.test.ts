@@ -24,8 +24,29 @@ test('edit preview is digest-bound, applies parameterised DML in one transaction
     const session = env.driver.runtime.opened.find((candidate) => candidate.executed.some((request) => request.params?.length === 2))!
     const executed = session.executed.find((request) => request.params?.length === 2)!
     assert.deepEqual(executed.params?.map((cell) => cell.kind), ['text', 'int64'])
-    assert.equal(env.kernel.connections.metrics().openSessions, 0)
-    await assert.rejects(() => env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest }), (error: { code?: string }) => error.code === 'database/approval-required')
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
+    await assert.rejects(() => env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest }), (error: { code?: string }) => error.code === 'database/approval-stale')
+  } finally { await env.close() }
+})
+
+test('concurrent apply calls claim one preview atomically: exactly one UPDATE reaches the driver', async () => {
+  const env = await createTestKernel({ behavior: { slowMs: 40 } })
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '并发编辑', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const preview = await env.kernel.edit.preview({
+      target: { connectionId: saved.id, expectedRevision: 1 }, object: { namespace: ['main'], name: 'items' },
+      operation: { kind: 'update', key: { id: { kind: 'int64', value: '1' } }, values: { name: { kind: 'text', value: 'once' } } },
+    })
+    const outcomes = await Promise.allSettled([
+      env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest }),
+      env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest }),
+    ])
+    assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 1)
+    const rejected = outcomes.find((outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected')!
+    assert.equal((rejected.reason as { code?: string }).code, 'database/approval-stale')
+    const updates = env.driver.runtime.opened.flatMap((session) => session.executed).filter((request) => request.sql.startsWith('UPDATE '))
+    assert.equal(updates.length, 1, 'the losing caller never starts a second UPDATE transaction')
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
   } finally { await env.close() }
 })
 
@@ -102,7 +123,7 @@ test('batch edit preview binds multiple operations to one digest and applies the
     assert.deepEqual(session.executed.map((request) => request.sql.split(' ')[0]), ['UPDATE', 'INSERT', 'DELETE'])
     assert.equal(session.commitCalls, 1)
     assert.equal(session.rollbackCalls, 0)
-    assert.equal(env.kernel.connections.metrics().openSessions, 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
     await assert.rejects(() => env.kernel.edit.previewBatch({ target, object: { namespace: ['main'], name: 'items' }, operations: [] }), (error: { code?: string }) => error.code === 'database/bad-request')
   } finally { await env.close() }
 })
@@ -122,8 +143,8 @@ test('batch edit failure rolls back the whole transaction and a failed preview c
     const session = env.driver.runtime.opened.find((candidate) => candidate.executed.length === 2)!
     assert.equal(session.commitCalls, 0)
     assert.equal(session.rollbackCalls, 1)
-    await assert.rejects(() => env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest }), (error: { code?: string }) => error.code === 'database/approval-required')
-    assert.equal(env.kernel.connections.metrics().openSessions, 0)
+    await assert.rejects(() => env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest }), (error: { code?: string }) => error.code === 'database/approval-stale')
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
   } finally { await env.close() }
 })
 
@@ -160,7 +181,13 @@ test('a non-primary unique key needs explicit owner confirmation and is revalida
 
     mutable.rowIdentity = { kind: 'unique-key', columns: ['seq'] }
     mutable.rowIdentityCandidates = [{ index: 'ux_items_seq', columns: ['seq'] }]
-    const applied = await env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest })
+    await assert.rejects(
+      () => env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest }),
+      (error: { code?: string }) => error.code === 'database/approval-stale',
+      'claiming a preview for verification consumes it even when the schema check refuses execution',
+    )
+    const refreshed = await env.kernel.edit.preview({ ...request, confirmedKey: ['seq'] })
+    const applied = await env.kernel.edit.apply({ previewId: refreshed.previewId, digest: refreshed.digest })
     assert.equal(applied.applied, true)
   } finally { await env.close() }
 })
@@ -173,7 +200,7 @@ test('tables without a primary key, rowid or eligible unique key stay read-only 
       target: { connectionId: saved.id }, object: { namespace: ['main'], name: 'items' },
       operation: { kind: 'insert', values: { name: { kind: 'text', value: 'x' } } },
     }), (error: { code?: string }) => error.code === 'database/row-key-invalid')
-    assert.equal(env.kernel.connections.metrics().openSessions, 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
   } finally { await env.close() }
 })
 

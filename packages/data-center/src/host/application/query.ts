@@ -1,7 +1,7 @@
 import type {
   ConnectionId, RunCancelResult, RunEvent, RunId, RunSnapshot, RunStart, RunStatusView, ResultPage, ResultPageRequest,
   ResultFetchRequest, ResultReleaseRequest, QueryRunRequest, TargetRequest, TargetSnapshot, EffectiveCapabilities,
-  ResultId, TransactionId,
+  ResultId,
 } from '../../shared/types.ts'
 import { DomainError, errorMessage } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
@@ -9,14 +9,10 @@ import type { ConnectionRepository, HistoryRepository, PolicyRepository, Workspa
 import { historyId, HISTORY_SQL_MAX_BYTES } from '../storage/repositories.ts'
 import type { ConnectionResolver } from './connections.ts'
 import type { CapabilityService } from './capabilities.ts'
-import type { ExecutionSupervisor, SupervisorStatement } from '../runtime/execution-supervisor.ts'
-import type { ResultStore } from '../runtime/result-store.ts'
-import type { ResultSourceManager } from '../runtime/result-sources.ts'
-import type { TransactionManager } from '../runtime/transactions.ts'
-import { generationIdFor } from '../runtime/connection-manager.ts'
 import { assertReadOnlyAllowed, policyDecision, splitSql } from './query-rules.ts'
 import type { OwnerRef } from '../../shared/types.ts'
 import type { CatalogService } from './catalog.ts'
+import type { QueryRuntimePort, QueryRuntimeStatement } from '../runtime/query-runtime-port.ts'
 
 const MAX_ROWS_HARD = 1_000_000
 const MAX_FETCH_HARD = 5_000
@@ -31,10 +27,7 @@ function clamp(value: number | undefined, fallback: number, min: number, max: nu
 export class QueryService {
   readonly #resolver: ConnectionResolver
   readonly #capabilities: CapabilityService
-  readonly #supervisor: ExecutionSupervisor
-  readonly #store: ResultStore
-  readonly #sources: ResultSourceManager
-  readonly #transactions: TransactionManager
+  readonly #runtime: QueryRuntimePort
   readonly #records: ConnectionRepository
   readonly #policy: PolicyRepository
   readonly #workspace: WorkspaceRepository
@@ -44,13 +37,11 @@ export class QueryService {
   readonly #catalog: CatalogService
 
   constructor(deps: {
-    resolver: ConnectionResolver; capabilities: CapabilityService; supervisor: ExecutionSupervisor; store: ResultStore;
-    sources: ResultSourceManager; transactions: TransactionManager; records: ConnectionRepository;
+    resolver: ConnectionResolver; capabilities: CapabilityService; runtime: QueryRuntimePort; records: ConnectionRepository;
     policy: PolicyRepository; workspace: WorkspaceRepository; history: HistoryRepository; catalog: CatalogService;
     config: () => RuntimeConfig; logger?: { warn?(message: string): void }
   }) {
-    this.#resolver = deps.resolver; this.#capabilities = deps.capabilities; this.#supervisor = deps.supervisor
-    this.#store = deps.store; this.#sources = deps.sources; this.#transactions = deps.transactions
+    this.#resolver = deps.resolver; this.#capabilities = deps.capabilities; this.#runtime = deps.runtime
     this.#records = deps.records; this.#policy = deps.policy; this.#workspace = deps.workspace
     this.#history = deps.history; this.#config = deps.config; this.#logger = deps.logger ?? {}
     this.#catalog = deps.catalog
@@ -65,7 +56,7 @@ export class QueryService {
     const definition = await this.#resolver.resolve(target, bindingRole === undefined ? {} : { bindingRole })
     const capabilities = await this.#capabilities.get(definition)
     return {
-      scope: definition.scope, generationId: generationIdFor(definition), connectionName: definition.connectionName,
+      scope: definition.scope, generationId: this.#runtime.generationId(definition), connectionName: definition.connectionName,
       ...(definition.environment === undefined ? {} : { environment: definition.environment }),
       capabilities, catalogEpoch: this.#catalog.epochFor(definition.connectionId),
     }
@@ -82,21 +73,13 @@ export class QueryService {
       const decision = policyDecision(slices, await this.#policy.get())
       if (!decision.allowed) throw new DomainError('database/policy-denied', `The AI policy does not allow ${decision.deniedCategory ?? 'this'} statements.`, { category: decision.deniedCategory })
     }
-    const generationId = generationIdFor(definition)
-    if (request.transactionId !== undefined) {
-      const tx = this.#transactions.get(request.transactionId)
-      if (tx === undefined || tx.state !== 'active') throw new DomainError('database/tx-lost', 'The transaction is no longer active.', { transactionId: request.transactionId })
-      if (tx.generationId !== generationId || tx.target.connectionId !== definition.connectionId) {
-        throw new DomainError('database/target-stale', 'The transaction was opened on a different target generation.', { transactionId: request.transactionId })
-      }
-    }
     const preferences = this.#workspace.preferences().results
     const maxRows = clamp(request.maxRows, preferences.maxRows, 1, MAX_ROWS_HARD)
     const fetchSize = clamp(request.fetchSize, preferences.fetchSize, 1, MAX_FETCH_HARD)
     const maxMb = clamp(request.maxMb, preferences.maxMb, 1, MAX_MB_HARD)
     const cfg = this.#config()
-    const statements: SupervisorStatement[] = slices.map((slice) => ({ sql: slice.sql, category: slice.category, risk: slice.risk }))
-    return this.#supervisor.startRun({
+    const statements: QueryRuntimeStatement[] = slices.map((slice) => ({ sql: slice.sql, category: slice.category, risk: slice.risk }))
+    return this.#runtime.startRun({
       definition, owner: actor, statements,
       options: {
         maxRows, fetchSize, maxBytes: maxMb * 1024 * 1024,
@@ -109,21 +92,13 @@ export class QueryService {
     })
   }
 
-  status(runId: RunId, afterSeq: number): RunStatusView { return this.#supervisor.status(runId, afterSeq) }
-  watch(runId: RunId, afterSeq: number, signal: AbortSignal): AsyncIterable<RunEvent> { return this.#supervisor.watch(runId, afterSeq, signal) }
-  cancel(runId: RunId): RunCancelResult { return this.#supervisor.cancel(runId, 'user') }
-  page(request: ResultPageRequest): ResultPage { return this.#store.page(request.resultId, request.offset, request.limit) }
-  fetchMore(request: ResultFetchRequest): Promise<ResultPage> { return this.#sources.fetchMore(request.resultId, request.count) }
-  async releaseResult(request: ResultReleaseRequest): Promise<void> {
-    await this.#sources.release(request.resultId)
-    this.#store.delete(request.resultId)
-  }
-  async releaseRunResults(runId: RunId): Promise<void> {
-    for (const resultId of this.#store.listRun(runId)) {
-      await this.#sources.release(resultId)
-      this.#store.delete(resultId)
-    }
-  }
+  status(runId: RunId, afterSeq: number, requester?: OwnerRef): RunStatusView { return this.#runtime.status(runId, afterSeq, requester) }
+  watch(runId: RunId, afterSeq: number, signal: AbortSignal, requester?: OwnerRef): AsyncIterable<RunEvent> { return this.#runtime.watch(runId, afterSeq, signal, requester) }
+  cancel(runId: RunId, requester?: OwnerRef): RunCancelResult { return this.#runtime.cancel(runId, requester) }
+  page(request: ResultPageRequest, requester?: OwnerRef): ResultPage { return this.#runtime.page(request, requester) }
+  fetchMore(request: ResultFetchRequest, requester?: OwnerRef): Promise<ResultPage> { return this.#runtime.fetchMore(request, requester) }
+  releaseResult(request: ResultReleaseRequest, requester?: OwnerRef): Promise<void> { return this.#runtime.releaseResult(request, requester) }
+  releaseRunResults(runId: RunId, requester?: OwnerRef): Promise<void> { return this.#runtime.releaseRunResults(runId, requester) }
 
   /** Called by the kernel's single supervisor terminal hook. History is distinct from audit. */
   async recordTerminal(snapshot: RunSnapshot): Promise<void> {
@@ -139,7 +114,7 @@ export class QueryService {
         schemaVersion: 1, id: historyId(now), at: now, connectionId: snapshot.target.connectionId, connectionName, sql,
         durationMs: Math.max(0, now - snapshot.createdAt),
         outcome: snapshot.state === 'completed' ? 'completed' : snapshot.state === 'cancelled' ? 'cancelled' : 'failed',
-        ...(errorKind === undefined ? {} : { errorKind }), truncated: snapshot.resultIds.some((id) => this.#store.get(id)?.truncated.length !== 0),
+        ...(errorKind === undefined ? {} : { errorKind }), truncated: this.#runtime.resultStats(snapshot.resultIds).truncated,
       })
     } catch (error) {
       this.#logger.warn?.(`db.history.append-failed: ${errorMessage(error)}`)

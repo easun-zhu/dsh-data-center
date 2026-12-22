@@ -1,5 +1,5 @@
 /**
- * Runtime kernel: one composition root for repositories, DriverCatalog, ConnectionManager,
+ * Runtime kernel: one composition root for repositories, DriverCatalog, SessionRuntime,
  * ExecutionSupervisor, ResultStore/ResultSourceManager, TransactionManager, TaskCenter and the
  * application services. It owns exactly three things: construction order, invalidation ordering and
  * shutdown ordering. Business rules (which DDL drops a catalog cache, which connection a credential
@@ -13,9 +13,11 @@ import { runtimeOf, type Config, type RuntimeConfig } from './config.ts'
 import { DATA_CENTER_DOMAIN_NAMES, openDataCenterDomains, type DataCenterStores } from './storage/spec.ts'
 import { BindingRepository, ConnectionRepository, HistoryRepository, PolicyRepository, TaskRepository, WorkspaceRepository } from './storage/repositories.ts'
 import { DshCredentialStoreAdapter, credentialRecordKey, type CredentialStorePort } from './storage/credentials.ts'
-import { ConnectionManager, type RuntimeLogger } from './runtime/connection-manager.ts'
+import { SessionRuntime } from './runtime/session-runtime.ts'
+import type { RuntimeLogger } from './runtime/environment.ts'
 import { ConnectionSessions } from './runtime/connection-sessions.ts'
-import { DeadlineScheduler } from './runtime/deadline.ts'
+import { createRuntimeEnvironment, type RuntimeEnvironment } from './runtime/environment.ts'
+import { WorkScheduler } from './runtime/work-scheduler.ts'
 import { CapabilityService } from './application/capabilities.ts'
 import { ConnectionResolver, ConnectionService } from './application/connections.ts'
 import { QueryService } from './application/query.ts'
@@ -31,6 +33,7 @@ import { ResultStore } from './runtime/result-store.ts'
 import { ResultSourceManager } from './runtime/result-sources.ts'
 import { TransactionManager } from './runtime/transactions.ts'
 import { ExecutionSupervisor } from './runtime/execution-supervisor.ts'
+import { QueryRuntime } from './runtime/query-runtime.ts'
 import { TaskCenter } from './runtime/task-center.ts'
 import type { RunSnapshot } from '../shared/types.ts'
 import { FileAuditSink } from './application/audit.ts'
@@ -68,12 +71,13 @@ export class RuntimeKernel {
   readonly tasksRepo: TaskRepository
   readonly credentials: CredentialStorePort
   readonly catalog: DriverCatalog
-  readonly connections: ConnectionManager
+  readonly sessionRuntime: SessionRuntime
   readonly connectionSessions: ConnectionSessions
   readonly capabilities: CapabilityService
   readonly resolver: ConnectionResolver
   readonly connectionService: ConnectionService
   readonly query: QueryService
+  readonly queryRuntime: QueryRuntime
   readonly resultStore: ResultStore
   readonly sources: ResultSourceManager
   readonly transactionsManager: TransactionManager
@@ -89,11 +93,13 @@ export class RuntimeKernel {
   readonly tasks: TaskService
   readonly audit: FileAuditSink
   readonly config: () => RuntimeConfig
+  readonly environment: RuntimeEnvironment
+  readonly workScheduler: WorkScheduler
   readonly #logger: RuntimeLogger
-  readonly #scheduler: DeadlineScheduler
+  readonly #scheduler: RuntimeEnvironment['scheduler']
   readonly #stores: DataCenterStores
   readonly #unsubscribe: (() => void)[]
-  #sweeper?: ReturnType<DeadlineScheduler['setInterval']>
+  #sweeper?: ReturnType<RuntimeEnvironment['scheduler']['setInterval']>
   #sweeping = false
   #shutdown?: Promise<void>
   #invalidations = new Map<string, Promise<void>>()
@@ -103,7 +109,9 @@ export class RuntimeKernel {
     const logger = loggerOf(ctx)
     this.config = runtimeConfig
     this.#logger = logger
-    this.#scheduler = new DeadlineScheduler()
+    this.environment = createRuntimeEnvironment({ logger })
+    this.workScheduler = new WorkScheduler(this.environment.capacity, this.environment.scheduler)
+    this.#scheduler = this.environment.scheduler
     this.catalog = catalog
     this.#stores = stores
     this.credentials = credentials
@@ -113,25 +121,27 @@ export class RuntimeKernel {
     this.workspaceRepo = new WorkspaceRepository(stores)
     this.historyRepo = new HistoryRepository(stores)
     this.tasksRepo = new TaskRepository(stores)
-    this.connections = new ConnectionManager(runtimeConfig, this.#scheduler, logger)
-    this.capabilities = new CapabilityService(this.connections, runtimeConfig)
+    this.sessionRuntime = new SessionRuntime(runtimeConfig, this.environment, this.workScheduler)
+    this.capabilities = new CapabilityService(this.sessionRuntime, runtimeConfig)
     this.resolver = new ConnectionResolver(this.records, credentials, catalog)
-    this.connectionSessions = new ConnectionSessions(this.resolver, this.connections, runtimeConfig, logger)
-    this.connectionService = new ConnectionService(this.records, credentials, catalog, this.resolver, this.connections, this.capabilities, runtimeConfig, logger)
-    this.resultStore = new ResultStore(runtimeConfig)
-    this.sources = new ResultSourceManager(this.connections, this.resultStore, runtimeConfig, this.#scheduler, logger)
-    this.transactionsManager = new TransactionManager(this.connections, runtimeConfig, this.#scheduler, logger)
-    this.supervisor = new ExecutionSupervisor(this.connections, this.resultStore, this.sources, this.transactionsManager, runtimeConfig, this.#scheduler, logger)
-    this.taskCenter = new TaskCenter(this.tasksRepo, this.supervisor, runtimeConfig, this.#scheduler, artifactRoot(ctx), logger)
-    this.catalogService = new CatalogService(this.resolver, this.capabilities, this.connections, this.connectionSessions, runtimeConfig)
+    this.connectionSessions = new ConnectionSessions(this.resolver, this.sessionRuntime, runtimeConfig, this.environment)
+    this.connectionService = new ConnectionService(this.records, credentials, catalog, this.resolver, this.capabilities, runtimeConfig, logger)
+    this.resultStore = new ResultStore(runtimeConfig, this.environment)
+    this.sources = new ResultSourceManager(this.sessionRuntime, this.resultStore, runtimeConfig, this.environment)
+    this.transactionsManager = new TransactionManager(this.sessionRuntime, runtimeConfig, this.environment)
+    this.supervisor = new ExecutionSupervisor(this.sessionRuntime, this.resultStore, this.sources, this.transactionsManager, runtimeConfig, this.environment, this.workScheduler)
+    this.queryRuntime = new QueryRuntime({
+      supervisor: this.supervisor, store: this.resultStore, sources: this.sources, transactions: this.transactionsManager,
+    })
+    this.taskCenter = new TaskCenter(this.tasksRepo, this.supervisor, runtimeConfig, this.environment, this.workScheduler, artifactRoot(ctx))
+    this.catalogService = new CatalogService(this.resolver, this.capabilities, this.sessionRuntime, this.connectionSessions, runtimeConfig)
     this.query = new QueryService({
-      resolver: this.resolver, capabilities: this.capabilities, supervisor: this.supervisor, store: this.resultStore,
-      sources: this.sources, transactions: this.transactionsManager, records: this.records, policy: this.policyRepo,
+      resolver: this.resolver, capabilities: this.capabilities, runtime: this.queryRuntime, records: this.records, policy: this.policyRepo,
       workspace: this.workspaceRepo, history: this.historyRepo, config: runtimeConfig, logger, catalog: this.catalogService,
     })
     this.transactions = new TransactionService(this.resolver, this.capabilities, this.transactionsManager)
-    this.explain = new ExplainService(this.resolver, this.capabilities, this.connections, runtimeConfig)
-    this.edit = new EditService({ resolver: this.resolver, capabilities: this.capabilities, connections: this.connections, transactions: this.transactionsManager, supervisor: this.supervisor, workspace: this.workspaceRepo, config: runtimeConfig, logger })
+    this.explain = new ExplainService(this.resolver, this.capabilities, this.sessionRuntime, runtimeConfig)
+    this.edit = new EditService({ resolver: this.resolver, capabilities: this.capabilities, connections: this.sessionRuntime, transactions: this.transactionsManager, supervisor: this.supervisor, workspace: this.workspaceRepo, config: runtimeConfig, logger })
     this.preferences = new PreferencesService(this.workspaceRepo, this.historyRepo, runtimeConfig)
     this.policy = new PolicyService(this.policyRepo)
     this.bindings = new BindingService(this.bindingsRepo, this.records)
@@ -189,7 +199,7 @@ export class RuntimeKernel {
     const taskCancel = this.taskCenter.cancelForConnection(connectionId)
     const tx = this.transactionsManager.invalidateConnection(connectionId)
     const src = this.sources.invalidateConnection(connectionId)
-    const conn = drain ? this.connections.beginInvalidateConnection(connectionId, reason) : Promise.resolve()
+    const conn = drain ? this.sessionRuntime.beginInvalidateConnection(connectionId, reason) : Promise.resolve()
     const results = await Promise.allSettled([pin, runCancel, taskCancel, tx, src, conn])
     reportSettled(this.#logger, `settle:${reason}`, results)
   }
@@ -215,12 +225,11 @@ export class RuntimeKernel {
     const connectionIds = new Set(this.records.list().filter((record) => record.driverId === driverId).map((record) => record.id))
     const results = await Promise.allSettled([...connectionIds].map((id) => this.invalidateConnection(id, 'target-invalidated')))
     reportSettled(this.#logger, 'evict-driver', results)
-    await this.connections.evictDriver(driverId)
+    await this.sessionRuntime.evictDriver(driverId)
   }
 
   async #auditRun(snapshot: RunSnapshot): Promise<void> {
-    const rows = snapshot.resultIds.reduce((sum, id) => sum + (this.resultStore.get(id)?.rowCount ?? 0), 0)
-    const bytes = snapshot.resultIds.reduce((sum, id) => sum + (this.resultStore.get(id)?.byteCount ?? 0), 0)
+    const { rows, bytes } = this.queryRuntime.resultStats(snapshot.resultIds)
     try {
       await this.audit.append({
         at: snapshot.finishedAt ?? Date.now(), actor: snapshot.owner,
@@ -237,7 +246,7 @@ export class RuntimeKernel {
    * One sweep per second drives every TTL. Re-entrant calls are skipped: a sweep that outlives its
    * interval (a driver slow to close) never stacks up behind itself.
    */
-  async sweep(now = Date.now()): Promise<void> {
+  async sweep(now = this.environment.clock.now()): Promise<void> {
     if (this.#sweeping) return
     this.#sweeping = true
     try {
@@ -261,11 +270,12 @@ export class RuntimeKernel {
     this.#sweeper?.clear()
     this.#sweeper = undefined
     // Stop new work first, then close what it owned, outermost owner first.
+    this.workScheduler.shutdown()
     const stops = await Promise.allSettled([this.supervisor.shutdown(), this.taskCenter.shutdown()])
     reportSettled(this.#logger, 'stop', stops)
     const closes = await Promise.allSettled([this.sources.shutdown(), this.transactionsManager.shutdown(), this.connectionSessions.shutdown()])
     reportSettled(this.#logger, 'close', closes)
-    const drained = await Promise.allSettled([this.connections.shutdown()])
+    const drained = await Promise.allSettled([this.sessionRuntime.shutdown()])
     reportSettled(this.#logger, 'drain', drained)
     const flushed = await Promise.allSettled([this.preferences.flush(), this.audit.flush()])
     reportSettled(this.#logger, 'flush', flushed)
@@ -273,7 +283,7 @@ export class RuntimeKernel {
       try { await Promise.resolve(unsubscribe()) } catch (error) { this.#logger.warn?.(`db.shutdown.unsubscribe-failed: ${errorMessage(error)}`) }
     }
     try { await this.#stores.close() } catch (error) { this.#logger.warn?.(`db.shutdown.storage-close-failed: ${errorMessage(error)}`) }
-    this.#scheduler.dispose()
+    this.environment.dispose()
     this.#logger.info?.('db.shutdown.done')
   }
 }

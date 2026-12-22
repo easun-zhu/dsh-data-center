@@ -1,0 +1,102 @@
+# dsh-data-center vNext 优化改造实施计划
+
+> 状态：实施中
+>
+> 基线：`refactor/v2-architecture @ 68984a3`
+>
+> 约束：项目仍处于开发期。不保留旧数据、旧 RPC、旧 store、旧 Driver API 或双执行路径；每个新机制落地时同步删除它替代的旧机制。
+
+## 1. 目标与不变量
+
+这次改造不是继续给 `ConnectionManager`、`TaskCenter` 和各应用服务补分支，而是把已经分散的运行时职责收回三个唯一入口：
+
+1. `WorkScheduler + CapacityLedger` 是等待、占用、取消和公平调度的唯一入口。
+2. `SessionRuntime` 是打开、使用、结算和销毁物理会话的唯一入口；应用层不再取得 DriverSession 或 facet。
+3. 领域命令通过带 `expectedRevision` 的聚合、UnitOfWork 和 outbox 修改控制面；query/run、事务、任务和产物都携带不可伪造的调用者与目标身份。
+
+安全红线先于结构迁移：凭据不能进入公开标识，目标变化不能继承旧凭据，模型不能扩大绑定范围，审批/编辑只能原子消费一次，超时必须到达驱动调用和清理路径。
+
+## 2. 实施顺序
+
+每一步都必须同时满足：旧路径已删除、回归测试覆盖失败模式、类型检查/构建/架构门禁通过；不能先引入一个未接入生产的抽象再等待以后迁移。
+
+### 步骤 A：身份与秘密边界（已完成）
+
+- 公开 `generationId` 改为随机不透明 ID；内部目标键只用于等值判断，不向 Client、Agent、任务视图或日志暴露。
+- 删除生产路径的无盐秘密摘要；凭据版本只进入 Host 内部的目标版本。
+- 连接选项变化、产品变化或命名空间对应的 endpoint identity 变化时，不继承旧凭据。
+- 连接文件升级为新格式：只声明 slot，不携带 record binding 或 env 引用；overwrite 仅在 endpoint 相同且 slot 仍被声明时保留宿主内已有绑定。
+- 保存/导入失败后的孤儿凭据可追踪并由回收路径删除。
+
+验收：固定密码无法从任何 RPC 字段离线复算；同 ID 改 host 后旧密码不可解析；导入文件中的环境变量名永远不会成为新绑定。
+
+### 步骤 B：单次授权与并发所有权（已完成）
+
+- preview/approval 改为同步 CAS `prepared → claimed`，先 claim 再执行任何 `await`；失败只进入确定的终态，不留下可重放状态。
+- 同一 owner 的并发 `begin` 按完整目标区分；不同目标必须立即报冲突，不能复用先到者的事务。
+- Run、Result、Transaction、Task、Artifact 的所有查询、续取、取消、删除、下载都在应用/运行时层校验 owner 与 scope，不只依赖 Remote 路由。
+- `InvocationContext` 由 Host Gateway 构造并向下传递，Agent 工具只能收窄绑定 namespace。
+
+验收：并发 apply 至多执行一次；不同 namespace 的并发 begin 不会串线；换 owner 后所有读取/操作入口均被拒绝；`db_inspect` 不接受模型提供的 namespace。
+
+### 步骤 C：统一运行时底座（已完成）
+
+- 注入 `RuntimeEnvironment`：clock、timer scheduler、id source、random source、logger；生产与测试不再各自创建计时器。
+- 用一个 `CapacityLedger + WorkScheduler` 取代 `ConnectionManager` 内部的等待队列、TaskCenter 队列和 Supervisor 的取消/公平性逻辑。
+- 建立 `SessionRuntime` 的完整用例端口：execute、stream/fetch/cursor.close、probe、catalog、edit、transaction、cancel/close。facet 不再离开运行时。
+- 所有驱动调用由运行时施加取消宽限、deadline、超时强杀、broken 状态和 bounded close；回滚和 cursor.close 也属于驱动调用。
+- `ConnectionManager` 拆为 `TargetRegistry`、`SessionRuntime` 和 `GenerationReaper`；删除原类及所有直接 facet 访问。
+
+验收：忽略 signal 的 execute/commit/rollback/cursor.close 都会在 deadline 后释放租约；交互查询与后台导出按策略公平调度；运行时之外不存在 DriverSession/facet 调用。
+
+generation 与目标身份的退休、排队取消、fence、drain barrier 已独立到 `GenerationReaper`；Query 的事务目标校验、运行生命周期、结果所有权、source/store 联动释放和统计已统一到 `QueryRuntimePort`。`RuntimeKernel` 及其运行时组件不再保留旧的 `connections` 属性命名。
+
+### 步骤 D：控制面与事件终态
+
+- Connection、Policy、BindingSet、Workspace 改为 revisioned aggregate；仓储写操作全部 CAS。
+- UnitOfWork 同事务提交聚合变更和 outbox；catalog 失效、凭据 GC、审计、UI 失效由有序的 `TerminalProcessor` 消费。
+- 删除 fire-and-forget terminal hook 和各模块独立的 event journal/watcher，改用带 seq、TTL、字节上限和 resync 的通用 `EventJournal<T>`。
+- 删除连接由领域操作级联清理 binding；catalog 只在 Host 失效事件或显式 refresh 时重取。
+
+验收：两个相同 revision 的并发写仅一个成功；进程在提交聚合后、处理 outbox 前崩溃，重启仍能完成副作用；事件淘汰后客户端得到确定 resync，不丢终态。
+
+### 步骤 E：Driver SDK v2 与 FeatureModule
+
+- Driver API 直接升到 v2，删除 v1 union、旧 feature 分支和仓库源码 type 入口。
+- DriverSession 使用显式 feature facet map；SQL 词法/切分事实由 Driver 提供，权限和策略仍只由 Core 决定。
+- 每个功能切片拥有 schema、Host handler、runtime port、权限/审计、Client command/store/view 和契约测试；组合根注入 contribution，删除模块级可变 registry。
+- SDK 打出 JS、`.d.ts`、source map 和真实包元数据；CI 从空目录安装 tarball 后完成注册、类型检查和最小驱动调用。
+
+验收：核心不依赖具体驱动；第三方只安装发布 tarball 即可实现并注册驱动；新增功能不修改巨型 service/store/union。
+
+### 步骤 F：产物与客户端彻底迁移
+
+- `ArtifactStore` 独立于任务执行，负责 tmp/final、原子配额预留、TTL、启动恢复、引用计数删除和下载句柄生命周期。
+- Client 通过 `FileSink` 边收边写；没有流式落盘能力时在开始前拒绝大产物，不再把全部 chunk 合并进内存。
+- Views 只展示和派发命令；Commands 是一个流程的唯一写入者，并协调跨 store 更新。删除组件直连 RPC。
+- Host revision 推动控制面 watch，取消常驻轮询。按 shell、workbench、editor/CodeMirror、英文词典和大导出器拆包并分别设置硬预算。
+
+验收：并发产物不能超卖配额；崩溃遗留 tmp 可恢复；1 GiB 下载不随体积增加堆内存；核心入口和按需入口分别低于预算。
+
+### 步骤 G：数据能力、工程门禁与交付
+
+- 恢复并真实验证各驱动原有能力：SQLite planner、Oracle/OceanBase 计划路径、PostgreSQL 服务端游标；OceanBase 两种模式补齐真租户矩阵。
+- RuntimeEnvironment 下补齐故障矩阵：挂起、忽略 signal、非法 schema、裸错、commit/rollback/close/cursor.close 挂起。状态机测试使用虚拟时间。
+- CI 覆盖 tarball SDK、六类真库、浏览器 E2E、内存/并发/配额测试；架构门禁增加 Application 不引用运行时 Manager、facet 不越过 SessionRuntime、Feature 三侧贡献完整等规则。
+- 全链透传结构化 traceId；删除过时架构文档、遗留导出、死代码和“暂时兼容”分支，只保留当前规范与历史验证记录。
+
+验收：`verify`、真库矩阵、浏览器 E2E 和故障矩阵全部通过；旧执行路径搜索为零；支持矩阵中的能力由真库结果而非声明填充。
+
+## 3. 当前批次完成记录
+
+后续每完成一步只在此记录已落地并验证的事实，不用“设计完成”代替实现完成。
+
+| 步骤 | 状态 | 已落地 | 验证 |
+|---|---|---|---|
+| A 身份与秘密边界 | 已完成 | 随机公开 generationId；进程内 keyed target index；连接失效即退休 ID；keyed 内部秘密指纹；保存/导入跨 endpoint 清旧凭据；导出升级为 v3，只声明 slot | 287 测试中 281 通过、6 真库跳过；verify 全通过；新增秘密指纹、改 host、显式 record 占位、v3 导入回归 |
+| B 单次授权与并发所有权 | 已完成 | edit claim 在首个 await 前同步完成；事务 opening 按完整 generation 判等；Gateway actor 下沉到 run/result/transaction/task/artifact/edit；TransactionBegin 不再接受客户端 owner；db_inspect 删除并忽略模型 namespace | 并发 apply 仅一条 UPDATE；同 owner 双 namespace begin 明确冲突；跨 owner 的查询、续取、取消、事务、任务、产物与编辑均 permission-denied；全套通过 |
+| C 统一运行时底座 | 已完成 | `RuntimeEnvironment` 统一注入 clock/id/random/timer/logger/capacity；唯一 `CapacityLedger + WorkScheduler` 同时调度交互运行、导出任务和多池物理会话，旧 Supervisor/TaskCenter 队列及 SessionRuntime waiter 全删；导出一次原子预留 task+run 池；`ConnectionManager` 拆为 `SessionRuntime + GenerationReaper`，应用只依赖 `SessionRuntimePort`，每次调用仅获受控 `SessionOperations`，原始 DriverSession/facet 不再越界；rollback/commit/cursor.close 均受硬 deadline；Query 与 Agent 查询路径统一经 `QueryRuntimePort`，`RuntimeKernel` 改用 `sessionRuntime`；新增 R12/R13 架构门禁 | 293 测试中 287 通过、6 真库跳过；verify 全通过；新增共享容量原子性、queueMax=0、round-robin 防饥饿、task 与 interactive 竞争同 run 池、注入时钟/ID、打开中被失效的 generation drain、Query 运行时边界回归；client bundle 895,200 B（超预警线、仍低于 900 KiB 硬线） |
+| D 控制面与事件终态 | 未开始 | — | — |
+| E Driver SDK v2 与 FeatureModule | 未开始 | — | — |
+| F 产物与客户端彻底迁移 | 未开始 | — | — |
+| G 数据能力、工程门禁与交付 | 未开始 | — | — |

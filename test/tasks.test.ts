@@ -42,7 +42,7 @@ test('export task streams from a continuation, writes an artifact, and can be do
     assert.equal(lines[0], '\uFEFFn')
     assert.equal(lines.at(-2), '11999')
     assert.equal(lines.at(-1), '')
-    assert.equal(env.kernel.connections.metrics().openSessions, 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
 
     await env.kernel.tasks.deleteArtifact(artifact.id)
     assert.equal(env.kernel.tasks.artifacts(started.id).length, 0)

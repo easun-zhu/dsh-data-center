@@ -5,24 +5,25 @@
 import type { ProductManifest, ProbeResult, FeatureState, EffectiveCapabilities, DriverId, ProductId } from '@dsh-data-center/driver-sdk/wire'
 import { DomainError } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
-import { generationIdFor, type ConnectionManager, type ResolvedConnection } from '../runtime/connection-manager.ts'
+import type { ResolvedConnection } from '../runtime/lease-table.ts'
+import type { SessionRuntimePort } from '../runtime/session-runtime-port.ts'
 
 interface CacheEntry { readonly value: EffectiveCapabilities; readonly connectionId: string; readonly driverId: string }
 
 export class CapabilityService {
-  readonly #connections: ConnectionManager
+  readonly #connections: SessionRuntimePort
   readonly #config: () => RuntimeConfig
   readonly #cache = new Map<string, CacheEntry>()
   readonly #inflight = new Map<string, { readonly promise: Promise<EffectiveCapabilities>; readonly connectionId: string; readonly driverId: string }>()
   #epoch = 0
 
-  constructor(connections: ConnectionManager, config: () => RuntimeConfig) {
+  constructor(connections: SessionRuntimePort, config: () => RuntimeConfig) {
     this.#connections = connections
     this.#config = config
   }
 
   async get(definition: ResolvedConnection): Promise<EffectiveCapabilities> {
-    const id = generationIdFor(definition)
+    const id = this.#connections.generationId(definition)
     const hit = this.#cache.get(id)
     if (hit !== undefined) return hit.value
     const running = this.#inflight.get(id)
@@ -40,19 +41,18 @@ export class CapabilityService {
 
   /** Public fresh probe (used by connections.test and get). */
   async probe(definition: ResolvedConnection): Promise<EffectiveCapabilities> {
-    const id = generationIdFor(definition)
+    const id = this.#connections.generationId(definition)
     return this.#startProbe(definition, id)
   }
 
   async #probeAndCache(definition: ResolvedConnection, id: string, epoch: number): Promise<EffectiveCapabilities> {
-    const lease = await this.#connections.acquire(definition, 'probe', { kind: 'user', id: 'capability-probe' })
-    let probe: ProbeResult
-    try {
-      const timeout = Math.max(1, Math.min(this.#config().query.statementTimeoutMs, 30_000))
-      probe = await this.#connections.probe(lease, AbortSignal.timeout(timeout))
-    } finally {
-      await this.#connections.release(lease, 'released').catch(() => undefined)
-    }
+    const timeout = Math.max(1, Math.min(this.#config().query.statementTimeoutMs, 30_000))
+    const probe: ProbeResult = await this.#connections.probeDefinition(
+      definition,
+      { kind: 'user', id: 'capability-probe' },
+      AbortSignal.timeout(timeout),
+      timeout,
+    )
     const value = this.#merge(definition, probe)
     if (epoch === this.#epoch) this.#cache.set(id, { value, connectionId: definition.connectionId, driverId: definition.scope.driverId })
     return value

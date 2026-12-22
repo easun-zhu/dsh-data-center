@@ -1,17 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DEFAULT_RUNTIME_CONFIG } from '../packages/data-center/src/host/config.ts'
+import { createRuntimeEnvironment } from '../packages/data-center/src/host/runtime/environment.ts'
 import { ResultStore } from '../packages/data-center/src/host/runtime/result-store.ts'
 import type { RunId, TargetScope } from '../packages/data-center/src/shared/types.ts'
 import { createTestKernel } from './helpers/kernel.ts'
 
 const scope = { connectionId: 'c', connectionRevision: 1, driverId: 'fake', productId: 'fake', driverVersion: '1', namespace: [], access: 'read-write' } as unknown as TargetScope
-const input = { runId: 'run1' as RunId, statementIndex: 0, columns: [], scope, generationId: 'g1', maxRows: 10, maxBytes: 10_000, ttlMs: 1_000, totalLimitBytes: 1_000_000, now: 0 }
+const input = { runId: 'run1' as RunId, owner: { kind: 'user' as const, id: 'local' }, statementIndex: 0, columns: [], scope, generationId: 'g1', maxRows: 10, maxBytes: 10_000, ttlMs: 1_000, totalLimitBytes: 1_000_000, now: 0 }
 
 const cell = (value: string) => ({ kind: 'text' as const, value })
 
 test('result store: row budget stops at maxRows and records the truncation reason', () => {
-  const store = new ResultStore(() => DEFAULT_RUNTIME_CONFIG, () => 0)
+  const store = new ResultStore(() => DEFAULT_RUNTIME_CONFIG, createRuntimeEnvironment({ clock: { now: () => 0 } }))
   const created = store.create({ ...input, maxRows: 3 })
   const first = store.append(created.resultId, Array.from({ length: 5 }, (_, index) => [cell(String(index))]))
   assert.equal(first.added, 3)
@@ -22,7 +23,7 @@ test('result store: row budget stops at maxRows and records the truncation reaso
 })
 
 test('result store: byte budget stops before a row that does not fit and marks byte-limit', () => {
-  const store = new ResultStore(() => DEFAULT_RUNTIME_CONFIG, () => 0)
+  const store = new ResultStore(() => DEFAULT_RUNTIME_CONFIG, createRuntimeEnvironment({ clock: { now: () => 0 } }))
   const created = store.create({ ...input, maxBytes: 64 })
   const outcome = store.append(created.resultId, [[cell('x'.repeat(20))], [cell('y'.repeat(200))], [cell('z'.repeat(5))]])
   assert.equal(outcome.added, 1, 'a row that does not fit is not stored')
@@ -30,7 +31,7 @@ test('result store: byte budget stops before a row that does not fit and marks b
 })
 
 test('result store: TTL is fixed at creation; sweep returns only expired ids and reading pages does not renew it', () => {
-  const store = new ResultStore(() => DEFAULT_RUNTIME_CONFIG, () => 0)
+  const store = new ResultStore(() => DEFAULT_RUNTIME_CONFIG, createRuntimeEnvironment({ clock: { now: () => 0 } }))
   const created = store.create({ ...input, ttlMs: 100 })
   store.append(created.resultId, [[cell('a')]])
   store.page(created.resultId, 0, 10)

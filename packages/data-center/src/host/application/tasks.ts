@@ -3,6 +3,7 @@ import type {
   TaskStatusView, TaskView,
 } from '../../shared/types.ts'
 import { DomainError } from '../errors.ts'
+import { LOCAL_ACTOR } from '../ownership.ts'
 import type { TaskCenter } from '../runtime/task-center.ts'
 import type { CapabilityService } from './capabilities.ts'
 import type { ConnectionResolver } from './connections.ts'
@@ -15,7 +16,7 @@ export class TaskService {
   constructor(resolver: ConnectionResolver, capabilities: CapabilityService, tasks: TaskCenter) {
     this.#resolver = resolver; this.#capabilities = capabilities; this.#tasks = tasks
   }
-  async startExport(request: ExportTaskRequest, actor: OwnerRef = { kind: 'user', id: 'local' }): Promise<TaskView> {
+  async startExport(request: ExportTaskRequest, actor: OwnerRef = LOCAL_ACTOR): Promise<TaskView> {
     const definition = await this.#resolver.resolve(request.target)
     const capabilities = await this.#capabilities.get(definition)
     this.#capabilities.assertSupported(capabilities, 'query.execute')
@@ -34,12 +35,12 @@ export class TaskService {
       title: `Export ${request.format.toUpperCase()}`,
     })
   }
-  list(): TaskList { return this.#tasks.list() }
-  get(taskId: TaskId): TaskStatusView { return this.#tasks.get(taskId) }
-  watch(taskId: TaskId, afterSeq: number, signal: AbortSignal): AsyncIterable<import('../../shared/types.ts').TaskEvent> { return this.#tasks.watch(taskId, afterSeq, signal) }
-  cancel(taskId: TaskId): Promise<TaskView> { return this.#tasks.cancel(taskId) }
-  artifacts(taskId: TaskId): readonly TaskArtifact[] { return this.#tasks.artifacts(taskId) }
-  deleteArtifact(artifactId: string): Promise<void> { return this.#tasks.deleteArtifact(artifactId) }
+  list(requester: OwnerRef = LOCAL_ACTOR): TaskList { return this.#tasks.list(requester) }
+  get(taskId: TaskId, requester: OwnerRef = LOCAL_ACTOR): TaskStatusView { return this.#tasks.get(taskId, requester) }
+  watch(taskId: TaskId, afterSeq: number, signal: AbortSignal, requester: OwnerRef = LOCAL_ACTOR): AsyncIterable<import('../../shared/types.ts').TaskEvent> { return this.#tasks.watch(taskId, afterSeq, signal, requester) }
+  cancel(taskId: TaskId, requester: OwnerRef = LOCAL_ACTOR): Promise<TaskView> { return this.#tasks.cancel(taskId, requester) }
+  artifacts(taskId: TaskId, requester: OwnerRef = LOCAL_ACTOR): readonly TaskArtifact[] { return this.#tasks.artifacts(taskId, requester) }
+  deleteArtifact(artifactId: string, requester: OwnerRef = LOCAL_ACTOR): Promise<void> { return this.#tasks.deleteArtifact(artifactId, requester) }
   download(request: DownloadArtifactRequest, requester: OwnerRef, signal: AbortSignal): AsyncIterable<ArtifactChunk> { return this.#tasks.downloadArtifact({ ...request, requester }, signal) }
   restore(): Promise<void> { return this.#tasks.restore() }
   async shutdown(): Promise<void> { await this.#tasks.shutdown() }

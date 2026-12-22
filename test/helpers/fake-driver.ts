@@ -16,6 +16,10 @@ export interface FakeBehavior {
   readonly ignoreCancel?: boolean
   readonly failWith?: Error
   readonly closeHangs?: boolean
+  /** Transaction/facet calls that intentionally ignore signals to exercise runtime deadlines. */
+  readonly commitHangs?: boolean
+  readonly rollbackHangs?: boolean
+  readonly cursorCloseHangs?: boolean
   /** The dial never settles (and ignores its signal): exercises the connect timeout and late-close paths. */
   readonly connectHangs?: boolean
   readonly probeFail?: boolean
@@ -159,8 +163,18 @@ export class FakeSession implements DriverSession {
     this.request = request; this.productId = productId; this.behavior = behavior
     this.killed = killed
     this.transaction = {
-      begin: async () => { this.inTransaction = true }, commit: async () => { this.commitCalls += 1; this.inTransaction = false },
-      rollback: async () => { this.rollbackCalls += 1; this.inTransaction = false }, inTransaction: async () => this.inTransaction,
+      begin: async () => { this.inTransaction = true },
+      commit: async () => {
+        this.commitCalls += 1
+        if (this.behavior.commitHangs === true) return await new Promise<void>(() => undefined)
+        this.inTransaction = false
+      },
+      rollback: async () => {
+        this.rollbackCalls += 1
+        if (this.behavior.rollbackHangs === true) return await new Promise<void>(() => undefined)
+        this.inTransaction = false
+      },
+      inTransaction: async () => this.inTransaction,
     }
     this.catalog = {
       namespaces: async () => [{ name: 'main', isDefault: true }],
@@ -180,7 +194,10 @@ export class FakeSession implements DriverSession {
         if (end >= cursor.total) this.#cursor = undefined
         return { rows, hasMore: end < cursor.total }
       },
-      close: async () => { this.#cursor = undefined },
+      close: async () => {
+        if (this.behavior.cursorCloseHangs === true) return await new Promise<void>(() => undefined)
+        this.#cursor = undefined
+      },
     }
     this.planner = {
       explain: async (sql: string, opts: { analyze: boolean }): Promise<PlanOutcome> => this.behavior.plan ?? ({ format: 'text', text: `plan(${opts.analyze ? 'analyze' : 'estimate'}): ${sql}`, summary: { text: 'fake plan', estimatedRows: 1 } }),

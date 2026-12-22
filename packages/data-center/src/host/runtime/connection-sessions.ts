@@ -5,15 +5,18 @@
  * lease is only borrowed by short metadata reads through `browse()`. SQL runs, transactions, result
  * cursors and tasks keep their own dedicated leases. All pins live in memory, expire after
  * browse.idleMs without real use, and disappear with the plugin process. Whether the pin is busy is
- * read from the ConnectionManager's lease phase; no second busy flag exists here.
+ * read from SessionRuntime's lease phase; no second busy flag exists here.
  */
-import type { DriverSession } from '@dsh-data-center/driver-sdk/runtime'
 import type { ConnectionId } from '@dsh-data-center/driver-sdk/wire'
 import type { ConnectionSessionView } from '../../shared/types.ts'
 import type { RuntimeConfig } from '../config.ts'
 import { DomainError } from '../errors.ts'
 import type { ConnectionResolver } from '../application/connections.ts'
-import { generationIdFor, type ConnectionManager, type Lease, type ResolvedConnection, type RuntimeLogger } from './connection-manager.ts'
+import type { RuntimeEnvironment } from './environment.ts'
+import type { Lease, ResolvedConnection } from './lease-table.ts'
+import type { RuntimeLogger } from './environment.ts'
+import type { SessionRuntime } from './session-runtime.ts'
+import type { SessionOperations } from './session-operations.ts'
 
 interface PinState {
   readonly connectionId: string
@@ -34,16 +37,19 @@ type RetireReason = 'user' | 'timeout' | 'target-invalidated' | 'shutdown' | 'cl
 
 export class ConnectionSessions {
   readonly #resolver: ConnectionResolver
-  readonly #connections: ConnectionManager
+  readonly #sessionRuntime: SessionRuntime
   readonly #config: () => RuntimeConfig
   readonly #logger: RuntimeLogger
+  readonly #now: () => number
   readonly #pins = new Map<string, PinState>()
   readonly #connecting = new Map<string, ConnectingAttempt>()
   readonly #epochs = new Map<string, number>()
   #closed = false
 
-  constructor(resolver: ConnectionResolver, connections: ConnectionManager, config: () => RuntimeConfig, logger: RuntimeLogger = {}) {
-    this.#resolver = resolver; this.#connections = connections; this.#config = config; this.#logger = logger
+  constructor(resolver: ConnectionResolver, sessionRuntime: SessionRuntime, config: () => RuntimeConfig, environment: RuntimeEnvironment) {
+    this.#resolver = resolver; this.#sessionRuntime = sessionRuntime; this.#config = config
+    this.#logger = environment.logger
+    this.#now = () => environment.clock.now()
   }
 
   list(): ConnectionSessionView[] {
@@ -54,11 +60,11 @@ export class ConnectionSessions {
     return {
       connectionId: pin.connectionId as ConnectionId, state: 'connected', generationId: pin.generationId,
       connectedAt: pin.connectedAt, lastUsedAt: pin.lastUsedAt,
-      expiresAt: pin.lastUsedAt + this.#config().browse.idleMs, busy: this.#connections.isBusy(pin.lease),
+      expiresAt: pin.lastUsedAt + this.#config().browse.idleMs, busy: this.#sessionRuntime.isBusy(pin.lease),
     }
   }
 
-  #idle(pin: PinState): boolean { return pin.retiring === undefined && !this.#connections.isBusy(pin.lease) }
+  #idle(pin: PinState): boolean { return pin.retiring === undefined && !this.#sessionRuntime.isBusy(pin.lease) }
 
   async connect(connectionId: string, expectedRevision?: number): Promise<ConnectionSessionView> {
     if (this.#closed) throw new DomainError('database/shutdown', 'The database runtime is shutting down.')
@@ -68,10 +74,10 @@ export class ConnectionSessions {
     const attempt = (async (): Promise<ConnectionSessionView> => {
       const definition = await this.#resolver.resolve(expectedRevision === undefined ? { connectionId } : { connectionId, expectedRevision })
       if (this.#closed || epoch !== this.#epoch(connectionId)) throw new DomainError('database/cancelled', 'The connection was disconnected while it was opening.')
-      const generationId = generationIdFor(definition)
+      const generationId = this.#sessionRuntime.generationId(definition)
       const existing = this.#pins.get(connectionId)
       if (existing !== undefined && this.#idle(existing) && existing.generationId === generationId) {
-        existing.lastUsedAt = Date.now()
+        existing.lastUsedAt = this.#now()
         return this.#view(existing)
       }
       if (existing !== undefined) await this.#retire(existing, true, 'target-invalidated')
@@ -85,28 +91,28 @@ export class ConnectionSessions {
   async #startConnect(definition: ResolvedConnection, connectionId: string, epoch: number, generationId: string): Promise<ConnectionSessionView> {
     let lease: Lease | undefined
     try {
-      lease = await this.#connections.acquire(definition, 'pinned-browse', { kind: 'user', id: 'connection-session' })
+      lease = await this.#sessionRuntime.acquire(definition, 'pinned-browse', { kind: 'user', id: 'connection-session' })
       if (this.#closed || epoch !== this.#epoch(connectionId)) {
-        await this.#connections.release(lease, 'released').catch(() => undefined)
+        await this.#sessionRuntime.release(lease, 'released').catch(() => undefined)
         throw new DomainError('database/cancelled', 'The connection was disconnected while it was opening.')
       }
       // Another attempt may have installed a pin while this dial was in flight. Never own two pins.
       const raced = this.#pins.get(connectionId)
       if (raced !== undefined && this.#idle(raced)) {
         if (raced.generationId === generationId) {
-          await this.#connections.release(lease, 'released').catch(() => undefined)
-          raced.lastUsedAt = Date.now()
+          await this.#sessionRuntime.release(lease, 'released').catch(() => undefined)
+          raced.lastUsedAt = this.#now()
           return this.#view(raced)
         }
         await this.#retire(raced, true, 'target-invalidated')
       }
       await this.#makeRoom()
-      const now = Date.now()
+      const now = this.#now()
       const pin: PinState = { connectionId, definition, lease, generationId, connectedAt: now, lastUsedAt: now }
       this.#pins.set(connectionId, pin)
       return this.#view(pin)
     } catch (error) {
-      if (lease !== undefined && this.#pins.get(connectionId)?.lease !== lease) await this.#connections.release(lease, 'released').catch(() => undefined)
+      if (lease !== undefined && this.#pins.get(connectionId)?.lease !== lease) await this.#sessionRuntime.release(lease, 'released').catch(() => undefined)
       throw error
     }
   }
@@ -124,26 +130,26 @@ export class ConnectionSessions {
 
   /**
    * Run one short metadata read on the warm pin when it is idle for this exact generation, otherwise
-   * on a dedicated ephemeral lease. The read goes through ConnectionManager.use(), so the lease is
+   * on a dedicated ephemeral lease. The read goes through SessionRuntime.use(), so the lease is
    * busy while it runs and a driver that reports the session gone retires the pin instead of
    * returning a possibly dirty session to reuse.
    */
-  async browse<T>(definition: ResolvedConnection, work: (session: DriverSession) => Promise<T>): Promise<T> {
+  async browse<T>(definition: ResolvedConnection, work: (session: SessionOperations) => Promise<T>): Promise<T> {
     const pin = this.#pins.get(definition.connectionId)
-    if (pin !== undefined && this.#idle(pin) && pin.generationId === generationIdFor(definition)) {
-      pin.lastUsedAt = Date.now()
+    if (pin !== undefined && this.#idle(pin) && pin.generationId === this.#sessionRuntime.generationId(definition)) {
+      pin.lastUsedAt = this.#now()
       try {
-        return await this.#connections.use(pin.lease, work)
+        return await this.#sessionRuntime.use(pin.lease, work)
       } catch (error) {
-        if (this.#connections.isBroken(pin.lease)) await this.#retire(pin, true, 'target-invalidated')
+        if (this.#sessionRuntime.isBroken(pin.lease)) await this.#retire(pin, true, 'target-invalidated')
         throw error
       }
     }
-    const lease = await this.#connections.acquire(definition, 'browse', { kind: 'user', id: 'catalog' })
+    const lease = await this.#sessionRuntime.acquire(definition, 'browse', { kind: 'user', id: 'catalog' })
     try {
-      return await this.#connections.use(lease, work)
+      return await this.#sessionRuntime.use(lease, work)
     } finally {
-      await this.#connections.release(lease, this.#connections.isBroken(lease) ? 'destroyed' : 'released').catch(() => undefined)
+      await this.#sessionRuntime.release(lease, this.#sessionRuntime.isBroken(lease) ? 'destroyed' : 'released').catch(() => undefined)
     }
   }
 
@@ -153,18 +159,18 @@ export class ConnectionSessions {
     if (pin.retiring !== undefined) return pin.retiring
     if (this.#pins.get(pin.connectionId) === pin) this.#pins.delete(pin.connectionId)
     const closing = (async () => {
-      if (force) await this.#connections.destroy(pin.lease, reason).catch((error) => { this.#logger.warn?.(`db.session.retire-failed: ${String(error)}`) })
-      else await this.#connections.release(pin.lease, 'released').catch((error) => { this.#logger.warn?.(`db.session.release-failed: ${String(error)}`) })
+      if (force) await this.#sessionRuntime.destroy(pin.lease, reason).catch((error) => { this.#logger.warn?.(`db.session.retire-failed: ${String(error)}`) })
+      else await this.#sessionRuntime.release(pin.lease, 'released').catch((error) => { this.#logger.warn?.(`db.session.release-failed: ${String(error)}`) })
     })()
     pin.retiring = closing
     await closing
   }
 
-  async sweep(now = Date.now()): Promise<void> {
+  async sweep(now = this.#now()): Promise<void> {
     for (const pin of [...this.#pins.values()]) {
       if (pin.retiring !== undefined) continue
       // A read in flight or another operation-owned lease on the connection renews the idle deadline.
-      if (!this.#idle(pin) || this.#connections.leaseCountForConnection(pin.connectionId) > 1) {
+      if (!this.#idle(pin) || this.#sessionRuntime.leaseCountForConnection(pin.connectionId) > 1) {
         pin.lastUsedAt = now
         continue
       }

@@ -4,7 +4,6 @@
  * streaming sink, so leases, cancellation, grace and destruction follow exactly one discipline.
  * UI and tools only observe; closing a stream never cancels a task.
  */
-import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, promises as fs } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
@@ -13,12 +12,14 @@ import type {
   RunId, TaskArtifact, TaskEvent, TaskId, TaskList, TaskState, TaskStatusView, TaskView,
 } from '../../shared/types.ts'
 import { DomainError, errorMessage } from '../errors.ts'
+import { assertOwner, sameOwner } from '../ownership.ts'
 import type { RuntimeConfig } from '../config.ts'
 import type { TaskRepository } from '../storage/repositories.ts'
-import { generationIdFor, type ResolvedConnection } from './connection-manager.ts'
-import type { DeadlineHandle, DeadlineScheduler } from './deadline.ts'
+import type { ResolvedConnection } from './lease-table.ts'
+import type { RuntimeEnvironment } from './environment.ts'
 import type { ExecutionSupervisor } from './execution-supervisor.ts'
 import { createExportWriter } from './export-writer.ts'
+import type { WorkHandle, WorkScheduler } from './work-scheduler.ts'
 
 const MB = 1024 * 1024
 const CHUNK = 64 * 1024
@@ -43,11 +44,10 @@ interface TaskEntry {
   readonly events: TaskEvent[]
   nextSeq: number
   readonly notify: Set<() => void>
-  queueTimer?: DeadlineHandle
+  work?: WorkHandle
   runId?: RunId
   /** Set by cancel() when the run has not been started yet; #run honours it before starting. */
   cancelRequested: boolean
-  inQueue: boolean
   launched: boolean
   finishPromise?: Promise<void>
   persist: Promise<void>
@@ -65,12 +65,13 @@ export class TaskCenter {
   readonly #repo: TaskRepository
   readonly #supervisor: ExecutionSupervisor
   readonly #config: () => RuntimeConfig
-  readonly #scheduler: DeadlineScheduler
+  readonly #scheduler: RuntimeEnvironment['scheduler']
+  readonly #ids: RuntimeEnvironment['ids']
+  readonly #work: WorkScheduler
   readonly #artifactDir: string
   readonly #now: () => number
-  readonly #logger: { warn?(message: string): void; error?(message: string): void; info?(message: string): void }
+  readonly #logger: RuntimeEnvironment['logger']
   readonly #tasks = new Map<TaskId, TaskEntry>()
-  readonly #queue: TaskEntry[] = []
   readonly #plans = new Map<TaskId, ExportPlan>()
   readonly #artifacts = new Map<string, { readonly taskId: TaskId; readonly artifact: TaskArtifact; readonly path: string }>()
   readonly #workers = new Set<Promise<void>>()
@@ -80,14 +81,23 @@ export class TaskCenter {
   /** Application hook (audit) invoked after a terminal state is persisted. */
   onTerminal?: (task: TaskView) => void | Promise<void>
 
-  constructor(repo: TaskRepository, supervisor: ExecutionSupervisor, config: () => RuntimeConfig, scheduler: DeadlineScheduler, artifactDir: string, logger: { warn?(message: string): void; error?(message: string): void; info?(message: string): void } = {}, now: () => number = Date.now) {
+  constructor(
+    repo: TaskRepository,
+    supervisor: ExecutionSupervisor,
+    config: () => RuntimeConfig,
+    environment: RuntimeEnvironment,
+    work: WorkScheduler,
+    artifactDir: string,
+  ) {
     this.#repo = repo
     this.#supervisor = supervisor
     this.#config = config
-    this.#scheduler = scheduler
+    this.#scheduler = environment.scheduler
+    this.#ids = environment.ids
+    this.#work = work
     this.#artifactDir = resolve(artifactDir)
-    this.#logger = logger
-    this.#now = now
+    this.#logger = environment.logger
+    this.#now = () => environment.clock.now()
     mkdirSync(this.#artifactDir, { recursive: true })
   }
 
@@ -115,7 +125,7 @@ export class TaskCenter {
   }
 
   #newEntry(view: TaskView): TaskEntry {
-    return { view, events: [], nextSeq: 1, notify: new Set(), cancelRequested: false, inQueue: false, launched: false, persist: Promise.resolve(), logBytes: 0 }
+    return { view, events: [], nextSeq: 1, notify: new Set(), cancelRequested: false, launched: false, persist: Promise.resolve(), logBytes: 0 }
   }
 
   #pathFor(artifactId: string): string { return join(this.#artifactDir, `${artifactId}.artifact`) }
@@ -126,29 +136,44 @@ export class TaskCenter {
     return entry
   }
 
-  get(taskId: TaskId): TaskStatusView {
+  get(taskId: TaskId, requester?: OwnerRef): TaskStatusView {
     const entry = this.#require(taskId)
+    if (requester !== undefined) assertOwner(entry.view.owner, requester, 'task', taskId)
     const minSeq = entry.events[0]?.seq ?? entry.nextSeq
     return { task: entry.view, events: [...entry.events], minSeq, nextSeq: entry.nextSeq, resyncRequired: false }
   }
 
-  list(): TaskList { return { tasks: [...this.#tasks.values()].map((entry) => entry.view).sort((a, b) => b.createdAt - a.createdAt) } }
-  artifacts(taskId: TaskId): readonly TaskArtifact[] { return this.#require(taskId).view.artifacts }
+  list(requester?: OwnerRef): TaskList {
+    return {
+      tasks: [...this.#tasks.values()].map((entry) => entry.view)
+        .filter((view) => requester === undefined || sameOwner(view.owner, requester))
+        .sort((a, b) => b.createdAt - a.createdAt),
+    }
+  }
+  artifacts(taskId: TaskId, requester?: OwnerRef): readonly TaskArtifact[] {
+    const entry = this.#require(taskId)
+    if (requester !== undefined) assertOwner(entry.view.owner, requester, 'task', taskId)
+    return entry.view.artifacts
+  }
   activeCount(): number { return this.#active }
-  queuedCount(): number { return this.#queue.length }
+  queuedCount(): number { return this.#work.queued('tasks') }
   counters(): Readonly<Record<string, number>> { return { ...this.#counters } }
 
   async startExport(plan: ExportPlan): Promise<TaskView> {
     if (this.#closed) throw new DomainError('database/shutdown', 'The task center is shutting down.')
     const cfg = this.#config()
-    if (this.#active >= cfg.tasks.maxConcurrent && this.#queue.length >= cfg.tasks.queueMax) {
+    const demands = [
+      { pool: 'tasks', limit: cfg.tasks.maxConcurrent },
+      { pool: 'runs', limit: cfg.query.maxActiveRuns },
+    ] as const
+    if (!this.#work.canSubmit('tasks', cfg.tasks.queueMax, demands)) {
       throw new DomainError('database/busy', 'Too many active and queued export tasks.')
     }
     const now = this.#now()
-    const id = `task_${randomUUID()}` as TaskId
+    const id = this.#ids.next('task') as TaskId
     const view: TaskView = {
       id, kind: 'export', title: plan.title ?? `Export ${plan.format.toUpperCase()}`, owner: plan.owner,
-      scope: plan.definition.scope, generationId: generationIdFor(plan.definition), createdAt: now,
+      scope: plan.definition.scope, generationId: this.#supervisor.generationId(plan.definition), createdAt: now,
       state: 'queued', progress: 0, message: 'Queued', counters: {}, artifacts: [],
     }
     const entry = this.#newEntry(view)
@@ -157,26 +182,22 @@ export class TaskCenter {
     this.#counters.created += 1
     this.#emit(entry, { type: 'task/state', state: 'queued', message: 'Queued', progress: 0 })
     await this.#persist(entry)
-    if (this.#active < cfg.tasks.maxConcurrent) this.#launch(entry, plan)
-    else {
-      entry.inQueue = true
-      this.#queue.push(entry)
-      entry.queueTimer = this.#scheduler.setTimeout(() => {
-        if (entry.view.state !== 'queued') return
-        const index = this.#queue.indexOf(entry)
-        if (index >= 0) this.#queue.splice(index, 1)
-        this.#counters.queueTimeouts += 1
-        void this.#complete(entry, 'failed', { code: 'database/busy', message: 'Timed out waiting for an export task slot.' })
-      }, cfg.tasks.queueWaitTimeoutMs)
+    try {
+      entry.work = this.#work.submit({
+        id, queueGroup: 'tasks', queueMax: cfg.tasks.queueMax, waitTimeoutMs: cfg.tasks.queueWaitTimeoutMs,
+        demands,
+        start: () => this.#launch(entry, plan),
+        discard: (reason) => this.#discardWork(entry, reason),
+      })
+    } catch (error) {
+      await this.#complete(entry, 'cancelled').catch(() => undefined)
+      throw error
     }
     return entry.view
   }
 
-  #launch(entry: TaskEntry, plan: ExportPlan): void {
-    entry.inQueue = false
+  #launch(entry: TaskEntry, plan: ExportPlan): Promise<void> {
     entry.launched = true
-    entry.queueTimer?.clear()
-    entry.queueTimer = undefined
     this.#active += 1
     const worker = this.#run(entry, plan).catch((error) => {
       this.#logger.error?.(`db.task.worker-failed: ${errorMessage(error)}`)
@@ -184,15 +205,16 @@ export class TaskCenter {
     }).finally(() => { this.#workers.delete(worker) })
     this.#workers.add(worker)
     entry.finishPromise = worker
+    return worker
   }
 
-  #pump(): void {
-    const cfg = this.#config()
-    while (!this.#closed && this.#active < cfg.tasks.maxConcurrent && this.#queue.length > 0) {
-      const next = this.#queue.shift()!
-      if (isTerminal(next.view.state)) continue
-      const plan = this.#plans.get(next.view.id)
-      if (plan !== undefined) this.#launch(next, plan)
+  #discardWork(entry: TaskEntry, reason: 'cancelled' | 'timeout' | 'shutdown'): void {
+    if (isTerminal(entry.view.state)) return
+    if (reason === 'timeout') {
+      this.#counters.queueTimeouts += 1
+      entry.finishPromise = this.#complete(entry, 'failed', { code: 'database/busy', message: 'Timed out waiting for an export task slot.' })
+    } else {
+      entry.finishPromise = this.#complete(entry, 'cancelled')
     }
   }
 
@@ -203,7 +225,7 @@ export class TaskCenter {
     let file: Awaited<ReturnType<typeof fs.open>> | undefined
     let tempPath: string | undefined
     let finalPath: string | undefined
-    const artifactId = `art_${randomUUID()}`
+    const artifactId = this.#ids.next('art')
     const writer = createExportWriter(plan.format, plan.definition.runtime.dialect, { ...(plan.table === undefined ? {} : { table: plan.table }), ...(plan.rowsPerInsert === undefined ? {} : { rowsPerInsert: plan.rowsPerInsert }) })
     const safeName = sanitizeFilename(plan.filename ?? `export-${entry.view.id}.${writer.extension}`)
     const taskId = entry.view.id
@@ -244,7 +266,7 @@ export class TaskCenter {
           return rowsWritten < maxRows
         },
       }
-      const started = await this.#supervisor.startRun({
+      const started = this.#supervisor.startAdmittedRun({
         definition: plan.definition, owner: { kind: 'task', id: taskId },
         statements: [{ sql: plan.sql, category: 'read', risk: 'read' }],
         options: {
@@ -320,7 +342,6 @@ export class TaskCenter {
     try {
       await Promise.resolve(this.onTerminal?.(entry.view)).catch((error) => { this.#logger.warn?.(`db.task.terminal-hook-failed: ${errorMessage(error)}`) })
     } catch (error) { this.#logger.warn?.(`db.task.terminal-hook-failed: ${errorMessage(error)}`) }
-    if (entry.launched) this.#pump()
   }
 
   #update(entry: TaskEntry, patch: Partial<TaskView>): void { entry.view = { ...entry.view, ...patch } }
@@ -345,8 +366,9 @@ export class TaskCenter {
     return entry.persist
   }
 
-  async *watch(taskId: TaskId, afterSeq: number, signal: AbortSignal): AsyncIterable<TaskEvent> {
+  async *watch(taskId: TaskId, afterSeq: number, signal: AbortSignal, requester?: OwnerRef): AsyncIterable<TaskEvent> {
     const entry = this.#require(taskId)
+    if (requester !== undefined) assertOwner(entry.view.owner, requester, 'task', taskId)
     let cursor = afterSeq
     let terminalSeen = false
     let cleanup: (() => void) | undefined
@@ -391,14 +413,13 @@ export class TaskCenter {
   }
 
   /** Cancellation is idempotent; a running task is stopped through its supervisor run, never by touching a lease here. */
-  async cancel(taskId: TaskId): Promise<TaskView> {
+  async cancel(taskId: TaskId, requester?: OwnerRef): Promise<TaskView> {
     const entry = this.#require(taskId)
+    if (requester !== undefined) assertOwner(entry.view.owner, requester, 'task', taskId)
     if (isTerminal(entry.view.state)) return entry.view
-    if (entry.inQueue && entry.view.state === 'queued') {
-      const index = this.#queue.indexOf(entry)
-      if (index >= 0) this.#queue.splice(index, 1)
-      await this.#complete(entry, 'cancelled')
-      return entry.view
+    if (entry.view.state === 'queued') {
+      entry.cancelRequested = true
+      if (entry.work?.cancel() === true) return entry.view
     }
     entry.cancelRequested = true
     if (entry.view.state === 'running') {
@@ -416,10 +437,14 @@ export class TaskCenter {
     await Promise.all(affected.map((entry) => this.cancel(entry.view.id).catch(() => undefined)))
   }
 
-  async deleteArtifact(artifactId: string): Promise<void> {
+  async deleteArtifact(artifactId: string, requester?: OwnerRef): Promise<void> {
     const hit = this.#artifacts.get(artifactId)
     if (hit === undefined) throw new DomainError('database/artifact-not-found', `Artifact "${artifactId}" was not found or has expired.`, { artifactId })
     const entry = this.#tasks.get(hit.taskId)
+    if (requester !== undefined) {
+      if (entry === undefined) throw new DomainError('database/permission-denied', 'The artifact owner cannot be verified.', { artifactId })
+      assertOwner(entry.view.owner, requester, 'artifact', artifactId)
+    }
     if (entry !== undefined) {
       this.#update(entry, { artifacts: entry.view.artifacts.filter((artifact) => artifact.id !== artifactId) })
       await this.#persist(entry)
@@ -434,9 +459,10 @@ export class TaskCenter {
     const hit = this.#artifacts.get(request.artifactId)
     if (hit === undefined) throw new DomainError('database/artifact-not-found', `Artifact "${request.artifactId}" was not found.`, { artifactId: request.artifactId })
     const owner = this.#tasks.get(hit.taskId)?.view.owner
-    if (request.requester !== undefined && owner !== undefined && (owner.kind !== request.requester.kind || owner.id !== request.requester.id)) {
-      throw new DomainError('database/permission-denied', 'Artifacts can only be downloaded by the owner of their task.', { artifactId: request.artifactId })
+    if (owner === undefined || request.requester === undefined) {
+      throw new DomainError('database/permission-denied', 'Artifact access requires a verified owner.', { artifactId: request.artifactId })
     }
+    assertOwner(owner, request.requester, 'artifact', request.artifactId)
     if (hit.artifact.expiresAt <= this.#now()) {
       await this.#removeExpiredArtifact(hit.artifact.id, hit.path)
       throw new DomainError('database/artifact-expired', 'The artifact has expired.', { artifactId: request.artifactId })
@@ -482,15 +508,13 @@ export class TaskCenter {
   async shutdown(): Promise<void> {
     if (this.#closed) return
     this.#closed = true
-    for (const entry of [...this.#queue]) await this.#complete(entry, 'cancelled')
-    this.#queue.length = 0
+    this.#work.shutdown()
     const active = [...this.#tasks.values()].filter((entry) => !isTerminal(entry.view.state))
     await Promise.all(active.map((entry) => this.cancel(entry.view.id)))
     const cfg = this.#config()
     const budget = cfg.query.cancelGraceMs + cfg.connections.closeTimeoutMs * 2
     const settled = await this.#scheduler.race(Promise.allSettled([...this.#workers]), budget)
     if (!settled.ok) this.#logger.error?.(`db.shutdown.task-workers-timeout: ${this.#workers.size} task worker(s) did not settle within ${budget} ms`)
-    for (const entry of this.#tasks.values()) entry.queueTimer?.clear()
     await Promise.allSettled([...this.#tasks.values()].map((entry) => entry.persist))
   }
 }

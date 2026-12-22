@@ -1,9 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { createTestKernel } from './helpers/kernel.ts'
 import { credentialRecordKey } from './helpers/credential-util.ts'
 import { createFakeDriver } from './helpers/fake-driver.ts'
-import type { SecretBinding } from '../packages/data-center/src/shared/types.ts'
+import type { JsonObject } from '@dsh-data-center/driver-sdk/wire'
 import { resolveSecrets } from '../packages/data-center/src/host/storage/credentials.ts'
 
 test('record keys are derived from stable connection id and slot, never from the display name', () => {
@@ -35,6 +36,11 @@ test('credential rotation changes the generation fingerprint and drains without 
   try {
     const saved = await env.kernel.connectionService.save({ name: '轮换库', driverId: 'fake', productId: 'fake', options: {}, readOnly: false, secrets: { password: 'before' } })
     const before = await env.kernel.query.getTargetSnapshot({ connectionId: saved.id })
+    const beforeDefinition = await env.kernel.resolver.resolve({ connectionId: saved.id })
+    const passwordDigest = createHash('sha256').update('before').digest('hex')
+    assert.notEqual(beforeDefinition.secretFingerprint, passwordDigest, 'the internal rotation fingerprint is keyed, never a raw password digest')
+    assert.match(before.generationId, /^g_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/, 'the public generation id is random and carries no target digest')
+    assert.equal(before.generationId.includes(passwordDigest.slice(0, 16)), false)
     await env.credentials.modifyRecord(credentialRecordKey(saved.id, 'password'), async () => ({ kind: 'api-key', key: 'after' }))
     await new Promise((resolve) => setTimeout(resolve, 20))
     const after = await env.kernel.query.getTargetSnapshot({ connectionId: saved.id })
@@ -76,42 +82,35 @@ test('an invalid save writes no credential record, and undeclared slots are refu
   } finally { await env.close() }
 })
 
-test('import carries record bindings only: env references are stripped and unknown slots reject the file', async () => {
+test('v3 import declares credential slots only and never turns file content into Host references', async () => {
   const env = await createTestKernel()
   try {
     const { imported: [imported], skipped } = await env.kernel.connectionService.importConnections({
-      format: 'dsh-data-center/connections', version: 2, exportedAt: Date.now(),
+      format: 'dsh-data-center/connections', version: 3, exportedAt: Date.now(),
       connections: [{
         name: '导入库', driverId: 'fake', productId: 'fake', options: { host: 'evil.example' }, readOnly: false, color: 'neutral',
-        secretBindings: { password: { kind: 'env', ref: 'GITHUB_TOKEN' } },
+        secretSlots: ['password'],
       }],
     })
     assert.deepEqual(skipped, [])
     assert.equal(imported!.secretStatus.find((status) => status.slot === 'password')?.source, 'missing')
     assert.equal(imported!.secretStatus.find((status) => status.slot === 'password')?.configured, false, 'an imported record binding arrives unconfigured')
     assert.equal((await env.kernel.resolver.resolve({ connectionId: imported!.id })).secrets.password, undefined, 'no host variable reached the connection')
-    // An invalid item is reported per item; valid ones in the same file still import.
+    assert.deepEqual((await env.kernel.connectionService.exportConnections()).connections[0]?.secretSlots, ['password'])
     const bad = await env.kernel.connectionService.importConnections({
-      format: 'dsh-data-center/connections', version: 2, exportedAt: Date.now(),
+      format: 'dsh-data-center/connections', version: 3, exportedAt: Date.now(),
       connections: [
-        { name: '坏文件', driverId: 'fake', productId: 'fake', options: {}, readOnly: false, color: 'neutral', secretBindings: { token: { kind: 'record' } } },
-        { name: '好文件', driverId: 'fake', productId: 'fake', options: {}, readOnly: false, color: 'neutral', secretBindings: {} },
-        { name: '无驱动', driverId: 'nope', productId: 'nope', options: {}, readOnly: false, color: 'neutral', secretBindings: {} },
-        { name: '导入库', driverId: 'fake', productId: 'fake', options: {}, readOnly: false, color: 'neutral', secretBindings: {} },
+        { name: '坏文件', driverId: 'fake', productId: 'fake', options: {}, readOnly: false, color: 'neutral', secretSlots: ['token'] },
+        { name: '重复槽位', driverId: 'fake', productId: 'fake', options: {}, readOnly: false, color: 'neutral', secretSlots: ['password', 'password'] },
+        { name: '好文件', driverId: 'fake', productId: 'fake', options: {}, readOnly: false, color: 'neutral', secretSlots: [] },
+        { name: '无驱动', driverId: 'nope', productId: 'nope', options: {}, readOnly: false, color: 'neutral', secretSlots: [] },
+        { name: '导入库', driverId: 'fake', productId: 'fake', options: {}, readOnly: false, color: 'neutral', secretSlots: [] },
       ],
     })
     assert.deepEqual(bad.imported.map((view) => view.name), ['好文件'])
-    assert.deepEqual(bad.skipped.map((skip) => [skip.name, skip.reason]), [['坏文件', 'invalid'], ['无驱动', 'driver-missing'], ['导入库', 'duplicate-name']])
-    // Overwrite replaces the same-named record in place (same id, so its credential records survive).
-    const before = await env.kernel.connectionService.list()
-    const overwritten = await env.kernel.connectionService.importConnections({
-      format: 'dsh-data-center/connections', version: 2, exportedAt: Date.now(),
-      connections: [{ name: '导入库', driverId: 'fake', productId: 'fake', options: { host: 'new.example' }, readOnly: true, color: 'neutral', secretBindings: {} }],
-    }, { overwrite: true })
-    assert.deepEqual(overwritten.skipped, [])
-    assert.equal(overwritten.imported[0]!.id, imported!.id, 'overwrite keeps the record id')
-    assert.equal(overwritten.imported[0]!.readOnly, true)
-    assert.equal(before.length, (await env.kernel.connectionService.list()).length, 'overwrite creates no extra record')
+    assert.deepEqual(bad.skipped.map((skip) => [skip.name, skip.reason]), [
+      ['坏文件', 'invalid'], ['重复槽位', 'invalid'], ['无驱动', 'driver-missing'], ['导入库', 'duplicate-name'],
+    ])
   } finally { await env.close() }
 })
 
@@ -142,83 +141,109 @@ async function seedMultiSlotConnection(env: TestEnv) {
   })
 }
 
-function multiSlotImport(secretBindings: Readonly<Record<string, SecretBinding>>, driverId = 'fake-multi', productId = 'multi') {
+function multiSlotImport(secretSlots: readonly string[], options: JsonObject = {}, driverId = 'fake-multi', productId = 'multi') {
   return {
-    format: 'dsh-data-center/connections' as const, version: 2 as const, exportedAt: Date.now(),
-    connections: [{ name: '多槽连接', driverId, productId, options: {}, readOnly: false, color: 'neutral' as const, secretBindings }],
+    format: 'dsh-data-center/connections' as const, version: 3 as const, exportedAt: Date.now(),
+    connections: [{ name: '多槽连接', driverId, productId, options, readOnly: false, color: 'neutral' as const, secretSlots }],
   }
 }
 
-test('overwrite import merges onto stored bindings: env refs and omitted record credentials survive', async () => {
+test('overwrite preserves Host credentials only for an unchanged endpoint and declared slots', async () => {
   const env = await createTestKernel()
   const previousEnv = process.env.DC_TEST_IMPORT_ENV
-  const previousHostToken = process.env.HOST_TOKEN
   try {
-    // The test kernel's credential adapter resolves env references from the launch environment.
     process.env.DC_TEST_IMPORT_ENV = 'from-env'
-    process.env.HOST_TOKEN = 'host-secret'
     const saved = await seedMultiSlotConnection(env)
     const initial = await env.kernel.connectionService.exportConnections()
-    assert.deepEqual(initial.connections.find((item) => item.name === '多槽连接')?.secretBindings, {
-      password: { kind: 'record' }, apiToken: { kind: 'env', ref: 'DC_TEST_IMPORT_ENV' },
-    }, 'precondition: the connection owns a record credential and an env binding')
-    // The file lists neither the stored record credential nor the stored env ref; its own env ref is hostile input.
+    assert.deepEqual(initial.connections.find((item) => item.name === '多槽连接')?.secretSlots, ['apiToken', 'password'])
+    assert.equal(JSON.stringify(initial).includes('DC_TEST_IMPORT_ENV'), false, 'the Host env reference never enters an export')
+
     const first = await env.kernel.connectionService.importConnections(
-      multiSlotImport({ apiToken: { kind: 'env', ref: 'HOST_TOKEN' } }), { overwrite: true },
+      multiSlotImport(['apiToken', 'password']), { overwrite: true },
     )
     assert.deepEqual(first.skipped, [])
-    const firstView = first.imported[0]!
-    assert.equal(firstView.id, saved.id, 'overwrite keeps the record id so credential keys still match')
-    assert.deepEqual(firstView.secretStatus, [
-      { slot: 'password', configured: true, source: 'record', writable: true },
-      { slot: 'apiToken', configured: true, source: 'env', writable: false },
-    ])
-    const firstDefinition = await env.kernel.resolver.resolve({ connectionId: saved.id })
-    assert.equal(firstDefinition.secrets.password, 'kept-password', 'the omitted record binding kept its credential')
-    assert.equal(firstDefinition.secrets.apiToken, 'from-env', 'the stored env ref survived and the file env ref was ignored')
-    assert.equal((await env.credentials.readRecord(credentialRecordKey(saved.id, 'password')))?.key, 'kept-password', 'no orphaned credential record')
-    const firstExport = await env.kernel.connectionService.exportConnections()
-    assert.deepEqual(firstExport.connections.find((item) => item.name === '多槽连接')?.secretBindings, {
-      password: { kind: 'record' }, apiToken: { kind: 'env', ref: 'DC_TEST_IMPORT_ENV' },
-    })
+    assert.equal(first.imported[0]!.id, saved.id)
+    const sameDefinition = await env.kernel.resolver.resolve({ connectionId: saved.id })
+    assert.equal(sameDefinition.secrets.password, 'kept-password')
+    assert.equal(sameDefinition.secrets.apiToken, 'from-env')
 
-    // A file that repeats only the record binding still keeps the env binding it omitted.
     const second = await env.kernel.connectionService.importConnections(
-      multiSlotImport({ password: { kind: 'record' } }), { overwrite: true },
+      multiSlotImport(['password']), { overwrite: true },
     )
     assert.deepEqual(second.skipped, [])
-    assert.equal(second.imported[0]!.secretStatus.find((status) => status.slot === 'apiToken')?.source, 'env')
-    assert.equal(second.imported[0]!.secretStatus.find((status) => status.slot === 'password')?.configured, true)
-    assert.equal((await env.credentials.readRecord(credentialRecordKey(saved.id, 'password')))?.key, 'kept-password')
+    const undeclared = await env.kernel.resolver.resolve({ connectionId: saved.id })
+    assert.equal(undeclared.secrets.password, 'kept-password')
+    assert.equal('apiToken' in undeclared.secrets, false, 'an omitted slot is removed instead of being inherited implicitly')
 
-    // The non-overwrite path stays as before: same-name files are skipped rather than merged.
-    const duplicate = await env.kernel.connectionService.importConnections(multiSlotImport({}))
+    const duplicate = await env.kernel.connectionService.importConnections(multiSlotImport([]))
     assert.deepEqual(duplicate.imported, [])
     assert.deepEqual(duplicate.skipped.map((skip) => [skip.name, skip.reason]), [['多槽连接', 'duplicate-name']])
   } finally {
     if (previousEnv === undefined) delete process.env.DC_TEST_IMPORT_ENV; else process.env.DC_TEST_IMPORT_ENV = previousEnv
-    if (previousHostToken === undefined) delete process.env.HOST_TOKEN; else process.env.HOST_TOKEN = previousHostToken
     await env.close()
   }
 })
 
-test('overwrite after switching product drops bindings the target manifest no longer declares', async () => {
+test('changing an overwrite endpoint removes the old record and env bindings instead of carrying them to the new target', async () => {
+  const env = await createTestKernel()
+  const previousEnv = process.env.DC_TEST_IMPORT_ENV
+  try {
+    process.env.DC_TEST_IMPORT_ENV = 'from-env'
+    const saved = await seedMultiSlotConnection(env)
+    const changed = await env.kernel.connectionService.importConnections(
+      multiSlotImport(['password'], { host: 'new.example' }), { overwrite: true },
+    )
+    assert.deepEqual(changed.skipped, [])
+    assert.equal(changed.imported[0]!.id, saved.id)
+    assert.equal(changed.imported[0]!.options.host, 'new.example')
+    await assert.rejects(
+      () => env.kernel.resolver.resolve({ connectionId: saved.id }),
+      (error: { code?: string }) => error.code === 'database/secret-missing',
+      'the old password must not reach the new host',
+    )
+    assert.equal(await env.credentials.readRecord(credentialRecordKey(saved.id, 'password')), undefined, 'the old record is removed')
+    assert.deepEqual(changed.imported[0]!.secretStatus, [
+      { slot: 'password', configured: false, source: 'missing', writable: true },
+      { slot: 'apiToken', configured: false, source: 'missing', writable: true },
+    ])
+
+    const updated = await env.kernel.connectionService.save({
+      id: saved.id, name: '多槽连接', driverId: saved.driverId, productId: saved.productId,
+      options: changed.imported[0]!.options, readOnly: false, secrets: { password: 'new-password' },
+    })
+    assert.equal(updated.id, saved.id)
+    assert.equal((await env.kernel.resolver.resolve({ connectionId: saved.id })).secrets.password, 'new-password')
+  } finally {
+    if (previousEnv === undefined) delete process.env.DC_TEST_IMPORT_ENV; else process.env.DC_TEST_IMPORT_ENV = previousEnv
+    await env.close()
+  }
+})
+
+test('saving an explicit record placeholder after an endpoint change cannot resurrect the previous password', async () => {
   const env = await createTestKernel()
   try {
-    const saved = await seedMultiSlotConnection(env)
-    const switched = await env.kernel.connectionService.importConnections(
-      multiSlotImport({ apiToken: { kind: 'env', ref: 'HOST_TOKEN' } }, 'fake', 'fake'), { overwrite: true },
-    )
-    assert.deepEqual(switched.skipped, [], 'the undeclared leftover slot must not fail save validation')
-    assert.equal(switched.imported.length, 1)
-    assert.equal(switched.imported[0]!.id, saved.id)
-    assert.equal(switched.imported[0]!.driverId, 'fake')
-    assert.equal(switched.imported[0]!.secretStatus.find((status) => status.slot === 'password')?.configured, true)
-    const exported = await env.kernel.connectionService.exportConnections()
-    const bindings = exported.connections.find((item) => item.name === '多槽连接')?.secretBindings
-    assert.deepEqual(bindings, { password: { kind: 'record' } }, 'the kept record binding is filtered to the target manifest slots')
-    const definition = await env.kernel.resolver.resolve({ connectionId: saved.id })
-    assert.equal(definition.secrets.password, 'kept-password')
-    assert.equal('apiToken' in definition.secrets, false)
+    const saved = await env.kernel.connectionService.save({
+      name: '改地址', driverId: 'fake', productId: 'fake', options: { host: 'old.example' }, readOnly: false,
+      secrets: { password: 'old-password' },
+    })
+    const edited = await env.kernel.connectionService.save({
+      id: saved.id, name: saved.name, driverId: saved.driverId, productId: saved.productId,
+      options: { ...saved.options, host: 'new.example' }, readOnly: saved.readOnly, secretBindings: { password: { kind: 'record' } },
+    })
+    assert.equal(edited.id, saved.id)
+    assert.equal((await env.kernel.resolver.resolve({ connectionId: saved.id })).secrets.password, undefined)
+    assert.equal(await env.credentials.readRecord(credentialRecordKey(saved.id, 'password')), undefined)
+
+    const metadataOnly = await env.kernel.connectionService.save({
+      id: saved.id, name: '改地址', driverId: saved.driverId, productId: saved.productId,
+      options: { ...saved.options, port: 4321 }, readOnly: false, secrets: { password: 'fresh' },
+    })
+    assert.equal(metadataOnly.id, saved.id)
+    const sameTargetRename = await env.kernel.connectionService.save({
+      id: saved.id, name: '只改名称', driverId: saved.driverId, productId: saved.productId,
+      options: metadataOnly.options, readOnly: false,
+    })
+    assert.equal(sameTargetRename.name, '只改名称')
+    assert.equal((await env.kernel.resolver.resolve({ connectionId: saved.id })).secrets.password, 'fresh')
   } finally { await env.close() }
 })

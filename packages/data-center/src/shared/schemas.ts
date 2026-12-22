@@ -71,10 +71,10 @@ export const driverCatalogViewSchema = z.object({
   })) })),
 }) as unknown as z.ZodType<T.DriverCatalogView>
 export const connectionsExportSchema = z.object({
-  format: z.literal('dsh-data-center/connections'), version: z.literal(2), exportedAt: z.number(),
+  format: z.literal('dsh-data-center/connections'), version: z.literal(3), exportedAt: z.number(),
   connections: z.array(z.object({
     name: z.string(), driverId: z.string(), productId: z.string(), options: jsonObjectSchema,
-    secretBindings: z.record(z.string(), secretBindingSchema), readOnly: z.boolean(), environment: z.string().optional(), color: connectionColorSchema,
+    secretSlots: z.array(z.string().min(1)), readOnly: z.boolean(), environment: z.string().optional(), color: connectionColorSchema,
   })),
 }) as unknown as z.ZodType<T.ConnectionsExport>
 export const connectionsImportOptionsSchema = z.object({ overwrite: z.boolean().optional() }) as unknown as z.ZodType<T.ConnectionsImportOptions>
@@ -164,7 +164,7 @@ export const transactionViewSchema = z.object({
   state: z.enum(['active', 'settling', 'disposed', 'lost']), inTransaction: z.boolean(), statementCount: z.number(),
   busy: z.boolean(), createdAt: z.number(), lastUsedAt: z.number(), idleExpiresAt: z.number(), error: failureSchema.optional(),
 }) as unknown as z.ZodType<T.TransactionView>
-export const transactionBeginRequestSchema = z.object({ target: targetRequestSchema, owner: actorSchema, label: z.string().optional() }) as unknown as z.ZodType<T.TransactionBeginRequest>
+export const transactionBeginRequestSchema = z.object({ target: targetRequestSchema, label: z.string().optional() }) as unknown as z.ZodType<T.TransactionBeginRequest>
 export const transactionRefSchema = z.object({ transactionId: z.string() }) as unknown as z.ZodType<T.TransactionRef>
 export const transactionEventSchema = z.object({
   seq: z.number().int().nonnegative(), at: z.number(), type: z.literal('tx/state'), transactionId: z.string(),

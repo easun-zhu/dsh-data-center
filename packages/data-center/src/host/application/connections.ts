@@ -2,21 +2,23 @@
  * Connection CRUD, test, import/export v2, secret binding management and authoritative target
  * resolution (`TargetRequest` → `ResolvedConnection`).
  */
-import { createHmac, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import type { ConnectionDraft, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import { localized, type FieldSpec, type JsonObject, type JsonValue, type ProductManifest } from '@dsh-data-center/driver-sdk/wire'
 import type {
   ConnectionExportItem, ConnectionImportSkip, ConnectionRecord, ConnectionSaveInput, ConnectionTestInput, ConnectionTestResult,
-  ConnectionView, ConnectionsExport, ConnectionsImportOptions, ConnectionsImportResult, DriverCatalogView, EffectiveCapabilities, OwnerRef, TargetRequest, TargetScope,
+  ConnectionView, ConnectionsExport, ConnectionsImportOptions, ConnectionsImportResult, DriverCatalogView, EffectiveCapabilities,
+  SecretBinding, TargetRequest, TargetScope,
 } from '../../shared/types.ts'
 import { DomainError, errorMessage } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
 import type { ConnectionRepository } from '../storage/repositories.ts'
 import {
-  deleteSecretRecord, resolveSecrets, secretStatuses, setSecretRecord, type CredentialStorePort,
+  deleteSecretRecord, resolveSecrets, secretFingerprint, secretStatuses, setSecretRecord, type CredentialStorePort,
 } from '../storage/credentials.ts'
 import type { DriverCatalog } from '../catalog.ts'
-import type { ConnectionManager, ResolvedConnection, RuntimeLogger } from '../runtime/connection-manager.ts'
+import type { ResolvedConnection } from '../runtime/lease-table.ts'
+import type { RuntimeLogger } from '../runtime/environment.ts'
 import type { CapabilityService } from './capabilities.ts'
 
 export function applyManifestDefaults(manifest: ProductManifest, options: JsonObject): JsonObject {
@@ -51,6 +53,23 @@ function validateFields(fields: readonly FieldSpec[], options: JsonObject): stri
     if (typeof value === 'string' && field.pattern !== undefined && !new RegExp(field.pattern).test(value)) issues.push(`${field.key}: invalid format`)
   }
   return issues
+}
+
+/** Stable only inside Host: used for equality, never emitted as an identifier or fingerprint. */
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(',')}]`
+  const object = value as Record<string, unknown>
+  return `{${Object.keys(object).sort().filter((key) => object[key] !== undefined).map((key) => `${JSON.stringify(key)}:${canonicalJson(object[key])}`).join(',')}}`
+}
+
+function sameEndpoint(
+  left: Pick<ConnectionRecord, 'driverId' | 'productId' | 'options'>,
+  right: Pick<ConnectionRecord, 'driverId' | 'productId' | 'options'>,
+): boolean {
+  return left.driverId === right.driverId
+    && left.productId === right.productId
+    && canonicalJson(left.options) === canonicalJson(right.options)
 }
 
 export interface ResolveOptions { readonly bindingRole?: 'primary' | 'comparison' }
@@ -117,7 +136,7 @@ export class ConnectionResolver {
     }
     const values: Record<string, string> = {}
     for (const slot of loaded.manifest.secretSlots) if (secrets[slot.key] !== undefined) values[slot.key] = secrets[slot.key]!
-    const fingerprint = hashSecrets(values)
+    const fingerprint = secretFingerprint(values)
     const namespace = this.defaultNamespace({ options }, loaded.manifest)
     const id = (input.id ?? `test${randomBytes(8).toString('hex')}`) as ConnectionRecord['id']
     const now = Date.now()
@@ -147,19 +166,6 @@ export class ConnectionResolver {
 // Imported late to keep the resolver's public surface compact; credential keys never derive from a name.
 import { credentialRecordKey as credentialKey } from '../storage/credentials.ts'
 
-/**
- * Fingerprint of the resolved secrets for generation identity. Keyed with a salt that lives only in
- * this process: the fingerprint reaches the client inside generationId, and an unkeyed hash of a
- * low-entropy password would let anyone who sees it verify guesses offline. Nothing persists the
- * fingerprint, so a fresh salt per process costs nothing.
- */
-const FINGERPRINT_SALT = randomBytes(32)
-export function hashSecrets(values: Readonly<Record<string, string>>): string {
-  const mac = createHmac('sha256', FINGERPRINT_SALT)
-  for (const key of Object.keys(values).sort()) mac.update(key).update('\0').update(values[key]!).update('\0')
-  return mac.digest('hex')
-}
-
 export interface ConnectionChangedHook { (connectionId: string): Promise<void> }
 
 export class ConnectionService {
@@ -167,15 +173,14 @@ export class ConnectionService {
   readonly #credentials: CredentialStorePort
   readonly #catalog: DriverCatalog
   readonly #resolver: ConnectionResolver
-  readonly #connections: ConnectionManager
   readonly #capabilities: CapabilityService
   readonly #config: () => RuntimeConfig
   readonly #logger: RuntimeLogger
   onChanged?: ConnectionChangedHook
 
-  constructor(records: ConnectionRepository, credentials: CredentialStorePort, catalog: DriverCatalog, resolver: ConnectionResolver, connections: ConnectionManager, capabilities: CapabilityService, config: () => RuntimeConfig, logger: RuntimeLogger = {}) {
+  constructor(records: ConnectionRepository, credentials: CredentialStorePort, catalog: DriverCatalog, resolver: ConnectionResolver, capabilities: CapabilityService, config: () => RuntimeConfig, logger: RuntimeLogger = {}) {
     this.#records = records; this.#credentials = credentials; this.#catalog = catalog; this.#resolver = resolver
-    this.#connections = connections; this.#capabilities = capabilities; this.#config = config; this.#logger = logger
+    this.#capabilities = capabilities; this.#config = config; this.#logger = logger
   }
 
   catalogView(): DriverCatalogView { return this.#catalog.list() }
@@ -213,8 +218,10 @@ export class ConnectionService {
     }
     const id = (existing?.id ?? `c${randomBytes(16).toString('hex')}`) as ConnectionRecord['id']
     const options = manifest === undefined ? input.options : applyManifestDefaults(manifest, input.options)
-    let secretBindings: Record<string, import('../../shared/types.ts').SecretBinding> = { ...(existing?.secretBindings ?? {}) }
-    if (input.secretBindings !== undefined) secretBindings = { ...input.secretBindings }
+    const endpointChanged = existing !== undefined && !sameEndpoint(existing, { driverId: input.driverId, productId: input.productId, options })
+    let secretBindings: Record<string, SecretBinding> = input.secretBindings !== undefined
+      ? { ...input.secretBindings }
+      : endpointChanged || existing === undefined ? {} : { ...existing.secretBindings }
     if (manifest !== undefined) {
       // 1. Validate everything before anything is written: declared slots, field values, product rules.
       //    A failed save must never leave an orphaned credential record behind.
@@ -232,15 +239,37 @@ export class ConnectionService {
         const all = [...issues, ...runtimeIssues.map((issue) => `${issue.path}: ${issue.message}`)]
         if (all.length > 0) throw new DomainError('database/invalid-connection', `The connection fields are invalid: ${all.join('; ')}`, { issues: all })
       }
-      // 2. Only after validation: new secret values first, then removals, then the record.
-      for (const [slot, value] of Object.entries(input.secrets ?? {})) {
-        if (value.length === 0) continue
-        await setSecretRecord(this.#credentials, id, slot, value)
-        secretBindings[slot] = { kind: 'record' }
+      // 2. Decide what may survive before mutating credentials. A record credential belongs to the
+      // endpoint that received it: changing driver, product or options never silently carries it
+      // to a new server. An omitted binding table on such an edit therefore starts empty.
+      const suppliedSecrets = Object.fromEntries(Object.entries(input.secrets ?? {}).filter(([, value]) => value.length > 0))
+      const staleRecordSlots = new Set<string>()
+      for (const [slot, binding] of Object.entries(existing?.secretBindings ?? {})) {
+        if (binding.kind !== 'record') continue
+        const preserved = !endpointChanged
+          && secretBindings[slot]?.kind === 'record'
+          && suppliedSecrets[slot] === undefined
+          && input.clearSecrets?.includes(slot) !== true
+        if (!preserved) staleRecordSlots.add(slot)
+      }
+      for (const [slot, binding] of Object.entries(secretBindings)) {
+        if (binding.kind !== 'record' || suppliedSecrets[slot] !== undefined) continue
+        const preserved = !endpointChanged && existing?.secretBindings[slot]?.kind === 'record'
+        if (!preserved) staleRecordSlots.add(slot)
       }
       for (const slot of input.clearSecrets ?? []) {
-        await deleteSecretRecord(this.#credentials, id, slot)
+        staleRecordSlots.add(slot)
         delete secretBindings[slot]
+      }
+      // Remove credentials that the new binding table no longer references before installing new
+      // values. Thus a `{ kind: record }` placeholder on a changed endpoint is genuinely missing
+      // until the owner supplies a new value; it can never resolve the previous endpoint's secret.
+      for (const slot of staleRecordSlots) await deleteSecretRecord(this.#credentials, id, slot)
+
+      // 3. Install new values after validation and cleanup.
+      for (const [slot, value] of Object.entries(suppliedSecrets)) {
+        await setSecretRecord(this.#credentials, id, slot, value)
+        secretBindings[slot] = { kind: 'record' }
       }
     } else {
       // Missing driver: only envelopes may be edited. Existing options are kept unless explicitly unchanged.
@@ -286,22 +315,22 @@ export class ConnectionService {
   async exportConnections(): Promise<ConnectionsExport> {
     const connections: ConnectionExportItem[] = this.#records.list().map((record) => ({
       name: record.name, driverId: record.driverId, productId: record.productId, options: record.options,
-      secretBindings: record.secretBindings, readOnly: record.readOnly,
+      secretSlots: Object.keys(record.secretBindings).sort(), readOnly: record.readOnly,
       ...(record.environment === undefined ? {} : { environment: record.environment }), color: record.color,
     }))
-    return { format: 'dsh-data-center/connections', version: 2, exportedAt: Date.now(), connections }
+    return { format: 'dsh-data-center/connections', version: 3, exportedAt: Date.now(), connections }
   }
 
   async importConnections(file: ConnectionsExport, options: ConnectionsImportOptions = {}): Promise<ConnectionsImportResult> {
-    if (file.format !== 'dsh-data-center/connections' || file.version !== 2) throw new DomainError('database/bad-request', 'Only connection export format version 2 is accepted.')
+    if (file.format !== 'dsh-data-center/connections' || file.version !== 3) throw new DomainError('database/bad-request', 'Only connection export format version 3 is accepted.')
     const imported: ConnectionView[] = []
     const skipped: ConnectionImportSkip[] = []
     for (const [index, item] of file.connections.entries()) {
       const existing = this.#records.list().find((record) => record.name.toLowerCase() === item.name.toLowerCase())
       if (existing !== undefined && options.overwrite !== true) { skipped.push({ index, name: item.name, reason: 'duplicate-name' }); continue }
-      let declaredSlots: ReadonlySet<string>
+      let loaded: Awaited<ReturnType<DriverCatalog['load']>>
       try {
-        declaredSlots = new Set((await this.#catalog.load(item.driverId, item.productId)).manifest.secretSlots.map((slot) => slot.key))
+        loaded = await this.#catalog.load(item.driverId, item.productId)
       } catch (error) {
         const code = error instanceof DomainError ? error.code : 'database/internal'
         skipped.push({
@@ -310,18 +339,22 @@ export class ConnectionService {
         })
         continue
       }
-      // An import file is not the user naming an environment variable: only record bindings travel, and
-      // they arrive unconfigured. A file claiming `env` refs would otherwise send a host variable to
-      // whatever server the file points at the moment the user tests the connection.
-      // Overwrite used to replace the whole binding table with the incoming record bindings, erasing
-      // existing env bindings and any record bindings the file omitted. Keep the existing bindings the
-      // target manifest still declares, then apply the incoming record bindings on top. Bindings for
-      // slots the target product does not declare are dropped so a product switch passes save's check.
-      const inherited = Object.entries(existing?.secretBindings ?? {}).filter(([slot]) => declaredSlots.has(slot))
-      const incoming = Object.entries(item.secretBindings).filter(([, binding]) => binding.kind === 'record')
-      const secretBindings = Object.fromEntries([...inherited, ...incoming])
       try {
-        // Overwrite keeps the record id, so its credential records (keyed by id + slot) survive the new definition.
+        const declaredSlots = new Set(loaded.manifest.secretSlots.map((slot) => slot.key))
+        if (new Set(item.secretSlots).size !== item.secretSlots.length) throw new DomainError('database/bad-request', 'The imported credential slot list contains duplicates.')
+        const unknown = item.secretSlots.find((slot) => !declaredSlots.has(slot))
+        if (unknown !== undefined) throw new DomainError('database/bad-request', `Unknown secret slot "${unknown}".`)
+        const incomingOptions = applyManifestDefaults(loaded.manifest, item.options)
+        const sameTarget = existing !== undefined && sameEndpoint(existing, {
+          driverId: item.driverId, productId: item.productId, options: incomingOptions,
+        })
+        // Files declare slots, never bindings. On an unchanged endpoint an already configured Host
+        // record or env binding may remain attached by the Host itself; on any endpoint change all
+        // old secrets are discarded and declared slots arrive unconfigured.
+        const secretBindings = Object.fromEntries(item.secretSlots.map((slot): [string, SecretBinding] => [
+          slot,
+          sameTarget ? existing.secretBindings[slot] ?? { kind: 'record' } : { kind: 'record' },
+        ]))
         const record = await this.save({
           ...(existing === undefined ? {} : { id: existing.id }),
           name: item.name, driverId: item.driverId, productId: item.productId, options: item.options, readOnly: item.readOnly,
@@ -352,8 +385,4 @@ export class ConnectionService {
     return ids
   }
 
-  async acquireProbe(definition: ResolvedConnection, owner: OwnerRef, signal?: AbortSignal) {
-    const lease = await this.#connections.acquire(definition, 'probe', owner, signal)
-    return lease
-  }
 }

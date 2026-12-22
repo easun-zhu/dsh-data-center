@@ -101,7 +101,7 @@ test('generated client always passes both positional arguments and accepts expli
       importConnections: (...args: unknown[]) => { calls.push(args); return { ok: true, value: { imported: [], skipped: [] } } },
     },
   })
-  const file = { format: 'dsh-data-center/connections' as const, version: 2 as const, exportedAt: 0, connections: [] }
+  const file = { format: 'dsh-data-center/connections' as const, version: 3 as const, exportedAt: 0, connections: [] }
   const connectionId = 'c1' as Parameters<typeof api.connectConnection>[0]
   await api.connectConnection(connectionId, undefined)
   await api.importConnections(file, undefined)

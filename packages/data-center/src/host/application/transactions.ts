@@ -17,9 +17,9 @@ export class TransactionService {
     this.#capabilities.assertSupported(capabilities, 'transaction.managed')
     return this.#transactions.begin(definition, owner)
   }
-  get(id: TransactionId): TransactionView | undefined { return this.#transactions.get(id) }
-  list(): readonly TransactionView[] { return this.#transactions.list() }
-  watch(afterSeq: number, signal: AbortSignal): AsyncIterable<TransactionEvent> { return this.#transactions.watch(afterSeq, signal) }
-  commit(id: TransactionId): Promise<TransactionView> { return this.#transactions.commit(id) }
-  rollback(id: TransactionId): Promise<TransactionView> { return this.#transactions.rollback(id) }
+  get(id: TransactionId, requester?: OwnerRef): TransactionView | undefined { return this.#transactions.get(id, requester) }
+  list(requester?: OwnerRef): readonly TransactionView[] { return this.#transactions.list(requester) }
+  watch(afterSeq: number, signal: AbortSignal, requester?: OwnerRef): AsyncIterable<TransactionEvent> { return this.#transactions.watch(afterSeq, signal, requester) }
+  commit(id: TransactionId, requester?: OwnerRef): Promise<TransactionView> { return this.#transactions.commit(id, requester) }
+  rollback(id: TransactionId, requester?: OwnerRef): Promise<TransactionView> { return this.#transactions.rollback(id, requester) }
 }
