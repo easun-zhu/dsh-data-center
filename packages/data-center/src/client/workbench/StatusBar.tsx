@@ -1,5 +1,6 @@
 /** Bottom status bar, same order as the original: connection · transaction · run · rows · release note. */
 import type { ReactNode } from 'react'
+import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { selectActiveDetail, selectActiveSqlTab } from '../store/editorStore.ts'
 import { selectActiveForTab } from '../store/transactionStore.ts'
@@ -8,7 +9,17 @@ import { useWorkbench } from './bridge.ts'
 import { connectionAddress, formatDuration, transactionErrorForTab } from './helpers.ts'
 import { statementsOf, terminalOf } from '../store/runStore.ts'
 
-const STATE_LABEL: Readonly<Record<string, string>> = { completed: '已完成', failed: '失败', cancelled: '已取消', queued: '排队中', stopping: '正在停止…', running: '执行中' }
+function stateLabelOf(state: string): string {
+  switch (state) {
+    case 'completed': return t('已完成')
+    case 'failed': return t('失败')
+    case 'cancelled': return t('已取消')
+    case 'queued': return t('排队中')
+    case 'stopping': return t('正在停止…')
+    case 'running': return t('执行中')
+    default: return state
+  }
+}
 
 export function StatusBar(): ReactNode {
   const { stores } = useWorkbench()
@@ -34,19 +45,19 @@ export function StatusBar(): ReactNode {
   const duration = terminal !== undefined ? statements.reduce((sum, statement) => sum + (statement.durationMs ?? 0), 0) : undefined
   const rows = runResults.reduce((sum, result) => sum + result.rows.length, 0)
   const expected = runResults.reduce((sum, result) => sum + result.info.rowCount, 0)
-  const stateLabel = run === undefined ? undefined : STATE_LABEL[run.state] ?? run.state
+  const stateLabel = run === undefined ? undefined : stateLabelOf(run.state)
   const lease = terminal?.leaseDisposition
   return (
     <div className="dc-statusbar" role="status" aria-live="polite" data-dc-statusbar="">
-      <span data-dc-status-connection="">{connection === undefined ? '未选择连接' : `${connection.name} · ${connectionAddress(connection, drivers)}`}</span>
-      {transaction !== undefined && <span data-dc-status-tx="">事务：{transaction.statementCount} 条语句{transaction.busy ? ' · busy' : ''}</span>}
-      {transaction === undefined && manual && sqlTab !== undefined && <span className="dc-muted" data-dc-status-tx="manual">手动提交</span>}
-      {txError?.error !== undefined && <span className="dc-error" data-dc-status-tx-error="" title={txError.error.message}>事务错误：{txError.error.message}</span>}
+      <span data-dc-status-connection="">{connection === undefined ? t('未选择连接') : `${connection.name} · ${connectionAddress(connection, drivers)}`}</span>
+      {transaction !== undefined && <span data-dc-status-tx="">{t('事务：{count} 条语句', { count: transaction.statementCount })}{transaction.busy ? ' · busy' : ''}</span>}
+      {transaction === undefined && manual && sqlTab !== undefined && <span className="dc-muted" data-dc-status-tx="manual">{t('手动提交')}</span>}
+      {txError?.error !== undefined && <span className="dc-error" data-dc-status-tx-error="" title={txError.error.message}>{t('事务错误：{message}', { message: txError.error.message })}</span>}
       {stateLabel !== undefined && <span data-dc-run-state={run?.state}>{stateLabel}</span>}
-      {duration !== undefined && duration > 0 && <span className="dc-muted" data-dc-status-duration="">耗时 {formatDuration(duration)}</span>}
-      {run !== undefined && <span className="dc-muted" data-dc-status-rows="">已取回 {rows} 行{expected > rows ? ` / 首轮 ${expected} 行` : ''}</span>}
-      {runResults.some((result) => result.info.truncated.length > 0) && <span className="dc-warn">结果已截断</span>}
-      {lease !== undefined && lease !== 'released' && <span className="dc-warn" title="Host 事件中的 leaseDisposition">租约：{lease}</span>}
+      {duration !== undefined && duration > 0 && <span className="dc-muted" data-dc-status-duration="">{t('耗时 {duration}', { duration: formatDuration(duration) })}</span>}
+      {run !== undefined && <span className="dc-muted" data-dc-status-rows="">{expected > rows ? t('已取回 {rows} 行 / 首轮 {expected} 行', { rows, expected }) : t('已取回 {rows} 行', { rows })}</span>}
+      {runResults.some((result) => result.info.truncated.length > 0) && <span className="dc-warn">{t('结果已截断')}</span>}
+      {lease !== undefined && lease !== 'released' && <span className="dc-warn" title={t('Host 事件中的 leaseDisposition')}>{t('租约：{lease}', { lease })}</span>}
     </div>
   )
 }

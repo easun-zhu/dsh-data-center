@@ -6,6 +6,7 @@
 import { useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ExportTaskRequest, RunId } from '../../shared/types.ts'
 import { toUiError } from '../api.ts'
+import { t } from '../i18n.ts'
 import { sameArray, useStoreSelector } from '../store/react.ts'
 import { selectActiveSqlTab } from '../store/editorStore.ts'
 import { useWorkbench } from './bridge.ts'
@@ -19,7 +20,7 @@ import { TasksPanel } from './TasksPanel.tsx'
 import { isRunLive } from './view-model.ts'
 import { errorText, panelProps, SPLITTER_STEP, Splitter, TabList, type TabItem } from './ui.tsx'
 import { statementsOf, terminalOf } from '../store/runStore.ts'
-import { parseRowsPerInsert, ROWS_PER_INSERT_DEFAULT, ROWS_PER_INSERT_ISSUE } from '../store/taskStore.ts'
+import { parseRowsPerInsert, ROWS_PER_INSERT_DEFAULT, ROWS_PER_INSERT_MAX, ROWS_PER_INSERT_MIN } from '../store/taskStore.ts'
 
 function shareOf(raw: string | undefined): number { const n = Number(raw); return raw !== undefined && raw !== '' && Number.isFinite(n) ? Math.min(0.85, Math.max(0.15, n)) : 0.45 }
 const NO_DISMISSED: ReadonlySet<string> = new Set()
@@ -111,7 +112,7 @@ export function ResultPane(): ReactNode {
   const clear = (): void => { runs.clear(tabId); ui.setOverlay(undefined) }
   const pane = (children: ReactNode): ReactNode => (
     <>
-      <Splitter orientation="horizontal" label="拖动调整结果区高度" testId="data-dc-results-splitter"
+      <Splitter orientation="horizontal" label={t('拖动调整结果区高度')} testId="data-dc-results-splitter"
         style={{ position: 'relative', flex: 'none', height: 6, marginTop: -3, marginBottom: -3, zIndex: 2 }}
         onDragStart={() => { const element = paneRef.current; geometry.current = { pane: element?.getBoundingClientRect().height ?? 0, column: element?.parentElement?.clientHeight ?? 0 } }}
         onDrag={(dy) => { if (geometry.current.column > 0) preferences.setLayoutValue('resultsShare', String(Math.min(0.85, Math.max(0.15, (geometry.current.pane - dy) / geometry.current.column)))) }}
@@ -121,7 +122,7 @@ export function ResultPane(): ReactNode {
   )
   const bar = (
     <div style={{ display: 'flex', alignItems: 'center', gap: 2, padding: '2px 6px 0', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', flex: 'none' }}>
-      {visibleTabs.length > 0 ? <TabList label="结果" activeId={visibleKey} onSelect={(id) => { ui.setOverlay(undefined); setChoice({ ...current, key: id }) }} onClose={onCloseTab} style={{ display: 'flex', alignItems: 'center', gap: 2, minWidth: 0 }} tabs={visibleTabs} /> : <span style={{ flex: 1 }} />}
+      {visibleTabs.length > 0 ? <TabList label={t('结果')} activeId={visibleKey} onSelect={(id) => { ui.setOverlay(undefined); setChoice({ ...current, key: id }) }} onClose={onCloseTab} style={{ display: 'flex', alignItems: 'center', gap: 2, minWidth: 0 }} tabs={visibleTabs} /> : <span style={{ flex: 1 }} />}
       <span style={{ marginLeft: 'auto' }} />
       {runResults.length > 0 && (
         <select className="dc-input" value="" onChange={(event) => {
@@ -129,26 +130,26 @@ export function ResultPane(): ReactNode {
           event.currentTarget.value = ''
           if (value === 'insert') { setInsertTable(''); setInsertTableName(''); setRowsPerInsertText(String(ROWS_PER_INSERT_DEFAULT)); return }
           if (value !== '') exportTask(value)
-        }} style={{ width: 'auto', padding: '0 6px', marginLeft: 4 }} title={exportReason ?? '由 Host 另起任务流式导出；CSV / JSON / JSONL / INSERT 任务产物可重新下载'} data-dc-export="" disabled={exportReason !== undefined}>
-          <option value="">导出</option><optgroup label="导出为后台任务（可离开页面）"><option value="csv">CSV</option><option value="json">JSON</option><option value="jsonl">JSONL</option><option value="insert">INSERT 语句…</option></optgroup>
+        }} style={{ width: 'auto', padding: '0 6px', marginLeft: 4 }} title={exportReason ?? t('由 Host 另起任务流式导出；CSV / JSON / JSONL / INSERT 任务产物可重新下载')} data-dc-export="" disabled={exportReason !== undefined}>
+          <option value="">{t('导出')}</option><optgroup label={t('导出为后台任务（可离开页面）')}><option value="csv">CSV</option><option value="json">JSON</option><option value="jsonl">JSONL</option><option value="insert">{t('INSERT 语句…')}</option></optgroup>
         </select>
       )}
       {insertTable !== undefined && (
         <span style={{ ...{ display: 'inline-flex', alignItems: 'center', gap: 4 } as React.CSSProperties, marginLeft: 4 }} data-dc-export-insert="">
-          <input className="dc-input" style={{ width: 160, padding: '0 6px' }} placeholder="INSERT 目标表名，如 app.items" aria-label="INSERT 目标表名" value={insertTableName} onChange={(event) => setInsertTableName(event.target.value)}
+          <input className="dc-input" style={{ width: 160, padding: '0 6px' }} placeholder={t('INSERT 目标表名，如 app.items')} aria-label={t('INSERT 目标表名')} value={insertTableName} onChange={(event) => setInsertTableName(event.target.value)}
             onKeyDown={(event) => { if (event.key === 'Enter') submitInsert(); if (event.key === 'Escape') setInsertTable(undefined) }} autoFocus />
-          <input className="dc-input" style={{ width: 92, padding: '0 6px' }} placeholder="每批 100 行" aria-label="每批 INSERT 行数" inputMode="numeric" value={rowsPerInsertText}
-            onChange={(event) => setRowsPerInsertText(event.target.value)} title={`每条 INSERT 语句包含的行数（${ROWS_PER_INSERT_DEFAULT} 为默认值，允许 1–1000 的整数）`}
+          <input className="dc-input" style={{ width: 92, padding: '0 6px' }} placeholder={t('每批 100 行')} aria-label={t('每批 INSERT 行数')} inputMode="numeric" value={rowsPerInsertText}
+            onChange={(event) => setRowsPerInsertText(event.target.value)} title={t('每条 INSERT 语句包含的行数（{default} 为默认值，允许 1–1000 的整数）', { default: ROWS_PER_INSERT_DEFAULT })}
             aria-invalid={rowsPerInsert === undefined} aria-describedby={rowsPerInsert === undefined ? 'dc-export-rows-issue' : undefined}
             onKeyDown={(event) => { if (event.key === 'Enter') submitInsert(); if (event.key === 'Escape') setInsertTable(undefined) }} data-dc-export-rows-per-insert="" />
-          {rowsPerInsert === undefined && <span id="dc-export-rows-issue" className="dc-error" role="alert" style={{ whiteSpace: 'nowrap' }} data-dc-export-rows-error="">{ROWS_PER_INSERT_ISSUE}</span>}
-          <button type="button" className="dc-btn" style={{ padding: '0 8px' }} disabled={insertTableName.trim() === '' || rowsPerInsert === undefined} onClick={submitInsert} data-dc-export-insert-submit="">导出</button>
-          <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => setInsertTable(undefined)}>取消</button>
+          {rowsPerInsert === undefined && <span id="dc-export-rows-issue" className="dc-error" role="alert" style={{ whiteSpace: 'nowrap' }} data-dc-export-rows-error="">{t('每批 INSERT 行数须为 {min}–{max} 的整数', { min: ROWS_PER_INSERT_MIN, max: ROWS_PER_INSERT_MAX })}</span>}
+          <button type="button" className="dc-btn" style={{ padding: '0 8px' }} disabled={insertTableName.trim() === '' || rowsPerInsert === undefined} onClick={submitInsert} data-dc-export-insert-submit="">{t('导出')}</button>
+          <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => setInsertTable(undefined)}>{t('取消')}</button>
         </span>
       )}
-      <button type="button" className={`dc-btn dc-btn-ghost${overlay === 'history' ? ' dc-tab-active' : ''}`} style={{ padding: '0 8px', marginLeft: 4 }} aria-pressed={overlay === 'history'} onClick={() => ui.toggleOverlay('history')} title="你手动运行过的 SQL（本机存储；在设置里可关闭或清空）" data-dc-history-toggle="">历史</button>
-      <button type="button" className={`dc-btn dc-btn-ghost${overlay === 'tasks' ? ' dc-tab-active' : ''}`} style={{ padding: '0 8px' }} aria-pressed={overlay === 'tasks'} onClick={() => ui.toggleOverlay('tasks')} title="导出任务与产物（Host 后台任务）" data-dc-tasks-toggle="">任务</button>
-      <button type="button" className="dc-btn dc-btn-danger" style={{ marginLeft: 4 }} onClick={clear} disabled={runView === undefined || running || overlay !== undefined} title="释放并关闭这个标签当前的结果与执行计划" data-dc-results-clear="">清空</button>
+      <button type="button" className={`dc-btn dc-btn-ghost${overlay === 'history' ? ' dc-tab-active' : ''}`} style={{ padding: '0 8px', marginLeft: 4 }} aria-pressed={overlay === 'history'} onClick={() => ui.toggleOverlay('history')} title={t('你手动运行过的 SQL（本机存储；在设置里可关闭或清空）')} data-dc-history-toggle="">{t('历史')}</button>
+      <button type="button" className={`dc-btn dc-btn-ghost${overlay === 'tasks' ? ' dc-tab-active' : ''}`} style={{ padding: '0 8px' }} aria-pressed={overlay === 'tasks'} onClick={() => ui.toggleOverlay('tasks')} title={t('导出任务与产物（Host 后台任务）')} data-dc-tasks-toggle="">{t('任务')}</button>
+      <button type="button" className="dc-btn dc-btn-danger" style={{ marginLeft: 4 }} onClick={clear} disabled={runView === undefined || running || overlay !== undefined} title={t('释放并关闭这个标签当前的结果与执行计划')} data-dc-results-clear="">{t('清空')}</button>
     </div>
   )
   if (overlay === 'history') return pane(<>{bar}<HistoryPanel onClose={() => ui.setOverlay(undefined)} /></>)
@@ -158,8 +159,8 @@ export function ResultPane(): ReactNode {
     <>
       {bar}
       {error !== undefined && <div className="dc-error" style={{ padding: '4px 10px', flex: 'none' }} role="alert" data-dc-run-error="">{errorText(error)}</div>}
-      {running && runResults.length === 0 && <div className="dc-muted" style={{ padding: '6px 10px', flex: 'none' }} role="status" data-dc-run-pending="">{runState === 'stopping' ? '正在停止…' : '执行中…'}</div>}
-      {noResultView && !running && runResults.length === 0 && plan === undefined && error === undefined && <div className="dc-muted" style={{ padding: '6px 10px', flex: 'none' }}>没有可显示的结果。</div>}
+      {running && runResults.length === 0 && <div className="dc-muted" style={{ padding: '6px 10px', flex: 'none' }} role="status" data-dc-run-pending="">{runState === 'stopping' ? t('正在停止…') : t('执行中…')}</div>}
+      {noResultView && !running && runResults.length === 0 && plan === undefined && error === undefined && <div className="dc-muted" style={{ padding: '6px 10px', flex: 'none' }}>{t('没有可显示的结果。')}</div>}
       {!noResultView && (
         <div {...panelProps(visibleKey)} style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }} data-dc-result-panel={visibleKey}>
           {resultViewRegistry.get(activeContribution.kind)?.render(activeItem, ctx)}

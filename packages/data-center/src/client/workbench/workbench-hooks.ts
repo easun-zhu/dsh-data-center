@@ -9,6 +9,7 @@ import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react'
 import type { DiagnosticsView, DriverCatalogView, MetricsSnapshot } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
 import type { DatabaseApi } from '../generated-api.ts'
+import { t } from '../i18n.ts'
 import { useStoreState } from '../store/react.ts'
 import { createStateStore, Sequence, type StateStore } from '../store/store.ts'
 import type { WorkbenchStores } from '../store/workbenchStores.ts'
@@ -27,13 +28,13 @@ export function useConnectionMenu(stores: WorkbenchStores): void {
       const connecting = state.connecting[connection.id] === true
       return [
         connected
-          ? { id: 'disconnect', label: '断开连接', run: () => { void stores.connections.disconnect(connection.id) } }
-          : { id: 'connect', label: connecting ? '正在连接…' : '连接', disabled: connecting, run: () => { stores.editor.selectConnection(connection.id) } },
-        ...(connected ? [{ id: 'refresh', label: '刷新连接状态', run: () => { void stores.refreshConnection(connection.id) } }] : []),
-        { id: 'open', label: '打开对象浏览', run: () => { stores.editor.selectConnection(connection.id); stores.editor.openDetail(connection.id) } },
-        { id: 'new-sql', label: '新建 SQL 标签', run: () => { stores.editor.selectConnection(connection.id); stores.editor.createTab(connection) } },
-        { id: 'edit', label: '编辑', run: () => { stores.editor.selectConnection(connection.id); requestConnectionDialog('edit', connection.id) } },
-        { id: 'delete', label: '删除', danger: true, separatorBefore: true, run: () => requestConnectionDialog('delete', connection.id) },
+          ? { id: 'disconnect', label: t('断开连接'), run: () => { void stores.connections.disconnect(connection.id) } }
+          : { id: 'connect', label: connecting ? t('正在连接…') : t('连接'), disabled: connecting, run: () => { stores.editor.selectConnection(connection.id) } },
+        ...(connected ? [{ id: 'refresh', label: t('刷新连接状态'), run: () => { void stores.refreshConnection(connection.id) } }] : []),
+        { id: 'open', label: t('打开对象浏览'), run: () => { stores.editor.selectConnection(connection.id); stores.editor.openDetail(connection.id) } },
+        { id: 'new-sql', label: t('新建 SQL 标签'), run: () => { stores.editor.selectConnection(connection.id); stores.editor.createTab(connection) } },
+        { id: 'edit', label: t('编辑'), run: () => { stores.editor.selectConnection(connection.id); requestConnectionDialog('edit', connection.id) } },
+        { id: 'delete', label: t('删除'), danger: true, separatorBefore: true, run: () => requestConnectionDialog('delete', connection.id) },
       ]
     },
   }), [stores])
@@ -211,7 +212,12 @@ export interface DiagnosticsRows {
   readonly version: string
 }
 
-export const DIAGNOSTICS_GROUPS = { sessions: '会话', runs: '运行', resources: '资源', counters: '计数器' } as const
+export const DIAGNOSTICS_GROUPS = {
+  get sessions(): string { return t('会话') },
+  get runs(): string { return t('运行') },
+  get resources(): string { return t('资源') },
+  get counters(): string { return t('计数器') },
+} as const
 
 const count = (value: number): string => String(value)
 
@@ -222,16 +228,16 @@ export function diagnosticsRows(view: DiagnosticsView): DiagnosticsRows {
   return {
     sampledAt: metrics.at,
     metrics: [
-      { key: 'openSessions', group: sessions, label: '打开的会话', value: count(metrics.openSessions) },
-      { key: 'busySessions', group: sessions, label: '忙碌会话', value: count(metrics.busySessions) },
-      { key: 'idleSessions', group: sessions, label: '空闲会话', value: count(metrics.idleSessions) },
-      { key: 'zombieSessions', group: sessions, label: '僵尸会话', value: count(metrics.zombieSessions) },
-      { key: 'activeRuns', group: runs, label: '活动运行', value: count(metrics.activeRuns) },
-      { key: 'queuedRuns', group: runs, label: '排队运行', value: count(metrics.queuedRuns) },
-      { key: 'resultSources', group: resources, label: '结果源', value: count(metrics.resultSources) },
-      { key: 'activeTransactions', group: resources, label: '活动事务', value: count(metrics.activeTransactions) },
-      { key: 'taskQueue', group: resources, label: '任务队列', value: count(metrics.taskQueue) },
-      { key: 'generations', group: resources, label: 'generation 数', value: count(metrics.generations.length) },
+      { key: 'openSessions', group: sessions, label: t('打开的会话'), value: count(metrics.openSessions) },
+      { key: 'busySessions', group: sessions, label: t('忙碌会话'), value: count(metrics.busySessions) },
+      { key: 'idleSessions', group: sessions, label: t('空闲会话'), value: count(metrics.idleSessions) },
+      { key: 'zombieSessions', group: sessions, label: t('僵尸会话'), value: count(metrics.zombieSessions) },
+      { key: 'activeRuns', group: runs, label: t('活动运行'), value: count(metrics.activeRuns) },
+      { key: 'queuedRuns', group: runs, label: t('排队运行'), value: count(metrics.queuedRuns) },
+      { key: 'resultSources', group: resources, label: t('结果源'), value: count(metrics.resultSources) },
+      { key: 'activeTransactions', group: resources, label: t('活动事务'), value: count(metrics.activeTransactions) },
+      { key: 'taskQueue', group: resources, label: t('任务队列'), value: count(metrics.taskQueue) },
+      { key: 'generations', group: resources, label: t('generation 数'), value: count(metrics.generations.length) },
     ],
     generations: metrics.generations.map((generation) => ({ id: generation.id, connectionId: generation.connectionId, state: generation.state, leases: generation.leases })),
     counters: sortedCounters(metrics.counters),
@@ -256,6 +262,6 @@ function driverRows(catalog: DriverCatalogView): readonly DriverRow[] {
     id: pack.id,
     version: pack.version,
     label: localized(pack.label) || pack.id,
-    products: pack.products.map((product) => localized(product.manifest.label) || product.manifest.id).join('、'),
+    products: pack.products.map((product) => localized(product.manifest.label) || product.manifest.id).join(t('、')),
   }))
 }

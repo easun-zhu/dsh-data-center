@@ -4,6 +4,7 @@ import type { CellValue, ColumnMetadata, ObjectDescription, SqlAuthoringProfile 
 import { compareCells, displayValue, parseEditText } from '@dsh-data-center/driver-sdk/cells'
 import type { EditOperation, RunEvent, RunId, TableEditPreview, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
+import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { clearedCell, columnLockReason, editErrorText, featureReason, isSupported, moveCell, rowMatchesFilter, targetKey, type GridKey } from './helpers.ts'
@@ -135,9 +136,9 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
         if (terminal === undefined) {
           const latest = await api.runStatus(runId, 0)
           if (latest.run.terminal !== undefined) terminal = latest.run.terminal
-          if (terminal === undefined) throw new Error(`读取表数据未完成：${latest.run.state}`)
+          if (terminal === undefined) throw new Error(t('读取表数据未完成：{state}', { state: latest.run.state }))
         }
-        if (terminal.state !== 'completed') throw new Error(terminal.error?.message ?? `读取表数据${terminal.state === 'cancelled' ? '被取消' : '失败'}。`)
+        if (terminal.state !== 'completed') throw new Error(terminal.error?.message ?? (terminal.state === 'cancelled' ? t('读取表数据被取消。') : t('读取表数据失败。')))
         const resultId = terminal.resultIds[0]
         if (resultId === undefined) { setRows([]); return }
         const page = await api.resultPage({ resultId, offset: 0, limit: EDIT_ROWS })
@@ -153,9 +154,9 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
     return () => { cancelled = true; if (!finished) { controller?.abort(); if (runId !== undefined) void api.cancelRun(runId).catch(() => undefined) } }
   }, [targetId, refKey, reload, supported, hasAnyIdentity, authoring])
 
-  if (!supported) return <div className="dc-muted" style={{ padding: 10 }}>数据编辑不可用：{featureReason(snapshot.capabilities.features['data.edit']) ?? '未声明 data.edit'}</div>
-  if (authoring === undefined) return <div className="dc-muted" style={{ padding: 10 }}>缺少 SQL 方言信息，无法读取表数据。</div>
-  if (!hasAnyIdentity) return <div className="dc-muted" style={{ padding: 10 }} data-dc-edit-no-key="">该对象没有主键、rowid 或非空唯一键，Host 已将其视为只读。表数据不会载入编辑网格。</div>
+  if (!supported) return <div className="dc-muted" style={{ padding: 10 }}>{t('数据编辑不可用：{reason}', { reason: featureReason(snapshot.capabilities.features['data.edit']) ?? t('未声明 data.edit') })}</div>
+  if (authoring === undefined) return <div className="dc-muted" style={{ padding: 10 }}>{t('缺少 SQL 方言信息，无法读取表数据。')}</div>
+  if (!hasAnyIdentity) return <div className="dc-muted" style={{ padding: 10 }} data-dc-edit-no-key="">{t('该对象没有主键、rowid 或非空唯一键，Host 已将其视为只读。表数据不会载入编辑网格。')}</div>
 
   const changedCells = rows.reduce((count, row) => row.original === undefined || row.deleted ? count : count + editableIndexes.filter(({ index }) => !cellEq(row.original![index], row.values[index])).length, 0)
   const deletedCount = rows.filter((row) => row.deleted).length
@@ -190,11 +191,11 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
         if (row.deleted) continue
         const values: Record<string, CellValue> = {}
         for (const { column, index } of editableIndexes) { const cell = row.values[index]; if (cell !== undefined) values[column.name] = cell }
-        if (Object.keys(values).length === 0) { setError({ code: 'client/validation', message: '新增行至少需要填写一个可编辑列。' }); return undefined }
+        if (Object.keys(values).length === 0) { setError({ code: 'client/validation', message: t('新增行至少需要填写一个可编辑列。') }); return undefined }
         result.push({ kind: 'insert', values }); continue
       }
       const key = keyOf(row.original)
-      if (key === undefined) { setError({ code: 'client/validation', message: '原始行的行标识为空，无法生成修改语句。' }); return undefined }
+      if (key === undefined) { setError({ code: 'client/validation', message: t('原始行的行标识为空，无法生成修改语句。') }); return undefined }
       if (row.deleted) { result.push({ kind: 'delete', key, expected: expectedOf(row.original) }); continue }
       const values: Record<string, CellValue> = {}
       for (const { column, index } of editableIndexes) { const cell = row.values[index]; if (cell !== undefined && !cellEq(row.original[index], cell)) values[column.name] = cell }
@@ -205,7 +206,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
   const previewChanges = async (): Promise<void> => {
     setError(undefined); setNotice(''); setPreview(undefined)
     const list = operations(); if (list === undefined) return
-    if (list.length === 0) { setError({ code: 'client/validation', message: '还没有任何更改。' }); return }
+    if (list.length === 0) { setError({ code: 'client/validation', message: t('还没有任何更改。') }); return }
     setBusy(true)
     try {
       const batch = { target, object: description.ref, operations: list, ...(implicitIdentity ? {} : { confirmedKey: identityColumns }) }
@@ -219,18 +220,18 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
   }
   const applyChanges = async (): Promise<void> => {
     if (preview === undefined) return
-    const accepted = await stores.ui.confirm({ title: '应用数据修改', confirmLabel: '应用修改', cancelLabel: '取消', danger: true, lines: ['这会实际修改数据库。', '应用仅在预览摘要匹配且同一 generation 时执行一次，是否继续？'] })
+    const accepted = await stores.ui.confirm({ title: t('应用数据修改'), confirmLabel: t('应用修改'), cancelLabel: t('取消'), danger: true, lines: [t('这会实际修改数据库。'), t('应用仅在预览摘要匹配且同一 generation 时执行一次，是否继续？')] })
     if (!accepted) return
     setBusy(true); setError(undefined)
     try {
       const result = await api.applyEdit({ previewId: preview.previewId, digest: preview.digest })
-      setNotice(`已应用，影响 ${result.affectedRows} 行（replayed=${String(result.replayed)}）。`); setPreview(undefined); setEditor(undefined)
+      setNotice(t('已应用，影响 {rows} 行（replayed={replayed}）。', { rows: result.affectedRows, replayed: String(result.replayed) })); setPreview(undefined); setEditor(undefined)
       setReload((value) => value + 1)
     } catch (cause) {
       const uiError = toUiError(cause); setError(uiError)
       if (uiError.code.endsWith('approval-stale') || uiError.code.endsWith('approval-required')) setPreview(undefined)
       // A conflict leaves the edits in place: the user compares with the fresh row and re-applies or discards.
-      if (uiError.code.endsWith('edit-conflict')) { setPreview(undefined); setError({ ...uiError, message: `${uiError.message} 点「刷新数据」查看最新行；当前修改仍保留，可重新预览或放弃。` }) }
+      if (uiError.code.endsWith('edit-conflict')) { setPreview(undefined); setError({ ...uiError, message: t('{message} 点「刷新数据」查看最新行；当前修改仍保留，可重新预览或放弃。', { message: uiError.message }) }) }
       if (uiError.code.endsWith('row-key-required') || uiError.code.endsWith('row-key-invalid')) { setConfirmedKey(undefined); setPreview(undefined) }
     } finally { setBusy(false) }
   }
@@ -243,7 +244,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
     const column = description.columns[editor.column]
     if (column === undefined) { setEditor(undefined); return true }
     const parsed = parseEditText(editor.text, column)
-    if (parsed === undefined) { setEditor({ ...editor, invalid: true }); setError({ code: 'client/validation', message: `无法把输入解析为 ${column.logicalType}（列 ${column.name}）。文本请直接输入；NULL 输入 NULL；JSON 需合法文档。` }); return false }
+    if (parsed === undefined) { setEditor({ ...editor, invalid: true }); setError({ code: 'client/validation', message: t('无法把输入解析为 {type}（列 {column}）。文本请直接输入；NULL 输入 NULL；JSON 需合法文档。', { type: column.logicalType, column: column.name }) }); return false }
     setRows((current) => current.map((row) => {
       if (row.key !== editor.rowKey) return row
       const values = [...row.values]; values[editor.column] = parsed
@@ -262,7 +263,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
     const column = description.columns[longEditor.column]
     if (column === undefined) { setLongEditor(undefined); return }
     const parsed = parseEditText(longEditor.text, column)
-    if (parsed === undefined) { setLongEditor({ ...longEditor, invalid: true }); setError({ code: 'client/validation', message: `无法把长值内容解析为 ${column.logicalType}（列 ${column.name}）。` }); return }
+    if (parsed === undefined) { setLongEditor({ ...longEditor, invalid: true }); setError({ code: 'client/validation', message: t('无法把长值内容解析为 {type}（列 {column}）。', { type: column.logicalType, column: column.name }) }); return }
     setRows((current) => current.map((row) => {
       if (row.key !== longEditor.rowKey) return row
       const values = [...row.values]; values[longEditor.column] = parsed
@@ -277,41 +278,41 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
 
   return (
     <div style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 6 }} data-dc-object-edit="">
-      <div className="dc-muted">每页最多载入 {EDIT_ROWS} 行。双击可编辑单元格，修改 / 新增 / 删除会合并为一次预览，并在同一个 Host 事务中原子应用；无稳定行身份的列与生成列不会被当作可更新值。</div>
+      <div className="dc-muted">{t('每页最多载入 {rows} 行。双击可编辑单元格，修改 / 新增 / 删除会合并为一次预览，并在同一个 Host 事务中原子应用；无稳定行身份的列与生成列不会被当作可更新值。', { rows: EDIT_ROWS })}</div>
       {!implicitIdentity && confirmedCandidate === undefined && (
-        <div data-dc-edit-key-required="" role="region" aria-label="确认行定位唯一键" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', padding: '6px 8px', border: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-state-warn-primary, var(--dsw-alias-border-l3))', borderRadius: 6 }}>
-          <span>该表没有主键或 rowid。请先选择用于定位要修改 / 删除行的非空唯一键；确认前编辑网格只读：</span>
+        <div data-dc-edit-key-required="" role="region" aria-label={t('确认行定位唯一键')} style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', padding: '6px 8px', border: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-state-warn-primary, var(--dsw-alias-border-l3))', borderRadius: 6 }}>
+          <span>{t('该表没有主键或 rowid。请先选择用于定位要修改 / 删除行的非空唯一键；确认前编辑网格只读：')}</span>
           {candidates.map((candidate) => (
             <button key={candidate.index} type="button" className="dc-btn" disabled={busy}
               onClick={() => { setConfirmedKey([...candidate.columns]); setPreview(undefined); setEditor(undefined); setError(undefined); setNotice('') }}
-              data-dc-edit-confirm-key={candidate.columns.join(',')}>{`使用唯一键 ${candidate.index}（${candidate.columns.join(', ')}）`}</button>
+              data-dc-edit-confirm-key={candidate.columns.join(',')}>{t('使用唯一键 {index}（{columns}）', { index: candidate.index, columns: candidate.columns.join(', ') })}</button>
           ))}
         </div>
       )}
       {!implicitIdentity && confirmedCandidate !== undefined && (
         <div data-dc-edit-key-confirmed="" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-          <span className="dc-muted">当前行定位键：{confirmedCandidate.index}（{confirmedCandidate.columns.join(', ')}）</span>
-          <button type="button" className="dc-btn dc-btn-ghost" disabled={busy} onClick={() => { setConfirmedKey(undefined); setPreview(undefined); setEditor(undefined) }} data-dc-edit-change-key="">更换定位键</button>
+          <span className="dc-muted">{t('当前行定位键：{index}（{columns}）', { index: confirmedCandidate.index, columns: confirmedCandidate.columns.join(', ') })}</span>
+          <button type="button" className="dc-btn dc-btn-ghost" disabled={busy} onClick={() => { setConfirmedKey(undefined); setPreview(undefined); setEditor(undefined) }} data-dc-edit-change-key="">{t('更换定位键')}</button>
         </div>
       )}
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-        <button type="button" className="dc-btn" disabled={busy || loading} onClick={() => setReload((value) => value + 1)} data-dc-edit-refresh="">刷新数据</button>
-        <button type="button" className="dc-btn" disabled={busy || loading || !hasIdentity} onClick={addRow} data-dc-edit-insert="">新增行</button>
-        <button type="button" className="dc-btn" disabled={busy || loading || !hasIdentity || !modified} onClick={discard} data-dc-edit-discard="">放弃更改</button>
-        <button type="button" className="dc-btn" disabled={busy || loading || !hasIdentity || !modified || editor !== undefined} onClick={() => void previewChanges()} data-dc-edit-preview="">生成预览（不执行）</button>
-        <span className="dc-muted" data-dc-edit-summary="">{loading ? `正在读取前 ${EDIT_ROWS} 行…` : `已载入 ${rows.length} 行 · 修改单元格 ${changedCells} · 删除 ${deletedCount} · 新增 ${insertedCount}`}</span>
-        <input className="dc-input" style={{ width: 180, padding: '0 6px' }} placeholder="快速筛选已载入行…" aria-label="快速筛选已载入行" value={filter}
+        <button type="button" className="dc-btn" disabled={busy || loading} onClick={() => setReload((value) => value + 1)} data-dc-edit-refresh="">{t('刷新数据')}</button>
+        <button type="button" className="dc-btn" disabled={busy || loading || !hasIdentity} onClick={addRow} data-dc-edit-insert="">{t('新增行')}</button>
+        <button type="button" className="dc-btn" disabled={busy || loading || !hasIdentity || !modified} onClick={discard} data-dc-edit-discard="">{t('放弃更改')}</button>
+        <button type="button" className="dc-btn" disabled={busy || loading || !hasIdentity || !modified || editor !== undefined} onClick={() => void previewChanges()} data-dc-edit-preview="">{t('生成预览（不执行）')}</button>
+        <span className="dc-muted" data-dc-edit-summary="">{loading ? t('正在读取前 {rows} 行…', { rows: EDIT_ROWS }) : t('已载入 {rows} 行 · 修改单元格 {changed} · 删除 {deleted} · 新增 {inserted}', { rows: rows.length, changed: changedCells, deleted: deletedCount, inserted: insertedCount })}</span>
+        <input className="dc-input" style={{ width: 180, padding: '0 6px' }} placeholder={t('快速筛选已载入行…')} aria-label={t('快速筛选已载入行')} value={filter}
           onChange={(event) => setFilter(event.target.value)} data-dc-edit-filter="" />
-        {filter !== '' && <span className="dc-muted" data-dc-edit-filter-count="">匹配 {visibleRowIndexes.length} / {rows.length} 行</span>}
+        {filter !== '' && <span className="dc-muted" data-dc-edit-filter-count="">{t('匹配 {matched} / {total} 行', { matched: visibleRowIndexes.length, total: rows.length })}</span>}
       </div>
       {error !== undefined && <div className="dc-error" role="alert" data-dc-edit-error="">{editErrorText(error) ?? errorText(error)}</div>}
       {notice !== '' && <div className="dc-ok" role="status" data-dc-edit-notice="">{notice}</div>}
-      {loading && rows.length === 0 ? <div className="dc-muted" style={{ padding: 10 }}>正在读取表数据…</div> : (
+      {loading && rows.length === 0 ? <div className="dc-muted" style={{ padding: 10 }}>{t('正在读取表数据…')}</div> : (
         <div style={{ overflow: 'auto', border: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' }} data-dc-edit-grid="">
           <table className="dc-table dc-mono" style={{ width: 'max-content', minWidth: '100%' }}>
             <thead><tr><th className="dc-th">#</th>{description.columns.map((column) => {
               const lock = columnLock(column)
-              return <th key={column.name} className="dc-th" title={`${column.logicalType} / ${column.nativeType}${lock === undefined ? '' : ` · ${lock}`}`}>{column.name}<span className="dc-muted" style={{ marginLeft: 4, fontWeight: 400 }}>{column.logicalType}</span>{lock !== undefined && <span aria-label={`不可编辑：${lock}`} title={lock} data-dc-edit-lock={column.name} style={{ marginLeft: 4 }}>🔒</span>}</th>
+              return <th key={column.name} className="dc-th" title={`${column.logicalType} / ${column.nativeType}${lock === undefined ? '' : ` · ${lock}`}`}>{column.name}<span className="dc-muted" style={{ marginLeft: 4, fontWeight: 400 }}>{column.logicalType}</span>{lock !== undefined && <span aria-label={t('不可编辑：{reason}', { reason: lock })} title={lock} data-dc-edit-lock={column.name} style={{ marginLeft: 4 }}>🔒</span>}</th>
             })}</tr></thead>
             <tbody>
               {visibleRowIndexes.map((rowIndex) => {
@@ -322,9 +323,9 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
                   <tr key={row.key} data-dc-edit-row={row.key} data-dc-edit-row-state={state} style={row.deleted ? { color: 'var(--dsw-alias-label-tertiary)', textDecoration: 'line-through' } : inserted ? { background: 'color-mix(in srgb, var(--dsw-alias-state-success-primary) 8%, transparent)' } : undefined}>
                     <td className="dc-td" style={{ whiteSpace: 'nowrap' }}>
                       <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 4px', color: row.deleted ? 'var(--dsw-alias-state-error-primary)' : undefined }} disabled={busy || !hasIdentity}
-                        title={row.deleted ? '撤销删除' : inserted ? '移除待插入行' : '标记为删除'} aria-label={row.deleted ? `撤销删除第 ${rowIndex + 1} 行` : inserted ? `移除待插入的第 ${rowIndex + 1} 行` : `标记删除第 ${rowIndex + 1} 行`}
+                        title={row.deleted ? t('撤销删除') : inserted ? t('移除待插入行') : t('标记为删除')} aria-label={row.deleted ? t('撤销删除第 {row} 行', { row: rowIndex + 1 }) : inserted ? t('移除待插入的第 {row} 行', { row: rowIndex + 1 }) : t('标记删除第 {row} 行', { row: rowIndex + 1 })}
                         onClick={() => mutate((current) => inserted ? current.filter((candidate) => candidate.key !== row.key) : current.map((candidate) => candidate.key === row.key ? { ...candidate, deleted: !candidate.deleted } : candidate))}
-                        data-dc-edit-delete-toggle="">{row.deleted ? '撤销' : inserted ? '移除' : '删除'}</button>
+                        data-dc-edit-delete-toggle="">{row.deleted ? t('撤销') : inserted ? t('移除') : t('删除')}</button>
                     </td>
                     {description.columns.map((column, columnIndex) => {
                       const cell = row.values[columnIndex]
@@ -334,7 +335,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
                       const cellKey = `${row.key}:${columnIndex}`
                       return (
                         <td key={column.name} className="dc-td" data-dc-edit-cell={column.name} data-dc-edit-changed={changed ? '' : undefined} data-dc-null={cell?.kind === 'null' ? '' : undefined}
-                          title={canEdit && !editing ? (changed ? '已修改；双击或 Enter 继续编辑，Delete 清空' : '双击或 Enter 编辑，Delete 清空') : columnLock(column)}
+                          title={canEdit && !editing ? (changed ? t('已修改；双击或 Enter 继续编辑，Delete 清空') : t('双击或 Enter 编辑，Delete 清空')) : columnLock(column)}
                           onDoubleClick={(event) => { if (event.target !== event.currentTarget || !canEdit || busy) return; setActiveCellKey(cellKey); setError(undefined); setEditor({ rowKey: row.key, column: columnIndex, text: inputText(cell) }) }}
                           onFocus={(event) => { if (event.target === event.currentTarget) setActiveCellKey(cellKey) }}
                           tabIndex={canEdit && cellKey === tabStopKey ? 0 : -1}
@@ -364,7 +365,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
                           }}
                           style={{ minWidth: 100, maxWidth: 340, whiteSpace: 'nowrap', background: changed ? 'var(--dsw-alias-interactive-bg-active)' : undefined, cursor: canEdit ? 'text' : undefined }}>
                           {editing ? (
-                            <input className="dc-input dc-mono" autoFocus value={editor.text} aria-label={`编辑 ${column.name} 第 ${rowIndex + 1} 行`} aria-invalid={editor.invalid === true || undefined}
+                            <input className="dc-input dc-mono" autoFocus value={editor.text} aria-label={t('编辑 {column} 第 {row} 行', { column: column.name, row: rowIndex + 1 })} aria-invalid={editor.invalid === true || undefined}
                               onChange={(event) => setEditor({ ...editor, text: event.target.value, invalid: false })}
                               onBlur={() => { if (!commitEditor(true)) setEditor(undefined) }}
                               onKeyDown={(event) => {
@@ -374,7 +375,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
                               style={{ width: '100%', boxSizing: 'border-box', height: 24 }} data-dc-edit-input={column.name} />
                           ) : cellText(cell)}
                           {canEdit && !editing && <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 4px', marginLeft: 6, opacity: 0.65 }}
-                            title="打开长值编辑器（多行文本 / 完整 JSON）" aria-label={`编辑 ${column.name} 第 ${rowIndex + 1} 行的长值`}
+                            title={t('打开长值编辑器（多行文本 / 完整 JSON）')} aria-label={t('编辑 {column} 第 {row} 行的长值', { column: column.name, row: rowIndex + 1 })}
                             onMouseDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); openLongEditor(row, columnIndex) }} data-dc-edit-long-open={column.name}>…</button>}
                         </td>
                       )
@@ -382,30 +383,30 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
                   </tr>
                 )
               })}
-              {!loading && rows.length === 0 && <tr><td className="dc-td dc-muted" colSpan={description.columns.length + 1}>表中没有返回行；可以点「新增行」，或刷新数据。</td></tr>}
+              {!loading && rows.length === 0 && <tr><td className="dc-td dc-muted" colSpan={description.columns.length + 1}>{t('表中没有返回行；可以点「新增行」，或刷新数据。')}</td></tr>}
             </tbody>
           </table>
         </div>
       )}
       {preview !== undefined && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }} data-dc-edit-preview-panel="">
-          <div className="dc-muted">批量预览摘要 {preview.digest.slice(0, 16)}… · {preview.statements.length} 条语句 · 过期 {new Date(preview.expiresAt).toLocaleTimeString()}</div>
+          <div className="dc-muted">{t('批量预览摘要 {digest}… · {count} 条语句 · 过期 {expires}', { digest: preview.digest.slice(0, 16), count: preview.statements.length, expires: new Date(preview.expiresAt).toLocaleTimeString() })}</div>
           {preview.statements.map((statement, index) => <div key={index} data-dc-edit-preview-statement={index} style={{ borderTop: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', paddingTop: 4 }}><strong>{statement.summary}</strong><pre className="dc-ddl">{statement.preview}</pre></div>)}
-          <div><button type="button" className="dc-btn dc-btn-primary" disabled={busy} onClick={() => void applyChanges()} data-dc-edit-apply="">确认应用（一次提交）</button></div>
+          <div><button type="button" className="dc-btn dc-btn-primary" disabled={busy} onClick={() => void applyChanges()} data-dc-edit-apply="">{t('确认应用（一次提交）')}</button></div>
         </div>
       )}
       {longEditor !== undefined && description.columns[longEditor.column] !== undefined && (
-        <Modal title={`编辑长值：${description.columns[longEditor.column]!.name}`} onClose={() => { setLongEditor(undefined); setError(undefined) }} wide>
-          <div className="dc-muted">在完整宽度中编辑多行文本或格式化 JSON。保存后仍只会进入待提交更改，需再点“生成预览”并确认应用。</div>
-          <textarea className="dc-input dc-mono" autoFocus rows={14} spellCheck={false} aria-label={`${description.columns[longEditor.column]!.name} 的长值`} aria-invalid={longEditor.invalid === true || undefined}
+        <Modal title={t('编辑长值：{column}', { column: description.columns[longEditor.column]!.name })} onClose={() => { setLongEditor(undefined); setError(undefined) }} wide>
+          <div className="dc-muted">{t('在完整宽度中编辑多行文本或格式化 JSON。保存后仍只会进入待提交更改，需再点“生成预览”并确认应用。')}</div>
+          <textarea className="dc-input dc-mono" autoFocus rows={14} spellCheck={false} aria-label={t('{column} 的长值', { column: description.columns[longEditor.column]!.name })} aria-invalid={longEditor.invalid === true || undefined}
             data-dc-edit-long-input="" value={longEditor.text} onChange={(event) => setLongEditor({ ...longEditor, text: event.target.value, invalid: false })}
             onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); commitLongEditor() } }}
             style={{ width: '100%', boxSizing: 'border-box', minHeight: 220, resize: 'vertical', whiteSpace: 'pre-wrap' }} />
-          <div className="dc-muted">{description.columns[longEditor.column]!.logicalType} / {description.columns[longEditor.column]!.nativeType} · {longEditor.text.length} 字符 · Ctrl/Cmd+Enter 确认</div>
+          <div className="dc-muted">{description.columns[longEditor.column]!.logicalType} / {description.columns[longEditor.column]!.nativeType} · {t('{count} 字符', { count: longEditor.text.length })} · {t('Ctrl/Cmd+Enter 确认')}</div>
           {longEditor.invalid === true && error !== undefined && <div className="dc-error" role="alert">{errorText(error)}</div>}
           <div style={{ ...ui.row, justifyContent: 'flex-end', gap: 6, marginTop: 6 }}>
-            <button type="button" className="dc-btn" onClick={() => { setLongEditor(undefined); setError(undefined) }}>取消</button>
-            <button type="button" className="dc-btn dc-btn-primary" onClick={commitLongEditor} data-dc-edit-long-save="">保存到待提交更改</button>
+            <button type="button" className="dc-btn" onClick={() => { setLongEditor(undefined); setError(undefined) }}>{t('取消')}</button>
+            <button type="button" className="dc-btn dc-btn-primary" onClick={commitLongEditor} data-dc-edit-long-save="">{t('保存到待提交更改')}</button>
           </div>
         </Modal>
       )}

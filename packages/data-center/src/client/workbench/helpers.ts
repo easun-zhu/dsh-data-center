@@ -5,6 +5,7 @@ import type {
   PlanTree, ProductManifest, SecretSlotSpec,
 } from '@dsh-data-center/driver-sdk/wire'
 import type { ConnectionView, DriverCatalogView as CatalogView, SecretBinding, SecretStatus, TargetRequest, TransactionView } from '../../shared/types.ts'
+import { t } from '../i18n.ts'
 import { addressSummary } from './connection-address.ts'
 
 /** Tab title from the first non-empty SQL line; keeps the current (or a numbered) fallback when empty. */
@@ -74,32 +75,35 @@ export function isSupported(capabilities: EffectiveCapabilities | undefined, id:
   return capabilities?.features[id]?.state === 'supported'
 }
 
-const REASONS: Record<string, string> = {
-  unsupported: '不支持',
-  version: '服务器版本不支持',
-  privilege: '权限不足',
-  configuration: '未配置',
-  'probe-failed': '能力探测失败',
+function reasonLabel(reason: string): string {
+  switch (reason) {
+    case 'unsupported': return t('不支持')
+    case 'version': return t('服务器版本不支持')
+    case 'privilege': return t('权限不足')
+    case 'configuration': return t('未配置')
+    case 'probe-failed': return t('能力探测失败')
+    default: return reason
+  }
 }
 
 /** A short Chinese reason for a non-supported feature (undefined when supported). */
 export function featureReason(feature: FeatureState | undefined, language = 'zh'): string | undefined {
-  if (feature === undefined) return '尚未探测能力'
+  if (feature === undefined) return t('尚未探测能力')
   if (feature.state === 'supported') return undefined
-  if (feature.state === 'unknown') return '能力未知（尚未探测）'
+  if (feature.state === 'unknown') return t('能力未知（尚未探测）')
   const message = localized(feature.message, language)
-  const base = REASONS[feature.reason] ?? feature.reason
-  return message === '' || message === base ? base : `${base}：${message}`
+  const base = reasonLabel(feature.reason)
+  return message === '' || message === base ? base : t('{base}：{message}', { base, message })
 }
 
 /** Chinese labels for catalog object kinds; unknown kinds keep their raw name. */
 export function objectKindLabel(kind: string): string {
   switch (kind) {
-    case 'table': return '表'
-    case 'view': return '视图'
-    case 'materialized-view': return '物化视图'
-    case 'procedure': return '存储过程'
-    case 'function': return '函数'
+    case 'table': return t('表')
+    case 'view': return t('视图')
+    case 'materialized-view': return t('物化视图')
+    case 'procedure': return t('存储过程')
+    case 'function': return t('函数')
     default: return kind
   }
 }
@@ -169,24 +173,24 @@ export function columnLockReason(column: Pick<ColumnMetadata, 'name' | 'editable
   /** False until the row identity is settled (a unique key still has to be confirmed). */
   readonly unlocked: boolean
 }): string | undefined {
-  if (column.generated) return '生成列：值由数据库计算，不能修改'
-  if (column.identity) return '标识列（自增）：值由数据库生成，不能修改'
-  if (context.identityColumns.includes(column.name)) return '键列：用于定位行，不能修改'
-  if (column.logicalType === 'unknown') return '列类型未知，无法安全编辑'
-  if (!column.editable) return '该列不可编辑（连接只读、对象为视图，或驱动未开放写入）'
-  if (!context.unlocked) return '请先选择用于定位行的唯一键，确认后才能编辑'
+  if (column.generated) return t('生成列：值由数据库计算，不能修改')
+  if (column.identity) return t('标识列（自增）：值由数据库生成，不能修改')
+  if (context.identityColumns.includes(column.name)) return t('键列：用于定位行，不能修改')
+  if (column.logicalType === 'unknown') return t('列类型未知，无法安全编辑')
+  if (!column.editable) return t('该列不可编辑（连接只读、对象为视图，或驱动未开放写入）')
+  if (!context.unlocked) return t('请先选择用于定位行的唯一键，确认后才能编辑')
   return undefined
 }
 
 /** Host edit failures in the user's words; undefined when the raw message is shown as is. */
 export function editErrorText(error: { readonly code: string; readonly message: string }): string | undefined {
   const code = error.code
-  if (code.endsWith('edit-conflict')) return '行已被他人修改或删除，本次更改未应用。请点「刷新数据」查看最新行后重试；当前修改仍保留，可重新预览或放弃。'
-  if (code.endsWith('approval-stale') || code.endsWith('approval-required')) return '预览已失效，请重新预览。'
-  if (code.endsWith('row-key-required')) return '请先选择用于定位行的唯一键。'
-  if (code.endsWith('row-key-invalid')) return '所选唯一键已不可用，请重新选择用于定位行的唯一键。'
-  if (code.endsWith('policy-denied')) return '该连接是只读的，不能编辑表数据。'
-  if (code.endsWith('table-not-editable')) return '该对象不可编辑，只能查看。'
+  if (code.endsWith('edit-conflict')) return t('行已被他人修改或删除，本次更改未应用。请点「刷新数据」查看最新行后重试；当前修改仍保留，可重新预览或放弃。')
+  if (code.endsWith('approval-stale') || code.endsWith('approval-required')) return t('预览已失效，请重新预览。')
+  if (code.endsWith('row-key-required')) return t('请先选择用于定位行的唯一键。')
+  if (code.endsWith('row-key-invalid')) return t('所选唯一键已不可用，请重新选择用于定位行的唯一键。')
+  if (code.endsWith('policy-denied')) return t('该连接是只读的，不能编辑表数据。')
+  if (code.endsWith('table-not-editable')) return t('该对象不可编辑，只能查看。')
   return undefined
 }
 
@@ -350,20 +354,20 @@ export function manifestFieldIssues(manifest: ProductManifest, options: JsonObje
     const label = localized(field.label)
     const value = resolvedOption(manifest, field, options)
     if (value === undefined || value === null) {
-      if (field.required === true) issues.push({ field: field.key, label, message: `${label}为必填项` })
+      if (field.required === true) issues.push({ field: field.key, label, message: t('{label}为必填项', { label }) })
       continue
     }
     switch (field.kind) {
       case 'integer':
-        if (typeof value !== 'number' || !Number.isInteger(value)) { issues.push({ field: field.key, label, message: `${label}必须是整数` }); continue }
+        if (typeof value !== 'number' || !Number.isInteger(value)) { issues.push({ field: field.key, label, message: t('{label}必须是整数', { label }) }); continue }
         break
       case 'boolean':
-        if (typeof value !== 'boolean') { issues.push({ field: field.key, label, message: `${label}必须是布尔值` }); continue }
+        if (typeof value !== 'boolean') { issues.push({ field: field.key, label, message: t('{label}必须是布尔值', { label }) }); continue }
         break
       case 'enum': {
         if (typeof value !== 'string' || field.options?.some((option) => option.value === value) !== true) {
-          const options_ = (field.options ?? []).map((option) => localized(option.label)).join('、')
-          issues.push({ field: field.key, label, message: `${label}必须是以下选项之一：${options_}` })
+          const options_ = (field.options ?? []).map((option) => localized(option.label)).join(t('、'))
+          issues.push({ field: field.key, label, message: t('{label}必须是以下选项之一：{options}', { label, options: options_ }) })
           continue
         }
         break
@@ -372,25 +376,25 @@ export function manifestFieldIssues(manifest: ProductManifest, options: JsonObje
         const draft = drafts[field.key]
         if (draft !== undefined && draft.trim() !== '') {
           let parsed: unknown
-          try { parsed = JSON.parse(draft) } catch { issues.push({ field: field.key, label, message: `${label}不是合法的 JSON` }); continue }
-          if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) { issues.push({ field: field.key, label, message: `${label}必须是 JSON 对象（键值对）` }); continue }
+          try { parsed = JSON.parse(draft) } catch { issues.push({ field: field.key, label, message: t('{label}不是合法的 JSON', { label }) }); continue }
+          if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) { issues.push({ field: field.key, label, message: t('{label}必须是 JSON 对象（键值对）', { label }) }); continue }
         } else if (typeof value !== 'object' || Array.isArray(value)) {
-          issues.push({ field: field.key, label, message: `${label}必须是 JSON 对象（键值对）` })
+          issues.push({ field: field.key, label, message: t('{label}必须是 JSON 对象（键值对）', { label }) })
           continue
         }
         break
       }
       default:
-        if (typeof value !== 'string') { issues.push({ field: field.key, label, message: `${label}必须是文本` }); continue }
+        if (typeof value !== 'string') { issues.push({ field: field.key, label, message: t('{label}必须是文本', { label }) }); continue }
     }
     if (typeof value === 'number') {
-      if (field.min !== undefined && value < field.min) issues.push({ field: field.key, label, message: `${label}不能小于 ${field.min}` })
-      if (field.max !== undefined && value > field.max) issues.push({ field: field.key, label, message: `${label}不能大于 ${field.max}` })
+      if (field.min !== undefined && value < field.min) issues.push({ field: field.key, label, message: t('{label}不能小于 {min}', { label, min: field.min }) })
+      if (field.max !== undefined && value > field.max) issues.push({ field: field.key, label, message: t('{label}不能大于 {max}', { label, max: field.max }) })
     }
     if (typeof value === 'string' && field.pattern !== undefined && field.pattern !== '') {
       let matched = true
       try { matched = new RegExp(field.pattern).test(value) } catch { matched = true }
-      if (!matched) issues.push({ field: field.key, label, message: `${label}格式不正确${field.placeholder === undefined ? '' : `，示例：${field.placeholder}`}` })
+      if (!matched) issues.push({ field: field.key, label, message: field.placeholder === undefined ? t('{label}格式不正确', { label }) : t('{label}格式不正确，示例：{example}', { label, example: field.placeholder }) })
     }
   }
   return issues
@@ -480,20 +484,20 @@ export function secretSlotIssues(slots: readonly SecretSlotSpec[], draft: Secret
     const current = currentSecretSource(status)
     const desired = draft.none[slot.key] === true ? 'none' : (draft.source[slot.key] ?? 'record')
     if (desired === 'none') {
-      if (slot.required) issues.push({ field: `secret:${slot.key}`, label, message: `${label}为必填项，不能选择「无密码」` })
+      if (slot.required) issues.push({ field: `secret:${slot.key}`, label, message: t('{label}为必填项，不能选择「无密码」', { label }) })
       continue
     }
     if (desired === 'env') {
       const ref = (draft.refs[slot.key] ?? '').trim()
       if (ref === '') {
-        if (plan.lostEnvSlots.includes(slot.key)) issues.push({ field: `secret:${slot.key}`, label, message: `${label}：更改其他凭据设置时需要重新填写环境变量名，否则现有引用会丢失` })
-        else if (fresh || current !== 'env') issues.push({ field: `secret:${slot.key}`, label, message: `请填写${label}的环境变量名` })
-      } else if (!ENV_NAME.test(ref)) issues.push({ field: `secret:${slot.key}`, label, message: `${label}的环境变量名只能包含字母、数字、下划线，且不以数字开头` })
+        if (plan.lostEnvSlots.includes(slot.key)) issues.push({ field: `secret:${slot.key}`, label, message: t('{label}：更改其他凭据设置时需要重新填写环境变量名，否则现有引用会丢失', { label }) })
+        else if (fresh || current !== 'env') issues.push({ field: `secret:${slot.key}`, label, message: t('请填写{label}的环境变量名', { label }) })
+      } else if (!ENV_NAME.test(ref)) issues.push({ field: `secret:${slot.key}`, label, message: t('{label}的环境变量名只能包含字母、数字、下划线，且不以数字开头', { label }) })
       continue
     }
     const value = draft.values[slot.key] ?? ''
     if (value === '' && slot.required && (fresh || !(status?.configured === true && current === 'record'))) {
-      issues.push({ field: `secret:${slot.key}`, label, message: `请输入${label}，或改用环境变量` })
+      issues.push({ field: `secret:${slot.key}`, label, message: t('请输入{label}，或改用环境变量', { label }) })
     }
   }
   return issues
@@ -510,7 +514,7 @@ export function planQuoteText(sql: string, analyze: boolean, tree: PlanTree | un
   })
   const statement = sql.trim()
   const body = raw.length > cap ? `${raw.slice(0, cap)}\n…` : raw
-  return [`执行计划（${analyze ? '实际' : '估计'}）`, statement === '' ? '' : `SQL：${statement}`, lines.length === 0 ? '' : `计划树：\n${lines.join('\n')}`, `服务器原文：\n${body}`]
+  return [t('执行计划（{kind}）', { kind: analyze ? t('实际') : t('估计') }), statement === '' ? '' : t('SQL：{sql}', { sql: statement }), lines.length === 0 ? '' : t('计划树：\n{lines}', { lines: lines.join('\n') }), t('服务器原文：\n{text}', { text: body })]
     .filter((part) => part !== '')
     .join('\n\n')
 }

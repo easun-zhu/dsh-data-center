@@ -1,6 +1,7 @@
 /** Connection rows: state dot, environment tag, address summary and inline edit / delete, with roving focus and the shared context menu. */
 import { useMemo, useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import type { ConnectionView, DriverCatalogView } from '../../shared/types.ts'
+import { t } from '../i18n.ts'
 import { connectionStateOf } from '../store/connectionsStore.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
@@ -11,7 +12,7 @@ import { EnvTag } from './ui.tsx'
 export type ConnectionState = 'connected' | 'connecting' | 'error' | 'disconnected'
 
 export function stateWord(state: ConnectionState): string {
-  return state === 'connected' ? '已连接' : state === 'connecting' ? '连接中…' : state === 'error' ? '连接失败' : '未连接'
+  return state === 'connected' ? t('已连接') : state === 'connecting' ? t('连接中…') : state === 'error' ? t('连接失败') : t('未连接')
 }
 
 /** Case-insensitive match on name, environment, product label, address or id. */
@@ -64,7 +65,7 @@ export function ConnectionList({ query, cursorId, onCursor, onEdit, onDelete }: 
   }
 
   return (
-    <div ref={listRef} role="listbox" aria-label="连接列表" data-dc-connection-list="">
+    <div ref={listRef} role="listbox" aria-label={t('连接列表')} data-dc-connection-list="">
       {rows.map((item, index) => {
         const status = stateOf(item); const selected = item.id === selectedConnectionId
         const missing = item.secretStatus.some((statusEntry) => !statusEntry.configured)
@@ -78,7 +79,7 @@ export function ConnectionList({ query, cursorId, onCursor, onEdit, onDelete }: 
         return (
           <div key={item.id} role="option" aria-selected={selected} aria-label={label} tabIndex={item.id === rovingId ? 0 : -1}
             data-dc-connection={item.id} data-dc-connection-state={status} data-dc-environment={env === '' ? undefined : env}
-            title={`${label} · 双击打开对象浏览`}
+            title={t('{label} · 双击打开对象浏览', { label })}
             {...trigger}
             onMouseDown={(event) => { if (event.button === 0 || event.button === 2) select(item) }} onDoubleClick={() => editor.openDetail(item.id)}
             onFocus={() => onCursor(item.id)}
@@ -89,17 +90,17 @@ export function ConnectionList({ query, cursorId, onCursor, onEdit, onDelete }: 
               <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', gap: 4 }}>
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.name}</span>
                 <EnvTag environment={env} color={item.color} />
-                {missing && <span className="dc-error" title="凭据未配置：编辑该连接填写凭据，或显式改用环境变量"><span className="dc-vh">凭据未配置</span>●</span>}
-                {item.readOnly && <span className="dc-muted"> · 只读</span>}
-                {!item.driverInstalled && <span className="dc-error" title={`需安装驱动 ${item.driverId}`}> · 需安装驱动</span>}
+                {missing && <span className="dc-error" title={t('凭据未配置：编辑该连接填写凭据，或显式改用环境变量')}><span className="dc-vh">{t('凭据未配置')}</span>●</span>}
+                {item.readOnly && <span className="dc-muted"> · {t('只读')}</span>}
+                {!item.driverInstalled && <span className="dc-error" title={t('需安装驱动 {driverId}', { driverId: item.driverId })}> · {t('需安装驱动')}</span>}
               </div>
               <div className="dc-muted" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{address}</div>
             </div>
             <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 1, flex: 'none' }}>
-              <button type="button" className="dc-btn dc-btn-ghost" style={{ height: 22, padding: '0 5px' }} title={`编辑连接「${item.name}」`} aria-label={`编辑连接 ${item.name}`}
-                onMouseDown={(event) => { event.stopPropagation() }} onClick={(event) => { event.stopPropagation(); onEdit(item) }} data-dc-connection-edit="">编辑</button>
-              <button type="button" className="dc-btn dc-btn-ghost" style={{ height: 22, padding: '0 5px', color: 'var(--dsw-alias-state-error-primary)' }} title={`删除连接「${item.name}」`} aria-label={`删除连接 ${item.name}`}
-                onMouseDown={(event) => { event.stopPropagation() }} onClick={(event) => { event.stopPropagation(); onDelete(item) }} data-dc-connection-delete="">删除</button>
+              <button type="button" className="dc-btn dc-btn-ghost" style={{ height: 22, padding: '0 5px' }} title={t('编辑连接「{name}」', { name: item.name })} aria-label={t('编辑连接 {name}', { name: item.name })}
+                onMouseDown={(event) => { event.stopPropagation() }} onClick={(event) => { event.stopPropagation(); onEdit(item) }} data-dc-connection-edit="">{t('编辑')}</button>
+              <button type="button" className="dc-btn dc-btn-ghost" style={{ height: 22, padding: '0 5px', color: 'var(--dsw-alias-state-error-primary)' }} title={t('删除连接「{name}」', { name: item.name })} aria-label={t('删除连接 {name}', { name: item.name })}
+                onMouseDown={(event) => { event.stopPropagation() }} onClick={(event) => { event.stopPropagation(); onDelete(item) }} data-dc-connection-delete="">{t('删除')}</button>
             </span>
           </div>
         )

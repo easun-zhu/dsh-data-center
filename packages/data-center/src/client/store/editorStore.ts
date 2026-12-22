@@ -7,6 +7,7 @@
  */
 import type { ObjectInfo } from '@dsh-data-center/driver-sdk/wire'
 import type { ConnectionView, DriverCatalogView, EditorTabRecord, TargetRequest, WorkspaceDocument } from '../../shared/types.ts'
+import { t } from '../i18n.ts'
 import { newId, titleOf, targetFromConnection } from '../workbench/helpers.ts'
 import { targetBinding, type TargetBinding } from '../workbench/target-binding.ts'
 import type { DetailFocus, DetailTab } from '../workbench/view-model.ts'
@@ -154,7 +155,7 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
         return
       }
       state.update((current) => ({ ...current, tabs: current.tabs.map((tab) => tab.id === tabId ? { ...tab, targetRef: targetFromConnection(connection, deps.drivers()) } : tab) }))
-      deps.ui.notify(`标签已显式重绑到「${connection.name}」rev ${connection.revision}。`)
+      deps.ui.notify(t('标签已显式重绑到「{name}」rev {revision}。', { name: connection.name, revision: connection.revision }))
       void deps.connect(connection.id, connection.revision)
       deps.persist()
     },

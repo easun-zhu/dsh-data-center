@@ -4,6 +4,7 @@ import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire
 import { clipboardValue, compareCells, displayValue } from '@dsh-data-center/driver-sdk/cells'
 import type { ResultSetInfo } from '../../shared/types.ts'
 import type { UiError } from '../api.ts'
+import { t } from '../i18n.ts'
 import { selectActiveSqlTab } from '../store/editorStore.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { copyText, cx, errorText, Modal, ui } from './ui.tsx'
@@ -22,9 +23,23 @@ type GridFilterRule = FilterRule & { readonly op: FilterOperator }
 const TEXT_OPS: readonly FilterOperator[] = ['contains', 'notContains', 'equals', 'notEquals', 'startsWith', 'endsWith', 'isEmpty', 'notEmpty']
 const NUMBER_OPS: readonly FilterOperator[] = ['eq', 'ne', 'lt', 'le', 'gt', 'ge', 'isEmpty', 'notEmpty']
 const VALUELESS: readonly FilterOperator[] = ['isEmpty', 'notEmpty']
-const OP_LABEL: Record<FilterOperator, string> = {
-  contains: '包含', notContains: '不包含', equals: '等于', notEquals: '不等于', startsWith: '开头是', endsWith: '结尾是', isEmpty: '为空', notEmpty: '不为空',
-  eq: '=', ne: '≠', lt: '<', le: '≤', gt: '>', ge: '≥',
+function opLabel(op: FilterOperator): string {
+  switch (op) {
+    case 'contains': return t('包含')
+    case 'notContains': return t('不包含')
+    case 'equals': return t('等于')
+    case 'notEquals': return t('不等于')
+    case 'startsWith': return t('开头是')
+    case 'endsWith': return t('结尾是')
+    case 'isEmpty': return t('为空')
+    case 'notEmpty': return t('不为空')
+    case 'eq': return '='
+    case 'ne': return '≠'
+    case 'lt': return '<'
+    case 'le': return '≤'
+    case 'gt': return '>'
+    case 'ge': return '≥'
+  }
 }
 
 function numeric(column: ColumnMetadata | undefined): boolean { return column !== undefined && ['integer', 'number', 'decimal'].includes(column.logicalType) }
@@ -172,13 +187,13 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
   const customized = sort.length > 0 || filters.length > 0 || hidden.length > 0
   const editedColumn = editing === undefined ? undefined : result.columns.find((column) => column.name === editing.column)
   const operators = numeric(editedColumn) ? NUMBER_OPS : TEXT_OPS
-  const notices = [...new Set([notice, ...result.truncated.map((reason) => `结果被截断：${reason}`)])].filter((value) => value !== '')
+  const notices = [...new Set([notice, ...result.truncated.map((reason) => t('结果被截断：{reason}', { reason }))])].filter((value) => value !== '')
   const connection = connections.find((item) => item.id === activeSqlTab?.targetRef?.connectionId)
   const profile = connection === undefined ? undefined : manifestFor(drivers, connection.driverId, connection.productId)?.authoring
 
   const copyBlock = async (text: string): Promise<void> => {
     const ok = await copyText(text)
-    setNotice(ok ? `已复制 ${text.length > 60 ? `${text.slice(0, 60)}…` : text}` : '复制失败（浏览器未允许剪贴板）')
+    setNotice(ok ? t('已复制 {text}', { text: text.length > 60 ? `${text.slice(0, 60)}…` : text }) : t('复制失败（浏览器未允许剪贴板）'))
     if (ok) setTimeout(() => setNotice(''), 1800)
   }
   const copyCell = async (cell: CellValue): Promise<void> => { await copyBlock(clipboardValue(cell)) }
@@ -255,9 +270,9 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
         ...(connection === undefined ? {} : { connection: connection.name }), ...(activeSqlTab === undefined ? {} : { statement: activeSqlTab.text }),
       })
       downloadExport(file)
-      setNotice(`已导出 ${source.length} 行（${columns.length} 列）为 ${format.toUpperCase()}。`)
+      setNotice(t('已导出 {rows} 行（{columns} 列）为 {format}。', { rows: source.length, columns: columns.length, format: format.toUpperCase() }))
       setTimeout(() => setNotice(''), 2200)
-    } catch (cause) { setNotice(`导出失败：${cause instanceof Error ? cause.message : String(cause)}`) }
+    } catch (cause) { setNotice(t('导出失败：{message}', { message: cause instanceof Error ? cause.message : String(cause) })) }
   }
   const confirmInsert = (): void => {
     if (insertTable.trim() === '') return
@@ -277,8 +292,8 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
     const source = insertExportScope === 'view' ? displayed.map((rowIndex) => rows[rowIndex] ?? []) : rows
     try {
       const file = exportRows('insert', columns, source, { ...(dialect === undefined ? {} : { dialect }), table: insertTable.trim() })
-      downloadExport(file); setNotice(`已导出 ${source.length} 行 INSERT 脚本。`); setTimeout(() => setNotice(''), 2200)
-    } catch (cause) { setNotice(`导出失败：${cause instanceof Error ? cause.message : String(cause)}`) }
+      downloadExport(file); setNotice(t('已导出 {rows} 行 INSERT 脚本。', { rows: source.length })); setTimeout(() => setNotice(''), 2200)
+    } catch (cause) { setNotice(t('导出失败：{message}', { message: cause instanceof Error ? cause.message : String(cause) })) }
     setInsertExportScope(undefined)
   }
   const cellKeyDown = (event: React.KeyboardEvent<HTMLElement>, rowIndex: number, col: number, cell: CellValue | undefined, column: ColumnMetadata | undefined): void => {
@@ -338,41 +353,41 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
   }))
 
   const gridColumns = visibleColumns.map(({ column, index }) => ({ ...column, index }))
-  const metaLine = `结果 ${result.rowCount} 行 · ${new Date(result.createdAt).toLocaleTimeString()} · 保留到 ${new Date(result.expiresAt).toLocaleTimeString()}${result.continuationMode === 'offset' ? ' · 按偏移重查，无 ORDER BY 时顺序不保证' : ''}`
+  const metaLine = t('结果 {rows} 行 · {created} · 保留到 {expires}', { rows: result.rowCount, created: new Date(result.createdAt).toLocaleTimeString(), expires: new Date(result.expiresAt).toLocaleTimeString() }) + (result.continuationMode === 'offset' ? ` · ${t('按偏移重查，无 ORDER BY 时顺序不保证')}` : '')
 
   return (
     <div className="dc-panel" style={{ flex: 1, minWidth: 0 }} data-dc-grid="" data-dc-result={result.resultId} data-dc-grid-sorted={sort.length > 0 ? '' : undefined} data-dc-grid-filtered={filters.length > 0 ? '' : undefined}>
       <div className="dc-grid-toolbar" data-dc-grid-toolbar="">
-        <button type="button" className="dc-btn dc-btn-ghost" onClick={() => filterColumn(visibleColumns[0]?.column.name ?? result.columns[0]?.name ?? '')} title="按列筛选已取回的行（不重新查询数据库）；列头右键有完整菜单" data-dc-grid-filter-open="" aria-expanded={editing !== undefined}>筛选</button>
-        <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { setShowColumns((value) => !value); setEditing(undefined) }} title="显示或隐藏列；列头右键可 resize / autofit / 复制列" data-dc-grid-columns-open="" aria-expanded={showColumns}>{hidden.length > 0 ? `列（已隐藏 ${hidden.length}）` : '列'}</button>
-        {customized && <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { setSort([]); setFilters([]); setHidden([]); setNotice('已重置本地视图（不重新查询）') }} data-dc-grid-reset="">重置</button>}
+        <button type="button" className="dc-btn dc-btn-ghost" onClick={() => filterColumn(visibleColumns[0]?.column.name ?? result.columns[0]?.name ?? '')} title={t('按列筛选已取回的行（不重新查询数据库）；列头右键有完整菜单')} data-dc-grid-filter-open="" aria-expanded={editing !== undefined}>{t('筛选')}</button>
+        <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { setShowColumns((value) => !value); setEditing(undefined) }} title={t('显示或隐藏列；列头右键可 resize / autofit / 复制列')} data-dc-grid-columns-open="" aria-expanded={showColumns}>{hidden.length > 0 ? t('列（已隐藏 {count}）', { count: hidden.length }) : t('列')}</button>
+        {customized && <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { setSort([]); setFilters([]); setHidden([]); setNotice(t('已重置本地视图（不重新查询）')) }} data-dc-grid-reset="">{t('重置')}</button>}
         <select className="dc-input" style={{ width: 'auto', padding: '0 5px', flex: 'none' }} value="" disabled={rows.length === 0 || result.columns.length === 0}
-          aria-label="本地导出已取回的结果" data-dc-local-export="" title="下载已取回的行为本地文件；当前视图按排序、筛选和可见列导出"
+          aria-label={t('本地导出已取回的结果')} data-dc-local-export="" title={t('下载已取回的行为本地文件；当前视图按排序、筛选和可见列导出')}
           onChange={(event) => { const value = event.currentTarget.value; event.currentTarget.value = ''; if (value === '') return; const [scope, format] = value.split(':') as ['view' | 'all', ExportFormat]; startLocalExport(scope, format) }}>
-          <option value="">本地导出…</option>
-          <optgroup label={`当前视图 · ${displayed.length} 行 / ${visibleColumns.length} 列`}>
+          <option value="">{t('本地导出…')}</option>
+          <optgroup label={t('当前视图 · {rows} 行 / {columns} 列', { rows: displayed.length, columns: visibleColumns.length })}>
             {EXPORT_FORMATS.map((format) => <option key={`view-${format}`} value={`view:${format}`}>{format.toUpperCase()}</option>)}
           </optgroup>
-          <optgroup label={`全部已取回 · ${rows.length} 行 / ${result.columns.length} 列`}>
+          <optgroup label={t('全部已取回 · {rows} 行 / {columns} 列', { rows: rows.length, columns: result.columns.length })}>
             {EXPORT_FORMATS.map((format) => <option key={`all-${format}`} value={`all:${format}`}>{format.toUpperCase()}</option>)}
           </optgroup>
         </select>
         <span className="dc-muted" style={{ marginLeft: 6 }}>{metaLine}</span>
         <span style={{ flex: 1 }} />
         {notices.map((text) => <span key={text} className="dc-warn" role="status" data-dc-grid-notice="">{text}</span>)}
-        {result.sourceClosed && <span className="dc-warn" data-dc-grid-source-closed="">结果源已关闭</span>}
-        <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={onRelease} title="立即释放 Host 为该结果保留的游标与缓冲">释放结果</button>
-        {fetching && <span className="dc-muted">正在获取下一批…</span>}
+        {result.sourceClosed && <span className="dc-warn" data-dc-grid-source-closed="">{t('结果源已关闭')}</span>}
+        <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={onRelease} title={t('立即释放 Host 为该结果保留的游标与缓冲')}>{t('释放结果')}</button>
+        {fetching && <span className="dc-muted">{t('正在获取下一批…')}</span>}
       </div>
       {error !== undefined && <div className="dc-error" role="alert" style={{ padding: '4px 10px', flex: 'none' }} data-dc-grid-error="">{errorText(error)}</div>}
       {editing !== undefined && (
         <div className="dc-grid-panel" data-dc-grid-filter-editor="" onKeyDown={(event) => { if (event.key === 'Escape') setEditing(undefined) }}>
-          <select className="dc-input" value={editing.column} aria-label="筛选列" onChange={(event) => { const column = result.columns.find((candidate) => candidate.name === event.target.value); setEditing({ ...editing, column: event.target.value, op: numeric(column) ? 'eq' : 'contains' }) }}>{result.columns.map((column) => <option key={column.name} value={column.name}>{column.name}</option>)}</select>
-          <select className="dc-input" value={editing.op} aria-label="筛选条件" onChange={(event) => setEditing({ ...editing, op: event.target.value as FilterOperator })}>{operators.map((operator) => <option key={operator} value={operator}>{OP_LABEL[operator]}</option>)}</select>
-          {!VALUELESS.includes(editing.op) && <input className="dc-input dc-mono" autoFocus value={editing.value} placeholder="筛选值" aria-label="筛选值" onChange={(event) => setEditing({ ...editing, value: event.target.value })} onKeyDown={(event) => { if (event.key === 'Enter') applyFilter() }} />}
-          <button type="button" className="dc-btn dc-btn-primary" onClick={applyFilter} data-dc-grid-filter-apply="">应用</button>
-          <button type="button" className="dc-btn" onClick={() => setEditing(undefined)}>取消</button>
-          <span className="dc-muted">只在本地重排 / 过滤已取回的行，不修改数据库或服务端结果。</span>
+          <select className="dc-input" value={editing.column} aria-label={t('筛选列')} onChange={(event) => { const column = result.columns.find((candidate) => candidate.name === event.target.value); setEditing({ ...editing, column: event.target.value, op: numeric(column) ? 'eq' : 'contains' }) }}>{result.columns.map((column) => <option key={column.name} value={column.name}>{column.name}</option>)}</select>
+          <select className="dc-input" value={editing.op} aria-label={t('筛选条件')} onChange={(event) => setEditing({ ...editing, op: event.target.value as FilterOperator })}>{operators.map((operator) => <option key={operator} value={operator}>{opLabel(operator)}</option>)}</select>
+          {!VALUELESS.includes(editing.op) && <input className="dc-input dc-mono" autoFocus value={editing.value} placeholder={t('筛选值')} aria-label={t('筛选值')} onChange={(event) => setEditing({ ...editing, value: event.target.value })} onKeyDown={(event) => { if (event.key === 'Enter') applyFilter() }} />}
+          <button type="button" className="dc-btn dc-btn-primary" onClick={applyFilter} data-dc-grid-filter-apply="">{t('应用')}</button>
+          <button type="button" className="dc-btn" onClick={() => setEditing(undefined)}>{t('取消')}</button>
+          <span className="dc-muted">{t('只在本地重排 / 过滤已取回的行，不修改数据库或服务端结果。')}</span>
         </div>
       )}
       {showColumns && (
@@ -385,24 +400,24 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
                 <input type="checkbox" checked={!isHidden} onChange={() => setHidden((current) => isHidden ? current.filter((name) => name !== column.name) : [...current, column.name])} />
                 <span className="dc-mono">{column.name}</span><span className="dc-muted">{column.logicalType}</span>
                 <span className="dc-muted">{width}px</span>
-                {manualWidths[column.name] !== undefined && <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 4px' }} onClick={(event) => { event.preventDefault(); autofitColumn(column.name) }} title={`恢复 ${column.name} 的自动列宽`}>自适应</button>}
+                {manualWidths[column.name] !== undefined && <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 4px' }} onClick={(event) => { event.preventDefault(); autofitColumn(column.name) }} title={t('恢复 {column} 的自动列宽', { column: column.name })}>{t('自适应')}</button>}
               </label>
             )
           })}
-          {hidden.length > 0 && <button type="button" className="dc-btn dc-btn-ghost" onClick={() => setHidden([])}>显示全部列</button>}
+          {hidden.length > 0 && <button type="button" className="dc-btn dc-btn-ghost" onClick={() => setHidden([])}>{t('显示全部列')}</button>}
         </div>
       )}
       {(filters.length > 0 || customized) && (
         <div className="dc-grid-panel dc-grid-filterbar" data-dc-grid-filterbar="">
-          {filters.map((rule) => <span key={rule.column} className="dc-pill"><span className="dc-mono">{rule.column}</span> {OP_LABEL[rule.op]}{rule.value === '' ? '' : ` ${rule.value}`}<button type="button" className="dc-grid-chip-remove" aria-label="移除此筛选" onClick={() => setFilters((current) => current.filter((item) => item.column !== rule.column))}>×</button></span>)}
-          {filters.length > 0 && <button type="button" className="dc-btn dc-btn-ghost" onClick={() => setFilters([])}>清除筛选</button>}
-          {filters.length > 0 && <span className="dc-muted" style={{ marginLeft: 'auto' }}>显示 {displayed.length} / {rows.length}</span>}
-          {customized && (result.hasMore || result.truncated.length > 0) && <span className="dc-warn">当前视图只覆盖已取回的 {rows.length} 行；不是对整表的过滤结果。</span>}
+          {filters.map((rule) => <span key={rule.column} className="dc-pill"><span className="dc-mono">{rule.column}</span> {opLabel(rule.op)}{rule.value === '' ? '' : ` ${rule.value}`}<button type="button" className="dc-grid-chip-remove" aria-label={t('移除此筛选')} onClick={() => setFilters((current) => current.filter((item) => item.column !== rule.column))}>×</button></span>)}
+          {filters.length > 0 && <button type="button" className="dc-btn dc-btn-ghost" onClick={() => setFilters([])}>{t('清除筛选')}</button>}
+          {filters.length > 0 && <span className="dc-muted" style={{ marginLeft: 'auto' }}>{t('显示 {shown} / {total}', { shown: displayed.length, total: rows.length })}</span>}
+          {customized && (result.hasMore || result.truncated.length > 0) && <span className="dc-warn">{t('当前视图只覆盖已取回的 {rows} 行；不是对整表的过滤结果。', { rows: rows.length })}</span>}
         </div>
       )}
-      {result.columns.length === 0 ? <div className="dc-muted" style={{ padding: 12 }} data-dc-grid-empty="">语句已执行，没有返回结果集（影响 {result.affectedRows ?? 0} 行）。</div> : rows.length === 0 && !busy ? <div className="dc-muted" style={{ padding: 12 }} data-dc-grid-empty="">没有返回行。</div> : (
+      {result.columns.length === 0 ? <div className="dc-muted" style={{ padding: 12 }} data-dc-grid-empty="">{t('语句已执行，没有返回结果集（影响 {rows} 行）。', { rows: result.affectedRows ?? 0 })}</div> : rows.length === 0 && !busy ? <div className="dc-muted" style={{ padding: 12 }} data-dc-grid-empty="">{t('没有返回行。')}</div> : (
         <>
-          {rows.length > 0 && displayed.length === 0 && <div className="dc-muted" style={{ padding: '6px 10px' }} data-dc-grid-no-match="">没有匹配当前筛选的行。</div>}
+          {rows.length > 0 && displayed.length === 0 && <div className="dc-muted" style={{ padding: '6px 10px' }} data-dc-grid-no-match="">{t('没有匹配当前筛选的行。')}</div>}
           <div ref={gridScroll} onScroll={(event) => {
             const element = event.currentTarget
             setScrollTop(element.scrollTop)
@@ -412,7 +427,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
             if (now - lastAutoFetch.current < 800) return
             lastAutoFetch.current = now; onFetchMore()
           }} style={{ overflow: 'auto', flex: 1, minHeight: 0 }} data-dc-grid-virtual="">
-            <table className="dc-grid-table" role="grid" aria-label="查询结果" aria-rowcount={displayed.length + 1} aria-colcount={gridColumns.length + 1} style={{ width: totalWidth }}>
+            <table className="dc-grid-table" role="grid" aria-label={t('查询结果')} aria-rowcount={displayed.length + 1} aria-colcount={gridColumns.length + 1} style={{ width: totalWidth }}>
               <colgroup><col style={{ width: 52 }} />{gridColumns.map((column) => <col key={column.name} style={{ width: widthOf(column) }} />)}</colgroup>
               <thead><tr role="row" aria-rowindex={1}>
                 <th className="dc-grid-th dc-grid-muted" role="columnheader" aria-colindex={1} scope="col">#</th>
@@ -420,10 +435,10 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
                   const columnTrigger = contextMenu.getTriggerProps(gridColumnTarget(tabKey, column.name))
                   return (
                     <th key={`${column.name}-${column.index}`} {...columnTrigger} className="dc-grid-th" role="columnheader" aria-colindex={visibleIndex + 2} scope="col" data-dc-column={column.name} aria-sort={direction === 'asc' ? 'ascending' : direction === 'desc' ? 'descending' : 'none'} data-dc-sort={direction}
-                      title={`${column.name}\n${column.nativeType} / ${column.logicalType}${column.nullable ? ' · 可空' : ''}${column.editable ? ' · 可编辑' : ''}${column.generated ? ' · 生成列' : ''}${column.identity ? ' · 标识列' : ''}\n点击排序；Shift+点击追加排序；右键打开列菜单；拖动右边缘调列宽，双击自适应`}
+                      title={t('{name}\n{native} / {logical}{flags}\n点击排序；Shift+点击追加排序；右键打开列菜单；拖动右边缘调列宽，双击自适应', { name: column.name, native: column.nativeType, logical: column.logicalType, flags: `${column.nullable ? ` · ${t('可空')}` : ''}${column.editable ? ` · ${t('可编辑')}` : ''}${column.generated ? ` · ${t('生成列')}` : ''}${column.identity ? ` · ${t('标识列')}` : ''}` })}
                       onClick={(event) => { if (swallowedClick.current) { swallowedClick.current = false; return } toggleSort(column.name, event.shiftKey) }}>
                       <span className="dc-grid-sort" aria-hidden="true">{direction === 'asc' ? '▲' : direction === 'desc' ? '▼' : ''}{position >= 1 ? position + 1 : ''}</span>{column.name}<span className="dc-grid-muted" style={{ marginLeft: 6 }}>{column.nativeType}</span>
-                      <span className="dc-grid-resizer" title="拖动调整列宽；双击自适应" aria-hidden="true" data-dc-resizer={column.name}
+                      <span className="dc-grid-resizer" title={t('拖动调整列宽；双击自适应')} aria-hidden="true" data-dc-resizer={column.name}
                         onMouseDown={(event) => startResize(event, column.name, widthOf(column))}
                         onClick={(event) => event.stopPropagation()}
                         onDoubleClick={(event) => { event.preventDefault(); event.stopPropagation(); autofitColumn(column.name) }} />
@@ -464,30 +479,30 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
         </>
       )}
       <div style={{ padding: '6px 10px', display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', flex: 'none' }} data-dc-grid-status="">
-        <span className="dc-muted">已取回 {rows.length} 行{result.rowCount > rows.length ? `（首轮报告 ${result.rowCount} 行）` : ''}</span>
-        {result.truncated.length > 0 && <span className="dc-warn">已到预算上限：{result.truncated.join(' / ')}</span>}
+        <span className="dc-muted">{t('已取回 {rows} 行', { rows: rows.length })}{result.rowCount > rows.length ? t('（首轮报告 {rows} 行）', { rows: result.rowCount }) : ''}</span>
+        {result.truncated.length > 0 && <span className="dc-warn">{t('已到预算上限：{reasons}', { reasons: result.truncated.join(' / ') })}</span>}
         {result.hasMore && !result.sourceClosed && (
           <>
-            <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} disabled={busy || fetching || fetchingAll} onClick={onFetchMore} data-dc-grid-fetch-next="">继续获取</button>
-            <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} disabled={busy || fetching || fetchingAll} onClick={runFetchAll} data-dc-grid-fetch-all="">查看全部</button>
+            <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} disabled={busy || fetching || fetchingAll} onClick={onFetchMore} data-dc-grid-fetch-next="">{t('继续获取')}</button>
+            <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} disabled={busy || fetching || fetchingAll} onClick={runFetchAll} data-dc-grid-fetch-all="">{t('查看全部')}</button>
           </>
         )}
-        {fetchingAll && <span className="dc-muted" role="status">正在查看全部已取回 {rows.length} 行…</span>}
-        {result.sourceState === 'expired' && <span className="dc-error">结果已过期</span>}
-        <span className="dc-muted" style={{ marginLeft: 'auto' }}>双击单元格查看值；右键打开菜单；拖动列头右边缘调宽</span>
+        {fetchingAll && <span className="dc-muted" role="status">{t('正在查看全部已取回 {rows} 行…', { rows: rows.length })}</span>}
+        {result.sourceState === 'expired' && <span className="dc-error">{t('结果已过期')}</span>}
+        <span className="dc-muted" style={{ marginLeft: 'auto' }}>{t('双击单元格查看值；右键打开菜单；拖动列头右边缘调宽')}</span>
       </div>
       {viewing !== undefined && (
         <ValueViewer key={`${viewing.row}:${viewing.column.name}`} column={viewing.column} value={viewing.value} rowIndex={viewing.row} onClose={() => setViewing(undefined)} />
       )}
       {(insertFor !== undefined || insertExportScope !== undefined) && (
-        <Modal title={insertFor === undefined ? '导出为 INSERT 脚本' : '复制为 INSERT 语句'} onClose={() => { setInsertFor(undefined); setInsertExportScope(undefined) }} wide>
-          <div style={{ lineHeight: 1.6 }}>{insertFor === undefined ? `把${insertExportScope === 'view' ? `当前视图 ${displayed.length} 行 / ${visibleColumns.length} 列` : `全部已取回 ${rows.length} 行 / ${result.columns.length} 列`}导出为 INSERT 语句。` : '把这一行的可见列复制为 SQL 字面量。'}请输入目标表名（可包含 schema，如 <code>main.users</code>）；字符字面量会按当前连接的 SQL 方言转义，不会执行。</div>
-          <input className="dc-input dc-mono" autoFocus aria-label="INSERT 目标表名" placeholder="表名，如 users 或 schema.users" value={insertTable}
+        <Modal title={insertFor === undefined ? t('导出为 INSERT 脚本') : t('复制为 INSERT 语句')} onClose={() => { setInsertFor(undefined); setInsertExportScope(undefined) }} wide>
+          <div style={{ lineHeight: 1.6 }}>{insertFor === undefined ? (insertExportScope === 'view' ? t('把当前视图 {rows} 行 / {columns} 列导出为 INSERT 语句。', { rows: displayed.length, columns: visibleColumns.length }) : t('把全部已取回 {rows} 行 / {columns} 列导出为 INSERT 语句。', { rows: rows.length, columns: result.columns.length })) : t('把这一行的可见列复制为 SQL 字面量。')}{t('请输入目标表名（可包含 schema，如')} <code>main.users</code>{t('）；字符字面量会按当前连接的 SQL 方言转义，不会执行。')}</div>
+          <input className="dc-input dc-mono" autoFocus aria-label={t('INSERT 目标表名')} placeholder={t('表名，如 users 或 schema.users')} value={insertTable}
             onChange={(event) => setInsertTable(event.target.value)}
             onKeyDown={(event) => { if (event.key === 'Enter' && insertTable.trim() !== '') confirmInsert() }} />
           <div style={{ ...ui.row, justifyContent: 'flex-end', gap: 6, marginTop: 8 }}>
-            <button type="button" className="dc-btn dc-btn-primary" disabled={insertTable.trim() === ''} onClick={confirmInsert}>{insertFor === undefined ? '下载 INSERT 脚本' : '复制 INSERT'}</button>
-            <button type="button" className="dc-btn" onClick={() => { setInsertFor(undefined); setInsertExportScope(undefined) }}>取消</button>
+            <button type="button" className="dc-btn dc-btn-primary" disabled={insertTable.trim() === ''} onClick={confirmInsert}>{insertFor === undefined ? t('下载 INSERT 脚本') : t('复制 INSERT')}</button>
+            <button type="button" className="dc-btn" onClick={() => { setInsertFor(undefined); setInsertExportScope(undefined) }}>{t('取消')}</button>
           </div>
         </Modal>
       )}

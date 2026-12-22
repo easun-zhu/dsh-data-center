@@ -8,6 +8,7 @@
 import type { AiPolicy, AiPolicySettings, PreferencesPatch, PreferencesView, WorkspaceDocument } from '../../shared/types.ts'
 import { toUiError } from '../api.ts'
 import type { DatabaseApi } from '../generated-api.ts'
+import { t } from '../i18n.ts'
 import { createStateStore, type StateStore } from './store.ts'
 
 export interface PreferencesState {
@@ -65,7 +66,7 @@ export function createPreferencesStore(deps: PreferencesStoreDependencies): Pref
     })
   }
   const fail = (label: string, cause: unknown): void => {
-    state.update((current) => ({ ...current, configError: `${label}：${toUiError(cause).message}` }))
+    state.update((current) => ({ ...current, configError: t('{label}：{message}', { label, message: toUiError(cause).message }) }))
   }
   /** Host responses carry the workspace as the Host saw it; the editor store's document is newer while typing. */
   const mergePrefs = (next: PreferencesView): PreferencesView => ({ ...next, workspace: deps.workspace() })
@@ -84,7 +85,7 @@ export function createPreferencesStore(deps: PreferencesStoreDependencies): Pref
     if (layoutTimer !== undefined) clearTimeout(layoutTimer)
     layoutTimer = setTimeout(() => {
       layoutTimer = undefined
-      void write({ layout: state.get().layout }, '布局保存失败')
+      void write({ layout: state.get().layout }, t('布局保存失败'))
     }, LAYOUT_DEBOUNCE_MS)
   }
 
@@ -95,7 +96,7 @@ export function createPreferencesStore(deps: PreferencesStoreDependencies): Pref
         const [prefs, policy] = await Promise.all([deps.api.getPreferences(), deps.api.aiPolicy()])
         state.update((current) => ({ ...current, prefs, policy, configError: undefined }))
       } catch (cause) {
-        fail('设置读取失败', cause)
+        fail(t('设置读取失败'), cause)
       }
     },
     apply: (prefs, policy) => {
@@ -112,23 +113,23 @@ export function createPreferencesStore(deps: PreferencesStoreDependencies): Pref
       if (workspaceTimer !== undefined) clearTimeout(workspaceTimer)
       workspaceTimer = setTimeout(() => {
         workspaceTimer = undefined
-        void write({ workspace: deps.workspace() }, '工作区保存失败')
+        void write({ workspace: deps.workspace() }, t('工作区保存失败'))
       }, WORKSPACE_DEBOUNCE_MS)
     },
-    savePatch: (patch, failureLabel = '设置保存失败') => write(patch, failureLabel),
+    savePatch: (patch, failureLabel = t('设置保存失败')) => write(patch, failureLabel),
     savePolicy: (patch) => enqueue(async () => {
       try {
         const policy = await deps.api.updateAiPolicy(patch)
         state.update((current) => ({ ...current, policy, configError: undefined }))
         return policy
       } catch (cause) {
-        fail('策略保存失败', cause)
+        fail(t('策略保存失败'), cause)
         return undefined
       }
     }),
     clearHistory: async () => {
       try { await deps.api.clearHistory() } catch (cause) {
-        fail('清空历史失败', cause)
+        fail(t('清空历史失败'), cause)
         throw cause
       }
     },
@@ -136,8 +137,8 @@ export function createPreferencesStore(deps: PreferencesStoreDependencies): Pref
     pendingWrites: () => pending,
     /** Page hide: write both debounced drafts now instead of waiting for their timers. */
     flush: () => {
-      if (workspaceTimer !== undefined) { clearTimeout(workspaceTimer); workspaceTimer = undefined; void write({ workspace: deps.workspace() }, '工作区保存失败') }
-      if (layoutTimer !== undefined) { clearTimeout(layoutTimer); layoutTimer = undefined; void write({ layout: state.get().layout }, '布局保存失败') }
+      if (workspaceTimer !== undefined) { clearTimeout(workspaceTimer); workspaceTimer = undefined; void write({ workspace: deps.workspace() }, t('工作区保存失败')) }
+      if (layoutTimer !== undefined) { clearTimeout(layoutTimer); layoutTimer = undefined; void write({ layout: state.get().layout }, t('布局保存失败')) }
     },
     dispose: () => {
       if (workspaceTimer !== undefined) clearTimeout(workspaceTimer)

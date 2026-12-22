@@ -4,6 +4,7 @@
  * connection (layout key `ai.session.<connectionId>`). Nothing is ever sent automatically.
  */
 import { toUiError } from '../api.ts'
+import { t } from '../i18n.ts'
 import type { ConnectionsStore } from '../store/connectionsStore.ts'
 import type { EditorStore } from '../store/editorStore.ts'
 import { aiSessionLayoutKey, type PreferencesStore } from '../store/preferencesStore.ts'
@@ -51,19 +52,19 @@ export function createAiIntegration(deps: AiIntegrationDependencies): AiIntegrat
     const tab = editor.tabOf(tabId)
     if (tab?.targetRef === undefined) return false
     const sessionServices = deps.sessionServices
-    if (sessionServices === undefined) { ui.notify('DSH 的会话服务尚未挂载，无法发送到 AI。'); return false }
+    if (sessionServices === undefined) { ui.notify(t('DSH 的会话服务尚未挂载，无法发送到 AI。')); return false }
     const sessionId = preferences.store.get().layout[aiSessionLayoutKey(tab.targetRef.connectionId)]
-    if (sessionId === undefined || sessionId === '') { ui.notify('这个连接还没有绑定的对话：先在右侧 AI 面板新建一个对话。'); return false }
+    if (sessionId === undefined || sessionId === '') { ui.notify(t('这个连接还没有绑定的对话：先在右侧 AI 面板新建一个对话。')); return false }
     try {
       const scope = sessionServices.sessions.scope?.(sessionId)
       const conversation = scope?.get('conversation') as DraftConversation | undefined
-      if (scope === undefined || conversation === undefined) { ui.notify('找不到这个对话的可写草稿。'); return false }
-      if (!conversation.input.for(scope).insertQuote(text.replace(/\r\n?/g, '\n'))) { ui.notify('对话草稿当前不可写入（可能正在发送）。'); return false }
+      if (scope === undefined || conversation === undefined) { ui.notify(t('找不到这个对话的可写草稿。')); return false }
+      if (!conversation.input.for(scope).insertQuote(text.replace(/\r\n?/g, '\n'))) { ui.notify(t('对话草稿当前不可写入（可能正在发送）。')); return false }
       preferences.setLayoutValue('aiCollapsed', '0')
       ui.notify(note)
       return true
     } catch (cause) {
-      ui.notify(`发送到 AI 失败：${toUiError(cause).message}`)
+      ui.notify(t('发送到 AI 失败：{message}', { message: toUiError(cause).message }))
       return false
     }
   }
@@ -73,7 +74,7 @@ export function createAiIntegration(deps: AiIntegrationDependencies): AiIntegrat
     const connection = connections.connectionOf(tab.targetRef.connectionId)
     const profile = connection === undefined ? undefined : manifestFor(connections.store.get().drivers, connection.driverId, connection.productId)?.authoring
     const sql = sqlToRun(tab.text, editor.selectionOf(tabId), profile)
-    return insertIntoDraft(tabId, sql, 'SQL 已作为引用放入 AI 对话草稿（尚未发送）。')
+    return insertIntoDraft(tabId, sql, t('SQL 已作为引用放入 AI 对话草稿（尚未发送）。'))
   }
-  return { panel, sendToAi, quoteText: (tabId, text, note = '已放入 AI 对话草稿（尚未发送）。') => insertIntoDraft(tabId, text, note) }
+  return { panel, sendToAi, quoteText: (tabId, text, note = t('已放入 AI 对话草稿（尚未发送）。')) => insertIntoDraft(tabId, text, note) }
 }

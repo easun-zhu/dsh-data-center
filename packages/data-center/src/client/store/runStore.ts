@@ -8,6 +8,7 @@
 import type { ConnectionView, DriverCatalogView, EditorTabRecord, ExplainResult, RunEvent, RunState, StatementSummary, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
 import type { DatabaseApi } from '../generated-api.ts'
+import { t } from '../i18n.ts'
 import { featureReason, isSupported, manifestFor } from '../workbench/helpers.ts'
 import { appendLog, emptyLog, logFindLast } from '../workbench/event-log.ts'
 import { sqlToRun } from '../workbench/sql.ts'
@@ -89,6 +90,8 @@ export interface RunStore {
 
 export const NO_TARGET: UiError = { code: 'client/no-target', message: '请先给这个 SQL 标签绑定连接目标。' }
 export const CONNECTION_FAILED: UiError = { code: 'client/connection-failed', message: '无法建立数据库连接；请查看连接列表里的状态与错误，修正后重试。' }
+const noTargetError = (): UiError => ({ ...NO_TARGET, message: t('请先给这个 SQL 标签绑定连接目标。') })
+const connectionFailedError = (): UiError => ({ ...CONNECTION_FAILED, message: t('无法建立数据库连接；请查看连接列表里的状态与错误，修正后重试。') })
 
 export function failureUi(failure: { readonly code: string; readonly message: string; readonly driverCode?: string; readonly sqlState?: string } | undefined): UiError | undefined {
   if (failure === undefined) return undefined
@@ -124,9 +127,9 @@ function planSummary(result: ExplainResult): string | undefined {
   const summary = result.summary
   if (summary === undefined) return undefined
   const parts: string[] = []
-  if (summary.totalCost !== undefined) parts.push(`成本 ${summary.totalCost}`)
-  if (summary.estimatedRows !== undefined) parts.push(`估计行 ${summary.estimatedRows}`)
-  if (summary.actualRows !== undefined) parts.push(`实际行 ${summary.actualRows}`)
+  if (summary.totalCost !== undefined) parts.push(t('成本 {cost}', { cost: summary.totalCost }))
+  if (summary.estimatedRows !== undefined) parts.push(t('估计行 {rows}', { rows: summary.estimatedRows }))
+  if (summary.actualRows !== undefined) parts.push(t('实际行 {rows}', { rows: summary.actualRows }))
   if (summary.actualTimeMs !== undefined) parts.push(`${summary.actualTimeMs} ms`)
   return parts.length === 0 ? summary.text : `${parts.join(' · ')}\n${summary.text}`
 }
@@ -180,7 +183,7 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
   const gateReason = (tab: EditorTabRecord, feature: string, options: { readonly requireSnapshot: boolean }): string | undefined => {
     const snapshot = deps.snapshotOf(tab.targetRef)
     const capability = snapshot === undefined
-      ? (options.requireSnapshot ? { supported: false, reason: '等待能力探测…' } : { supported: true })
+      ? (options.requireSnapshot ? { supported: false, reason: t('等待能力探测…') } : { supported: true })
       : { supported: isSupported(snapshot.capabilities, feature), reason: featureReason(snapshot.capabilities.features[feature]) }
     return executeDisabledReason(tab, targetBinding(tab.targetRef, deps.connections()), {
       running: isRunLive(state.get().runs[tab.id]),
@@ -260,13 +263,13 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
 
   const connectTarget = async (tabId: string, target: TargetRequest): Promise<boolean> => {
     if (await deps.connect(target.connectionId, target.expectedRevision)) return true
-    setTabError(tabId, CONNECTION_FAILED)
+    setTabError(tabId, connectionFailedError())
     return false
   }
 
   const execute = async (tabId: string, scope: RunScopeMode = 'current', sqlOverride?: string): Promise<void> => {
       const tab = deps.editor.tabOf(tabId)
-      if (tab === undefined || tab.targetRef === undefined) { if (tab !== undefined) setTabError(tabId, NO_TARGET); return }
+      if (tab === undefined || tab.targetRef === undefined) { if (tab !== undefined) setTabError(tabId, noTargetError()); return }
       // Like the old toolbar: a run is blocked only once the snapshot says the target cannot execute.
       const reason = gateReason(tab, 'query.execute', { requireSnapshot: false })
       if (reason !== undefined) { refuse(tabId, reason); return }
@@ -310,7 +313,7 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
 
   const explain = async (tabId: string, analyze: boolean): Promise<void> => {
       const tab = deps.editor.tabOf(tabId)
-      if (tab === undefined || tab.targetRef === undefined) { if (tab !== undefined) setTabError(tabId, NO_TARGET); return }
+      if (tab === undefined || tab.targetRef === undefined) { if (tab !== undefined) setTabError(tabId, noTargetError()); return }
       const feature = analyze ? 'planner.analyze' : 'planner.estimated'
       // Plans wait for the capability probe: an unprobed target is not an "enabled, error on click" target.
       const reason = gateReason(tab, feature, { requireSnapshot: true })
@@ -346,7 +349,7 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
   }
 
   const rerun = (connectionId: string, sql: string): void => {
-      if (!deps.connections().some((connection) => connection.id === connectionId)) { deps.ui.notify('这条历史所属的连接已经不存在。'); return }
+      if (!deps.connections().some((connection) => connection.id === connectionId)) { deps.ui.notify(t('这条历史所属的连接已经不存在。')); return }
     void execute(deps.editor.openSqlInTab(sql, undefined, connectionId), 'all')
   }
 

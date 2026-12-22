@@ -2,6 +2,7 @@
 import type { ReactNode } from 'react'
 import type { ConnectionImportSkip, ConnectionsExport, ConnectionsImportResult } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
+import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { errorText, Modal, ui } from './ui.tsx'
@@ -9,31 +10,31 @@ import { errorText, Modal, ui } from './ui.tsx'
 const COLORS = ['business', 'success', 'warn', 'error', 'neutral']
 
 export function importEntryIssue(item: unknown): string | undefined {
-  if (typeof item !== 'object' || item === null) return '条目不是对象'
+  if (typeof item !== 'object' || item === null) return t('条目不是对象')
   const entry = item as Record<string, unknown>
-  if (typeof entry.name !== 'string' || entry.name.trim() === '') return '缺少名称'
-  if (typeof entry.driverId !== 'string' || entry.driverId === '' || typeof entry.productId !== 'string' || entry.productId === '') return '缺少驱动 / 产品标识'
-  if (typeof entry.options !== 'object' || entry.options === null || Array.isArray(entry.options)) return '连接选项不是对象'
-  if (typeof entry.secretBindings !== 'object' || entry.secretBindings === null || Array.isArray(entry.secretBindings)) return '凭据绑定不是对象'
+  if (typeof entry.name !== 'string' || entry.name.trim() === '') return t('缺少名称')
+  if (typeof entry.driverId !== 'string' || entry.driverId === '' || typeof entry.productId !== 'string' || entry.productId === '') return t('缺少驱动 / 产品标识')
+  if (typeof entry.options !== 'object' || entry.options === null || Array.isArray(entry.options)) return t('连接选项不是对象')
+  if (typeof entry.secretBindings !== 'object' || entry.secretBindings === null || Array.isArray(entry.secretBindings)) return t('凭据绑定不是对象')
   for (const binding of Object.values(entry.secretBindings as Record<string, unknown>)) {
-    if (typeof binding !== 'object' || binding === null) return '凭据绑定无效'
+    if (typeof binding !== 'object' || binding === null) return t('凭据绑定无效')
     const kind = (binding as Record<string, unknown>).kind
-    if (kind !== 'record' && kind !== 'env') return '凭据绑定类型无效'
-    if (kind === 'env' && typeof (binding as Record<string, unknown>).ref !== 'string') return '环境变量引用无效'
+    if (kind !== 'record' && kind !== 'env') return t('凭据绑定类型无效')
+    if (kind === 'env' && typeof (binding as Record<string, unknown>).ref !== 'string') return t('环境变量引用无效')
   }
-  if (typeof entry.readOnly !== 'boolean') return '只读标记无效'
-  if (typeof entry.color !== 'string' || !COLORS.includes(entry.color)) return '环境颜色无效'
-  if (entry.environment !== undefined && typeof entry.environment !== 'string') return '环境标签无效'
+  if (typeof entry.readOnly !== 'boolean') return t('只读标记无效')
+  if (typeof entry.color !== 'string' || !COLORS.includes(entry.color)) return t('环境颜色无效')
+  if (entry.environment !== undefined && typeof entry.environment !== 'string') return t('环境标签无效')
   return undefined
 }
 
 /** Parses and validates a v2 export file text; throws a `UiError`-compatible Error when it is not one. */
 export function parseConnectionsExport(text: string): ConnectionsExport {
   let parsed: unknown
-  try { parsed = JSON.parse(text) } catch (cause) { throw new Error(`文件不是合法的 JSON：${cause instanceof Error ? cause.message : String(cause)}`) }
+  try { parsed = JSON.parse(text) } catch (cause) { throw new Error(t('文件不是合法的 JSON：{message}', { message: cause instanceof Error ? cause.message : String(cause) })) }
   const record = typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : undefined
   if (record === undefined || record.format !== 'dsh-data-center/connections' || record.version !== 2 || !Array.isArray(record.connections) || typeof record.exportedAt !== 'number') {
-    throw new Error('这不是 dsh-data-center 的 v2 连接导出文件（需要 format=dsh-data-center/connections、version=2 与 connections 数组）。')
+    throw new Error(t('这不是 dsh-data-center 的 v2 连接导出文件（需要 format=dsh-data-center/connections、version=2 与 connections 数组）。'))
   }
   return parsed as ConnectionsExport
 }
@@ -48,8 +49,14 @@ export function downloadConnections(file: ConnectionsExport): void {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-const SKIP_REASON: Readonly<Record<ConnectionImportSkip['reason'], string>> = {
-  'duplicate-name': '同名，已跳过', 'driver-missing': '驱动未安装', 'product-missing': '产品不存在', invalid: '条目无效',
+function skipReasonText(reason: ConnectionImportSkip['reason']): string {
+  switch (reason) {
+    case 'duplicate-name': return t('同名，已跳过')
+    case 'driver-missing': return t('驱动未安装')
+    case 'product-missing': return t('产品不存在')
+    case 'invalid': return t('条目无效')
+    default: return reason
+  }
 }
 
 export function ConnectionImportDialog({ file, busy, error, overwrite, onOverwriteChange, result, onClose, onConfirm }: {
@@ -68,7 +75,7 @@ export function ConnectionImportDialog({ file, busy, error, overwrite, onOverwri
   const entries = file.connections.map((item, index) => {
     const issue = importEntryIssue(item)
     const record = item as unknown as Record<string, unknown>
-    const name = typeof record.name === 'string' ? record.name : '(未命名)'
+    const name = typeof record.name === 'string' ? record.name : t('(未命名)')
     const duplicateExisting = connections.some((connection) => connection.name.toLowerCase() === name.toLowerCase())
     const duplicateEarlier = file.connections.slice(0, index).some((candidate) => typeof candidate.name === 'string' && candidate.name.toLowerCase() === name.toLowerCase())
     return { name, issue, duplicate: issue === undefined && (duplicateExisting || duplicateEarlier), index,
@@ -79,23 +86,23 @@ export function ConnectionImportDialog({ file, busy, error, overwrite, onOverwri
   const statusOf = (index: number, issue: string | undefined, duplicate: boolean): { readonly text: string; readonly error: boolean } => {
     if (result !== undefined) {
       const skip = skippedByIndex.get(index)
-      return skip === undefined ? { text: '已导入', error: false } : { text: `${SKIP_REASON[skip.reason]}${skip.detail === undefined ? '' : `：${skip.detail}`}`, error: true }
+      return skip === undefined ? { text: t('已导入'), error: false } : { text: skip.detail === undefined ? skipReasonText(skip.reason) : t('{reason}：{detail}', { reason: skipReasonText(skip.reason), detail: skip.detail }), error: true }
     }
     if (issue !== undefined) return { text: issue, error: true }
-    return { text: duplicate ? (overwrite ? '同名 → 覆盖' : '同名 → 跳过') : '新增', error: false }
+    return { text: duplicate ? (overwrite ? t('同名 → 覆盖') : t('同名 → 跳过')) : t('新增'), error: false }
   }
   return (
-    <Modal title="导入连接（v2）" onClose={() => { if (!busy) onClose() }} wide>
-      <div style={{ lineHeight: 1.6 }}>将导入 {file.connections.length} 个连接定义；文件不含密码，凭据记录型槽位需要导入后重新填写（覆盖同名连接时保留其已配置的凭据记录）。</div>
+    <Modal title={t('导入连接（v2）')} onClose={() => { if (!busy) onClose() }} wide>
+      <div style={{ lineHeight: 1.6 }}>{t('将导入 {count} 个连接定义；文件不含密码，凭据记录型槽位需要导入后重新填写（覆盖同名连接时保留其已配置的凭据记录）。', { count: file.connections.length })}</div>
       {result === undefined && (
         <label style={{ ...ui.row, gap: 6, marginBottom: 4 }}>
           <input type="checkbox" checked={overwrite} onChange={(event) => onOverwriteChange(event.target.checked)} data-dc-import-overwrite="" />
-          <span>覆盖同名连接（否则跳过同名项）</span>
+          <span>{t('覆盖同名连接（否则跳过同名项）')}</span>
         </label>
       )}
       {result !== undefined && (
         <div className={result.skipped.length > 0 ? 'dc-warn' : 'dc-muted'} style={{ marginBottom: 4 }} role="status" data-dc-import-summary="">
-          已导入 {result.imported.length} 个，跳过 {result.skipped.length} 个。
+          {t('已导入 {imported} 个，跳过 {skipped} 个。', { imported: result.imported.length, skipped: result.skipped.length })}
         </div>
       )}
       <div style={{ maxHeight: '42vh', overflow: 'auto', borderTop: 'var(--dsw-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' }} data-dc-import-preview="">
@@ -112,11 +119,11 @@ export function ConnectionImportDialog({ file, busy, error, overwrite, onOverwri
           )
         })}
       </div>
-      {invalidCount > 0 && <div className="dc-error" role="alert" style={{ marginTop: 4 }}>有 {invalidCount} 条无效条目；请修正文件后再导入，未写入任何连接。</div>}
+      {invalidCount > 0 && <div className="dc-error" role="alert" style={{ marginTop: 4 }}>{t('有 {count} 条无效条目；请修正文件后再导入，未写入任何连接。', { count: invalidCount })}</div>}
       {error !== undefined && <div className="dc-error" role="alert" style={{ marginTop: 4 }}>{errorText(error)}</div>}
       <div style={{ ...ui.row, justifyContent: 'flex-end', gap: 6, marginTop: 8 }}>
-        <button type="button" className="dc-btn" disabled={busy} onClick={onClose}>{result === undefined ? '取消' : '关闭'}</button>
-        {result === undefined && <button type="button" className="dc-btn dc-btn-primary" disabled={busy || invalidCount > 0} onClick={() => void onConfirm()} data-dc-import-confirm="">{busy ? '导入中…' : '确认导入'}</button>}
+        <button type="button" className="dc-btn" disabled={busy} onClick={onClose}>{result === undefined ? t('取消') : t('关闭')}</button>
+        {result === undefined && <button type="button" className="dc-btn dc-btn-primary" disabled={busy || invalidCount > 0} onClick={() => void onConfirm()} data-dc-import-confirm="">{busy ? t('导入中…') : t('确认导入')}</button>}
       </div>
     </Modal>
   )

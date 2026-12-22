@@ -5,6 +5,7 @@
 import {
   isDbExplainMeta, isDbRunMeta, type DbExplainMeta, type DbRunMeta, type ToolCardResult, type ToolCardStatement,
 } from '../../shared/tool-presentation.ts'
+import { t } from '../i18n.ts'
 
 export interface ToolViewBlockLike {
   readonly phase: 'preparing' | 'start' | 'result'
@@ -57,14 +58,14 @@ export function dbRunCardModel(tool: 'db_read' | 'db_execute', view: ToolViewBlo
   const block = view?.block ?? {}
   const pendingSql = parseArgsRaw(block.argsRaw, block.args)
   const pending: ToolCardStatement[] = pendingSql === '' ? [] : [{ index: 0, sql: pendingSql, categories: [], status: 'pending' }]
-  if (phase !== 'result') return { state: 'pending', summary: tool === 'db_execute' ? '等待执行' : '正在读取', statements: pending, results: [] }
+  if (phase !== 'result') return { state: 'pending', summary: tool === 'db_execute' ? t('等待执行') : t('正在读取'), statements: pending, results: [] }
   const meta: DbRunMeta | undefined = isDbRunMeta(block.meta) ? block.meta : undefined
   const failed = block.isError === true
   const failure = failed ? blockError(block) : undefined
   if (meta === undefined) {
     return failed
-      ? { state: 'error', summary: '执行失败', statements: pending, results: [], error: failure ?? '工具返回了错误。' }
-      : { state: 'ok', summary: '已完成', statements: pending, results: [] }
+      ? { state: 'error', summary: t('执行失败'), statements: pending, results: [], error: failure ?? t('工具返回了错误。') }
+      : { state: 'ok', summary: t('已完成'), statements: pending, results: [] }
   }
   const statements = meta.statements
   const results = meta.results
@@ -72,11 +73,11 @@ export function dbRunCardModel(tool: 'db_read' | 'db_execute', view: ToolViewBlo
   const affected = statements.reduce((sum, statement) => sum + (statement.affectedRows ?? 0), 0)
   const failedStatement = statements.find((statement) => statement.status === 'failed')
   const state = failed || meta.state === 'failed' || failedStatement !== undefined ? 'error' : 'ok'
-  const summary = failedStatement !== undefined ? `第 ${failedStatement.index + 1} 条语句失败`
-    : failed ? '执行失败'
-      : meta.state === 'cancelled' ? '已取消'
-        : tool === 'db_execute' && affected > 0 ? `影响 ${affected} 行`
-          : results.length > 0 ? `${rows} 行` : '已完成'
+  const summary = failedStatement !== undefined ? t('第 {index} 条语句失败', { index: failedStatement.index + 1 })
+    : failed ? t('执行失败')
+      : meta.state === 'cancelled' ? t('已取消')
+        : tool === 'db_execute' && affected > 0 ? t('影响 {count} 行', { count: affected })
+          : results.length > 0 ? t('{count} 行', { count: rows }) : t('已完成')
   return {
     state, summary: clipped(summary, 80), statements, results,
     ...(failure === undefined && meta.error === undefined ? {} : { error: failure ?? meta.error }),
@@ -100,13 +101,13 @@ export function dbExplainCardModel(view: ToolViewBlockLike | undefined): DbExpla
   const phase = view?.phase ?? 'preparing'
   const block = view?.block ?? {}
   const sql = parseArgsRaw(block.argsRaw, block.args)
-  if (phase !== 'result') return { state: 'pending', summary: '正在生成计划', sql }
+  if (phase !== 'result') return { state: 'pending', summary: t('正在生成计划'), sql }
   const meta = isDbExplainMeta(block.meta) ? block.meta : undefined
   const environment = meta?.connection?.environment === undefined ? {} : {
     environment: meta.connection.environment, ...(meta.connection.color === undefined ? {} : { environmentColor: meta.connection.color }),
   }
   if (block.isError === true) {
-    return { state: 'error', summary: '生成计划失败', sql, error: blockError(block) ?? '工具返回了错误。', ...environment }
+    return { state: 'error', summary: t('生成计划失败'), sql, error: blockError(block) ?? t('工具返回了错误。'), ...environment }
   }
-  return { state: 'ok', summary: meta?.analyze === true ? '实际执行计划' : '估计执行计划', sql, ...(meta === undefined ? {} : { meta }), ...environment }
+  return { state: 'ok', summary: meta?.analyze === true ? t('实际执行计划') : t('估计执行计划'), sql, ...(meta === undefined ? {} : { meta }), ...environment }
 }

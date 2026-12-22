@@ -6,6 +6,7 @@
  */
 import { useEffect, useMemo, useRef, type ReactNode } from 'react'
 import type { DatabaseApi } from '../generated-api.ts'
+import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { createWorkbenchStores, type WorkbenchStores } from '../store/workbenchStores.ts'
 import { WorkbenchContext, type WorkbenchContextValue } from './bridge.ts'
@@ -60,13 +61,13 @@ export function Workbench(props: WorkbenchProps): ReactNode {
   useConnectionMenu(stores)
   useWorkbenchRuntime(stores)
 
-  if (booting) return <div className="dc-panel dc-muted" style={{ padding: 16, flex: 1 }} data-dc-loading="">数据库工作台正在装载…</div>
+  if (booting) return <div className="dc-panel dc-muted" style={{ padding: 16, flex: 1 }} data-dc-loading="">{t('数据库工作台正在装载…')}</div>
   if (fatal !== undefined || !prefsReady) {
     return (
       <div className="dc-panel" style={{ padding: 16, flex: 1, gap: 8 }} data-dc-fatal="">
-        <strong>数据库工作台无法打开</strong>
-        <div className="dc-error">[{fatal?.code ?? 'client/error'}] {fatal?.message ?? '缺少 bootstrap'}</div>
-        <div><button type="button" className="dc-btn" onClick={() => { void stores.connections.bootstrap().then(() => stores.start()) }}>重试</button></div>
+        <strong>{t('数据库工作台无法打开')}</strong>
+        <div className="dc-error">[{fatal?.code ?? 'client/error'}] {fatal?.message ?? t('缺少 bootstrap')}</div>
+        <div><button type="button" className="dc-btn" onClick={() => { void stores.connections.bootstrap().then(() => stores.start()) }}>{t('重试')}</button></div>
       </div>
     )
   }
@@ -81,7 +82,7 @@ export function Workbench(props: WorkbenchProps): ReactNode {
             {notice !== '' && (
               <div className="dc-muted" role="status" style={{ display: 'flex', gap: 6, alignItems: 'center', padding: '3px 10px', flex: 'none', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' }} data-dc-notice="">
                 <span style={{ flex: 1 }}>{notice}</span>
-                <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => stores.ui.dismissNotice()} aria-label="关闭提示">×</button>
+                <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => stores.ui.dismissNotice()} aria-label={t('关闭提示')}>×</button>
               </div>
             )}
             {configError !== undefined && <div className="dc-error" role="alert" style={{ padding: '3px 10px', flex: 'none' }}>{configError}</div>}
@@ -93,7 +94,7 @@ export function Workbench(props: WorkbenchProps): ReactNode {
         </div>
       </div>
       {confirm !== undefined && (
-        <ConfirmDialog title={confirm.title} confirmLabel={confirm.confirmLabel} cancelLabel={confirm.cancelLabel ?? '取消'} danger={confirm.danger}
+        <ConfirmDialog title={confirm.title} confirmLabel={confirm.confirmLabel} cancelLabel={confirm.cancelLabel ?? t('取消')} danger={confirm.danger}
           onConfirm={() => stores.ui.settle(confirm.id, true)} onCancel={() => stores.ui.settle(confirm.id, false)}>
           {confirm.lines.map((line, index) => <div key={index} className={index === 0 ? undefined : 'dc-muted'}>{line}</div>)}
         </ConfirmDialog>

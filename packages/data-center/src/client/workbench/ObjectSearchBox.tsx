@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ObjectInfo } from '@dsh-data-center/driver-sdk/wire'
 import { toUiError, type UiError } from '../api.ts'
+import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { useTargetSnapshot } from './catalog-hooks.ts'
@@ -74,20 +75,20 @@ export function ObjectSearchBox({ query, connectionId }: { readonly query: strin
     <div style={{ borderTop: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' }} data-dc-object-search="" data-dc-object-search-connection={connectionId}>
       <div className="dc-header" style={{ padding: '6px 10px 2px' }} data-dc-object-search-title="">
         <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {objectQuery.length < MIN_QUERY ? '对象搜索：再输入至少 2 个字符' : info.loading ? `正在搜索对象「${objectQuery}」…` : `对象搜索：${objectQuery}`}
+          {objectQuery.length < MIN_QUERY ? t('对象搜索：再输入至少 2 个字符') : info.loading ? t('正在搜索对象「{query}」…', { query: objectQuery }) : t('对象搜索：{query}', { query: objectQuery })}
         </span>
-        {info.loading && <span className="dc-muted">正在读取…</span>}
-        {info.maybeMore === true && !info.loading && <span className="dc-muted" title={`只返回前 ${HIT_LIMIT} 个命中，请输入更精确的名称`}>结果已截断</span>}
+        {info.loading && <span className="dc-muted">{t('正在读取…')}</span>}
+        {info.maybeMore === true && !info.loading && <span className="dc-muted" title={t('只返回前 {limit} 个命中，请输入更精确的名称', { limit: HIT_LIMIT })}>{t('结果已截断')}</span>}
       </div>
       {objectQuery.length >= MIN_QUERY && !info.loading && !canSearch && (
         <div className="dc-muted" style={{ padding: '2px 10px 6px' }}>
-          {connection === undefined ? '请先选择一个连接。' : snapshot === undefined ? '等待当前连接的读取/能力探测完成后可搜索对象。' : '当前驱动未声明 catalog.search，无法搜索对象。'}
+          {connection === undefined ? t('请先选择一个连接。') : snapshot === undefined ? t('等待当前连接的读取/能力探测完成后可搜索对象。') : t('当前驱动未声明 catalog.search，无法搜索对象。')}
         </div>
       )}
       {info.error !== undefined && <div className="dc-error" role="alert" style={{ padding: '2px 10px' }} data-dc-object-search-error="">{errorText(info.error)}</div>}
-      {canSearch && !info.loading && info.error === undefined && info.text === objectQuery && hits.length === 0 && <div className="dc-muted" style={{ padding: '2px 10px 6px' }} data-dc-object-search-empty="">没有匹配的对象。</div>}
+      {canSearch && !info.loading && info.error === undefined && info.text === objectQuery && hits.length === 0 && <div className="dc-muted" style={{ padding: '2px 10px 6px' }} data-dc-object-search-empty="">{t('没有匹配的对象。')}</div>}
       {hits.length > 0 && (
-        <div role="listbox" aria-label={`对象搜索结果：${objectQuery}`} data-dc-object-search-results=""
+        <div role="listbox" aria-label={t('对象搜索结果：{query}', { query: objectQuery })} data-dc-object-search-results=""
           onKeyDown={(event) => {
             if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
               event.preventDefault()
@@ -110,7 +111,7 @@ export function ObjectSearchBox({ query, connectionId }: { readonly query: strin
                 ref={(element) => { optionRefs.current[index] = element }}
                 data-dc-hit-active={index === active ? '' : undefined}
                 data-dc-hit={`${hit.schema ?? ''}.${hit.kind}.${hit.name}`} data-dc-object-kind={hit.kind} data-dc-object-name={hit.name}
-                title={`${hitLabel} · ${objectKindLabel(hit.kind)} · 点击查看结构，Alt / ⌘+点击查看数据`}
+                title={t('{label} · {kind} · 点击查看结构，Alt / ⌘+点击查看数据', { label: hitLabel, kind: objectKindLabel(hit.kind) })}
                 onClick={(event) => open(hit, event.altKey || event.metaKey ? 'data' : 'columns')}
                 onFocus={() => setActive(index)}
                 style={{ padding: '2px 10px 2px 18px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6, background: index === active ? 'var(--dsw-alias-interactive-bg-hover)' : undefined }}>

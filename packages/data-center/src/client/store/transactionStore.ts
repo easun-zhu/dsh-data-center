@@ -7,6 +7,7 @@
 import type { TargetRequest, TransactionView } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
 import type { DatabaseApi } from '../generated-api.ts'
+import { t } from '../i18n.ts'
 import { createStateStore, retainArray, Sequence, withoutKey, type StateStore } from './store.ts'
 import type { UiStore } from './uiStore.ts'
 
@@ -85,7 +86,7 @@ export function createTransactionStore(deps: TransactionStoreDependencies): Tran
       const items = await deps.api.listTransactions()
       if (sequence.isCurrent('list', token)) state.update((current) => ({ ...current, transactions: retainArray(current.transactions, items) }))
     } catch (cause) {
-      if (sequence.isCurrent('list', token)) deps.ui.notify(`事务对账失败：${toUiError(cause).message}`)
+      if (sequence.isCurrent('list', token)) deps.ui.notify(t('事务对账失败：{message}', { message: toUiError(cause).message }))
     }
   }
   const settle = async (tabId: string, run: (transactionId: TransactionView['id']) => Promise<TransactionView>, done: string): Promise<boolean> => {
@@ -109,10 +110,10 @@ export function createTransactionStore(deps: TransactionStoreDependencies): Tran
     activeForTab,
     isManual: (tabId) => state.get().manualTabs[tabId] === true,
     toggleManual: (tabId) => {
-      if (activeForTab(tabId) !== undefined) { deps.ui.notify('当前标签有未结束的事务，请先提交或回滚。'); return }
+      if (activeForTab(tabId) !== undefined) { deps.ui.notify(t('当前标签有未结束的事务，请先提交或回滚。')); return }
       const manual = !state.get().manualTabs[tabId]
       state.update((current) => ({ ...current, manualTabs: manual ? { ...current.manualTabs, [tabId]: true } : withoutKey(current.manualTabs, tabId) }))
-      deps.ui.notify(manual ? '手动提交：下一次执行将开启事务。' : '已切换为自动提交。')
+      deps.ui.notify(manual ? t('手动提交：下一次执行将开启事务。') : t('已切换为自动提交。'))
     },
     ensureManualTransaction: async (tabId, target, title) => {
       const active = activeForTab(tabId)
@@ -122,8 +123,8 @@ export function createTransactionStore(deps: TransactionStoreDependencies): Tran
       upsert(transaction)
       return transaction
     },
-    commit: (tabId) => settle(tabId, (transactionId) => deps.api.commitTransaction({ transactionId }), '事务已提交。'),
-    rollback: (tabId) => settle(tabId, (transactionId) => deps.api.rollbackTransaction({ transactionId }), '事务已回滚。'),
+    commit: (tabId) => settle(tabId, (transactionId) => deps.api.commitTransaction({ transactionId }), t('事务已提交。')),
+    rollback: (tabId) => settle(tabId, (transactionId) => deps.api.rollbackTransaction({ transactionId }), t('事务已回滚。')),
     forgetTab: (tabId) => { state.update((current) => ({ ...current, manualTabs: withoutKey(current.manualTabs, tabId) })) },
     watch: async (signal) => {
       let cursor = 0

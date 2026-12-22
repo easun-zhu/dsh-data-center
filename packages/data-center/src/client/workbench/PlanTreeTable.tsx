@@ -1,6 +1,7 @@
 /** Driver-normalized execution plan shared by the plan result tab and the AI explain tool card. */
 import type { ReactNode } from 'react'
 import type { PlanTree } from '@dsh-data-center/driver-sdk/wire'
+import { t } from '../i18n.ts'
 
 const num = (value: number | undefined): string => value === undefined ? '' : `≈${value}`
 
@@ -10,13 +11,13 @@ export function PlanTreeTable({ tree, analyze = false, compact = false }: { read
       <table className="dc-table" style={{ width: '100%' }} data-dc-plan-tree="">
         <thead>
           <tr>
-            <th className="dc-th">操作</th>
-            {!compact && <th className="dc-th">表</th>}
-            {!compact && <th className="dc-th">索引 / 访问方式</th>}
-            <th className="dc-th" style={{ textAlign: 'right' }}>估计行</th>
-            {analyze && <th className="dc-th" style={{ textAlign: 'right' }}>实际行</th>}
-            {analyze && <th className="dc-th" style={{ textAlign: 'right' }}>实际耗时</th>}
-            <th className="dc-th" style={{ textAlign: 'right' }}>成本</th>
+            <th className="dc-th">{t('操作')}</th>
+            {!compact && <th className="dc-th">{t('表')}</th>}
+            {!compact && <th className="dc-th">{t('索引 / 访问方式')}</th>}
+            <th className="dc-th" style={{ textAlign: 'right' }}>{t('估计行')}</th>
+            {analyze && <th className="dc-th" style={{ textAlign: 'right' }}>{t('实际行')}</th>}
+            {analyze && <th className="dc-th" style={{ textAlign: 'right' }}>{t('实际耗时')}</th>}
+            <th className="dc-th" style={{ textAlign: 'right' }}>{t('成本')}</th>
           </tr>
         </thead>
         <tbody>
@@ -38,9 +39,9 @@ export function PlanTreeTable({ tree, analyze = false, compact = false }: { read
       </table>
       {!compact && tree.tables.length > 0 && (
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', marginTop: 6 }} data-dc-plan-tables="">
-          <span className="dc-muted">涉及对象</span>
+          <span className="dc-muted">{t('涉及对象')}</span>
           {tree.tables.map((table) => (
-            <span key={table.name} className="dc-pill dc-mono" title={[table.estimatedRows === undefined ? '' : `估计 ${table.estimatedRows} 行`, table.actualRows === undefined ? '' : `实际 ${table.actualRows} 行`, table.index ?? ''].filter(Boolean).join(' · ')}>
+            <span key={table.name} className="dc-pill dc-mono" title={[table.estimatedRows === undefined ? '' : t('估计 {count} 行', { count: table.estimatedRows }), table.actualRows === undefined ? '' : t('实际 {count} 行', { count: table.actualRows }), table.index ?? ''].filter(Boolean).join(' · ')}>
               {table.name}{table.index === undefined ? '' : ` · ${table.index}`}
             </span>
           ))}

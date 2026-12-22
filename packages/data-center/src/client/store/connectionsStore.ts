@@ -8,6 +8,7 @@
 import type { BootstrapView, ConnectionSessionView, ConnectionView, DriverCatalogView } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
 import { connectionIdOf } from '../ids.ts'
+import { t } from '../i18n.ts'
 import type { DatabaseApi } from '../generated-api.ts'
 import { createStateStore, createEmitter, retainRecord, Sequence, withKey, withoutKey, type Emitter, type StateStore } from './store.ts'
 import type { UiStore } from './uiStore.ts'
@@ -147,8 +148,8 @@ export function createConnectionsStore(deps: ConnectionsStoreDependencies): Conn
     const known = state.get().connections.find((candidate) => candidate.id === id)
     if (known === undefined) return
     const accepted = await deps.ui.confirm({
-      title: `断开连接「${known.name}」？`, confirmLabel: '断开', cancelLabel: '取消', danger: true,
-      lines: ['将关闭保留的浏览连接，并取消运行中的查询、回滚未提交事务、结束未取完的结果与导出任务。', '保存的连接配置和凭据不会被删除，之后仍可重新连接。'],
+      title: t('断开连接「{name}」？', { name: known.name }), confirmLabel: t('断开'), cancelLabel: t('取消'), danger: true,
+      lines: [t('将关闭保留的浏览连接，并取消运行中的查询、回滚未提交事务、结束未取完的结果与导出任务。'), t('保存的连接配置和凭据不会被删除，之后仍可重新连接。')],
     })
     if (!accepted) return
     // Invalidate any in-flight connect before the RPC so its late response cannot bring the session back.
@@ -164,7 +165,7 @@ export function createConnectionsStore(deps: ConnectionsStoreDependencies): Conn
     if (!sequence.isCurrent(key, token)) return
     state.update((current) => ({ ...current, sessions: withoutKey(current.sessions, id), errors: withoutKey(current.errors, id), connecting: withoutKey(current.connecting, id) }))
     onDisconnected.emit(id)
-    deps.ui.notify(`已断开连接「${known.name}」。保存的连接配置仍然保留。`)
+    deps.ui.notify(t('已断开连接「{name}」。保存的连接配置仍然保留。', { name: known.name }))
   }
 
   return {

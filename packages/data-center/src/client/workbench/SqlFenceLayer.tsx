@@ -1,5 +1,6 @@
 /** Restores the old bound-conversation SQL fence action: open the code in a new workbench tab, never run it automatically. */
 import { useEffect, useState, type ReactNode } from 'react'
+import { t } from '../i18n.ts'
 import { openSqlInWorkbench } from './workbench-runtime.ts'
 
 export interface SqlFenceLayerProps {
@@ -27,9 +28,9 @@ export function SqlFenceLayer(props: SqlFenceLayerProps): ReactNode {
     <div style={{ position: 'relative' }} data-dc-sql-fence="">
       {children}
       <button type="button" className="dc-btn dc-btn-ghost" style={{ position: 'absolute', top: 4, right: 8, background: 'var(--dsw-alias-bg-base)' }}
-        title="把这段 SQL 放进新的工作台标签；不会自动执行" data-dc-sql-open=""
+        title={t('把这段 SQL 放进新的工作台标签；不会自动执行')} data-dc-sql-open=""
         onClick={() => { openSqlInWorkbench(code); showWorkbench() }}>
-        在工作台打开
+        {t('在工作台打开')}
       </button>
     </div>
   )

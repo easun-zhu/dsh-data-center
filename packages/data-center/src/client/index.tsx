@@ -168,7 +168,7 @@ export async function apply(ctx: Context): Promise<void> {
           { id: 'hide', label: t('ui.menu.hide'), run: () => grid.hide(target.column) },
           { id: 'columns', label: t('ui.menu.columns'), run: () => grid.openColumnList() },
           ...COLUMN_COPY_FORMATS.map((format, index) => ({
-            id: `copy-${format}`, label: `复制为 ${format === 'tsv' ? 'TSV（可粘贴到 Excel）' : format.toUpperCase()}`, separatorBefore: index === 0,
+            id: `copy-${format}`, label: t('ui.menu.copy', { format: format === 'tsv' ? t('TSV（可粘贴到 Excel）') : format.toUpperCase() }), separatorBefore: index === 0,
             run: () => grid.copyColumn(target.column, format),
           })),
         ]
@@ -180,7 +180,7 @@ export async function apply(ctx: Context): Promise<void> {
         const grid = gridMenuActionsFor(target.tabKey)
         if (grid === undefined) return []
         return ROW_COPY_FORMATS.map((format) => ({
-          id: `copy-${format}`, label: format === 'insert' ? '复制为 INSERT 语句…' : `复制为 ${format === 'tsv' ? 'TSV（可粘贴到 Excel）' : format === 'json' ? 'JSON' : format === 'markdown' ? 'Markdown' : format.toUpperCase()}`,
+          id: `copy-${format}`, label: format === 'insert' ? t('ui.menu.copyInsert') : t('ui.menu.copy', { format: format === 'tsv' ? t('TSV（可粘贴到 Excel）') : format === 'json' ? 'JSON' : format === 'markdown' ? 'Markdown' : format.toUpperCase() }),
           run: () => grid.copyRow(target.rowIndex, format),
         }))
       },
@@ -190,7 +190,7 @@ export async function apply(ctx: Context): Promise<void> {
       resolve: (target: ContextMenuTargetMap['dcGridCell']): readonly MenuAction[] => {
         const grid = gridMenuActionsFor(target.tabKey)
         if (grid === undefined) return []
-        return [{ id: 'view', label: '查看值…', run: () => grid.viewCell(target.rowIndex, target.column) }]
+        return [{ id: 'view', label: t('ui.menu.viewValue'), run: () => grid.viewCell(target.rowIndex, target.column) }]
       },
     }), 'database: grid cell context menu')
   })

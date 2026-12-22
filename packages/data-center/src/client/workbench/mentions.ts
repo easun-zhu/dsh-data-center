@@ -5,6 +5,7 @@
  */
 import type { ConnectionView, DriverCatalogView, SessionBindingRecord } from '../../shared/types.ts'
 import type { DatabaseApi } from '../generated-api.ts'
+import { t } from '../i18n.ts'
 import { EMPTY_DRIVERS } from '../store/connectionsStore.ts'
 import { createCatalogStore, type CatalogStore } from '../store/catalogStore.ts'
 import { addressSummary } from './connection-address.ts'
@@ -49,10 +50,6 @@ export interface MentionSourceDependencies {
   /** Namespace source; defaults to a private catalog store over `api`. */
   readonly catalog?: Pick<CatalogStore, 'namespaces'>
 }
-const ROLE_PRIMARY = '主连接'
-const ROLE_COMPARISON = '对比连接'
-const ROLE_CURRENT = '当前目标'
-
 /** The subset of DSH's InputTriggerSource this source implements; kept local so the bundle needs no runtime import. */
 export function createConnectionMentionSource(deps: MentionSourceDependencies) {
   const catalog = deps.catalog ?? createCatalogStore({ api: deps.api })
@@ -67,7 +64,7 @@ export function createConnectionMentionSource(deps: MentionSourceDependencies) {
   }
   const roleOf = (bindings: readonly SessionBindingRecord[], connectionId: string): string | undefined => {
     const binding = bindings.find((candidate) => candidate.connectionId === connectionId)
-    return binding === undefined ? undefined : binding.role === 'primary' ? ROLE_PRIMARY : ROLE_COMPARISON
+    return binding === undefined ? undefined : binding.role === 'primary' ? t('主连接') : t('对比连接')
   }
   const addressOf = (connection: ConnectionView): string => mentionAddress(connection, drivers)
   const source = {
@@ -83,7 +80,7 @@ export function createConnectionMentionSource(deps: MentionSourceDependencies) {
       if (database === undefined) {
         return connections.filter((connection) => needle === '' || connection.name.toLowerCase().includes(needle)).map((connection): MentionCandidate => {
           const role = roleOf(bindings, connection.id)
-          return { name: connection.name, label: mentionText(connection.name), description: `${connection.productId} · ${addressOf(connection)}`, value: mentionRef(connection.id), drill: true, section: '数据库连接', ...(role === undefined ? {} : { hint: role }) }
+          return { name: connection.name, label: mentionText(connection.name), description: `${connection.productId} · ${addressOf(connection)}`, value: mentionRef(connection.id), drill: true, section: t('数据库连接'), ...(role === undefined ? {} : { hint: role }) }
         })
       }
       const connection = findConnection(name)
@@ -94,14 +91,14 @@ export function createConnectionMentionSource(deps: MentionSourceDependencies) {
       const binding = bindings.find((candidate) => candidate.connectionId === connection.id)
       return databases.filter((candidate) => candidate.toLowerCase().includes(database.toLowerCase())).map((candidate): MentionCandidate => ({
         name: candidate, label: mentionText(connection.name, candidate), value: mentionRef(connection.id, candidate),
-        section: `数据库 · ${connection.name}`, ...(binding?.namespace[0] === candidate ? { hint: ROLE_CURRENT } : {}),
+        section: t('数据库 · {name}', { name: connection.name }), ...(binding?.namespace[0] === candidate ? { hint: t('当前目标') } : {}),
       }))
     },
     header(_session: { readonly sessionId: string }, req: { readonly query: string; readonly drilled: boolean }): readonly MentionCrumb[] | undefined {
       const parsed = parseMentionQuery(req.query.trim())
       if (parsed.database === undefined || !req.drilled) return undefined
       const connection = findConnection(parsed.name)
-      return [{ label: '数据库连接', value: '' }, { label: connection?.name ?? parsed.name, value: '', current: true }]
+      return [{ label: t('数据库连接'), value: '' }, { label: connection?.name ?? parsed.name, value: '', current: true }]
     },
     onPick(pick: { readonly candidate: MentionCandidate; readonly session: { readonly sessionId: string }; readonly action: 'pick' | 'drill' }): { readonly text?: string; readonly continue?: boolean; readonly insert?: { readonly source: string; readonly ref: string; readonly label: string; readonly clipboardText: string } } | undefined {
       const ref = pick.candidate.value ?? ''

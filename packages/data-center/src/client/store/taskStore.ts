@@ -7,6 +7,7 @@
 import type { ExportTaskRequest, TaskArtifact, TaskView } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
 import { artifactIdOf, taskIdOf } from '../ids.ts'
+import { t } from '../i18n.ts'
 import { base64ToBytes } from '@dsh-data-center/driver-sdk/cells'
 import type { DatabaseApi } from '../generated-api.ts'
 import { createStateStore, retainArray, Sequence, type StateStore } from './store.ts'
@@ -105,7 +106,7 @@ export function createTaskStore(deps: TaskStoreDependencies): TaskStore {
       } catch (cause) { state.update((current) => ({ ...current, error: toUiError(cause) })) }
     },
     deleteArtifact: async (artifact) => {
-      const accepted = await deps.ui.confirm({ title: '删除任务产物', confirmLabel: '删除', cancelLabel: '取消', danger: true, lines: [`删除产物文件「${artifact.filename}」？`, '删除后不能再下载；导出任务本身的记录仍然保留。'] })
+      const accepted = await deps.ui.confirm({ title: t('删除任务产物'), confirmLabel: t('删除'), cancelLabel: t('取消'), danger: true, lines: [t('删除产物文件「{filename}」？', { filename: artifact.filename }), t('删除后不能再下载；导出任务本身的记录仍然保留。')] })
       if (!accepted) return
       try {
         await deps.api.deleteArtifact({ artifactId: artifactIdOf(artifact.id) })
@@ -122,7 +123,7 @@ export function createTaskStore(deps: TaskStoreDependencies): TaskStore {
           parts.push(bytes)
           total += bytes.length
         }
-        if (total !== artifact.bytes) throw new Error(`下载字节数 ${total} 与产物登记 ${artifact.bytes} 不一致。`)
+        if (total !== artifact.bytes) throw new Error(t('下载字节数 {actual} 与产物登记 {expected} 不一致。', { actual: total, expected: artifact.bytes }))
         const merged = new Uint8Array(total)
         let offset = 0
         for (const part of parts) { merged.set(part, offset); offset += part.length }
@@ -131,18 +132,18 @@ export function createTaskStore(deps: TaskStoreDependencies): TaskStore {
     },
     startExport: async (tabId, format, sqlOverride, options) => {
       const source = deps.exportTarget(tabId)
-      if (source === undefined) { deps.onError(tabId, { code: 'client/no-target', message: '请先给这个 SQL 标签绑定连接目标。' }); return }
+      if (source === undefined) { deps.onError(tabId, { code: 'client/no-target', message: t('请先给这个 SQL 标签绑定连接目标。') }); return }
       const sql = sqlOverride ?? source.sql
-      if (sql.trim() === '') { deps.onError(tabId, { code: 'client/validation', message: '没有可导出的 SQL。' }); return }
+      if (sql.trim() === '') { deps.onError(tabId, { code: 'client/validation', message: t('没有可导出的 SQL。') }); return }
       if (format === 'insert' && options?.rowsPerInsert !== undefined && !isValidRowsPerInsert(options.rowsPerInsert)) {
-        deps.onError(tabId, { code: 'client/validation', message: ROWS_PER_INSERT_ISSUE })
+        deps.onError(tabId, { code: 'client/validation', message: t('每批 INSERT 行数须为 {min}–{max} 的整数', { min: ROWS_PER_INSERT_MIN, max: ROWS_PER_INSERT_MAX }) })
         return
       }
       try {
         const task = await deps.api.startExport({ target: source.target, sql, format, ...(options?.table === undefined ? {} : { table: options.table }), ...(options?.rowsPerInsert === undefined ? {} : { rowsPerInsert: options.rowsPerInsert }) })
         state.update((current) => ({ ...current, tasks: [task, ...current.tasks.filter((candidate) => candidate.id !== task.id)], error: undefined }))
         deps.ui.setOverlay('tasks')
-        deps.ui.notify(`已创建导出任务 ${task.id}`)
+        deps.ui.notify(t('已创建导出任务 {id}', { id: task.id }))
       } catch (cause) { deps.onError(tabId, toUiError(cause)) }
     },
   }

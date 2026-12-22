@@ -3,6 +3,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import type { JsonObject, JsonValue, LocalizedText, ProductManifest, SecretSlotSpec } from '@dsh-data-center/driver-sdk/wire'
 import type { ConnectionColor, ConnectionId, ConnectionSaveInput, ConnectionTestResult, ConnectionView, DriverCatalogView } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
+import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import {
@@ -11,10 +12,12 @@ import {
 } from './helpers.ts'
 import { EnvTag, errorText, Modal, ui } from './ui.tsx'
 
-const COLORS: readonly { readonly id: ConnectionColor; readonly label: string; readonly title: string }[] = [
-  { id: 'business', label: '蓝', title: '蓝' }, { id: 'success', label: '绿', title: '绿' }, { id: 'warn', label: '琥珀', title: '琥珀' },
-  { id: 'error', label: '红', title: '红' }, { id: 'neutral', label: '无', title: '无' },
-]
+function colorOptions(): readonly { readonly id: ConnectionColor; readonly label: string; readonly title: string }[] {
+  return [
+    { id: 'business', label: t('蓝'), title: t('蓝') }, { id: 'success', label: t('绿'), title: t('绿') }, { id: 'warn', label: t('琥珀'), title: t('琥珀') },
+    { id: 'error', label: t('红'), title: t('红') }, { id: 'neutral', label: t('无'), title: t('无') },
+  ]
+}
 
 function fieldText(label: LocalizedText | undefined): string { return localized(label, 'zh') }
 
@@ -118,7 +121,7 @@ export function ManifestForm({ editing, onClose, onSaved }: {
       }
       const saved = await api.saveConnection(input)
       await onSaved(saved)
-      stores.ui.notify(`已保存连接「${draft.name.trim()}」。凭据只保存在 Host 的凭据记录中。`)
+      stores.ui.notify(t('已保存连接「{name}」。凭据只保存在 Host 的凭据记录中。', { name: draft.name.trim() }))
       onClose()
     } catch (cause) { setError(toUiError(cause)) } finally { setBusy(false) }
   }
@@ -130,7 +133,7 @@ export function ManifestForm({ editing, onClose, onSaved }: {
       for (const slot of manifest?.secretSlots ?? []) if ((draft.secretSource[slot.key] ?? 'record') === 'record' && (draft.secrets[slot.key] ?? '') !== '') secrets[slot.key] = draft.secrets[slot.key]!
       const result = await api.testConnection({ ...(draft.id === undefined ? {} : { id: draft.id }), driverId: draft.driverId, productId: draft.productId, options: draft.options, secrets, readOnly: draft.readOnly })
       setTestResult(result)
-      stores.ui.notify(`连接测试成功：${result.serverVersion}（${result.probeMs} ms）`)
+      stores.ui.notify(t('连接测试成功：{version}（{probe} ms）', { version: result.serverVersion, probe: result.probeMs }))
     } catch (cause) { setError(toUiError(cause)) } finally { setBusy(false) }
   }
 
@@ -146,18 +149,18 @@ export function ManifestForm({ editing, onClose, onSaved }: {
   )
 
   return (
-    <Modal title={editing === undefined ? '新建连接' : '编辑连接'} onClose={() => { if (!busy) onClose() }} wide>
+    <Modal title={editing === undefined ? t('新建连接') : t('编辑连接')} onClose={() => { if (!busy) onClose() }} wide>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-        {fieldRow('名称', <input className="dc-input" data-dc-modal-autofocus="" aria-label="连接名称" value={draft.name} onChange={(event) => patch({ name: event.target.value })} />, true)}
-        {fieldRow('产品', (
-          <select className="dc-input" aria-label="数据库产品" value={`${draft.driverId}::${draft.productId}`} disabled={editing !== undefined || drivers.packs.length === 0} onChange={(event) => selectProduct(event.target.value)}>
+        {fieldRow(t('名称'), <input className="dc-input" data-dc-modal-autofocus="" aria-label={t('连接名称')} value={draft.name} onChange={(event) => patch({ name: event.target.value })} />, true)}
+        {fieldRow(t('产品'), (
+          <select className="dc-input" aria-label={t('数据库产品')} value={`${draft.driverId}::${draft.productId}`} disabled={editing !== undefined || drivers.packs.length === 0} onChange={(event) => selectProduct(event.target.value)}>
             {drivers.packs.flatMap((pack) => pack.products.map((product) => (
               <option key={`${pack.id}::${product.manifest.id}`} value={`${pack.id}::${product.manifest.id}`}>{fieldText(product.manifest.label)} · {pack.id}/{pack.version}</option>
             )))}
           </select>
         ), true)}
-        {driverMissing && <div className="dc-error">该连接引用的驱动未安装。可改名/删除/导出，但不能测试或打开；选项与凭据不能修改。</div>}
-        {manifest === undefined && <div className="dc-muted">没有可用的产品 manifest。</div>}
+        {driverMissing && <div className="dc-error">{t('该连接引用的驱动未安装。可改名/删除/导出，但不能测试或打开；选项与凭据不能修改。')}</div>}
+        {manifest === undefined && <div className="dc-muted">{t('没有可用的产品 manifest。')}</div>}
         {manifest !== undefined && (
           <>
             {selectableFields.map((field) => {
@@ -195,37 +198,37 @@ export function ManifestForm({ editing, onClose, onSaved }: {
                   <div style={{ ...ui.row, alignItems: 'flex-start' }}>
                     <span className="dc-label" style={{ width: 108, paddingTop: 6 }}>{fieldText(slot.label)}{slot.required && <span style={ui.required}> *</span>}</span>
                     <div style={{ flex: 1, minWidth: 0, display: 'flex', gap: 6 }}>
-                      <select className="dc-input" style={{ width: 98, flex: 'none' }} disabled={driverMissing} aria-label={`${fieldText(slot.label)}来源`} aria-invalid={issue !== undefined ? true : undefined} value={source} onChange={(event) => patch({ secretSource: { ...draft.secretSource, [slot.key]: event.target.value as 'record' | 'env' | 'none' } })}>
-                        <option value="record">凭据保存</option><option value="env">环境变量</option>{!slot.required && <option value="none">无密码</option>}
+                      <select className="dc-input" style={{ width: 98, flex: 'none' }} disabled={driverMissing} aria-label={t('{label}来源', { label: fieldText(slot.label) })} aria-invalid={issue !== undefined ? true : undefined} value={source} onChange={(event) => patch({ secretSource: { ...draft.secretSource, [slot.key]: event.target.value as 'record' | 'env' | 'none' } })}>
+                        <option value="record">{t('凭据保存')}</option><option value="env">{t('环境变量')}</option>{!slot.required && <option value="none">{t('无密码')}</option>}
                       </select>
-                      {source === 'none' && <span className="dc-muted" style={{ alignSelf: 'center' }} data-dc-secret-none="">不保存凭据（密码为空）</span>}
+                      {source === 'none' && <span className="dc-muted" style={{ alignSelf: 'center' }} data-dc-secret-none="">{t('不保存凭据（密码为空）')}</span>}
                       {source === 'none' ? null : source === 'record'
-                        ? <input className="dc-input" style={{ flex: 1 }} disabled={driverMissing} type="password" autoComplete="new-password" aria-label={fieldText(slot.label)} aria-invalid={issue !== undefined ? true : undefined} placeholder={status?.configured === true && status.source === 'record' ? '留空保留现有值，输入则替换' : '输入凭据值'} value={draft.secrets[slot.key] ?? ''} onChange={(event) => patch({ secrets: { ...draft.secrets, [slot.key]: event.target.value } })} />
-                        : <input className="dc-input" style={{ flex: 1 }} disabled={driverMissing} aria-label={`${fieldText(slot.label)}环境变量名`} aria-invalid={issue !== undefined ? true : undefined} placeholder={secretSourceOf(status) === 'env' ? (secretPlan?.lostEnvSlots.includes(slot.key) === true ? '需重新填写现有环境变量名' : '留空保留现有环境变量引用') : '环境变量名，如 DB_PASSWORD'} value={draft.envRefs[slot.key] ?? ''} onChange={(event) => patch({ envRefs: { ...draft.envRefs, [slot.key]: event.target.value } })} />}
+                        ? <input className="dc-input" style={{ flex: 1 }} disabled={driverMissing} type="password" autoComplete="new-password" aria-label={fieldText(slot.label)} aria-invalid={issue !== undefined ? true : undefined} placeholder={status?.configured === true && status.source === 'record' ? t('留空保留现有值，输入则替换') : t('输入凭据值')} value={draft.secrets[slot.key] ?? ''} onChange={(event) => patch({ secrets: { ...draft.secrets, [slot.key]: event.target.value } })} />
+                        : <input className="dc-input" style={{ flex: 1 }} disabled={driverMissing} aria-label={t('{label}环境变量名', { label: fieldText(slot.label) })} aria-invalid={issue !== undefined ? true : undefined} placeholder={secretSourceOf(status) === 'env' ? (secretPlan?.lostEnvSlots.includes(slot.key) === true ? t('需重新填写现有环境变量名') : t('留空保留现有环境变量引用')) : t('环境变量名，如 DB_PASSWORD')} value={draft.envRefs[slot.key] ?? ''} onChange={(event) => patch({ envRefs: { ...draft.envRefs, [slot.key]: event.target.value } })} />}
                     </div>
                   </div>
-                  <div className="dc-muted" style={{ paddingLeft: 116 }}>{status === undefined ? '尚未配置凭据' : status.configured ? `已配置（${status.source === 'env' ? '环境变量' : '凭据记录'}）` : '未配置'}</div>
+                  <div className="dc-muted" style={{ paddingLeft: 116 }}>{status === undefined ? t('尚未配置凭据') : status.configured ? t('已配置（{source}）', { source: status.source === 'env' ? t('环境变量') : t('凭据记录') }) : t('未配置')}</div>
                   {issue !== undefined && issue !== '' && <div className="dc-error" role="alert" style={{ paddingLeft: 116 }} data-dc-field-error="">{issue}</div>}
                 </div>
               )
             })}
           </>
         )}
-        {fieldRow('环境', <input className="dc-input" value={draft.environment} placeholder="如 prod / uat / dev，可留空" maxLength={60} onChange={(event) => patch({ environment: event.target.value })} />, false, '显示在连接列表、工具栏与 AI 面板')}
+        {fieldRow(t('环境'), <input className="dc-input" value={draft.environment} placeholder={t('如 prod / uat / dev，可留空')} maxLength={60} onChange={(event) => patch({ environment: event.target.value })} />, false, t('显示在连接列表、工具栏与 AI 面板'))}
         <div style={{ ...ui.row, alignItems: 'center' }}>
-          <span className="dc-label" style={{ width: 108 }}>颜色</span>
-          <div role="radiogroup" aria-label="环境颜色" style={{ display: 'flex', gap: 4 }} data-dc-color-picker="">
-            {COLORS.map((color) => <button key={color.id} type="button" role="radio" className="dc-env-dot" data-dc-color={color.id} aria-checked={draft.color === color.id} title={color.title} aria-label={color.label} onClick={() => patch({ color: color.id })} />)}
+          <span className="dc-label" style={{ width: 108 }}>{t('颜色')}</span>
+          <div role="radiogroup" aria-label={t('环境颜色')} style={{ display: 'flex', gap: 4 }} data-dc-color-picker="">
+            {colorOptions().map((color) => <button key={color.id} type="button" role="radio" className="dc-env-dot" data-dc-color={color.id} aria-checked={draft.color === color.id} title={color.title} aria-label={color.label} onClick={() => patch({ color: color.id })} />)}
           </div>
-          {draft.environment.trim() === '' ? <span className="dc-muted">填了环境标签后显示</span> : <EnvTag environment={draft.environment.trim()} color={draft.color} />}
+          {draft.environment.trim() === '' ? <span className="dc-muted">{t('填了环境标签后显示')}</span> : <EnvTag environment={draft.environment.trim()} color={draft.color} />}
         </div>
-        <label style={{ ...ui.row, paddingLeft: 108, gap: 6 }}><input type="checkbox" checked={draft.readOnly} onChange={(event) => patch({ readOnly: event.target.checked })} /><span className="dc-muted">只读连接（Host 与 SQL 门禁都会拒绝写）</span></label>
-        {testResult !== undefined && <div className="dc-ok" role="status" data-dc-test="ok">连接正常 · 服务器 {testResult.serverVersion} · {testResult.probeMs} ms · 能力 {Object.values(testResult.effective.features).filter((feature) => feature.state === 'supported').length} 项</div>}
+        <label style={{ ...ui.row, paddingLeft: 108, gap: 6 }}><input type="checkbox" checked={draft.readOnly} onChange={(event) => patch({ readOnly: event.target.checked })} /><span className="dc-muted">{t('只读连接（Host 与 SQL 门禁都会拒绝写）')}</span></label>
+        {testResult !== undefined && <div className="dc-ok" role="status" data-dc-test="ok">{t('连接正常 · 服务器 {version} · {probe} ms · 能力 {count} 项', { version: testResult.serverVersion, probe: testResult.probeMs, count: Object.values(testResult.effective.features).filter((feature) => feature.state === 'supported').length })}</div>}
         {error !== undefined && <div className="dc-error" role="alert" data-dc-form-error="">{errorText(error)}</div>}
         <div style={{ ...ui.row, justifyContent: 'flex-end', gap: 6, marginTop: 8 }}>
-          <button type="button" className="dc-btn" onClick={onClose} disabled={busy}>取消</button>
-          <button type="button" className="dc-btn" onClick={() => void test()} disabled={busy || manifest === undefined || driverMissing || fieldIssues.length > 0 || secretIssues.length > 0}>测试</button>
-          <button type="button" className="dc-btn dc-btn-primary" onClick={() => void save()} disabled={busy || draft.name.trim() === '' || fieldIssues.length > 0 || secretIssues.length > 0 || (manifest === undefined && editing === undefined)}>{busy ? '处理中…' : editing === undefined ? '保存' : '保存修改'}</button>
+          <button type="button" className="dc-btn" onClick={onClose} disabled={busy}>{t('取消')}</button>
+          <button type="button" className="dc-btn" onClick={() => void test()} disabled={busy || manifest === undefined || driverMissing || fieldIssues.length > 0 || secretIssues.length > 0}>{t('测试')}</button>
+          <button type="button" className="dc-btn dc-btn-primary" onClick={() => void save()} disabled={busy || draft.name.trim() === '' || fieldIssues.length > 0 || secretIssues.length > 0 || (manifest === undefined && editing === undefined)}>{busy ? t('处理中…') : editing === undefined ? t('保存') : t('保存修改')}</button>
         </div>
       </div>
     </Modal>

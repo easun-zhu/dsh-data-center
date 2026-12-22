@@ -5,6 +5,7 @@
  * say when it is not. Nothing here guesses a replacement connection.
  */
 import type { ConnectionView, EditorTabRecord, TargetRequest } from '../../shared/types.ts'
+import { t } from '../i18n.ts'
 
 export type TargetBinding =
   /** The tab has no target yet (draft); the first explicit bind creates one. */
@@ -32,8 +33,8 @@ export function targetProblem(binding: TargetBinding): 'missing' | 'changed' | u
 /** The capsule text shown next to a dead target. */
 export function targetProblemText(binding: TargetBinding): string | undefined {
   switch (binding.kind) {
-    case 'missing': return '目标已失效，请重绑'
-    case 'changed': return `目标已变更（rev ${binding.connection.revision}），请重绑`
+    case 'missing': return t('目标已失效，请重绑')
+    case 'changed': return t('目标已变更（rev {revision}），请重绑', { revision: binding.connection.revision })
     default: return undefined
   }
 }
@@ -55,10 +56,10 @@ export interface ExecuteGate {
  */
 export function executeDisabledReason(tab: EditorTabRecord | undefined, binding: TargetBinding, gate: ExecuteGate, capability: { readonly supported: boolean; readonly reason?: string } = { supported: true }): string | undefined {
   const problem = targetProblemText(binding)
-  if (problem !== undefined) return `${problem}。请先把这个标签显式重绑到当前连接版本。`
-  if (tab === undefined || binding.kind === 'unbound') return '请先给这个 SQL 标签绑定连接目标。'
-  if (gate.running) return '当前标签已有运行中的查询，请先等待或停止。'
-  if (gate.queryBlocked) return gate.queryReason ?? '当前目标不支持执行查询。'
-  if (!capability.supported) return capability.reason ?? '当前目标不支持此操作。'
+  if (problem !== undefined) return t('{problem}。请先把这个标签显式重绑到当前连接版本。', { problem })
+  if (tab === undefined || binding.kind === 'unbound') return t('请先给这个 SQL 标签绑定连接目标。')
+  if (gate.running) return t('当前标签已有运行中的查询，请先等待或停止。')
+  if (gate.queryBlocked) return gate.queryReason ?? t('当前目标不支持执行查询。')
+  if (!capability.supported) return capability.reason ?? t('当前目标不支持此操作。')
   return undefined
 }

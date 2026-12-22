@@ -1,6 +1,7 @@
 /** Database-specific AI tool cards registered in DSH's `tool.call.toolview` slot. */
 import { useState, type ReactNode } from 'react'
 import type { ConnectionColor } from '../../shared/types.ts'
+import { t } from '../i18n.ts'
 import { dbExplainCardModel, dbRunCardModel, type DbExplainCardModel, type DbCardModel, type ToolViewBlockLike } from './tool-card-model.ts'
 import { EnvTag } from './ui.tsx'
 import { PlanTreeTable } from './PlanTreeTable.tsx'
@@ -18,11 +19,11 @@ function colorOf(value: string | undefined): ConnectionColor {
 
 function statusText(status: string): string {
   switch (status) {
-    case 'completed': return '完成'
-    case 'failed': return '失败'
-    case 'skipped': return '已跳过'
-    case 'running': return '执行中'
-    case 'pending': return '等待中'
+    case 'completed': return t('完成')
+    case 'failed': return t('失败')
+    case 'skipped': return t('已跳过')
+    case 'running': return t('执行中')
+    case 'pending': return t('等待中')
     default: return status
   }
 }
@@ -43,7 +44,7 @@ function Disclosure({ toolName, model, children }: { readonly toolName: string; 
         <span className="dc-mono" style={{ fontWeight: 600 }}>{toolName}</span>
         {model.environment !== undefined && <EnvTag environment={model.environment} color={colorOf(model.environmentColor)} />}
         <span className={model.state === 'error' ? 'dc-error' : 'dc-muted'} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }} data-dc-tool-card-summary="">{model.summary}</span>
-        {'decision' in model && model.decision === 'ask' && <span className="dc-pill">已确认</span>}
+        {'decision' in model && model.decision === 'ask' && <span className="dc-pill">{t('已确认')}</span>}
         <span className="dc-muted" style={{ marginLeft: 'auto', flex: 'none' }}>{open ? '▾' : '▸'}</span>
       </div>
       {open && <div style={{ padding: '4px 8px 6px', display: 'flex', flexDirection: 'column', gap: 5, borderTop: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1)', minWidth: 0 }} data-dc-tool-card-body="">{children}</div>}
@@ -61,7 +62,7 @@ function RunCardBody({ model }: { readonly model: DbCardModel }): ReactNode {
           {statement.categories.map((category) => <span key={category} className="dc-pill">{category}</span>)}
           {(statement.status !== undefined || statement.affectedRows !== undefined) && (
             <span className={statement.status === 'failed' ? 'dc-error' : 'dc-muted'} style={{ whiteSpace: 'nowrap' }}>
-              {statement.affectedRows !== undefined ? `影响 ${statement.affectedRows} 行` : statusText(statement.status)}
+              {statement.affectedRows !== undefined ? t('影响 {count} 行', { count: statement.affectedRows }) : statusText(statement.status)}
               {statement.durationMs !== undefined ? ` · ${statement.durationMs} ms` : ''}
             </span>
           )}
@@ -75,10 +76,10 @@ function RunCardBody({ model }: { readonly model: DbCardModel }): ReactNode {
             <tbody>{result.rows.map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) => <td key={cellIndex} className="dc-td" style={{ maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={cell}>{cell}</td>)}</tr>)}</tbody>
           </table>
           <div className="dc-muted" style={{ padding: '2px 8px', borderTop: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1)', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <span>{result.rowCount} 行</span>
-            {result.rows.length < result.rowCount && <span>卡片仅展示前 {result.rows.length} 行</span>}
-            {result.truncated && <span className="dc-error">原始结果已截断</span>}
-            {result.hasMore === true && <span>还有更多批次</span>}
+            <span>{t('{count} 行', { count: result.rowCount })}</span>
+            {result.rows.length < result.rowCount && <span>{t('卡片仅展示前 {count} 行', { count: result.rows.length })}</span>}
+            {result.truncated && <span className="dc-error">{t('原始结果已截断')}</span>}
+            {result.hasMore === true && <span>{t('还有更多批次')}</span>}
           </div>
         </div>
       ))}
@@ -99,9 +100,9 @@ export function DbExplainToolCard(props: ToolViewOwnerProps): ReactNode {
       {model.sql !== '' && <code className="dc-mono" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{model.sql}</code>}
       {model.error !== undefined && <div className="dc-error" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{model.error}</div>}
       {model.meta?.tree !== undefined && <div style={{ maxHeight: 280, overflow: 'auto' }}><PlanTreeTable tree={model.meta.tree} analyze={model.meta.analyze} /></div>}
-      {model.meta !== undefined && model.meta.tree === undefined && <div className="dc-muted">该驱动只返回了文本计划；展开后仍可在原结果中查看。</div>}
+      {model.meta !== undefined && model.meta.tree === undefined && <div className="dc-muted">{t('该驱动只返回了文本计划；展开后仍可在原结果中查看。')}</div>}
       {model.meta?.tables !== undefined && model.meta.tables.length > 0 && model.meta.tree === undefined && (
-        <div className="dc-muted">涉及：{model.meta.tables.join('、')}</div>
+        <div className="dc-muted">{t('涉及：{tables}', { tables: model.meta.tables.join(t('、')) })}</div>
       )}
     </Disclosure>
   )
