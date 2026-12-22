@@ -54,6 +54,10 @@ test('a catalogEpoch change drops the connection entries and refetches; invalida
   const before = store.store.get().entries
   assert.equal(Object.keys(before).length, 1)
   bumpEpoch()
+  // A catalogEpoch change is learned through an explicit refresh (statement settled / connection refreshed).
+  const refreshed = store.ensureSnapshot(target, { refresh: true })
+  await flush()
+  await refreshed
   const second = store.namespaces(target)
   await flush()
   await second
@@ -81,4 +85,51 @@ test('a snapshot failure is reported per target and does not poison the cache', 
   fail = false
   assert.deepEqual(await store.namespaces(target), ['main'])
   assert.equal(store.snapshotErrorOf(target), undefined)
+})
+
+test('reading an already loaded target reuses the cached snapshot without notifying subscribers', async () => {
+  const { store, flush, counts } = harness()
+  const first = store.namespaces(target)
+  await flush()
+  await first
+  const snapshot = store.snapshotOf(target)
+  assert.ok(snapshot !== undefined)
+  assert.equal(counts().snapshotCalls, 1)
+  assert.equal(counts().namespaceCalls, 1)
+
+  let updates = 0
+  const unsubscribe = store.store.store.subscribe(() => { updates += 1 })
+  assert.equal(await store.ensureSnapshot(target), snapshot, 'a plain ensure keeps the snapshot object identity')
+  assert.equal(await store.ensureSnapshot(target), snapshot)
+  assert.deepEqual(await store.namespaces(target), ['main', 'analytics'])
+  unsubscribe()
+
+  assert.equal(counts().snapshotCalls, 1, 'catalog reads must not refetch the snapshot')
+  assert.equal(counts().namespaceCalls, 1, 'the cached namespace list is reused')
+  assert.equal(updates, 0, 'a cached read must not flip snapshotLoading and re-render the toolbar')
+  assert.equal(store.snapshotLoading(target), false)
+})
+
+test('an explicit refresh fetches a fresh snapshot and re-keys the catalog cache for a new epoch', async () => {
+  const { store, flush, counts, bumpEpoch } = harness()
+  const first = store.namespaces(target)
+  await flush()
+  await first
+  assert.equal(counts().snapshotCalls, 1)
+
+  bumpEpoch()
+  const refreshing = store.ensureSnapshot(target, { refresh: true })
+  assert.equal(store.snapshotLoading(target), true, 'a refresh may show its loading state once')
+  await flush()
+  const snapshot = await refreshing
+  assert.equal(counts().snapshotCalls, 2)
+  assert.equal(snapshot.catalogEpoch, 2)
+  assert.equal(store.snapshotOf(target), snapshot)
+  assert.equal(store.snapshotLoading(target), false)
+
+  const listed = store.namespaces(target)
+  await flush()
+  assert.deepEqual(await listed, ['main', 'analytics'])
+  assert.equal(counts().snapshotCalls, 2, 'the list call after the refresh reads the refreshed snapshot')
+  assert.equal(counts().namespaceCalls, 2, 'a new catalogEpoch misses the old namespace entry')
 })

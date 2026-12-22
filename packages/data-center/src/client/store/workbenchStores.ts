@@ -90,7 +90,8 @@ export function createWorkbenchStores(deps: WorkbenchStoreDependencies): Workben
     onSettled: (tabId) => {
       void transactions.reload()
       const target = editor.tabOf(tabId)?.targetRef
-      if (target !== undefined) void catalog.ensureSnapshot(target).catch(() => undefined)
+      // A statement may have changed the catalog (DDL): force a fresh snapshot / catalogEpoch.
+      if (target !== undefined) void catalog.ensureSnapshot(target, { refresh: true }).catch(() => undefined)
     },
   })
   const tasks = createTaskStore({
@@ -123,7 +124,7 @@ export function createWorkbenchStores(deps: WorkbenchStoreDependencies): Workben
       if (connection === undefined) return
       catalog.invalidate(connectionId)
       if (!(await connections.connect(connectionId, connection.revision))) return
-      await catalog.ensureSnapshot(targetFromConnection(connection, connections.store.get().drivers)).catch(() => undefined)
+      await catalog.ensureSnapshot(targetFromConnection(connection, connections.store.get().drivers), { refresh: true }).catch(() => undefined)
     },
     start: () => {
       if (sessionTimer !== undefined) return

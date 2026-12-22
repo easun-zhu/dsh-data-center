@@ -42,7 +42,12 @@ export function useTargetSnapshot(target: TargetRequest | undefined): TargetSnap
   latest.current = target
   useEffect(() => {
     // The Host only resolves a target once its connection has a session; reconnects bump the generation.
-    if (key !== '' && generation !== undefined) void catalog.ensureSnapshot(latest.current!).catch(() => undefined)
+    if (key === '' || generation === undefined) return
+    // Refresh only when the session generation moved past the cached snapshot (or nothing is cached
+    // yet). Re-reading an unchanged snapshot would replace its object identity and re-arm every
+    // catalog hook — the "就绪 / 正在读取能力…" status would flicker forever.
+    const cached = catalog.snapshotOf(latest.current!)
+    void catalog.ensureSnapshot(latest.current!, { refresh: cached !== undefined && cached.generationId !== generation }).catch(() => undefined)
   }, [catalog, key, generation])
   return useStoreSelector(catalog.store, (state) => (key === '' ? undefined : state.snapshots[key]))
 }

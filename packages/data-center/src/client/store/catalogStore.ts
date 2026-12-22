@@ -40,8 +40,13 @@ export type CatalogKind = 'namespaces' | 'objects' | 'description' | 'completion
 
 export interface CatalogStore {
   readonly store: StateStore<CatalogState>
-  /** Fetches the snapshot for `target` (in-flight de-duplicated); resolves the cached one only when a fetch is already running. */
-  ensureSnapshot(target: TargetRequest): Promise<TargetSnapshot>
+  /**
+   * Returns the cached snapshot for `target`, fetching it only when none is cached (or the last
+   * fetch failed). Pass `{ refresh: true }` when the caller knows the target changed (a new session
+   * generation, a statement that may have changed the catalog) to fetch a fresh one. In-flight
+   * fetches are shared; reads of a cached snapshot never notify subscribers.
+   */
+  ensureSnapshot(target: TargetRequest, options?: { readonly refresh?: boolean }): Promise<TargetSnapshot>
   snapshotOf(target: TargetRequest | undefined): TargetSnapshot | undefined
   snapshotErrorOf(target: TargetRequest): UiError | undefined
   snapshotLoading(target: TargetRequest): boolean
@@ -107,10 +112,15 @@ export function createCatalogStore(deps: CatalogStoreDependencies): CatalogStore
     return promise
   }
 
-  const ensureSnapshot = (target: TargetRequest): Promise<TargetSnapshot> => {
+  const ensureSnapshot = (target: TargetRequest, options: { readonly refresh?: boolean } = {}): Promise<TargetSnapshot> => {
     const key = targetKey(target)
     const running = inflight.get(key) as Promise<TargetSnapshot> | undefined
     if (running !== undefined) return running
+    const current = state.get()
+    const cachedSnapshot = current.snapshots[key]
+    // A catalog read on an already loaded target must keep the snapshot's identity: hooks depend on
+    // it, and writing a fresh object on every read re-arms their effects (an endless refetch loop).
+    if (options.refresh !== true && cachedSnapshot !== undefined && current.snapshotErrors[key] === undefined) return Promise.resolve(cachedSnapshot)
     const token = snapshots.begin(key)
     state.update((current) => ({ ...current, snapshotLoading: withKey(current.snapshotLoading, key, true) }))
     const promise = (async (): Promise<TargetSnapshot> => {
