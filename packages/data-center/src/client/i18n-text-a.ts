@@ -417,4 +417,5 @@ export const EN_TEXT_A: Record<string, string> = {
   "INSERT 目标表名": "INSERT target table",
   "SELECT 查询": "SELECT (query)",
   "UPDATE 更新": "UPDATE (update)",
+  "无法生成 SQL：{message}": "Cannot generate SQL: {message}",
 }

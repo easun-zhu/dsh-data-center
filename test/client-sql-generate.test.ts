@@ -70,3 +70,18 @@ test('generators refuse an object without columns and every kind is dispatchable
   assert.throws(() => generateInsert(profile, empty))
   for (const kind of ['select', 'insert', 'update', 'delete'] as const) assert.equal(typeof generateSql(kind, profile, table), 'string')
 })
+
+test('non-editable, generated and identity columns are skipped; a table with no writable column refuses INSERT/UPDATE', () => {
+  const hidden: SqlTableShape = { ...table, columns: [column('secret', 'unknown', { editable: false }), column('x', 'text')], rowIdentity: { kind: 'none', columns: [] } }
+  const insert = generateInsert(profile, hidden)
+  assert.equal(insert.includes('secret'), false)
+  assert.equal(insert.includes('"x"') || insert.includes('`x`'), true)
+
+  const serverFilled: SqlTableShape = {
+    ...table,
+    columns: [column('id', 'integer', { identity: true }), column('note', 'text', { generated: true }), column('blob', 'unknown', { editable: false })],
+  }
+  assert.throws(() => generateInsert(profile, serverFilled), /nothing to insert/)
+  assert.throws(() => generateUpdate(profile, serverFilled), /nothing to update/)
+  assert.equal(generateDelete(profile, serverFilled).includes('DELETE FROM'), true)
+})

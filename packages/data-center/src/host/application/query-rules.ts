@@ -81,18 +81,10 @@ export interface SqlClassification {
   readonly noWhere: boolean
 }
 
-/** Data-modifying statements a CTE body may contain (PostgreSQL, MySQL 8, SQLite 3.34 all allow `WITH … AS (DELETE … RETURNING)`). */
-const CTE_DML = /\b(INSERT|UPDATE|DELETE|MERGE)\b/i
 const DML_WORDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE'])
 /** Words that make a following DML word part of another clause, not a data-modifying statement. */
-const DML_MODIFIER_WORDS = new Set([
-  'FOR', 'DO', 'KEY', 'THEN', 'ELSE', 'WHEN', 'BEFORE', 'AFTER', 'ON', 'AS',
-  'SELECT', 'FROM', 'WHERE', 'JOIN', 'INTO', 'VALUES', 'TABLE', 'SET', 'UNION', 'ALL', 'DISTINCT',
-  'ORDER', 'BY', 'GROUP', 'HAVING', 'LIMIT', 'OFFSET', 'RETURNING', 'WITH', 'RECURSIVE', 'AND', 'OR', 'NOT',
-])
-
 interface SkeletonToken {
-  readonly kind: 'word' | 'open' | 'close' | 'semi'
+  readonly kind: 'word' | 'open' | 'close' | 'semi' | 'comma'
   readonly upper: string
   readonly depth: number
 }
@@ -105,44 +97,116 @@ function isSkeletonWordChar(ch: string): boolean {
   return isSkeletonWordStart(ch) || (ch >= '0' && ch <= '9') || ch === '$'
 }
 
-/** Words, parentheses and semicolons of the keyword skeleton with their nesting depth. */
-function skeletonTokens(skeleton: string): SkeletonToken[] {
+/**
+ * Structural tokens of the original SQL: words, parentheses and semicolons with their nesting depth.
+ * Lexical runs (comments, strings, quoted/dollar/q-quoted text) become a neutral placeholder word so a
+ * quoted identifier or a literal can neither be mistaken for a keyword nor hide a CTE's name/body.
+ */
+function structureTokens(profile: SqlAuthoringProfile, sql: string): SkeletonToken[] {
   const tokens: SkeletonToken[] = []
   let depth = 0
   let i = 0
-  while (i < skeleton.length) {
-    const ch = skeleton[i]!
+  while (i < sql.length) {
+    const scan = scanLexicalRun(profile, sql, i)
+    if (scan !== undefined) {
+      tokens.push({ kind: 'word', upper: '\u0000', depth })
+      i = Math.max(scan.end, i + 1)
+      continue
+    }
+    const ch = sql[i]!
     if (isSkeletonWordStart(ch)) {
       let j = i + 1
-      while (j < skeleton.length && isSkeletonWordChar(skeleton[j]!)) j += 1
-      tokens.push({ kind: 'word', upper: skeleton.slice(i, j).toUpperCase(), depth })
+      while (j < sql.length && isSkeletonWordChar(sql[j]!)) j += 1
+      tokens.push({ kind: 'word', upper: sql.slice(i, j).toUpperCase(), depth })
       i = j
       continue
     }
     if (ch === '(') { tokens.push({ kind: 'open', upper: '(', depth }); depth += 1; i += 1; continue }
     if (ch === ')') { depth = Math.max(0, depth - 1); tokens.push({ kind: 'close', upper: ')', depth }); i += 1; continue }
     if (ch === ';') { tokens.push({ kind: 'semi', upper: ';', depth }); i += 1; continue }
+    if (ch === ',') { tokens.push({ kind: 'comma', upper: ',', depth }); i += 1; continue }
     i += 1
   }
   return tokens
 }
 
+/** Index of the `)` closing the `(` at `open` (same depth), or -1. */
+function closeOf(tokens: readonly SkeletonToken[], open: number): number {
+  const depth = tokens[open]?.depth
+  for (let i = open + 1; i < tokens.length; i += 1) {
+    const token = tokens[i]!
+    if (token.kind === 'close' && token.depth === depth) return i
+  }
+  return -1
+}
+
 /**
  * Data-modifying statements that are the head of a `WITH` CTE body or of the primary statement.
- * A CTE body starts right after its `(`; the primary statement follows the last CTE's `)` (and any
- * SEARCH/CYCLE clause). This deliberately does not count `FOR UPDATE`, `ON CONFLICT DO UPDATE`,
- * `ON DUPLICATE KEY UPDATE` or `MERGE ... THEN UPDATE`: those keywords are not DML statements.
+ * Grammar, not keyword presence, decides a head: the CTE list is walked structurally (name, optional
+ * column list, `AS [NOT] MATERIALIZED (body)`, optional SEARCH/CYCLE), then the primary statement
+ * follows the last CTE. A column named `merge` or an upsert's `ON CONFLICT DO UPDATE` is therefore
+ * not a DML statement, while `... USING key DELETE FROM ...` still is.
  */
 function withDmlHeads(tokens: readonly SkeletonToken[]): number[] {
   const heads: number[] = []
-  for (let i = 0; i < tokens.length; i += 1) {
-    const token = tokens[i]!
-    if (token.kind !== 'word' || !DML_WORDS.has(token.upper)) continue
-    const previous = tokens[i - 1]
-    const atHead = previous?.kind === 'open' || previous?.kind === 'close'
-      || !(previous?.kind === 'word' && DML_MODIFIER_WORDS.has(previous.upper))
-    if (atHead) heads.push(i)
+  const statement = (start: number, end: number): void => {
+    const first = tokens[start]
+    if (first === undefined || start >= end) return
+    if (first.kind === 'open') {
+      // A parenthesised body: its interior is another statement.
+      const close = closeOf(tokens, start)
+      if (close > start) statement(start + 1, Math.min(close, end))
+      return
+    }
+    if (first.kind !== 'word') return
+    if (first.upper !== 'WITH') {
+      if (DML_WORDS.has(first.upper)) heads.push(start)
+      return
+    }
+    const base = first.depth
+    let i = start + 1
+    if (tokens[i]?.kind === 'word' && tokens[i]!.depth === base && tokens[i]!.upper === 'RECURSIVE') i += 1
+    while (i < end) {
+      if (tokens[i]?.kind !== 'word' || tokens[i]!.depth !== base) break
+      i += 1
+      if (tokens[i]?.kind === 'open' && tokens[i]!.depth === base) {
+        const close = closeOf(tokens, i)
+        if (close < 0) break
+        i = close + 1
+      }
+      if (tokens[i]?.kind !== 'word' || tokens[i]!.upper !== 'AS' || tokens[i]!.depth !== base) break
+      i += 1
+      if (tokens[i]?.kind === 'word' && tokens[i]!.depth === base && tokens[i]!.upper === 'NOT' && tokens[i + 1]?.upper === 'MATERIALIZED') i += 2
+      else if (tokens[i]?.kind === 'word' && tokens[i]!.depth === base && tokens[i]!.upper === 'MATERIALIZED') i += 1
+      if (tokens[i]?.kind !== 'open' || tokens[i]!.depth !== base) break
+      const close = closeOf(tokens, i)
+      if (close < 0) break
+      statement(i + 1, close)
+      i = close + 1
+      // SEARCH / CYCLE clauses may sit between a CTE body and the next comma or the main statement.
+      while (i < end) {
+        const token = tokens[i]!
+        if (token.depth === base) {
+          if (token.kind === 'semi' || token.kind === 'close') break
+          if (token.kind === 'comma') break
+          if (token.kind === 'word' && (DML_WORDS.has(token.upper) || token.upper === 'SELECT' || token.upper === 'VALUES' || token.upper === 'TABLE')) break
+        }
+        i += 1
+      }
+      if (i >= end || tokens[i]!.kind === 'semi' || tokens[i]!.kind === 'close') break
+      if (tokens[i]!.depth === base && tokens[i]!.kind === 'comma') { i += 1; continue }
+      break
+    }
+    // The primary statement follows the CTE list at the WITH's own depth.
+    for (let j = i; j < end; j += 1) {
+      const token = tokens[j]!
+      if (token.depth !== base) continue
+      if (token.kind === 'semi' || token.kind === 'close' || token.kind === 'open') break
+      if (token.kind === 'word' && DML_WORDS.has(token.upper)) { heads.push(j); break }
+      if (token.kind === 'word' && (token.upper === 'SELECT' || token.upper === 'VALUES' || token.upper === 'TABLE')) break
+    }
   }
+  statement(0, tokens.length)
   return heads
 }
 
@@ -170,37 +234,27 @@ export function classifySql(profile: SqlAuthoringProfile, sql: string): SqlClass
   let categories: readonly StatementCategory[] = [category]
   const skeleton = lexicalSkeleton(profile, sql)
   let noWhere = false
+  const tokens = keyword === 'WITH' || category === 'update' || category === 'delete' ? structureTokens(profile, sql) : undefined
   if (keyword === 'WITH') {
     // A CTE is whatever its bodies do: check every data-modifying statement, not only the first.
-    const tokens = skeletonTokens(skeleton)
-    const heads = withDmlHeads(tokens)
+    const heads = withDmlHeads(tokens!)
     if (heads.length > 0) {
       const found: StatementCategory[] = []
       for (const headIndex of heads) {
-        const mapped = dmlCategory(profile, tokens[headIndex]!.upper)
+        const mapped = dmlCategory(profile, tokens![headIndex]!.upper)
         if (!found.includes(mapped)) found.push(mapped)
-        if ((mapped === 'update' || mapped === 'delete') && !clauseHasWhere(tokens, headIndex)) noWhere = true
+        if ((mapped === 'update' || mapped === 'delete') && !clauseHasWhere(tokens!, headIndex)) noWhere = true
       }
       category = found[0]!
       categories = found
     } else {
-      // Keywords that are not separate DML statements (FOR UPDATE, ON CONFLICT DO UPDATE ...) keep
-      // the previous single-category behaviour so locking reads and upserts do not change meaning.
-      const dml = CTE_DML.exec(skeleton)?.[1]?.toUpperCase()
-      if (dml !== undefined) {
-        category = dmlCategory(profile, dml)
-        categories = [category]
-        noWhere = (category === 'update' || category === 'delete') && !/\bWHERE\b/i.test(skeleton)
-      } else {
-        category = 'read'
-        categories = ['read']
-      }
+      category = 'read'
+      categories = ['read']
     }
   } else if (category === 'update' || category === 'delete') {
     // Judge WHERE on the DML's own clause: a WHERE in a subquery does not make an unfiltered UPDATE safe.
-    const tokens = skeletonTokens(skeleton)
-    const headIndex = tokens.findIndex((token) => token.kind === 'word' && token.upper === keyword)
-    noWhere = headIndex < 0 ? !/\bWHERE\b/i.test(skeleton) : !clauseHasWhere(tokens, headIndex)
+    const headIndex = tokens!.findIndex((token) => token.kind === 'word' && token.upper === keyword)
+    noWhere = headIndex < 0 ? !/\bWHERE\b/i.test(skeleton) : !clauseHasWhere(tokens!, headIndex)
   }
   let risk: RiskLevel
   switch (category) {

@@ -24,9 +24,9 @@ function targetOf(profile: SqlAuthoringProfile, table: SqlTableShape): string {
   return [...table.ref.namespace, table.ref.name].map((identifier) => quote(profile, identifier)).join('.')
 }
 
-/** Generated and identity columns are filled by the server; they take no placeholder in INSERT/UPDATE. */
-export function isWritableColumn(column: Pick<ColumnMetadata, 'generated' | 'identity'>): boolean {
-  return !column.generated && !column.identity
+/** Generated, identity and non-editable (unknown-type/hidden) columns take no placeholder in INSERT/UPDATE. */
+export function isWritableColumn(column: Pick<ColumnMetadata, 'generated' | 'identity' | 'editable'>): boolean {
+  return column.editable && !column.generated && !column.identity
 }
 
 /** A neutral literal for a column type: numbers `0`, text-like `''`, everything else `NULL`. */
@@ -85,7 +85,7 @@ export function generateUpdate(profile: SqlAuthoringProfile, table: SqlTableShap
   requireColumns(table)
   const columns = table.columns.filter(isWritableColumn)
   const where = whereOf(profile, table)
-  if (columns.length === 0) return `UPDATE ${targetOf(profile, table)}\n${where}`
+  if (columns.length === 0) throw new Error(`Every column of ${table.ref.name} is filled by the server; nothing to update.`)
   return `UPDATE ${targetOf(profile, table)}\nSET\n${columns.map((column) => `  ${quote(profile, column.name)} = ${placeholderOf(column)}`).join(',\n')}\n${where}`
 }
 

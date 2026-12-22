@@ -82,8 +82,13 @@ function ObjectDetailView({ tab, target, snapshot, namespace, object, initialSec
   }
   const openGenerated = (kind: GeneratedKind): void => {
     if (manifest === undefined || described === undefined) return
-    editor.selectConnection(tab.connectionId)
-    editor.openSqlInTab(generateSql(kind, manifest.authoring, described), `${kind.toUpperCase()} · ${object.name}`)
+    try {
+      const sql = generateSql(kind, manifest.authoring, described)
+      editor.selectConnection(tab.connectionId)
+      editor.openSqlInTab(sql, `${kind.toUpperCase()} · ${object.name}`)
+    } catch (cause) {
+      stores.ui.notify(t('无法生成 SQL：{message}', { message: cause instanceof Error ? cause.message : String(cause) }))
+    }
   }
   const indexKind = (kind: string): string => kind === 'primary' ? t('主键') : kind === 'unique' ? t('唯一') : kind === 'nonUnique' ? t('普通') : kind === 'fulltext' ? t('全文') : kind === 'spatial' ? t('空间') : kind
   const sections: readonly { readonly id: ObjectSection; readonly label: string; readonly enabled: boolean }[] = [

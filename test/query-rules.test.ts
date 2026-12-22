@@ -213,6 +213,32 @@ test('WITH checks every DML category and judges WHERE on each DML clause', () =>
   assert.equal(classifySql(authoring, 'SELECT (SELECT 1 WHERE true)').noWhere, false)
 })
 
+test('WITH statement heads are structural: column names and CYCLE clauses neither hide nor invent DML', () => {
+  const policy = {
+    allowInsert: true, allowUpdate: true, allowDelete: true, allowCreate: false, allowAlter: false, allowDrop: false,
+    allowGrant: false, allowCall: false, allowMaintain: false, allowOther: false, confirmBeforeRun: false, confirmNoWhere: true,
+  }
+  // `merge` is a column here (twice), not a MERGE statement head: no update category, no bogus noWhere.
+  const columnNamedMerge = splitSql('WITH d AS (DELETE FROM t WHERE id=1 RETURNING id) SELECT d.id, merge FROM d,(SELECT 1 AS merge) q', authoring)[0]!
+  assert.deepEqual(columnNamedMerge.categories, ['delete'])
+  assert.equal(columnNamedMerge.noWhere, false)
+  assert.equal(policyDecision([columnNamedMerge], { ...policy, allowUpdate: false }).allowed, true)
+  const readWithColumn = splitSql('WITH x AS (SELECT merge FROM t) SELECT * FROM x', authoring)[0]!
+  assert.deepEqual(readWithColumn.categories, ['read'])
+  assert.equal(readWithColumn.risk, 'read')
+
+  // `... USING key DELETE ...`: the keyword before the main DELETE is a column name, not a modifier.
+  const cycleDelete = splitSql('WITH ins AS (INSERT INTO log VALUES (1) RETURNING id) CYCLE n SET cyc USING key DELETE FROM victim WHERE id=1', authoring)[0]!
+  assert.deepEqual(cycleDelete.categories, ['insert', 'delete'])
+  assert.equal(cycleDelete.noWhere, false)
+  assert.equal(policyDecision([cycleDelete], { ...policy, allowDelete: false }).allowed, false)
+  // A quoted CTE name is still a name (the structural tokenizer keeps lexical runs opaque).
+  const quoted = splitSql('WITH "update" AS (DELETE FROM t WHERE id=1 RETURNING *) INSERT INTO log SELECT * FROM "update"', authoring)[0]!
+  assert.deepEqual(quoted.categories, ['delete', 'insert'])
+  // A quoted key named `where` must not filter an unfiltered UPDATE.
+  assert.equal(classifySql(authoring, 'WITH x AS (SELECT 1) UPDATE t SET "where" = 1').noWhere, true)
+})
+
 test('Oracle DECLARE blocks keep nested subprogram declarations inside the outer block', () => {
   const sql = `DECLARE
   PROCEDURE p IS
