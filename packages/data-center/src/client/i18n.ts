@@ -5,10 +5,12 @@
  * the `ui` section holding the workbench's own labels.
  *
  * The workbench's own copy uses the Chinese source sentence as its key: `t('执行当前')` reads
- * naturally in code, zh needs no entry (the key is the display text), and the English translation
- * lives in the `i18n-text-*.ts` tables. Components import the module-level `t`; `registerLocale`
- * installs the locale-service-bound translator once at apply time (with the zh dictionary as the
- * fallback for a missing service or a missing key).
+ * naturally in code and the English translation lives in the `i18n-text-*.ts` tables. Both
+ * dictionaries must carry the key: DSH walks `zh → en` for an active Chinese locale and would find
+ * the English entry in the `en` dictionary when `zh` lacks it. The zh table therefore mirrors every
+ * source key back to itself. Components import the module-level `t`; `registerLocale` installs the
+ * locale-service-bound translator once at apply time (with the zh dictionary as the fallback for a
+ * missing service or a missing key).
  */
 import zh from '../../locale/zh.json' with { type: 'json' }
 import en from '../../locale/en.json' with { type: 'json' }
@@ -30,9 +32,11 @@ function flatten(value: NestedDictionary, prefix = '', out: Dictionary = {}): Di
 }
 
 const enText: Dictionary = { ...EN_TEXT_A, ...EN_TEXT_B }
+/** The Chinese dictionary must contain every source key or DSH's zh→en fallback returns English. */
+const zhText: Dictionary = Object.fromEntries(Object.keys(enText).map((key) => [key, key]))
 
 export const dictionaries: Readonly<Record<'zh' | 'en', Dictionary>> = {
-  zh: flatten(zh as NestedDictionary),
+  zh: { ...flatten(zh as NestedDictionary), ...zhText },
   en: { ...flatten(en as NestedDictionary), ...enText },
 }
 
@@ -40,9 +44,18 @@ export const dictionaries: Readonly<Record<'zh' | 'en', Dictionary>> = {
 export type TranslateParams = Readonly<Record<string, unknown>>
 type BoundTranslate = (key: string, params?: TranslateParams) => string
 
+/** The subset of DSH's LocaleRuntime the client uses for the in-settings language switch. */
+export interface LocaleSnapshotLike {
+  readonly active: string
+  readonly revision: number
+}
+
 export interface LocaleLike {
   register(ns: string, locale: string, dictionary: Dictionary): () => void
   bind(ns: string): BoundTranslate
+  getSnapshot?(): LocaleSnapshotLike
+  subscribe?(listener: () => void): () => void
+  setLocale?(id: string): void
 }
 
 /** The translator slots consume, plus a disposer that removes this registration from the locale service. */
@@ -68,10 +81,33 @@ export function translate(key: string, dialect: 'zh' | 'en' = 'zh', params?: Tra
  * Chinese source text.
  */
 let activeTranslator: BoundTranslate | undefined
+/** The service captured by `registerLocale`, used by the reactive locale hooks and the switcher. */
+let localeService: LocaleLike | undefined
 
 export function t(key: string, params?: TranslateParams): string {
   if (activeTranslator !== undefined) return activeTranslator(key, params)
   return translate(key, 'zh', params)
+}
+
+/** `useSyncExternalStore` snapshot: DSH bumps `revision` on locale switches and dictionary changes. */
+export function getUiLocaleRevision(): number {
+  return localeService?.getSnapshot?.().revision ?? 0
+}
+
+export function subscribeUiLocale(listener: () => void): () => void {
+  const service = localeService
+  if (service?.subscribe === undefined) return () => undefined
+  return service.subscribe(listener)
+}
+
+/** The active UI language, restricted to the two dictionaries the workbench ships. */
+export function currentUiLocale(): 'zh' | 'en' {
+  return localeService?.getSnapshot?.().active === 'zh' ? 'zh' : 'en'
+}
+
+/** Switch the whole DSH client language through the locale service's own durable preference write. */
+export function setUiLocale(id: 'zh' | 'en'): void {
+  localeService?.setLocale?.(id)
 }
 
 /**
@@ -87,6 +123,7 @@ export function registerLocale(locale: LocaleLike | undefined): BoundTranslator 
     const fallback = ((key: string, params?: TranslateParams) => translate(key, 'zh', params)) as BoundTranslator
     fallback.dispose = () => undefined
     activeTranslator = fallback
+    localeService = undefined
     return fallback
   }
   const disposers: (() => void)[] = []
@@ -118,7 +155,9 @@ export function registerLocale(locale: LocaleLike | undefined): BoundTranslator 
       try { dispose() } catch { /* best effort; a disposed locale service is already gone */ }
     }
     if (activeTranslator === translator) activeTranslator = undefined
+    if (localeService === locale) localeService = undefined
   }
   activeTranslator = translator
+  localeService = locale
   return translator
 }

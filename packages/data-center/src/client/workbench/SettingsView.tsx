@@ -1,7 +1,8 @@
 /** Settings section in the old card-less layout: live AI policy first, then workbench preferences, results and runtime diagnostics. */
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react'
 import type { AiPolicySettings, FormatPreferences } from '../../shared/types.ts'
-import { t } from '../i18n.ts'
+import { currentUiLocale, setUiLocale, t } from '../i18n.ts'
+import { useUiLocaleRevision } from '../i18n-react.ts'
 import { useStoreSelector } from '../store/react.ts'
 import type { PreferencesStore } from '../store/preferencesStore.ts'
 import { ConfirmDialog, errorText, ui } from './ui.tsx'
@@ -100,6 +101,7 @@ export interface SettingsViewProps {
 
 /** Mounted by the workbench and by the standalone settings entry; both drive the same single preferences writer. */
 export function SettingsView({ preferences, api }: SettingsViewProps): ReactNode {
+  useUiLocaleRevision()
   const prefs = useStoreSelector(preferences.store, (state) => state.prefs)
   const policy = useStoreSelector(preferences.store, (state) => state.policy)
   const configError = useStoreSelector(preferences.store, (state) => state.configError)
@@ -124,6 +126,15 @@ export function SettingsView({ preferences, api }: SettingsViewProps): ReactNode
         </label>
       ))}
       <h4 className="dc-header" style={{ paddingLeft: 0, paddingTop: 10 }} data-dc-settings-workbench="">{t('工作台偏好')}</h4>
+      <label style={ui.row}>
+        <span className="dc-label" style={{ width: 142 }}>{t('界面语言')}</span>
+        <select className="dc-input" style={{ width: 'auto' }} value={currentUiLocale()} data-dc-ui-language="" aria-label={t('界面语言')}
+          onChange={(event) => setUiLocale(event.target.value === 'zh' ? 'zh' : 'en')}>
+          <option value="zh">中文</option>
+          <option value="en">English</option>
+        </select>
+      </label>
+      <p className="dc-muted" style={{ margin: 0 }}>{t('语言设置与 DSH 共用：切换后整个 DSH 客户端都会使用该语言。')}</p>
       <p className="dc-muted" style={{ margin: 0 }}>{t('「格式化」的样式，存在本机的 DSH 工作区偏好中。')}</p>
       <label style={ui.row}>
         <span className="dc-label" style={{ width: 142 }}>{t('关键字大小写')}</span>

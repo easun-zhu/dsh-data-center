@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { dictionaries, registerLocale, translate } from '../packages/data-center/src/client/i18n.ts'
+import { currentUiLocale, dictionaries, getUiLocaleRevision, registerLocale, setUiLocale, subscribeUiLocale, t as tr, translate } from '../packages/data-center/src/client/i18n.ts'
 
 test('i18n: locale JSON is flattened to dotted keys and both languages carry the same ui keys', () => {
   assert.ok(dictionaries.zh['meta.title'])
@@ -91,4 +91,59 @@ test('i18n: missing service translations and empty values fall back to zh, and p
   const noLocale = registerLocale(undefined)
   assert.equal(noLocale('ui.menu.copy', { format: 'JSON' }), '复制为 JSON')
   noLocale.dispose()
+})
+
+test('i18n: the zh dictionary carries every source key, so the DSH zh→en fallback stays Chinese', () => {
+  assert.equal(dictionaries.zh['执行当前'], '执行当前')
+  assert.equal(dictionaries.en['执行当前'], 'Run current')
+  assert.equal(translate('执行当前', 'zh'), '执行当前')
+  assert.equal(translate('执行当前', 'en'), 'Run current')
+  for (const key of Object.keys(dictionaries.en)) assert.ok(key in dictionaries.zh, `zh dictionary is missing ${key}`)
+  assert.equal(translate('已取回 {rows} 行', 'zh', { rows: 3 }), '已取回 3 行')
+})
+
+test('i18n: an active Chinese locale resolves the Chinese source through a real zh→en fallback chain, and setLocale switches it', () => {
+  const dicts = new Map<string, Record<string, string>>()
+  let active = 'zh'
+  let revision = 0
+  const listeners = new Set<() => void>()
+  const service = {
+    register(ns: string, locale: string, dictionary: Record<string, string>) {
+      dicts.set(`${ns}/${locale}`, dictionary)
+      return () => undefined
+    },
+    bind() {
+      return (key: string, params?: Readonly<Record<string, unknown>>) => {
+        for (const locale of active === 'zh' ? ['zh', 'en'] : ['en']) {
+          const value = dicts.get(`dsh-data-center/${locale}`)?.[key]
+          if (value !== undefined) return params === undefined ? value : value.replace(/\{(\w+)\}/g, (match, name: string) => name in params ? String(params[name]) : match)
+        }
+        return key
+      }
+    },
+    getSnapshot() { return { active, revision } },
+    subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener) } },
+    setLocale(id: string) { active = id; revision += 1; for (const listener of [...listeners]) listener() },
+  }
+  const bound = registerLocale(service)
+  try {
+    assert.equal(bound('执行当前'), '执行当前', 'zh is the active DSH locale: the en fallback must not win')
+    assert.equal(tr('执行当前'), '执行当前')
+    assert.equal(currentUiLocale(), 'zh')
+    assert.equal(getUiLocaleRevision(), 0)
+    let notifications = 0
+    const unsubscribe = subscribeUiLocale(() => { notifications += 1 })
+    setUiLocale('en')
+    assert.equal(currentUiLocale(), 'en')
+    assert.equal(bound('执行当前'), 'Run current')
+    assert.equal(tr('执行当前'), 'Run current')
+    assert.equal(getUiLocaleRevision(), 1)
+    assert.equal(notifications, 1)
+    setUiLocale('zh')
+    assert.equal(bound('执行当前'), '执行当前')
+    unsubscribe()
+  } finally {
+    bound.dispose()
+  }
+  assert.equal(currentUiLocale(), 'en', 'no locale service → the fallback reports the en view')
 })

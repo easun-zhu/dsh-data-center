@@ -1,6 +1,7 @@
 /** Restores the old bound-conversation SQL fence action: open the code in a new workbench tab, never run it automatically. */
 import { useEffect, useState, type ReactNode } from 'react'
 import { t } from '../i18n.ts'
+import { useUiLocaleRevision } from '../i18n-react.ts'
 import { openSqlInWorkbench } from './workbench-runtime.ts'
 
 export interface SqlFenceLayerProps {
@@ -14,6 +15,7 @@ export interface SqlFenceLayerProps {
 }
 
 export function SqlFenceLayer(props: SqlFenceLayerProps): ReactNode {
+  useUiLocaleRevision()
   const { code, streaming = false, children, sessionId, isBound, showWorkbench } = props
   const [bound, setBound] = useState(false)
   useEffect(() => {

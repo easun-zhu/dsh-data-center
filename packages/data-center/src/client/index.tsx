@@ -8,6 +8,7 @@ import { Workbench } from './workbench/Workbench.tsx'
 import { ErrorBoundary } from './workbench/ErrorBoundary.tsx'
 import { SettingsView } from './workbench/SettingsView.tsx'
 import { registerLocale, type LocaleLike } from './i18n.ts'
+import { useUiLocaleRevision } from './i18n-react.ts'
 import { EmbeddedConversationEntry, type AiSessionServices, type RenderConversationSlot, type SessionProviderLike, type SessionReferenceLike, type WorkspaceItem } from './workbench/AiPanel.tsx'
 import {
   COLUMN_COPY_FORMATS, ROW_COPY_FORMATS, connectionMenuActions, gridMenuActionsFor, type ContextMenusLike, type ContextMenuTargetMap, type MenuAction, type OpenContextMenu,
@@ -83,6 +84,7 @@ interface EntryProps {
 }
 
 function MainEntry(props: EntryProps): ReactNode {
+  useUiLocaleRevision()
   return createElement(ErrorBoundary, { report: props.report }, createElement(Workbench, {
     api: props.api, ...(props.sessionServices === undefined ? {} : { sessionServices: props.sessionServices }),
     ...(props.report === undefined ? {} : { report: props.report }), ...(props.renderSlot === undefined ? {} : { renderSlot: props.renderSlot }),
@@ -97,6 +99,7 @@ function MainEntry(props: EntryProps): ReactNode {
  * second one running behind the settings page.
  */
 function SettingsEntry(props: EntryProps): ReactNode {
+  useUiLocaleRevision()
   const api = props.api
   const preferences = useMemo(() => {
     const store = createPreferencesStore({ api, workspace: () => store.store.get().prefs?.workspace ?? EMPTY_WORKSPACE })
@@ -106,6 +109,7 @@ function SettingsEntry(props: EntryProps): ReactNode {
   return createElement(ErrorBoundary, { report: props.report }, createElement(SettingsView, { preferences, api }))
 }
 function ConversationEntry(props: Parameters<typeof EmbeddedConversationEntry>[0]): ReactNode {
+  useUiLocaleRevision()
   return createElement(ErrorBoundary, { report: props.report }, createElement(EmbeddedConversationEntry, props))
 }
 function PanelIcon(): ReactNode {

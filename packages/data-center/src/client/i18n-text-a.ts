@@ -418,4 +418,6 @@ export const EN_TEXT_A: Record<string, string> = {
   "SELECT 查询": "SELECT (query)",
   "UPDATE 更新": "UPDATE (update)",
   "无法生成 SQL：{message}": "Cannot generate SQL: {message}",
+  "界面语言": "Interface language",
+  "语言设置与 DSH 共用：切换后整个 DSH 客户端都会使用该语言。": "The language setting is shared with DSH: switching changes the language for the whole DSH client.",
 }

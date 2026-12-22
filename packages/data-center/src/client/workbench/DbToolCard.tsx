@@ -2,6 +2,7 @@
 import { useState, type ReactNode } from 'react'
 import type { ConnectionColor } from '../../shared/types.ts'
 import { t } from '../i18n.ts'
+import { useUiLocaleRevision } from '../i18n-react.ts'
 import { dbExplainCardModel, dbRunCardModel, type DbExplainCardModel, type DbCardModel, type ToolViewBlockLike } from './tool-card-model.ts'
 import { EnvTag } from './ui.tsx'
 import { PlanTreeTable } from './PlanTreeTable.tsx'
@@ -88,12 +89,14 @@ function RunCardBody({ model }: { readonly model: DbCardModel }): ReactNode {
 }
 
 export function DbRunToolCard(props: ToolViewOwnerProps): ReactNode {
+  useUiLocaleRevision()
   const tool = props.toolName === 'db_execute' ? 'db_execute' : 'db_read'
   const model = dbRunCardModel(tool, { phase: props.phase, block: props.block })
   return <Disclosure toolName={tool} model={model}><RunCardBody model={model} /></Disclosure>
 }
 
 export function DbExplainToolCard(props: ToolViewOwnerProps): ReactNode {
+  useUiLocaleRevision()
   const model = dbExplainCardModel({ phase: props.phase, block: props.block })
   return (
     <Disclosure toolName="db_explain" model={model}>
