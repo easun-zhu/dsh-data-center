@@ -14,7 +14,7 @@ import { selectActiveForTab } from '../store/transactionStore.ts'
 import { aiSessionLayoutKey } from '../store/preferencesStore.ts'
 import { useWorkbench } from './bridge.ts'
 import { useNamespaces, useTargetSnapshot } from './catalog-hooks.ts'
-import { featureReason, isMemoryDatabase, isSupported, manifestFor, targetFromConnection, targetKey } from './helpers.ts'
+import { featureReason, isMemoryDatabase, isSupported, manifestFor, missingRequiredNamespace, targetFromConnection, targetKey } from './helpers.ts'
 import { executeDisabledReason, targetBinding, targetProblemText } from './target-binding.ts'
 import { formatSqlText } from './sql.ts'
 import { isRunLive } from './view-model.ts'
@@ -61,6 +61,8 @@ export function Toolbar(): ReactNode {
   const defaultNamespace = defaultTarget?.namespace?.[0] ?? ''
   const currentNamespace = target?.namespace?.[0] ?? ''
   const namespaceOptions = useMemo(() => [...new Set([defaultNamespace, currentNamespace, ...(namespaces.value ?? [])].filter((name) => name !== ''))], [defaultNamespace, currentNamespace, namespaces.value])
+  const namespaceValue = currentNamespace || defaultNamespace
+  const namespaceMissing = missingRequiredNamespace(target, targetConnection, targetManifest)
 
   const linkError = sessionError !== undefined ? errorText(sessionError) : session !== undefined && snapshotError !== undefined ? errorText(snapshotError) : null
   const targetProblem = session !== undefined && snapshotError !== undefined && (snapshotError.code.endsWith('target-stale') || snapshotError.code.endsWith('connection-not-found'))
@@ -70,7 +72,7 @@ export function Toolbar(): ReactNode {
   const showRebind = sqlTab !== undefined && target !== undefined && workingConnection !== undefined && (capsule !== undefined || needsRebind || targetProblem)
   const canBindUntargeted = sqlTab !== undefined && target === undefined && workingConnection !== undefined
   const queryBlocked = snapshot !== undefined && !isSupported(snapshot.capabilities, 'query.execute')
-  const gate = { running, queryBlocked, queryReason: queryBlocked ? featureReason(snapshot?.capabilities.features['query.execute']) : undefined }
+  const gate = { running, queryBlocked, queryReason: queryBlocked ? featureReason(snapshot?.capabilities.features['query.execute']) : undefined, namespaceMissing }
   const executeReason = executeDisabledReason(sqlTab, binding, gate)
   const explainReason = (analyze: boolean): string | undefined => executeDisabledReason(sqlTab, binding, gate, snapshot === undefined
     ? { supported: false, reason: t('等待能力探测…') }
@@ -79,7 +81,7 @@ export function Toolbar(): ReactNode {
   const analyzeReason = explainReason(true)
   // Transaction tools wait for the probe only when it already answered "unsupported"; an unprobed target stays usable.
   const txUnsupported = snapshot === undefined ? undefined : featureReason(snapshot.capabilities.features['transaction.managed'])
-  const status = running ? t('执行中') : activeConnection === undefined ? t('未选择连接') : connectingNow ? t('正在连接…') : linkError !== null ? linkError : targetProblem ? t('目标已失效') : session === undefined ? t('未连接') : loading || snapshot === undefined ? t('正在读取能力…') : t('就绪')
+  const status = running ? t('执行中') : activeConnection === undefined ? t('未选择连接') : connectingNow ? t('正在连接…') : linkError !== null ? linkError : targetProblem ? t('目标已失效') : session === undefined ? t('未连接') : loading || snapshot === undefined ? t('正在读取能力…') : namespaceMissing ? t('选择库…') : t('就绪')
   const linkState = sessionError !== undefined ? 'error' : connectingNow ? 'connecting' : session !== undefined && snapshotError !== undefined ? 'error' : session !== undefined ? 'connected' : 'disconnected'
   const aiBound = aiSession !== undefined && aiSession !== ''
   const txSegment = transaction !== undefined
@@ -129,10 +131,11 @@ export function Toolbar(): ReactNode {
             <button type="button" className="dc-btn" style={button} onClick={rebind} title={t('把这个 SQL 标签的 targetRef 改为当前连接选择器中的连接版本')} data-dc-rebind="">{t('重绑到当前连接')}</button>
           </>
         )}
-        <select className="dc-input" style={{ ...picker, width: 180 }}
-          value={currentNamespace || defaultNamespace} onChange={(event) => pickNamespace(event.target.value === defaultNamespace ? '' : event.target.value)} disabled={sqlTab === undefined || target === undefined}
-          title={targetManifest?.namespaces.map((level) => level.key).join(' / ') || t('命名空间')} data-dc-database="" aria-label={t('标签命名空间')}>
-          {namespaceOptions.length === 0 && <option value="">{sqlTab === undefined ? t('无活动 SQL 标签') : t('默认命名空间')}</option>}
+        <select className="dc-input" style={{ ...picker, width: 180, ...(namespaceMissing ? { borderColor: 'var(--dsw-alias-state-error-primary)' } : {}) }}
+          value={namespaceValue} onChange={(event) => pickNamespace(event.target.value === defaultNamespace ? '' : event.target.value)} disabled={sqlTab === undefined || target === undefined}
+          title={namespaceMissing ? t('请先选择数据库：当前连接没有配置默认数据库，请用工具栏的数据库下拉框选择一个库，或在连接配置里填写数据库。') : targetManifest?.namespaces.map((level) => level.key).join(' / ') || t('命名空间')}
+          data-dc-database="" data-dc-database-missing={namespaceMissing ? '' : undefined} aria-invalid={namespaceMissing ? true : undefined} aria-label={t('标签命名空间')}>
+          {namespaceValue === '' && <option value="">{sqlTab === undefined ? t('无活动 SQL 标签') : target === undefined ? t('默认命名空间') : namespaceMissing ? t('选择库…') : t('默认命名空间')}</option>}
           {namespaceOptions.map((name) => <option key={name} value={name}>{name}{name === defaultNamespace ? t('（连接默认）') : ''}</option>)}
         </select>
         <span className="dc-divider" aria-hidden="true" />

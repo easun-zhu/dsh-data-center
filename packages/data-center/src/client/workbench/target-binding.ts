@@ -48,6 +48,8 @@ export interface ExecuteGate {
   /** `query.execute` is not supported (or not yet probed) on the target's capabilities. */
   readonly queryBlocked: boolean
   readonly queryReason?: string
+  /** The product requires a namespace (MySQL database) and neither the tab nor the connection has one. */
+  readonly namespaceMissing?: boolean
 }
 
 /**
@@ -60,6 +62,7 @@ export function executeDisabledReason(tab: EditorTabRecord | undefined, binding:
   if (tab === undefined || binding.kind === 'unbound') return t('请先给这个 SQL 标签绑定连接目标。')
   if (gate.running) return t('当前标签已有运行中的查询，请先等待或停止。')
   if (gate.queryBlocked) return gate.queryReason ?? t('当前目标不支持执行查询。')
+  if (gate.namespaceMissing === true) return t('请先选择数据库：当前连接没有配置默认数据库，请用工具栏的数据库下拉框选择一个库，或在连接配置里填写数据库。')
   if (!capability.supported) return capability.reason ?? t('当前目标不支持此操作。')
   return undefined
 }

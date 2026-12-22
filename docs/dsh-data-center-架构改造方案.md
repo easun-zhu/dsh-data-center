@@ -24,14 +24,14 @@
 
 8. 导出任务格式扩为 `csv | jsonl | json | insert`，CSV 带 UTF-8 BOM + CRLF（`host/runtime/export-writer.ts`；`insert` 需 `table`，`rowsPerInsert` 1–1000 默认 100）；新增 `deleteHistory(id)` 路由；新增 `watchTransactions(afterSeq, signal)` 事件流路由；`QueryRunRequest.stopOnError`（默认 true）；`db_inspect` 新增 `kind: 'objects' | 'routines' | 'sessions'`；`importConnections(file, { overwrite })` 返回 `{ imported, skipped }`（`skipped[].reason` ∈ `driver-missing | product-missing | invalid | duplicate-name`）。
 9. 真库矩阵：`test/integration/driver-matrix.integration.test.ts` 由 `DC_MYSQL_URL / DC_PG14_URL / DC_PG17_URL / DC_ORACLE_URL / DC_OB_URL / DC_OB_ORACLE_URL` 门控，未设置时逐用例显式 skip 并写明缺失变量。
-10. **审核整改**（提交 `1403803`、`21a37c3`、`7d011de`）：`WITH` 分类改为 `categories[]` 每个 DML 语句头逐类过策略、`noWhere` 按各 DML 子句判；格式化器对含注释/不配平的括号原样返回，前缀字面量（`X'…'`/`N'…'`/`E'…'`/`_utf8mb4'…'`/`q'[…]'`）与数字字面量保持紧贴，并保证 token 序列等价与二次格式化幂等；`queryRunRequestSchema` 补 `stopOnError`；两个可选 API 参数槽（`expectedRevision`、`importConnections.options`）由类型与生成客户端统一为必传（值可为 `undefined`）；导出 INSERT 按段引用限定表名；事务/运行/任务 watch 改为先订阅再读 journal（不再丢唤醒），客户端与 `runStore` 在 `events-resync-required` 时用 `minSeq-1` 续传；导入 overwrite 保留既有 env 绑定并合并 record 绑定，表单保存改走 `planSecrets/secretSlotIssues`；乐观并发按方言排除不可比较列（PG json/xml、Oracle 仅 text/bool）、MySQL 启用 `FOUND_ROWS`、客户端只带可 round-trip 的 expected；切分器修复 Oracle `DECLARE` 子程序、MySQL `REPEAT()` 与长 `CREATE` 头、`nq'…'`；表编辑器 roving tabindex（Tab 可离开、内嵌按钮按键不被吞）、对象搜索 roving focus；i18n 管道修正（scope.effect dispose、重复注册容错、缺键回退、params 插值）并全量接入 760 条英文词条；默认跟随 DSH 当前语言（zh 字典含源句 key，修复中文客户端误落英文）；设置页「工作台偏好 → 界面语言」提供 中文 / English 切换（`setLocale` + `useUiLocaleRevision` 即时重渲染）；审计 detail 支持驼峰 Id 与嵌套 target；补回 detail-nav 持久化、`rowsPerInsert` 输入、`stopOnError` 开关、SQL 骨架生成（SELECT/INSERT/UPDATE/DELETE）、对象列表注释与行数估算（wire `ObjectInfo.comment/rowsEstimate`，MySQL/PG/Oracle）；catalog 快照读改为缓存优先——`ensureSnapshot` 默认复用缓存快照（不置 loading、不通知订阅者），只有新 generation、语句结束或刷新连接才显式 `refresh: true` 重取，修复工具栏「就绪 / 正在读取能力…」循环闪烁与 RPC 风暴。Client bundle 893,587 B（850 KiB warning 线之上、900 KiB hard 线之内）。
+10. **审核整改**（提交 `1403803`、`21a37c3`、`7d011de`）：`WITH` 分类改为 `categories[]` 每个 DML 语句头逐类过策略、`noWhere` 按各 DML 子句判；格式化器对含注释/不配平的括号原样返回，前缀字面量（`X'…'`/`N'…'`/`E'…'`/`_utf8mb4'…'`/`q'[…]'`）与数字字面量保持紧贴，并保证 token 序列等价与二次格式化幂等；`queryRunRequestSchema` 补 `stopOnError`；两个可选 API 参数槽（`expectedRevision`、`importConnections.options`）由类型与生成客户端统一为必传（值可为 `undefined`）；导出 INSERT 按段引用限定表名；事务/运行/任务 watch 改为先订阅再读 journal（不再丢唤醒），客户端与 `runStore` 在 `events-resync-required` 时用 `minSeq-1` 续传；导入 overwrite 保留既有 env 绑定并合并 record 绑定，表单保存改走 `planSecrets/secretSlotIssues`；乐观并发按方言排除不可比较列（PG json/xml、Oracle 仅 text/bool）、MySQL 启用 `FOUND_ROWS`、客户端只带可 round-trip 的 expected；切分器修复 Oracle `DECLARE` 子程序、MySQL `REPEAT()` 与长 `CREATE` 头、`nq'…'`；表编辑器 roving tabindex（Tab 可离开、内嵌按钮按键不被吞）、对象搜索 roving focus；i18n 管道修正（scope.effect dispose、重复注册容错、缺键回退、params 插值）并全量接入 762 条英文词条；默认跟随 DSH 当前语言（zh 字典含源句 key，修复中文客户端误落英文）；设置页「工作台偏好 → 界面语言」提供 中文 / English 切换（`setLocale` + `useUiLocaleRevision` 即时重渲染）；审计 detail 支持驼峰 Id 与嵌套 target；补回 detail-nav 持久化、`rowsPerInsert` 输入、`stopOnError` 开关、SQL 骨架生成（SELECT/INSERT/UPDATE/DELETE）、对象列表注释与行数估算（wire `ObjectInfo.comment/rowsEstimate`，MySQL/PG/Oracle）；catalog 快照读改为缓存优先——`ensureSnapshot` 默认复用缓存快照（不置 loading、不通知订阅者），只有新 generation、语句结束或刷新连接才显式 `refresh: true` 重取，修复工具栏「就绪 / 正在读取能力…」循环闪烁与 RPC 风暴；`NamespaceLevel.required` 为 MySQL/OceanBase MySQL 的 database 级标记必选：连接未配库且标签未选库时工具栏显示「选择库…」占位与红框、状态栏提示，执行/计划/导出被门禁拦截并给出可操作提示（`missingRequiredNamespace`），不再把 SQL 发到无默认库的会话换取 ER_NO_DB_ERROR。Client bundle 895,548 B（850 KiB warning 线之上、900 KiB hard 线之内）。
 
 **方案明确推迟、仍为后续的项（未实施）**
 
 - `catalog.snapshot` 能力与 Schema Diff 用例（§5.3、§7.2）；`dataCenterUi` 可选 UI 包（§12.4）。
 - savepoint / 隔离级别 facet（§6.4、`transaction.savepoints` 未注册）；通用连接池（§13 第 5 条、§6.2）。
 - 真实 SQL Server / DuckDB 驱动包：只做 `third-party-driver.test.ts` 的 `proto-driver` 扩展点验证（`DriverCatalog.register` 即可走 list/load/connect/execute/unregister）；未落地真实第三方驱动、原生依赖与 UI 路径。
-- 真库矩阵 2026-12-22 实测通过 MySQL 8.4.13（@3308）、PostgreSQL 14（@5432）、PostgreSQL 17（@5433）、Oracle Free 23ai（@1521/FREEPDB1）4 项：connect → probe → SELECT 1 → namespaces → listObjects（含 comment/rowsEstimate）→ begin/rollback，并验证 namespace 作用于运行连接；OceanBase 两个容器未启动成功，`DC_OB_URL` / `DC_OB_ORACLE_URL` 仍 skip。设 4 个 env 后全量测试为 273 pass / 2 skip（默认无 env 为 269 pass / 6 skip，共 275 tests）。
+- 真库矩阵 2026-12-22 实测通过 MySQL 8.4.13（@3308）、PostgreSQL 14（@5432）、PostgreSQL 17（@5433）、Oracle Free 23ai（@1521/FREEPDB1）4 项：connect → probe → SELECT 1 → namespaces → listObjects（含 comment/rowsEstimate）→ begin/rollback，并验证 namespace 作用于运行连接；OceanBase 两个容器未启动成功，`DC_OB_URL` / `DC_OB_ORACLE_URL` 仍 skip。设 4 个 env 后全量测试为 275 pass / 2 skip（默认无 env 为 271 pass / 6 skip，共 277 tests）。
 
 **与方案原文的偏差（已按代码写入本节或修正表格）**
 
@@ -205,7 +205,7 @@ interface ProductManifest {
   id: string                 // 产品/方言 id，例如 "mysql"、"oceanbase-mysql"
   label: LocalizedText
   description?: LocalizedText
-  namespaces: readonly NamespaceLevel[]   // 有序层级：key + 显示标签
+  namespaces: readonly NamespaceLevel[]   // 有序层级：key + 显示标签 + 可选 required（必选才能执行）
   fields: readonly FieldSpec[]            // 非秘密连接字段
   secretSlots: readonly SecretSlotSpec[]  // 秘密槽，与 fields 分开
   authoring: SqlAuthoringProfile          // 有版本的纯数据词法/编辑资料，可下发 Client
@@ -235,7 +235,7 @@ interface DriverContribution {
 - 可选 `section`、`visibleWhen`（用于认证方式等条件字段）；跨字段约束由驱动的 `validateConnection()` 返回按字段定位的 issue。
 - `SecretSlotSpec`: `key`、`label`、`required`、`multiline`；秘密不放进 `fields`、不写日志、不出现在 `options` 的字段。
 - 通用表单完全由 manifest 渲染，并用同一份约束给出即时反馈；Host 仍权威调用 `validateConnection()`。驱动不需要自己写 React。
-- `NamespaceLevel[]` 取代 `database/schema` 的固定假设。例如 MySQL 一级 `database`，PostgreSQL 连接内一级 `schema`（database 在连接字段里），SQL Server 两级 `database/schema`，SQLite 固定 `main`。对象地址统一为 `{ namespace: string[], name, kind }`；由产品 manifest 定义层级的数量和标签，核心只把 `namespace` 当不透明有序路径。方言负责把 `ObjectRef` 拼成正确的限定名。
+- `NamespaceLevel[]` 取代 `database/schema` 的固定假设。例如 MySQL 一级 `database`，PostgreSQL 连接内一级 `schema`（database 在连接字段里），SQL Server 两级 `database/schema`，SQLite 固定 `main`。对象地址统一为 `{ namespace: string[], name, kind }`；由产品 manifest 定义层级的数量和标签，核心只把 `namespace` 当不透明有序路径。方言负责把 `ObjectRef` 拼成正确的限定名。层级可声明 `required: true`（MySQL/OceanBase MySQL 的 `database`）：连接未配置该值且 SQL 标签没有选定 namespace 时，工具栏的库下拉显示「选择库…」、状态栏提示，执行 / 执行计划 / 导出在客户端被门禁拒绝并给出操作提示；其余产品的空 namespace 仍表示产品默认（PG search_path、Oracle 登录 schema、SQLite main）。
 
 连接表单、连接记录的 `options`、对象树、SQL 执行范围和导入导出全部使用这套 manifest/地址模型。UI 不再知道 `3306`、`1521`、Oracle 的字段叫 service、SQLite 没有 host。
 

@@ -240,3 +240,31 @@ test('a resync whose minSeq does not advance the cursor is not retried in a loop
   await new Promise((resolve) => setTimeout(resolve, 20))
   assert.deepEqual(env.watchCalls, [0, 4], 'a cursor that does not advance stops the retry loop')
 })
+
+test('a MySQL target with no database is refused before startRun instead of reaching the driver ER_NO_DB_ERROR', async () => {
+  let started = 0
+  const mysqlDrivers = {
+    apiVersion: 1,
+    packs: [{
+      id: 'drv', version: '1',
+      products: [{ manifest: { id: 'prod', label: 'prod', namespaces: [{ key: 'database', label: '数据库', required: true }], fields: [], secretSlots: [], authoring: {}, features: {} } }],
+    }],
+  }
+  const results = createResultStore({ api: {} as never, fetchSize: () => undefined })
+  const runs = createRunStore({
+    api: { startRun: async () => { started += 1; return { runId: 'run-1' as never, state: 'running' as const } } } as never,
+    editor: { tabOf: () => tab, selectionOf: () => ({ from: 0, to: 0 }), openSqlInTab: () => tab.id },
+    drivers: () => mysqlDrivers as never,
+    connections: () => [connection],
+    connect: async () => true,
+    snapshotOf: () => undefined,
+    results,
+    transactions: { ensureManualTransaction: async () => undefined } as never,
+    runOptions: () => ({}),
+    ui: { notify: () => undefined, dismissNotice: () => undefined, setOverlay: () => undefined },
+  })
+  await runs.execute(tab.id, 'all')
+  assert.equal(started, 0, 'the run never reaches the Host without a database')
+  assert.match(runs.store.get().errors[tab.id]?.message ?? '', /请先选择数据库/)
+  assert.equal(runs.runOf(tab.id), undefined)
+})

@@ -47,7 +47,7 @@ test('mysql manifest: one apiVersion-1 pack with two products and all declared f
     for (const [id, feature] of Object.entries(product.features)) assert.equal(feature.available, true, `${product.id}/${id}`)
     assert.deepEqual(product.features['query.cancel'].limits, { mode: 'protocol' })
     assert.deepEqual(product.features['result.continue'].limits, { mode: 'offset' })
-    assert.deepEqual(product.namespaces, [{ key: 'database', label: '数据库' }])
+    assert.deepEqual(product.namespaces, [{ key: 'database', label: '数据库', required: true }], 'the optional database option means the tab must pick a database before executing')
     assert.deepEqual(product.secretSlots.map((slot) => [slot.key, slot.required]), [['password', false]])
   }
 })

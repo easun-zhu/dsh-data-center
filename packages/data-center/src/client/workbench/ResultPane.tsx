@@ -11,7 +11,7 @@ import { sameArray, useStoreSelector } from '../store/react.ts'
 import { selectActiveSqlTab } from '../store/editorStore.ts'
 import { useWorkbench } from './bridge.ts'
 import { useTargetSnapshot } from './catalog-hooks.ts'
-import { featureReason, isSupported } from './helpers.ts'
+import { featureReason, isSupported, manifestFor, missingRequiredNamespace } from './helpers.ts'
 import { HistoryPanel } from './HistoryPanel.tsx'
 import { collectResultItems, parseResultViewId, resultViewId, resultViewRegistry, type ResultViewActions, type ResultViewContext } from './resultViewRegistry.ts'
 import { registerBuiltinResultViews } from './result-views.tsx'
@@ -47,6 +47,7 @@ export function ResultPane(): ReactNode {
   const runResults = useStoreSelector(results.store, (state) => results.resultsOfRun(runId), sameArray)
   const fetching = useStoreSelector(results.store, (state) => state.fetching)
   const connectionList = useStoreSelector(connections.store, (state) => state.connections)
+  const drivers = useStoreSelector(connections.store, (state) => state.drivers)
   const target = activeSqlTab?.targetRef
   const snapshot = useTargetSnapshot(target)
 
@@ -58,7 +59,9 @@ export function ResultPane(): ReactNode {
   const terminal = runView === undefined ? undefined : terminalOf(runView)
   const statements = statementsOf(runView)
   const binding = targetBinding(target, connectionList)
-  const exportReason = executeDisabledReason(activeSqlTab, binding, { running: false, queryBlocked: false }, {
+  const exportConnection = connectionList.find((candidate) => candidate.id === target?.connectionId)
+  const exportManifest = exportConnection === undefined ? undefined : manifestFor(drivers, exportConnection.driverId, exportConnection.productId)
+  const exportReason = executeDisabledReason(activeSqlTab, binding, { running: false, queryBlocked: false, namespaceMissing: missingRequiredNamespace(target, exportConnection, exportManifest) }, {
     supported: isSupported(snapshot?.capabilities, 'query.execute') && isSupported(snapshot?.capabilities, 'result.continue'),
     reason: featureReason(snapshot?.capabilities.features['query.execute']) ?? featureReason(snapshot?.capabilities.features['result.continue']),
   })

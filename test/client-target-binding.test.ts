@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { executeDisabledReason, targetBinding, targetProblem, targetProblemText } from '../packages/data-center/src/client/workbench/target-binding.ts'
+import { missingRequiredNamespace } from '../packages/data-center/src/client/workbench/helpers.ts'
+import type { ProductManifest } from '../packages/driver-sdk/src/wire.ts'
 import type { ConnectionView } from '../packages/data-center/src/shared/types.ts'
 
 const connection = (id: string, revision: number): ConnectionView => ({
@@ -41,4 +43,21 @@ test('execute gate explains every disabled state and never falls back to another
   assert.equal(executeDisabledReason(tab, bound, { running: false, queryBlocked: true, queryReason: '服务器版本不支持' }), '服务器版本不支持')
   assert.equal(executeDisabledReason(tab, bound, ready, { supported: false, reason: '权限不足' }), '权限不足')
   assert.equal(executeDisabledReason(tab, bound, ready, { supported: false }), '当前目标不支持此操作。')
+})
+
+test('a required namespace that is neither picked on the tab nor configured on the connection is gated with a database hint', () => {
+  const bound = targetBinding({ connectionId: 'a', expectedRevision: 3 }, connections)
+  const mysqlManifest = { namespaces: [{ key: 'database', label: '数据库', required: true }] } as unknown as ProductManifest
+  const schemaManifest = { namespaces: [{ key: 'schema', label: '模式' }] } as unknown as ProductManifest
+  const bare = { ...connections[0]!, options: {} }
+  const configured = { ...connections[0]!, options: { database: 'shop' } }
+  assert.equal(missingRequiredNamespace({ connectionId: 'a', expectedRevision: 3 }, bare, mysqlManifest), true, 'MySQL without a database and without a picked namespace')
+  assert.equal(missingRequiredNamespace({ connectionId: 'a', expectedRevision: 3, namespace: [] }, bare, mysqlManifest), true)
+  assert.equal(missingRequiredNamespace({ connectionId: 'a', expectedRevision: 3, namespace: ['shop'] }, bare, mysqlManifest), false, 'the toolbar namespace pick satisfies the requirement')
+  assert.equal(missingRequiredNamespace({ connectionId: 'a', expectedRevision: 3 }, configured, mysqlManifest), false, 'the configured database is the default namespace')
+  assert.equal(missingRequiredNamespace({ connectionId: 'a', expectedRevision: 3 }, bare, schemaManifest), false, 'an optional schema level keeps the product default')
+
+  const reason = executeDisabledReason(tab, bound, { running: false, queryBlocked: false, namespaceMissing: true })
+  assert.match(reason!, /请先选择数据库.*数据库下拉框/)
+  assert.equal(executeDisabledReason(tab, bound, { running: false, queryBlocked: false, namespaceMissing: false }), undefined)
 })

@@ -9,7 +9,7 @@ import type { ConnectionView, DriverCatalogView, EditorTabRecord, ExplainResult,
 import { toUiError, type UiError } from '../api.ts'
 import type { DatabaseApi } from '../generated-api.ts'
 import { t } from '../i18n.ts'
-import { featureReason, isSupported, manifestFor } from '../workbench/helpers.ts'
+import { featureReason, isSupported, manifestFor, missingRequiredNamespace } from '../workbench/helpers.ts'
 import { appendLog, emptyLog, logFindLast } from '../workbench/event-log.ts'
 import { sqlToRun } from '../workbench/sql.ts'
 import { executeDisabledReason, targetBinding } from '../workbench/target-binding.ts'
@@ -182,6 +182,9 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
   /** The shared gate: dead target, running tab or missing capability → a disabled reason, never an "enabled, error on click" state. */
   const gateReason = (tab: EditorTabRecord, feature: string, options: { readonly requireSnapshot: boolean }): string | undefined => {
     const snapshot = deps.snapshotOf(tab.targetRef)
+
+    const connection = deps.connections().find((candidate) => candidate.id === tab.targetRef?.connectionId)
+    const manifest = connection === undefined ? undefined : manifestFor(deps.drivers(), connection.driverId, connection.productId)
     const capability = snapshot === undefined
       ? (options.requireSnapshot ? { supported: false, reason: t('等待能力探测…') } : { supported: true })
       : { supported: isSupported(snapshot.capabilities, feature), reason: featureReason(snapshot.capabilities.features[feature]) }
@@ -189,6 +192,7 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
       running: isRunLive(state.get().runs[tab.id]),
       queryBlocked: snapshot !== undefined && !isSupported(snapshot.capabilities, 'query.execute'),
       queryReason: featureReason(snapshot?.capabilities.features['query.execute']),
+      namespaceMissing: missingRequiredNamespace(tab.targetRef, connection, manifest),
     }, capability)
   }
   const refuse = (tabId: string, reason: string): void => { setTabError(tabId, { code: 'client/gated', message: reason }) }

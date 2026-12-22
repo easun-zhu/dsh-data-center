@@ -50,6 +50,20 @@ export function namespaceOf(connection: Pick<ConnectionView, 'options'>, manifes
   return typeof value === 'string' && value !== '' ? [value] : []
 }
 
+/**
+ * True when a SQL tab has no namespace to run in while its product requires one. Only products that
+ * mark their first namespace level `required` hit this (MySQL / OceanBase MySQL: their `database`
+ * option is optional). An empty namespace stays the product default for every other driver. Without
+ * this check the statement reaches MySQL with no default database and the server answers
+ * ER_NO_DB_ERROR ("No database selected").
+ */
+export function missingRequiredNamespace(target: TargetRequest | undefined, connection: ConnectionView | undefined, manifest: ProductManifest | undefined): boolean {
+  if (target === undefined || connection === undefined || manifest === undefined) return false
+  if (manifest.namespaces[0]?.required !== true) return false
+  const selected = target.namespace?.[0]
+  return (selected === undefined || selected === '') && namespaceOf(connection, manifest).length === 0
+}
+
 export function targetKey(target: TargetRequest): string {
   return JSON.stringify([target.connectionId, target.expectedRevision ?? null, target.namespace ?? []])
 }

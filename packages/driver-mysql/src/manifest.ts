@@ -87,7 +87,7 @@ function connectionFields(): FieldSpec[] {
     { key: 'host', label: '主机', kind: 'text', role: 'host', required: true, default: 'localhost', placeholder: 'localhost' },
     { key: 'port', label: '端口', kind: 'integer', role: 'port', default: 3306, min: 1, max: 65535 },
     { key: 'user', label: '用户', kind: 'text', role: 'user', required: true },
-    { key: 'database', label: '数据库', kind: 'text', role: 'database', required: false, help: '可留空；连接后仍可在 SQL 中限定库名。' },
+    { key: 'database', label: '数据库', kind: 'text', role: 'database', required: false, help: '可留空；留空时每个 SQL 标签都要先在工具栏选择数据库才能执行。' },
     {
       key: 'tls', label: 'TLS', kind: 'enum', default: 'prefer',
       options: [
@@ -105,7 +105,9 @@ function productManifest(id: 'mysql' | 'oceanbase-mysql'): ProductManifest {
     id: productId(id),
     label: profile.label,
     description: profile.description,
-    namespaces: [{ key: 'database', label: '数据库' }],
+    // The database field is optional: without a configured database the user has to pick one in
+    // the toolbar before a SQL tab may run (otherwise MySQL answers ER_NO_DB_ERROR).
+    namespaces: [{ key: 'database', label: '数据库', required: true }],
     fields: connectionFields(),
     secretSlots: [{ key: 'password', label: '密码', required: false }],
     authoring: {

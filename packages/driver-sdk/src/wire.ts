@@ -497,9 +497,18 @@ export const fieldSpecSchema: z.ZodType<FieldSpec> = z.object({
   visibleWhen: z.object({ field: z.string(), equals: jsonValueSchema }).optional(),
 }) as z.ZodType<FieldSpec>
 
-export interface NamespaceLevel { readonly key: string; readonly label: LocalizedText }
+export interface NamespaceLevel {
+  readonly key: string
+  readonly label: LocalizedText
+  /**
+   * The level must resolve to a concrete value before a SQL tab may execute. MySQL sets this on its
+   * single `database` level: its connection `database` field is optional, and MySQL cannot resolve
+   * unqualified names without a default database. Levels without it may stay empty (product default).
+   */
+  readonly required?: boolean
+}
 export interface SecretSlotSpec { readonly key: string; readonly label: LocalizedText; readonly required: boolean; readonly multiline?: boolean }
-export const namespaceLevelSchema: z.ZodType<NamespaceLevel> = z.object({ key: z.string(), label: localizedTextSchema })
+export const namespaceLevelSchema: z.ZodType<NamespaceLevel> = z.object({ key: z.string(), label: localizedTextSchema, required: z.boolean().optional() })
 export const secretSlotSchema: z.ZodType<SecretSlotSpec> = z.object({
   key: z.string().regex(/^[a-z][a-zA-Z0-9]*$/), label: localizedTextSchema, required: z.boolean(), multiline: z.boolean().optional(),
 })

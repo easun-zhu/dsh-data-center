@@ -420,4 +420,6 @@ export const EN_TEXT_A: Record<string, string> = {
   "无法生成 SQL：{message}": "Cannot generate SQL: {message}",
   "界面语言": "Interface language",
   "语言设置与 DSH 共用：切换后整个 DSH 客户端都会使用该语言。": "The language setting is shared with DSH: switching changes the language for the whole DSH client.",
+  "选择库…": "Pick a database…",
+  "请先选择数据库：当前连接没有配置默认数据库，请用工具栏的数据库下拉框选择一个库，或在连接配置里填写数据库。": "Select a database first: this connection has no default database. Pick one in the toolbar's database picker, or set the Database field in the connection.",
 }

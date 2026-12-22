@@ -160,4 +160,4 @@ DBeaver 的高频路径——连接、对象树、DDL、编辑器（含执行当
 | AI 危险操作多开关 | ✅ | `aiPolicy / updateAiPolicy`（审计 `policy.update`） |
 | 唯一执行路径 | ✅ | 只有 `ExecutionSupervisor` 能启动 `DriverSession.execute`；导出任务也走 supervisor stream run |
 | 编辑器 → AI | ✅ | 工具栏「⤴ 发给 AI」经 `insertQuote` 进绑定对话草稿，不自动发送 |
-| 界面语言（i18n） | ✅ | 默认跟随 DSH 当前语言：中文客户端用中文（zh 字典带全部源句 key，不会被 zh→en 回退链落到英文）；设置页「工作台偏好 → 界面语言」提供 中文 / English 下拉（写 DSH `setLocale`，`useUiLocaleRevision` 触发重渲染）。客户端全量走 `t()`（约 930 处），中文源句作 key、760 条英文词条（`i18n-text-a.ts / i18n-text-b.ts`）；`registerLocale` 走 `scope.effect` 归 disposer；params 插值；模块级文案均为渲染期取值。Host 错误信息仍为英文（原样透传） |
+| 界面语言（i18n） | ✅ | 默认跟随 DSH 当前语言：中文客户端用中文（zh 字典带全部源句 key，不会被 zh→en 回退链落到英文）；设置页「工作台偏好 → 界面语言」提供 中文 / English 下拉（写 DSH `setLocale`，`useUiLocaleRevision` 触发重渲染）。客户端全量走 `t()`（约 930 处），中文源句作 key、762 条英文词条（`i18n-text-a.ts / i18n-text-b.ts`）；`registerLocale` 走 `scope.effect` 归 disposer；params 插值；模块级文案均为渲染期取值。Host 错误信息仍为英文（原样透传） |
