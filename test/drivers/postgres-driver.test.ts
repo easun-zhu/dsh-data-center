@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { validateManifest } from '../../packages/driver-sdk/src/runtime.ts'
+import { unsupportedFeature, validateManifest } from '../../packages/driver-sdk/src/runtime.ts'
 import type { CellValue, ColumnMetadata, DriverError, EditBuildRequest, LogicalType } from '../../packages/driver-sdk/src/wire.ts'
 import type { PostgresQueryResult, QueryRunner } from '../../packages/driver-postgres/src/client.ts'
 import { createSessionAdminFacet } from '../../packages/driver-postgres/src/admin.ts'
@@ -260,7 +260,7 @@ test('postgres error classification: auth, permission, syntax, constraint, cance
   check({ code: '28000', message: 'no role' }, 'auth', '28000')
   check({ code: '42501', message: 'permission denied' }, 'permission', '42501')
   check({ code: '42601', message: 'syntax error' }, 'syntax', '42601')
-  check({ code: '42P01', message: 'undefined table' }, 'syntax', '42P01')
+check({ code: '42P01', message: 'undefined table' }, 'not-found', '42P01')
   check({ code: '23505', message: 'duplicate key' }, 'constraint', '23505')
   const cancelled = check({ code: '57014', message: 'canceling statement' }, 'cancelled', '57014')
   assert.equal(cancelled.retryable, false)
@@ -275,11 +275,15 @@ test('postgres error classification: auth, permission, syntax, constraint, cance
   check({ code: '25006', message: 'read-only transaction' }, 'permission', '25006')
   check({ code: '99999', message: 'custom' }, 'unknown', '99999')
   const passthrough = makeDriverError('timeout', 'custom timeout', { driverCode: 'DC_X', retryable: true })
-  assert.deepEqual(classifyError(passthrough), passthrough)
+  assert.deepEqual(classifyError(passthrough), { kind: 'timeout', message: 'custom timeout', driverCode: 'DC_X', retryable: true })
+  assert.equal(classifyError(passthrough).retryable, true)
+  // Unavailable-feature refusals carry their feature id through classification.
+  assert.equal(classifyError(unsupportedFeature('planner.analyze')).featureId, 'planner.analyze')
   assert.equal(classifyError(Object.assign(new Error('aborted'), { name: 'AbortError' })).kind, 'cancelled')
   assert.equal(classifyError(Object.assign(new Error('slow'), { name: 'TimeoutError' })).kind, 'timeout')
   assert.equal(classifyError(new Error('Connection terminated unexpectedly')).kind, 'disconnect')
   assert.equal(classifyError(new Error('self-signed certificate in certificate chain')).kind, 'disconnect')
+  for (const code of ['42P01', '42703', '42883', '3D000']) assert.equal(classifyError({ code, message: 'does not exist' }).kind, 'not-found', code)
 })
 
 test('postgres edit facet: parameterised INSERT/UPDATE/DELETE, safe previews and invalid requests', async () => {
@@ -385,6 +389,8 @@ test('postgres sessions facet: pg_stat_activity mapping, self flag and kill sema
   await admin.kill(101, SIGNAL)
   assert.equal(calls.at(-1)!.sql, 'SELECT pg_terminate_backend($1)')
   assert.deepEqual(calls.at(-1)!.values, [101])
+  await assert.rejects(() => admin.kill(4242, SIGNAL), (error: unknown) => (error as DriverError).driverCode === 'DC_SELF_KILL' && (error as DriverError).kind === 'permission')
+  assert.equal(calls.filter((call) => call.sql.includes('pg_terminate_backend')).length, 1, 'self-kill never reaches the server')
   killResult = false
   await assert.rejects(() => admin.kill('101', SIGNAL), (error: unknown) =>
     (error as DriverError).kind === 'permission' && (error as DriverError).driverCode === 'DC_SESSION_NOT_TERMINATED')

@@ -5,10 +5,9 @@ import type {
 } from '@dsh-data-center/driver-sdk/runtime'
 import { sqliteDialect } from './dialect.ts'
 import { sqliteValueCodec } from './values.ts'
-import { classifyError, missingDatabaseError, protocolError, SqliteDriverError } from './errors.ts'
+import { classifyError, missingDatabaseError, protocolError, DriverFault } from './errors.ts'
 import { openRunnerClient } from './runner-client.ts'
 import { SqliteSession } from './session.ts'
-import { featureDeclarations } from './manifest.ts'
 
 export function pathFromOptions(options: JsonObject | undefined): string {
   const raw = options?.['path']
@@ -18,10 +17,6 @@ export function pathFromOptions(options: JsonObject | undefined): string {
 export function normalizeDefaultNamespace(namespace: readonly string[] | undefined): string {
   return namespace?.find((part) => typeof part === 'string' && part.length > 0) ?? 'main'
 }
-
-const SUPPORTED_FEATURES: Readonly<Record<string, boolean>> = Object.freeze(
-  Object.fromEntries(Object.entries(featureDeclarations).map(([id, declared]) => [id, declared.available])),
-)
 
 export function createSqliteRuntime(): ProductRuntime {
   const runtime: ProductRuntime = {
@@ -40,7 +35,7 @@ export function createSqliteRuntime(): ProductRuntime {
 
     async connect(request: ConnectRequest): Promise<DriverSession> {
       if (request.signal?.aborted) {
-        throw new SqliteDriverError('cancelled', 'The SQLite connection was cancelled before it started.', { driverCode: 'SQLITE_INTERRUPT' })
+        throw new DriverFault('cancelled', 'The SQLite connection was cancelled before it started.', { driverCode: 'SQLITE_INTERRUPT' })
       }
       const path = pathFromOptions(request.options)
       if (path === '') throw protocolError('SQLite 数据库文件路径不能为空。')
@@ -57,7 +52,7 @@ export function createSqliteRuntime(): ProductRuntime {
           dialect: sqliteDialect, codec: sqliteValueCodec,
         })
       } catch (error) {
-        await client.kill(new SqliteDriverError('disconnect', 'The SQLite connection could not be created.', { driverCode: 'DC_CONNECT_FAILED' })).catch(() => undefined)
+        await client.kill(new DriverFault('disconnect', 'The SQLite connection could not be created.', { driverCode: 'DC_CONNECT_FAILED' })).catch(() => undefined)
         throw error
       }
     },
@@ -65,7 +60,6 @@ export function createSqliteRuntime(): ProductRuntime {
     dialect: sqliteDialect,
     valueCodec: sqliteValueCodec,
     classifyError,
-    supportedFeatures: SUPPORTED_FEATURES,
   }
   return runtime
 }

@@ -13,6 +13,8 @@ export interface SqlSlice {
   readonly end: number
   readonly category: StatementCategory
   readonly risk: RiskLevel
+  /** UPDATE/DELETE without a WHERE keyword outside literals and comments. */
+  readonly noWhere: boolean
 }
 
 function skipLeading(profile: SqlAuthoringProfile, text: string, from: number): number {
@@ -35,20 +37,88 @@ function firstKeyword(profile: SqlAuthoringProfile, sql: string): string | undef
   return match?.[0].toUpperCase()
 }
 
-export function classifySql(profile: SqlAuthoringProfile, sql: string): { category: StatementCategory; risk: RiskLevel } {
+function commentEnd(profile: SqlAuthoringProfile, sql: string, from: number): number | undefined {
+  const line = profile.lineComments.find((marker) => sql.startsWith(marker, from))
+  if (line !== undefined) { const end = sql.indexOf('\n', from + line.length); return end < 0 ? sql.length : end }
+  const block = profile.blockComments.find((candidate) => sql.startsWith(candidate.start, from))
+  if (block !== undefined) { const end = sql.indexOf(block.end, from + block.start.length); return end < 0 ? sql.length : end + block.end.length }
+  return undefined
+}
+
+/** Index just past the comment, string, identifier or dollar-quoted run that starts at `from`; `from` when none does. */
+function skipToken(profile: SqlAuthoringProfile, sql: string, from: number): number {
+  const comment = commentEnd(profile, sql, from)
+  if (comment !== undefined) return comment
+  const ch = sql[from]!
+  if (ch === profile.stringQuote || ch === profile.identifierQuote) {
+    const backslash = ch === profile.stringQuote && profile.stringEscape === 'backslash'
+    let i = from + 1
+    while (i < sql.length) {
+      if (sql[i] === ch) {
+        if (sql[i + 1] === ch) { i += 2; continue }
+        return i + 1
+      }
+      if (backslash && sql[i] === '\\') { i += 2; continue }
+      i += 1
+    }
+    return sql.length
+  }
+  if (profile.supportsDollarQuote && ch === '$') {
+    const tag = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(from))?.[0]
+    if (tag !== undefined) { const end = sql.indexOf(tag, from + tag.length); return end < 0 ? sql.length : end + tag.length }
+  }
+  return from
+}
+
+/**
+ * Keyword skeleton of one statement: comments and the bodies of string, quoted-identifier and
+ * dollar-quoted literals become spaces (their delimiters stay); everything else is kept and the
+ * length is preserved.
+ * Risk regexes must run on this, never on the raw text, because the server lexer treats a comment as
+ * whitespace and never looks inside a literal: a FOR followed by a comment then UPDATE locks; an
+ * identifier split by a comment is two identifiers (not the ANALYZE modifier); `SELECT 'FOR UPDATE'`
+ * is a plain read and `SET note = 'where'` has no WHERE clause.
+ */
+export function lexicalSkeleton(profile: SqlAuthoringProfile, sql: string): string {
+  const chars: string[] = []
+  let i = 0
+  while (i < sql.length) {
+    const stop = skipToken(profile, sql, i)
+    if (stop === i) { chars.push(sql[i]!); i += 1; continue }
+    const comment = commentEnd(profile, sql, i) !== undefined
+    const closed = !comment && sql[stop - 1] === sql[i]
+    const from = comment ? i : i + 1
+    const to = closed ? stop - 1 : stop
+    for (let k = i; k < stop; k += 1) chars.push(k < from || k >= to ? sql[k]! : sql[k] === '\n' ? '\n' : ' ')
+    i = stop
+  }
+  return chars.join('')
+}
+
+export interface SqlClassification {
+  readonly category: StatementCategory
+  readonly risk: RiskLevel
+  readonly noWhere: boolean
+}
+
+export function classifySql(profile: SqlAuthoringProfile, sql: string): SqlClassification {
   const keyword = firstKeyword(profile, sql)
   const category = keyword === undefined ? 'unknown' : (profile.statementCategories[keyword] ?? 'unknown')
+  const skeleton = lexicalSkeleton(profile, sql)
   let risk: RiskLevel
   switch (category) {
     case 'read': risk = 'read'; break
     case 'insert': case 'update': case 'delete': case 'create': case 'alter': risk = 'write'; break
     case 'drop': case 'grant': risk = 'danger'; break
     case 'call': case 'maintain': case 'transaction': risk = 'maintain'; break
-    case 'explain': risk = /\bANALYZE\b/i.test(sql) ? 'write' : 'read'; break
+    // EXPLAIN ANALYZE / ANALYSE executes the statement; PostgreSQL accepts both spellings and no
+    // lexical classifier knows every executing modifier, so only a provably plain EXPLAIN is a read.
+    case 'explain': risk = /\bANALY[zs]E\b/i.test(skeleton) ? 'write' : 'read'; break
     case 'unknown': default: risk = 'unknown'
   }
-  if (category === 'read' && /\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b|\bFOR\s+SHARE\b|\bLOCK\s+IN\s+SHARE\s+MODE\b|\bINTO\s+(?:TEMP(?:ORARY)?\s+)?[A-Za-z_"`[]/i.test(sql)) risk = 'write'
-  return { category, risk }
+  if (category === 'read' && /\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b|\bFOR\s+SHARE\b|\bLOCK\s+IN\s+SHARE\s+MODE\b|\bINTO\s+(?:TEMP(?:ORARY)?\s+)?[A-Za-z_"`[]/i.test(skeleton)) risk = 'write'
+  const noWhere = (category === 'update' || category === 'delete') && !/\bWHERE\b/i.test(skeleton)
+  return { category, risk, noWhere }
 }
 
 /** Splits on top-level statement separators while respecting strings, quoted identifiers and comments. */
@@ -79,51 +149,9 @@ export function splitSql(sql: string, profile: SqlAuthoringProfile): SqlSlice[] 
         continue
       }
     }
-    const ch = sql[i]!
-    const line = profile.lineComments.find((marker) => sql.startsWith(marker, i))
-    if (line !== undefined) {
-      const end = sql.indexOf('\n', i + line.length)
-      i = end < 0 ? sql.length : end + 1
-      continue
-    }
-    const block = profile.blockComments.find((candidate) => sql.startsWith(candidate.start, i))
-    if (block !== undefined) {
-      const end = sql.indexOf(block.end, i + block.start.length)
-      i = end < 0 ? sql.length : end + block.end.length
-      continue
-    }
-    if (ch === profile.stringQuote) {
-      i += 1
-      while (i < sql.length) {
-        if (sql[i] === profile.stringQuote) {
-          if (sql[i + 1] === profile.stringQuote) { i += 2; continue }
-          i += 1; break
-        }
-        if (profile.stringEscape === 'backslash' && sql[i] === '\\') { i += 2; continue }
-        i += 1
-      }
-      continue
-    }
-    if (ch === profile.identifierQuote) {
-      i += 1
-      while (i < sql.length) {
-        if (sql[i] === profile.identifierQuote) {
-          if (sql[i + 1] === profile.identifierQuote) { i += 2; continue }
-          i += 1; break
-        }
-        i += 1
-      }
-      continue
-    }
-    if (profile.supportsDollarQuote && ch === '$') {
-      const tag = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i))?.[0]
-      if (tag !== undefined) {
-        const end = sql.indexOf(tag, i + tag.length)
-        i = end < 0 ? sql.length : end + tag.length
-        continue
-      }
-    }
-    if (ch === ';') {
+    const skip = skipToken(profile, sql, i)
+    if (skip !== i) { i = skip; continue }
+    if (sql[i] === ';') {
       push(segmentStart, i)
       i += 1
       segmentStart = i
@@ -163,10 +191,8 @@ export function policyDecision(slices: readonly SqlSlice[], policy: AiPolicySett
     if (slice.risk === 'read') continue
     const key = CATEGORY_POLICY[slice.category]
     if (key === undefined || policy[key] !== true) return { allowed: false, deniedCategory: slice.category, needsConfirmation: false, noWhere: false }
-    if (slice.category === 'update' || slice.category === 'delete') {
-      if (!/\bWHERE\b/i.test(slice.sql)) noWhere = true
-      if (policy.confirmNoWhere && noWhere) needsConfirmation = true
-    }
+    if (slice.noWhere) noWhere = true
+    if (noWhere && policy.confirmNoWhere) needsConfirmation = true
     if (policy.confirmBeforeRun) needsConfirmation = true
   }
   return { allowed: true, needsConfirmation, noWhere }

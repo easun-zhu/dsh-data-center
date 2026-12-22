@@ -1,23 +1,63 @@
 /**
- * Architecture gates for v2. These checks fail on product vocabulary and dependency drift, not
- * on formatting. Generated bindings are verified against the single API source.
+ * Architecture gates for v2. These checks fail on product vocabulary, dependency drift and
+ * layering violations. They scan source text (not the bundle) with the rules below; every regex
+ * here was written against a concrete bypass that an earlier version missed.
+ *
+ * Rules (design §4.2):
+ *   R1  core (host/, shared/, client/) names no database product or driver library
+ *   R2  core Host imports no DriverPack, no driver library, nothing outside packages/
+ *   R3  DriverPacks import neither core nor another DriverPack nor DSH Host/Client implementation
+ *   R4  Client imports no Host code, Node builtins, SDK runtime/contract, or any DriverPack
+ *   R5  Client imports shared/api and shared/schemas as types only
+ *   R6  only host/runtime/ touches DriverSession / ProductRuntime.connect
+ *   R7  the ROUTES value (RPC authority) is only read under host/remote/
+ *   R8  every persisted table schema declares schemaVersion
+ *   R9  the closed Engine/Flavor/SqlDialect vocabulary and the old domain literal are forbidden
+ *   R10 generated RPC bindings are current and the shipped bundle kept wire parameter names
  */
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import { discoverDriverDirs } from './packages.mjs'
 
 const root = resolve('.')
 const problems = []
-const generated = spawnSync(process.execPath, ['scripts/generate-api.mjs', '--check'], { encoding: 'utf8' })
-if (generated.status !== 0) problems.push(generated.stderr.trim() || generated.stdout.trim() || 'generated RPC bindings are stale')
+const core = 'packages/data-center/src'
+const drivers = discoverDriverDirs().map((dir) => `packages/${dir}`)
+
+function files(dir, out = []) {
+  if (!existsSync(dir)) return out
+  for (const name of readdirSync(dir)) {
+    const full = join(dir, name)
+    if (statSync(full).isDirectory()) files(full, out)
+    else if (/\.(ts|tsx|mjs|cjs|js)$/.test(name)) out.push(full)
+  }
+  return out
+}
+const show = (file) => relative(root, file).split(sep).join('/')
+const read = (file) => readFileSync(file, 'utf8')
+const generated = new Set([`${core}/host/remote/generated-controller.ts`, `${core}/client/generated-api.ts`])
+const isGenerated = (file) => generated.has(show(file))
+
+/** Strip comments so neither a discarded mention nor a comment-hidden bypass reaches the regexes. */
+function stripComments(text) {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[^:\\])\/\/.*$/gm, '$1')
+}
+
+// ---- R10: generated bindings are current; the shipped bundle kept wire parameter names ---------
+const generateCheck = spawnSync(process.execPath, ['scripts/generate-api.mjs', '--check'], { encoding: 'utf8' })
+if (generateCheck.status !== 0) problems.push(generateCheck.stderr.trim() || generateCheck.stdout.trim() || 'generated RPC bindings are stale')
 
 // DSH's gateway derives live SRC parameter names from the bundled method text, while the Client
 // sends the wire names from ROUTES. A bundler-renamed parameter (for example afterSeq -> afterSeq2)
 // otherwise mounts successfully but fails on its first RPC call. Check the build artifact that ships.
 const builtIndex = 'packages/data-center/lib/index.js'
-if (existsSync(builtIndex)) {
-  const builtText = readFileSync(builtIndex, 'utf8')
-  const generatedText = readFileSync('packages/data-center/src/client/generated-api.ts', 'utf8')
+if (!existsSync(builtIndex)) problems.push(`${builtIndex} is missing; build before running the architecture check`)
+else {
+  const builtText = read(builtIndex)
+  const generatedText = read(`${core}/client/generated-api.ts`)
   const routes = JSON.parse(/const ROUTES = (.*) as const/s.exec(generatedText)?.[1] ?? '[]')
   const classStart = builtText.indexOf('var DatabaseController = class')
   const classEnd = builtText.indexOf('\n};\n_init =', classStart)
@@ -34,61 +74,127 @@ if (existsSync(builtIndex)) {
       problems.push(`built Remote ${route.method}: bundled parameter names ${JSON.stringify(actual)} do not match wire names ${JSON.stringify(expected)}`)
     }
   }
-} else {
-  problems.push(`${builtIndex} is missing; build before running the architecture check`)
 }
 
-function files(dir, out = []) {
-  if (!existsSync(dir)) return out
-  for (const name of readdirSync(dir)) {
-    const full = join(dir, name)
-    if (statSync(full).isDirectory()) files(full, out)
-    else if (/\.(ts|tsx|mjs|cjs|js)$/.test(name)) out.push(full)
-  }
-  return out
-}
-const show = (file) => relative(root, file).split(sep).join('/')
-const core = 'packages/data-center/src'
-const product = /\b(mysql|postgres|postgresql|sqlite|oracle|oceanbase|sqlserver|sql server|oceanbase-mysql|oceanbase-oracle)\b/i
-
+// ---- R1: product vocabulary belongs to DriverPacks only ---------------------------------------
+// Word boundaries alone miss library names (mysql2, oracledb, better-sqlite3); list them explicitly.
+const PRODUCT = /\b(?:mysql2?|postgres(?:ql)?|pg|sqlite3?|better-sqlite3|oracledb?|oceanbase(?:-(?:mysql|oracle))?|sql\s*server|sqlserver|mariadb)\b/i
+// The one sanctioned exception (design §8.2): the CodeMirror module registry keyed by exact
+// editorLanguageId. It maps ids to language modules and contains no SQL, branching or field logic.
+const PRODUCT_ID_ALLOWLIST = new Set([`${core}/client/workbench/editor-dialects.ts`])
 for (const file of files(`${core}/host`)) {
-  const text = readFileSync(file, 'utf8')
-  if (product.test(text)) problems.push(`${show(file)}: core Host contains a product id/branch; product facts belong in a DriverPack manifest`)
-  if (/@dsh-data-center\/driver-(mysql|postgres|sqlite|oracle)|packages\/driver-|\.\.\/\.\.\/driver-/.test(text)) problems.push(`${show(file)}: core Host imports a concrete DriverPack`)
-  if (/from ['"]\.\.\/\.\.\/\.\.\/src\//.test(text)) problems.push(`${show(file)}: core Host reaches outside packages/`)
+  if (isGenerated(file)) continue
+  const text = stripComments(read(file))
+  if (PRODUCT.test(text)) problems.push(`${show(file)}: core Host contains a product id/branch; product facts belong in a DriverPack manifest`)
 }
-
+for (const file of files(`${core}/shared`)) {
+  if (PRODUCT.test(stripComments(read(file)))) problems.push(`${show(file)}: shared contracts contain a product id; product facts belong in a DriverPack manifest`)
+}
 for (const file of files(`${core}/client`)) {
-  const text = readFileSync(file, 'utf8')
-  if (file.endsWith('generated-api.ts')) continue
-  if (/@dsh-data-center\/driver-sdk\/(runtime|contract)|@dsh-data-center\/driver-(mysql|postgres|sqlite|oracle)/.test(text)) problems.push(`${show(file)}: Client imports runtime/SDK facet or DriverPack`)
-  if (/from ['"](?:node:|\.\.\/\.\.\/host|\.\.\/host)/.test(text)) problems.push(`${show(file)}: Client imports Host or Node-only code`)
-  if (text.includes('@deepseek-ai/dsh-cycles') || text.includes('@deepseek-ai/dsh-storage')) problems.push(`${show(file)}: Client imports Host-only DSH package`)
-  if (/from ['"]\.\.\/\.\.\/shared\/(schemas|api)['"]/.test(text) && !/import\s+type/.test(text.split('\n').find((line) => line.includes('../shared/api')) ?? '')) {
-    problems.push(`${show(file)}: Client may import shared/api only with import type (schemas are Host-side)`)
+  if (isGenerated(file)) continue
+  if (PRODUCT_ID_ALLOWLIST.has(show(file))) continue
+  if (PRODUCT.test(stripComments(read(file)))) problems.push(`${show(file)}: Client contains a product id/branch; render from the manifest/authoring profile instead`)
+}
+const corePkg = JSON.parse(read('packages/data-center/package.json'))
+const DB_LIBRARY = /^(?:mysql2|pg|oracledb|sqlite3|better-sqlite3|mariadb)$/
+for (const section of ['dependencies', 'peerDependencies']) {
+  for (const name of Object.keys(corePkg[section] ?? {})) if (DB_LIBRARY.test(name)) problems.push(`packages/data-center/package.json: core depends on database library "${name}"`)
+}
+
+// ---- R2 / R6: core Host dependency direction and DriverSession encapsulation ------------------
+const DRIVER_IMPORT = /@dsh-data-center\/driver-(?!sdk)['"]|packages\/driver-(?!sdk)|['"]\.\.\/\.\.\/driver-/
+for (const file of files(`${core}/host`)) {
+  if (isGenerated(file)) continue
+  const text = stripComments(read(file))
+  if (DRIVER_IMPORT.test(text)) problems.push(`${show(file)}: core Host imports a concrete DriverPack`)
+  if (/(?:from|import\s*\(\s*)['"](?:mysql2|pg|oracledb|sqlite3|better-sqlite3|mariadb)(?:\/[^'"]*)?['"]/.test(text)) problems.push(`${show(file)}: core Host imports a database library`)
+  if (/from ['"](?:\.\.\/)+src\//.test(text) && !show(file).startsWith(`${core}/`)) problems.push(`${show(file)}: core Host reaches outside packages/data-center/src`)
+  if (/from ['"](?:(?:\.\.\/)+){4,}/.test(text)) problems.push(`${show(file)}: core Host reaches outside packages/`)
+  if (!show(file).startsWith(`${core}/host/runtime/`)) {
+    if (/\bDriverSession\b/.test(text) && !/import\s+type/.test(text.slice(0, text.indexOf('DriverSession')))) problems.push(`${show(file)}: only host/runtime/ may reference DriverSession`)
+    if (/\bruntime\.connect\(/.test(text)) problems.push(`${show(file)}: only host/runtime/ may call ProductRuntime.connect`)
+    // Facets may be read inside a ConnectionManager.use() callback; the base methods are the gate itself.
+    if (/\bsession\.(?:execute|probe|cancel|close)\s*\(/.test(text)) problems.push(`${show(file)}: only host/runtime/ may call DriverSession.execute/probe/cancel/close`)
   }
 }
 
-for (const name of ['mysql', 'postgres', 'sqlite', 'oracle']) {
-  const dir = `packages/driver-${name}/src`
-  for (const file of files(dir)) {
-    const text = readFileSync(file, 'utf8')
-    if (/(?:from|import)\s*(?:\(\s*)?['"][^'"]*(?:packages\/data-center|@dsh-data-center\/driver-(?!sdk)|\.\.\/\.\.\/data-center)/.test(text)) problems.push(`${show(file)}: DriverPack imports core or another DriverPack`)
-    if (/from ['"]@(?:deepseek-ai\/dsh-(?:storage|tools|typert)|dsh-data-center\/client)/.test(text)) problems.push(`${show(file)}: DriverPack imports a DSH Host/Client implementation`)
+// ---- R3: DriverPacks depend on the SDK and their own library only -----------------------------
+for (const dir of drivers) {
+  for (const file of files(`${dir}/src`)) {
+    const text = stripComments(read(file))
+    for (const match of text.matchAll(/(?:from\s*|import\s*\(\s*|require\s*\(\s*)['"]([^'"]+)['"]/g)) {
+      const spec = match[1]
+      if (spec.startsWith('node:')) continue
+      if (spec === '@dsh-data-center/driver-sdk' || /^@dsh-data-center\/driver-sdk\/(wire|cells|runtime|contract)$/.test(spec)) continue
+      if (spec.startsWith('.') && !/\.\.\/\.\.\//.test(spec)) continue
+      if (/data-center|packages\/driver-/.test(spec) || /^@dsh-data-center\/driver-(?!sdk)/.test(spec)) problems.push(`${show(file)}: DriverPack imports core or another DriverPack (${spec})`)
+      else if (/^@deepseek-ai\/dsh-(?:storage|tools|typert|client|credentials|storage-domain)/.test(spec)) problems.push(`${show(file)}: DriverPack imports a DSH Host/Client implementation (${spec})`)
+    }
+  }
+  const pkg = JSON.parse(read(`${dir}/package.json`))
+  for (const name of Object.keys(pkg.dependencies ?? {})) {
+    if (/^@dsh-data-center\/driver-(?!sdk)|^dsh-data-center$|^@deepseek-ai\/dsh-(?:storage|tools|typert|client|credentials|storage-domain)/.test(name)) problems.push(`${dir}/package.json: DriverPack depends on core/DSH implementation (${name})`)
   }
 }
 
-const oldWords = /\b(?:enum\s+(?:Engine|Flavor|SqlDialect)|type\s+(?:Engine|Flavor|SqlDialect)\b)/g
+// ---- R4 / R5: Client is browser-only and consumes shared contracts as types --------------------
+const IMPORT = /import\s+(type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]|import\s*\(\s*['"]([^'"]+)['"]\s*\)|require\s*\(\s*['"]([^'"]+)['"]\s*\)/g
+for (const file of files(`${core}/client`)) {
+  if (isGenerated(file)) continue
+  const text = stripComments(read(file))
+  for (const match of text.matchAll(IMPORT)) {
+    const isType = match[1] === 'type '
+    const clause = match[2] ?? ''
+    const spec = match[3] ?? match[4] ?? match[5]
+    if (/^node:/.test(spec)) problems.push(`${show(file)}: Client imports Node builtins (${spec})`)
+    if (/^@dsh-data-center\/driver-sdk\/(runtime|contract)$/.test(spec) || /^@dsh-data-center\/driver-(?!sdk)/.test(spec)) problems.push(`${show(file)}: Client imports SDK runtime/contract or a DriverPack (${spec})`)
+    if (/^\.\.\/(\.\.\/)?host\//.test(spec) || /^dsh-data-center\/(?!client)/.test(spec)) problems.push(`${show(file)}: Client imports Host code (${spec})`)
+    if (/^@deepseek-ai\/dsh-(?:cycles|storage|storage-domain|tools|typert|credentials)/.test(spec)) problems.push(`${show(file)}: Client imports a Host-only DSH package (${spec})`)
+    if (/\/shared\/(?:api|schemas)(?:\.ts)?$/.test(spec) && !isType) {
+      const specifiers = clause.replace(/[{}]/g, '').split(',').map((part) => part.trim()).filter((part) => part !== '' && !part.startsWith('type '))
+      if (specifiers.length > 0) problems.push(`${show(file)}: Client may import shared/api|schemas only as types (value import: ${specifiers.join(', ')})`)
+    }
+  }
+}
+
+// ---- R7: the RPC authority is only read by the remote layer --------------------------------------
+for (const file of files(`${core}/host`)) {
+  if (isGenerated(file) || show(file).startsWith(`${core}/host/remote/`)) continue
+  if (/\bROUTES\b/.test(stripComments(read(file)))) problems.push(`${show(file)}: ROUTES may only be read under host/remote/`)
+}
+for (const file of files(`${core}/host`)) {
+  if (isGenerated(file) || /\/remote\/base\.ts$/.test(show(file))) continue
+  if (/extends\s+(?:TypertRemoteService|DatabaseRemoteBase)\b/.test(stripComments(read(file)))) problems.push(`${show(file)}: Remote methods may only be declared by the generated controller`)
+}
+
+// ---- R8: every persisted table schema declares schemaVersion -------------------------------------
+const specText = stripComments(read(`${core}/host/storage/spec.ts`))
+const schemaText = stripComments(read(`${core}/shared/schemas.ts`))
+function schemaBody(name) {
+  const start = schemaText.search(new RegExp(`export const ${name}\\s*=\\s*z\\.object\\(\\{`))
+  if (start < 0) return undefined
+  let depth = 0
+  let index = schemaText.indexOf('{', start)
+  for (; index < schemaText.length; index += 1) {
+    if (schemaText[index] === '{') depth += 1
+    else if (schemaText[index] === '}') { depth -= 1; if (depth === 0) break }
+  }
+  return schemaText.slice(start, index + 1)
+}
+for (const match of specText.matchAll(/domainTable\(\s*\w+\s*,\s*['"][\w-]+['"]\s*,\s*(\w+)\s*\)/g)) {
+  const body = schemaBody(match[1])
+  if (body === undefined) problems.push(`storage/spec.ts: table schema ${match[1]} is not an exported z.object in shared/schemas.ts`)
+  else if (!/\bschemaVersion\s*:/.test(body)) problems.push(`shared/schemas.ts: persisted schema ${match[1]} must declare schemaVersion`)
+}
+
+// ---- R9: closed vocabulary and the retired domain never return ----------------------------------
+const OLD_WORDS = /\b(?:enum|type|interface|class)\s+(?:Engine|Flavor|SqlDialect)\b|\bimport\s*\{[^}]*\b(?:Engine|Flavor|SqlDialect)\b[^}]*\}/
 for (const file of files(core).concat(files('packages/driver-sdk/src'))) {
-  const text = readFileSync(file, 'utf8')
-  if (oldWords.test(text)) problems.push(`${show(file)}: closed Engine/Flavor/SqlDialect vocabulary is forbidden in v2`)
-  oldWords.lastIndex = 0
+  if (OLD_WORDS.test(stripComments(read(file)))) problems.push(`${show(file)}: closed Engine/Flavor/SqlDialect vocabulary is forbidden in v2`)
 }
-
-// The v2 storage format must never read/write the old domain name as a literal in production code.
-for (const file of files(`${core}/host/storage`)) {
-  const text = readFileSync(file, 'utf8')
-  if (/['"]dsh_data_center['"]/.test(text)) problems.push(`${show(file)}: old dsh_data_center domain is not part of v2`)
+for (const file of files(`${core}/host`)) {
+  if (isGenerated(file)) continue
+  if (/dsh_data_center(?!_)/.test(stripComments(read(file)))) problems.push(`${show(file)}: the old dsh_data_center domain is not part of v2 (only dsh_data_center_* domains exist)`)
 }
 
 if (problems.length > 0) {

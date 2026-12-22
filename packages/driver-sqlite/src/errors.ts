@@ -1,90 +1,56 @@
-/** SQLite error carrier + classifier shared by the session, facets and ProductRuntime. */
+/** SQLite error factories and the classifier shared by the session, facets and ProductRuntime. */
 import type { DriverError } from '@dsh-data-center/driver-sdk/wire'
+import { DriverFault, asDriverError, defaultRetryable, isDriverErrorKind } from '@dsh-data-center/driver-sdk/runtime'
 
-const KINDS: readonly DriverError['kind'][] = [
-  'auth', 'permission', 'syntax', 'constraint', 'cancelled', 'timeout', 'disconnect',
-  'transient', 'unsupported', 'protocol', 'unknown',
-]
+export { DriverFault }
 
-export interface SqliteDriverErrorOptions {
-  readonly driverCode?: string
-  readonly sqlState?: string
-  readonly retryable?: boolean
-  readonly cause?: unknown
-}
-
-/** An error that is already a DriverError, so `classifyError` can return it unchanged. */
-export class SqliteDriverError extends Error implements DriverError {
-  readonly kind: DriverError['kind']
-  readonly driverCode?: string
-  readonly sqlState?: string
-  readonly retryable: boolean
-
-  constructor(kind: DriverError['kind'], message: string, options: SqliteDriverErrorOptions = {}) {
-    super(message)
-    this.name = 'SqliteDriverError'
-    this.kind = kind
-    this.driverCode = options.driverCode
-    this.sqlState = options.sqlState
-    this.retryable = options.retryable ?? defaultRetryable(kind)
-    if (options.cause !== undefined) (this as { cause?: unknown }).cause = options.cause
-  }
-}
-
-function defaultRetryable(kind: DriverError['kind']): boolean {
-  return kind === 'transient' || kind === 'timeout'
-}
-
-export function isDriverErrorKind(value: unknown): value is DriverError['kind'] {
-  return typeof value === 'string' && (KINDS as readonly string[]).includes(value)
-}
-
-export function cancellationError(reason: string): SqliteDriverError {
-  return new SqliteDriverError('cancelled', 'The SQLite statement was cancelled.', {
+export function cancellationError(reason: string): DriverFault {
+  void reason
+  return new DriverFault('cancelled', 'The SQLite statement was cancelled.', {
     driverCode: 'SQLITE_INTERRUPT', retryable: false,
   })
 }
 
-export function timeoutError(message = 'The SQLite statement timed out.'): SqliteDriverError {
-  return new SqliteDriverError('timeout', message, { driverCode: 'SQLITE_INTERRUPT', retryable: true })
+export function timeoutError(message = 'The SQLite statement timed out.'): DriverFault {
+  return new DriverFault('timeout', message, { driverCode: 'SQLITE_INTERRUPT', retryable: true })
 }
 
-export function invalidatedSessionError(kind: 'cancelled' | 'timeout'): SqliteDriverError {
-  return new SqliteDriverError(kind, `The SQLite session is no longer usable after ${kind === 'timeout' ? 'a timeout' : 'cancellation'}.`, {
+export function invalidatedSessionError(kind: 'cancelled' | 'timeout'): DriverFault {
+  return new DriverFault(kind, `The SQLite session is no longer usable after ${kind === 'timeout' ? 'a timeout' : 'cancellation'}.`, {
     driverCode: 'SQLITE_INTERRUPT', retryable: false,
   })
 }
 
-export function sessionClosedError(message = 'The SQLite session is closed.'): SqliteDriverError {
-  return new SqliteDriverError('disconnect', message, { driverCode: 'DC_SESSION_CLOSED', retryable: false })
+export function sessionClosedError(message = 'The SQLite session is closed.'): DriverFault {
+  return new DriverFault('disconnect', message, { driverCode: 'DC_SESSION_CLOSED', retryable: false })
 }
 
-export function disconnectedError(message: string, driverCode = 'DC_RUNNER_EXITED'): SqliteDriverError {
-  return new SqliteDriverError('disconnect', message, { driverCode, retryable: false })
+export function disconnectedError(message: string, driverCode = 'DC_RUNNER_EXITED'): DriverFault {
+  return new DriverFault('disconnect', message, { driverCode, retryable: false })
 }
 
-export function noCursorError(): SqliteDriverError {
-  return new SqliteDriverError('unsupported', 'No active continuation cursor exists for this SQLite session.', {
+export function noCursorError(): DriverFault {
+  return new DriverFault('unsupported', 'No active continuation cursor exists for this SQLite session.', {
     driverCode: 'DC_NO_ACTIVE_CURSOR', retryable: false,
   })
 }
 
-export function protocolError(message: string): SqliteDriverError {
-  return new SqliteDriverError('protocol', message, { driverCode: 'DC_PROTOCOL', retryable: false })
+export function protocolError(message: string): DriverFault {
+  return new DriverFault('protocol', message, { driverCode: 'DC_PROTOCOL', retryable: false })
 }
 
-export function unsupportedError(message: string, driverCode = 'DC_UNSUPPORTED'): SqliteDriverError {
-  return new SqliteDriverError('unsupported', message, { driverCode, retryable: false })
+export function unsupportedError(message: string, driverCode = 'DC_UNSUPPORTED'): DriverFault {
+  return new DriverFault('unsupported', message, { driverCode, retryable: false })
 }
 
-export function objectNotFoundError(name: string): SqliteDriverError {
-  return new SqliteDriverError('unknown', `SQLite object "${name}" was not found.`, {
+export function objectNotFoundError(name: string): DriverFault {
+  return new DriverFault('unknown', `SQLite object "${name}" was not found.`, {
     driverCode: 'SQLITE_NOTFOUND', retryable: false,
   })
 }
 
-export function missingDatabaseError(path: string): SqliteDriverError {
-  return new SqliteDriverError('disconnect', `SQLite database file does not exist: ${path}`, {
+export function missingDatabaseError(path: string): DriverFault {
+  return new DriverFault('disconnect', `SQLite database file does not exist: ${path}`, {
     driverCode: 'SQLITE_CANTOPEN', retryable: false,
   })
 }
@@ -158,9 +124,8 @@ function result(kind: DriverError['kind'], message: string, retryable: boolean, 
 
 /** Map SQLite numeric/extended result codes and error text into the SDK's DriverError kinds. */
 export function classifyError(error: unknown): DriverError {
-  if (error instanceof SqliteDriverError) {
-    return result(error.kind, error.message, error.retryable, error.driverCode, error.sqlState)
-  }
+  const fault = asDriverError(error)
+  if (fault !== undefined) return fault
   const shape = shapeOf(error)
   const message = textOf(error, shape)
   const code = stringCode(shape.code)
@@ -216,6 +181,9 @@ export function classifyError(error: unknown): DriverError {
 
 function classifyMessage(message: string, code?: string): DriverError | undefined {
   const lower = message.toLowerCase()
+  if (/no such (?:table|column|function|index|view|trigger|procedure)|has no column named/.test(lower)) {
+    return result('not-found', message, false, 'SQLITE_ERROR')
+  }
   if (/syntax error|incomplete input|unrecognized token|parser stack overflow/.test(lower)) {
     return result('syntax', message, false, 'SQLITE_ERROR')
   }

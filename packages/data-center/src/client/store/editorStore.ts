@@ -1,0 +1,264 @@
+/**
+ * SQL tabs, connection-detail tabs and the working connection selection. A tab executes against
+ * exactly its own `targetRef`; nothing here guesses a replacement connection: restored tabs keep
+ * their saved target and `bindingOf` reports `missing` / `changed` so the toolbar can ask for an
+ * explicit rebind. Workspace persistence is delegated to the debounced writer installed by the
+ * composer (`persist()`), which reads `document()` at flush time.
+ */
+import type { ObjectInfo } from '@dsh-data-center/driver-sdk/wire'
+import type { ConnectionView, DriverCatalogView, EditorTabRecord, TargetRequest, WorkspaceDocument } from '../../shared/types.ts'
+import { newId, titleOf, targetFromConnection } from '../workbench/helpers.ts'
+import { targetBinding, type TargetBinding } from '../workbench/target-binding.ts'
+import type { DetailFocus, DetailTab } from '../workbench/view-model.ts'
+import type { EditorSelection } from '../workbench/sql.ts'
+import type { UiStore } from './uiStore.ts'
+import { createEmitter, createStateStore, type Emitter, type StateStore } from './store.ts'
+
+export interface EditorState {
+  readonly tabs: readonly EditorTabRecord[]
+  readonly activeTabId: string | null
+  readonly detailTabs: readonly DetailTab[]
+  readonly activeDetailId: string | undefined
+  readonly detailFocus: DetailFocus | undefined
+  /** The connection new tabs inherit; only an explicit selection sets it. */
+  readonly selectedConnectionId: string
+  readonly hydrated: boolean
+}
+
+export interface EditorStoreDependencies {
+  readonly drivers: () => DriverCatalogView
+  readonly connections: () => readonly ConnectionView[]
+  readonly connect: (connectionId: string, expectedRevision?: number) => Promise<boolean>
+  readonly ui: Pick<UiStore, 'notify' | 'dismissNotice' | 'setOverlay'>
+  /** Debounced workspace write; a no-op until the composer installs the preferences writer. */
+  readonly persist: () => void
+}
+
+export interface EditorStore {
+  readonly store: StateStore<EditorState>
+  selectConnection(id: string): void
+  activateTab(id: string): void
+  activateDetail(id: string | undefined): void
+  /** New SQL tab inheriting `connection`'s current target (unbound when no connection is selected). */
+  createTab(connection?: ConnectionView): string
+  openSqlInTab(sql: string, title?: string, connectionId?: string): string
+  closeTab(id: string): void
+  bindTarget(tabId: string, connection: ConnectionView | undefined): void
+  setText(tabId: string, text: string): void
+  patchTarget(tabId: string, target: TargetRequest): void
+  openDetail(connectionId: string): void
+  openObjectDetail(connectionId: string, object: ObjectInfo, section?: 'columns' | 'data', namespace?: string): void
+  closeDetail(id: string): void
+  /** Restores the saved document once; dead targets are reported by `bindingOf`, never rewritten. */
+  restore(workspace: WorkspaceDocument, connections: readonly ConnectionView[]): void
+  /** Drops every tab whose connection no longer exists (the runs are released by the composer). */
+  removeConnections(removed: readonly ConnectionView[]): readonly string[]
+  updateSelection(tabId: string, from: number, to: number): void
+  selectionOf(tabId: string): EditorSelection
+  tabOf(tabId: string): EditorTabRecord | undefined
+  bindingOf(tabId: string): TargetBinding
+  document(): WorkspaceDocument
+  /** Every tab closure (user, removed connection) so run/result stores can release Host resources. */
+  readonly onTabClosed: Emitter<string>
+}
+
+type NewTab = { readonly text: string; readonly title: string; readonly connection?: ConnectionView }
+interface MutableSelection { tabId: string; from: number; to: number }
+
+const INITIAL: EditorState = { tabs: [], activeTabId: null, detailTabs: [], activeDetailId: undefined, detailFocus: undefined, selectedConnectionId: '', hydrated: false }
+
+export function selectActiveSqlTab(state: EditorState): EditorTabRecord | undefined {
+  return state.activeTabId === null ? undefined : state.tabs.find((tab) => tab.id === state.activeTabId)
+}
+export function selectActiveDetail(state: EditorState): DetailTab | undefined {
+  return state.activeDetailId === undefined ? undefined : state.detailTabs.find((tab) => tab.id === state.activeDetailId)
+}
+export function selectActiveEditorId(state: EditorState): string | undefined {
+  return selectActiveDetail(state)?.id ?? selectActiveSqlTab(state)?.id
+}
+
+export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
+  const state = createStateStore<EditorState>(INITIAL)
+  const onTabClosed = createEmitter<string>()
+  const selection: MutableSelection = { tabId: '', from: 0, to: 0 }
+  let focusNonce = 0
+  const tabOf = (id: string): EditorTabRecord | undefined => state.get().tabs.find((tab) => tab.id === id)
+
+  const insertTab = (draft: NewTab, select: boolean): string => {
+    const target = draft.connection === undefined ? undefined : targetFromConnection(draft.connection, deps.drivers())
+    const id = newId('tab')
+    const tab: EditorTabRecord = { id, title: draft.title, text: draft.text, ...(target === undefined ? {} : { targetRef: target }), createdAt: Date.now() }
+    state.update((current) => ({
+      ...current,
+      tabs: [...current.tabs, tab],
+      ...(select ? { activeTabId: id, activeDetailId: undefined, detailFocus: undefined } : {}),
+      ...(draft.connection === undefined ? {} : { selectedConnectionId: draft.connection.id }),
+    }))
+    if (select) {
+      deps.ui.setOverlay(undefined)
+      deps.ui.dismissNotice()
+      if (draft.connection !== undefined) void deps.connect(draft.connection.id)
+    }
+    deps.persist()
+    return id
+  }
+
+  const selectConnection = (id: string): void => {
+    state.update((current) => (current.selectedConnectionId === id ? current : { ...current, selectedConnectionId: id }))
+    void deps.connect(id)
+  }
+
+  return {
+    store: state,
+    onTabClosed,
+    selectConnection,
+    activateTab: (id) => {
+      const tab = tabOf(id)
+      if (tab === undefined) return
+      state.update((current) => ({ ...current, activeDetailId: undefined, activeTabId: id, detailFocus: undefined }))
+      deps.ui.setOverlay(undefined)
+      const connectionId = tab.targetRef?.connectionId
+      if (connectionId !== undefined && deps.connections().some((connection) => connection.id === connectionId)) selectConnection(connectionId)
+    },
+    activateDetail: (id) => {
+      state.update((current) => ({ ...current, activeDetailId: id, detailFocus: undefined }))
+      if (id === undefined) return
+      const detail = state.get().detailTabs.find((tab) => tab.id === id)
+      if (detail !== undefined) selectConnection(detail.connectionId)
+      deps.ui.setOverlay(undefined)
+    },
+    createTab: (connection) => {
+      const count = state.get().tabs.length + 1
+      return insertTab({ text: '', title: `SQL ${count}`, ...(connection === undefined ? {} : { connection }) }, true)
+    },
+    openSqlInTab: (sql, title, connectionId) => {
+      const selected = state.get().selectedConnectionId
+      const connection = deps.connections().find((candidate) => candidate.id === (connectionId ?? selected))
+      const count = state.get().tabs.length + 1
+      return insertTab({ text: sql, title: title ?? titleOf(sql, `SQL ${count}`), ...(connection === undefined ? {} : { connection }) }, true)
+    },
+    closeTab: (id) => {
+      const rest = state.get().tabs.filter((tab) => tab.id !== id)
+      state.update((current) => ({
+        ...current,
+        tabs: rest,
+        activeTabId: current.activeTabId === id ? rest[rest.length - 1]?.id ?? null : current.activeTabId,
+      }))
+      onTabClosed.emit(id)
+      deps.persist()
+    },
+    bindTarget: (tabId, connection) => {
+      if (connection === undefined) {
+        state.update((current) => ({ ...current, tabs: current.tabs.map((tab) => tab.id === tabId ? { ...tab, targetRef: undefined } : tab) }))
+        deps.persist()
+        return
+      }
+      state.update((current) => ({ ...current, tabs: current.tabs.map((tab) => tab.id === tabId ? { ...tab, targetRef: targetFromConnection(connection, deps.drivers()) } : tab) }))
+      deps.ui.notify(`标签已显式重绑到「${connection.name}」rev ${connection.revision}。`)
+      void deps.connect(connection.id, connection.revision)
+      deps.persist()
+    },
+    setText: (tabId, text) => {
+      state.update((current) => ({ ...current, tabs: current.tabs.map((tab) => {
+        if (tab.id !== tabId || tab.text === text) return tab
+        const fallback = tab.title.startsWith('SQL ') ? tab.title : `SQL ${current.tabs.findIndex((candidate) => candidate.id === tabId) + 1}`
+        return { ...tab, text, title: titleOf(text, fallback) }
+      }) }))
+      deps.persist()
+    },
+    patchTarget: (tabId, target) => {
+      state.update((current) => ({ ...current, tabs: current.tabs.map((tab) => tab.id === tabId ? { ...tab, targetRef: target } : tab) }))
+      deps.persist()
+    },
+    openDetail: (connectionId) => {
+      const connection = deps.connections().find((candidate) => candidate.id === connectionId)
+      if (connection === undefined) return
+      state.update((current) => ({ ...current, detailFocus: undefined, selectedConnectionId: connectionId }))
+      void deps.connect(connectionId)
+      const existing = state.get().detailTabs.find((tab) => tab.connectionId === connectionId)
+      if (existing !== undefined) { state.update((current) => ({ ...current, activeDetailId: existing.id })); deps.ui.setOverlay(undefined); return }
+      const detail: DetailTab = { id: newId('detail'), connectionId, title: connection.name }
+      state.update((current) => ({ ...current, detailTabs: [...current.detailTabs, detail], activeDetailId: detail.id }))
+      deps.ui.setOverlay(undefined)
+      deps.persist()
+    },
+    openObjectDetail: (connectionId, object, section = 'columns', namespace) => {
+      const connection = deps.connections().find((candidate) => candidate.id === connectionId)
+      if (connection === undefined) return
+      const defaultNamespace = targetFromConnection(connection, deps.drivers()).namespace?.[0] ?? ''
+      focusNonce += 1
+      const focus: DetailFocus = {
+        connectionId, object, section, nonce: focusNonce,
+        namespace: namespace ?? (object.schema === undefined || object.schema === '' ? defaultNamespace : object.schema),
+      }
+      const existing = state.get().detailTabs.find((tab) => tab.connectionId === connectionId)
+      const detail: DetailTab = existing ?? { id: newId('detail'), connectionId, title: connection.name }
+      state.update((current) => ({
+        ...current,
+        selectedConnectionId: connectionId,
+        detailFocus: focus,
+        activeDetailId: detail.id,
+        detailTabs: existing === undefined ? [...current.detailTabs, detail] : current.detailTabs,
+      }))
+      void deps.connect(connectionId)
+      deps.ui.setOverlay(undefined)
+      if (existing === undefined) deps.persist()
+    },
+    closeDetail: (id) => {
+      state.update((current) => ({
+        ...current,
+        detailTabs: current.detailTabs.filter((tab) => tab.id !== id),
+        activeDetailId: current.activeDetailId === id ? undefined : current.activeDetailId,
+      }))
+      deps.persist()
+    },
+    restore: (workspace, connections) => {
+      if (state.get().hydrated) return
+      const tabs = workspace.tabs
+      const detailTabs = (workspace.detailTabs ?? []).filter((tab) => connections.some((connection) => connection.id === tab.connectionId))
+      const activeDetailId = workspace.activeDetailId ?? undefined
+      state.set({
+        tabs,
+        activeTabId: tabs.some((tab) => tab.id === workspace.activeTabId) ? workspace.activeTabId : tabs[0]?.id ?? null,
+        detailTabs,
+        activeDetailId: detailTabs.some((tab) => tab.id === activeDetailId) ? activeDetailId : undefined,
+        detailFocus: undefined,
+        selectedConnectionId: '',
+        hydrated: true,
+      })
+    },
+    removeConnections: (removed) => {
+      const gone = new Set<string>(removed.map((connection) => connection.id))
+      const doomed = state.get().tabs.filter((tab) => tab.targetRef !== undefined && gone.has(tab.targetRef.connectionId)).map((tab) => tab.id)
+      if (doomed.length === 0 && !state.get().detailTabs.some((tab) => gone.has(tab.connectionId))) return []
+      const kept = state.get().tabs.filter((tab) => !doomed.includes(tab.id))
+      const detailTabs = state.get().detailTabs.filter((tab) => !gone.has(tab.connectionId))
+      state.update((current) => ({
+        ...current,
+        tabs: kept,
+        activeTabId: current.activeTabId !== null && kept.some((tab) => tab.id === current.activeTabId) ? current.activeTabId : kept[kept.length - 1]?.id ?? null,
+        detailTabs,
+        activeDetailId: detailTabs.some((tab) => tab.id === current.activeDetailId) ? current.activeDetailId : undefined,
+        detailFocus: current.detailFocus !== undefined && gone.has(current.detailFocus.connectionId) ? undefined : current.detailFocus,
+        selectedConnectionId: gone.has(current.selectedConnectionId) ? '' : current.selectedConnectionId,
+      }))
+      for (const id of doomed) onTabClosed.emit(id)
+      deps.persist()
+      return doomed
+    },
+    updateSelection: (tabId, from, to) => { selection.tabId = tabId; selection.from = from; selection.to = to },
+    selectionOf: (tabId) => (selection.tabId === tabId ? { from: selection.from, to: selection.to } : { from: 0, to: 0 }),
+    tabOf,
+    bindingOf: (tabId) => targetBinding(tabOf(tabId)?.targetRef, deps.connections()),
+    document: () => {
+      const current = state.get()
+      return {
+        schemaVersion: 1,
+        tabs: current.tabs,
+        activeTabId: selectActiveSqlTab(current)?.id ?? null,
+        detailTabs: current.detailTabs,
+        activeDetailId: selectActiveDetail(current)?.id ?? null,
+      }
+    },
+  }
+}

@@ -255,3 +255,90 @@ test('session sessions admin lists PROCESSLIST, marks self and refuses to kill i
   await assert.rejects(session.sessions!.kill(77, new AbortController().signal), (error: unknown) => error instanceof DriverFault && error.kind === 'permission')
   await assert.rejects(session.sessions!.kill('not-an-id', new AbortController().signal), (error: unknown) => error instanceof DriverFault && error.kind === 'protocol')
 })
+
+/** A killer connection whose PROCESSLIST answer is scripted; records every KILL it is asked for. */
+class FakeKiller {
+  readonly kills: string[] = []
+  processlist: Record<string, unknown>[] = []
+  ended = 0
+  destroyed = 0
+  on(): this { return this }
+  async end(): Promise<void> { this.ended += 1 }
+  destroy(): void { this.destroyed += 1 }
+  async query(sql: string, _values?: unknown[]): Promise<[unknown, unknown]> {
+    if (sql.startsWith('SELECT INFO AS info')) return [this.processlist, []]
+    if (sql.startsWith('KILL')) { this.kills.push(sql); return [{ affectedRows: 0 }, undefined] }
+    throw new Error(`unexpected killer statement: ${sql}`)
+  }
+}
+
+function sessionWithKiller(fake: FakeMysql, killer: FakeKiller, beforeConnect?: Promise<void>): MysqlSession {
+  return new MysqlSession(fake as never, CONFIG, MYSQL_PROFILES.mysql, {} as never, {
+    createSecondary: async () => { if (beforeConnect !== undefined) await beforeConnect; return killer as never },
+  })
+}
+
+function slowSession(): { fake: FakeMysql; release: () => void } {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const fake = new FakeMysql(async (options) => { await gate; return [idRows([1], options.rowsAsArray === true), [ID_FIELD]] })
+  return { fake, release }
+}
+
+test('session cancel: kills only when the connection still runs the tracked statement, never the next one', async () => {
+  const signal = new AbortController().signal
+  const pageSql = 'SELECT * FROM (SELECT slow) AS `dc_page` LIMIT 1 OFFSET 0'
+  const request = (sql: string) => ({ sql, maxRows: 0, fetchSize: 1, offset: 0, continuable: false, signal })
+
+  // 1. The statement is still running: the kill is issued and confirmed.
+  const running = slowSession()
+  const killer = new FakeKiller()
+  killer.processlist = [{ info: `  ${pageSql}  ` }]
+  const session = sessionWithKiller(running.fake, killer)
+  const pending = session.execute(request('SELECT slow'))
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  await session.cancel('user')
+  assert.deepEqual(killer.kills, ['KILL QUERY 77'])
+  assert.equal(session.lastCancelOutcome, 'killed')
+  assert.equal(killer.ended, 1)
+  running.release()
+  await pending
+  await session.close()
+
+  // 2. The race: cancel is taken while query 1 runs, but the killer connects only after query 1 finished and
+  //    query 2 started. The server now runs query 2, which is not what this cancel is about: nothing is killed.
+  const racing = slowSession()
+  let killerConnected!: () => void
+  const killerGate = new Promise<void>((resolve) => { killerConnected = resolve })
+  const lateKiller = new FakeKiller()
+  const second = sessionWithKiller(racing.fake, lateKiller, killerGate)
+  const first = second.execute(request('SELECT slow'))
+  const secondPending = second.execute(request('SELECT other'))
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  const cancelling = second.cancel('user')
+  racing.release()
+  await first
+  lateKiller.processlist = [{ info: 'SELECT other' }]
+  killerConnected()
+  await cancelling
+  assert.deepEqual(lateKiller.kills, [])
+  assert.equal(second.lastCancelOutcome, 'already-finished')
+  // The connection is intact: the second statement still completes normally.
+  await secondPending
+  await second.close()
+
+  // 3. The connection is idle by the time the killer is connected: nothing to kill, nothing broken.
+  const idle = slowSession()
+  const thirdKiller = new FakeKiller()
+  const third = sessionWithKiller(idle.fake, thirdKiller)
+  const thirdPending = third.execute(request('SELECT slow'))
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  const thirdCancel = third.cancel('user')
+  thirdKiller.processlist = [{ info: null }]
+  await thirdCancel
+  assert.deepEqual(thirdKiller.kills, [])
+  assert.equal(third.lastCancelOutcome, 'already-finished')
+  idle.release()
+  await thirdPending
+  await third.close()
+})

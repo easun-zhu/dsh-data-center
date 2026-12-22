@@ -16,11 +16,16 @@ test('restored grid copy keeps typed JSON values and spreadsheet-safe TSV/CSV bl
   assert.deepEqual(JSON.parse(copyTextOf('json', columns, rows)), [{ id: '9007199254740993', name: 'a\tb\n"c"', nil: null }])
 })
 
-test('restored INSERT copy quotes dotted identifiers and typed literals per connection dialect', () => {
-  const mysql = { identifierQuote: '`' as const, stringEscape: 'standard' as const, driverId: 'mysql' }
-  assert.equal(toInsert([{ name: 'id' }, { name: 'name' }, { name: 'nil' }], rows[0]!, 'shop.users', mysql),
+test('INSERT copy quotes dotted identifiers and spells literals from the manifest, never from a product name', () => {
+  const integers = { identifierQuote: '`' as const, stringEscape: 'standard' as const, literals: { booleanLiteral: 'integers' as const, bytesLiteral: { kind: 'hex-string' as const }, arrayLiteral: 'json-text' as const } }
+  assert.equal(toInsert([{ name: 'id' }, { name: 'name' }, { name: 'nil' }], rows[0]!, 'shop.users', integers),
     "INSERT INTO `shop`.`users` (`id`, `name`, `nil`) VALUES\n  (9007199254740993, 'a\tb\n\"c\"', NULL);\n")
-  const pg = { identifierQuote: '"' as const, stringEscape: 'standard' as const, driverId: 'postgres' }
-  assert.equal(sqlLiteralOf({ kind: 'bytes', base64: 'AP8=', length: 2 }, pg), "'\\x00ff'::bytea")
-  assert.equal(sqlLiteralOf({ kind: 'bool', value: true }, pg), 'TRUE')
+  assert.equal(sqlLiteralOf({ kind: 'bool', value: true }, integers), '1')
+  const bytea = { identifierQuote: '"' as const, stringEscape: 'standard' as const, literals: { booleanLiteral: 'keywords' as const, bytesLiteral: { kind: 'backslash-hex' as const, cast: 'bytea' }, arrayLiteral: 'brace-list' as const } }
+  assert.equal(sqlLiteralOf({ kind: 'bytes', base64: 'AP8=', length: 2 }, bytea), "'\\x00ff'::bytea")
+  assert.equal(sqlLiteralOf({ kind: 'bool', value: true }, bytea), 'TRUE')
+  assert.equal(sqlLiteralOf({ kind: 'array', elementType: 'integer', value: [{ kind: 'number', value: 1 }, { kind: 'null' }, { kind: 'text', value: 'x,y' }] }, bytea), "'{1,NULL,\"x,y\"}'")
+  const hextoraw = { ...bytea, literals: { ...bytea.literals, bytesLiteral: { kind: 'function' as const, name: 'HEXTORAW' } } }
+  assert.equal(sqlLiteralOf({ kind: 'bytes', base64: 'AP8=', length: 2 }, hextoraw), "HEXTORAW('00ff')")
+  assert.equal(sqlLiteralOf({ kind: 'array', elementType: 'integer', value: [{ kind: 'number', value: 1 }] }, integers), "'[1]'")
 })

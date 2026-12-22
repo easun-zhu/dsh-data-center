@@ -45,22 +45,23 @@ export const oracleAuthoring: SqlAuthoringProfile = {
     'EXECUTE', 'IMMEDIATE', 'CALL', 'RENAME', 'TRUNCATE', 'ANALYZE', 'AUDIT', 'COMMENT', 'LOCK', 'PURGE',
     'FLASHBACK', 'REFRESH', 'PARTITION', 'OVER', 'WINDOW', 'LATERAL', 'PIVOT', 'DESCRIBE', 'SHOW', 'TABLE',
   ],
+  literals: { booleanLiteral: 'keywords', bytesLiteral: { kind: 'function', name: 'HEXTORAW' }, arrayLiteral: 'json-text' },
 }
 
 const sharedFields: readonly FieldSpec[] = [
   {
-    key: 'host', label: zh('主机'), kind: 'text', required: true, default: 'localhost',
+    key: 'host', label: zh('主机'), kind: 'text', role: 'host', required: true, default: 'localhost',
     placeholder: 'localhost', help: zh('主机名或 IPv4 地址，不包含协议、端口或路径。'),
   },
   {
-    key: 'port', label: zh('端口'), kind: 'integer', min: 1, max: 65535, default: 1521,
+    key: 'port', label: zh('端口'), kind: 'integer', role: 'port', min: 1, max: 65535, default: 1521,
   },
   {
-    key: 'user', label: zh('用户'), kind: 'text', required: true, placeholder: 'scott',
+    key: 'user', label: zh('用户'), kind: 'text', role: 'user', required: true, placeholder: 'scott',
     help: zh('OceanBase Oracle 模式可填写 user@tenant#cluster。'),
   },
   {
-    key: 'service', label: zh('服务名'), kind: 'text', required: true, placeholder: 'XEPDB1',
+    key: 'service', label: zh('服务名'), kind: 'text', role: 'service', required: true, placeholder: 'XEPDB1',
     help: zh('Easy Connect 的 service name；连接串为 host:port/service。'),
   },
   {

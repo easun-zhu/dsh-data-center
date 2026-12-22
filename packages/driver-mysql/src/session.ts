@@ -2,23 +2,25 @@
 import mysql from 'mysql2/promise'
 import type { Connection as MysqlConnection, ConnectionOptions } from 'mysql2/promise'
 import type {
-  ColumnMetadata, ContinueRequest, FeatureState, ForeignKeyInfo, IndexInfo, JsonValue,
+  ColumnMetadata, ContinueRequest, FeatureState, ForeignKeyInfo, IndexInfo,
   NamespaceInfo, ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, ProbeResult, RowsChunk,
   RoutineInfo, RoutineSource, RowIdentity, ServerSession, StatementOutcome, UniqueKeyCandidate,
 } from '@dsh-data-center/driver-sdk/wire'
 import type {
-  CatalogFacet, ConnectRequest, ContinuationFacet, EditFacet, ExecuteRequest, PlannerFacet, SessionAdminFacet,
+  CatalogFacet, ContinuationFacet, EditFacet, ExecuteRequest, PlannerFacet, SessionAdminFacet,
   TransactionFacet,
 } from '@dsh-data-center/driver-sdk/runtime'
+import { closeWithGrace, compareVersions, deriveFeatureStates, deriveRowIdentity, groupRows, raceAbort, sameStatement } from '@dsh-data-center/driver-sdk/runtime'
 import { columnsFromFields, decodeRows, isGeneratedExtra, logicalTypeForDataType, valueCodec, type FieldLike } from './codec.ts'
 import { buildEdit, quoteIdentifier } from './dialect.ts'
 import {
-  DriverFault, cancelledFault, classifyMysqlError, errorCode, errorMessage, isConnectionFatal, isDriverFault,
+  DriverFault, cancelledFault, classifyMysqlError, errorCode, errorMessage, isConnectionFatal, isDriverError,
   isIntrospectionUnavailable, isUnsupportedPreparedError, isWrapRefusal,
 } from './errors.ts'
 import type { MysqlConnectConfig } from './config.ts'
+import { declaredFeatures } from './manifest.ts'
 import type { MysqlProductProfile } from './profiles.ts'
-import { isPaginateCandidate, isTruthyFlag, leadingKeyword, nextManualTransaction, paginateRead } from './sql.ts'
+import { isPaginateCandidate, isTruthyFlag, mysqlTransactionEffect, paginateRead } from './sql.ts'
 import { planOutcomeFromText } from './planner.ts'
 
 type ObjectRow = Record<string, unknown>
@@ -58,96 +60,56 @@ function aborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true
 }
 
-export function versionParts(version: string): readonly [number, number, number] {
-  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version.trim())
-  return match === null ? [0, 0, 0] : [Number(match[1]), Number(match[2]), Number(match[3])]
-}
-
-export function compareVersion(version: string, minimum: readonly [number, number, number]): number {
-  const parts = versionParts(version)
-  for (let i = 0; i < 3; i += 1) if (parts[i] !== minimum[i]) return (parts[i] ?? 0) - (minimum[i] ?? 0)
-  return 0
-}
-
 export function stringEscapesFromSqlMode(sqlMode: string): 'backslash' | 'standard' {
   const modes = sqlMode.split(',').map((mode) => mode.trim().toUpperCase())
   return modes.includes('NO_BACKSLASH_ESCAPES') ? 'standard' : 'backslash'
 }
 
 export function foldIndexes(rows: readonly ObjectRow[]): IndexInfo[] {
-  interface Acc { name: string; kind: IndexInfo['kind']; method: string; columns: string[]; partial: boolean }
-  const byName = new Map<string, Acc>()
-  for (const row of rows) {
-    const name = String(row.name ?? '')
-    const method = textField(row.indexType) ?? ''
-    let acc = byName.get(name)
-    if (acc === undefined) {
-      let kind: IndexInfo['kind']
-      if (name === 'PRIMARY') kind = 'primary'
-      else if (method.toUpperCase().includes('FULLTEXT')) kind = 'fulltext'
-      else if (method.toUpperCase().includes('SPATIAL') || method.toUpperCase().includes('RTREE')) kind = 'spatial'
-      else if (Number(row.nonUnique) === 0) kind = 'unique'
-      else kind = 'nonUnique'
-      acc = { name, kind, method, columns: [], partial: false }
-      byName.set(name, acc)
-    }
-    if (row.subPart !== null && row.subPart !== undefined) acc.partial = true
-    const part = textField(row.expression) ?? textField(row.columnName)
-    if (part !== undefined) acc.columns.push(part)
+  const indexes: IndexInfo[] = []
+  for (const [name, parts] of groupRows(rows, (row) => String(row.name ?? ''))) {
+    const method = textField(parts[0]?.indexType) ?? ''
+    const upper = method.toUpperCase()
+    let kind: IndexInfo['kind']
+    if (name === 'PRIMARY') kind = 'primary'
+    else if (upper.includes('FULLTEXT')) kind = 'fulltext'
+    else if (upper.includes('SPATIAL') || upper.includes('RTREE')) kind = 'spatial'
+    else if (Number(parts[0]?.nonUnique) === 0) kind = 'unique'
+    else kind = 'nonUnique'
+    indexes.push({
+      name, kind,
+      columns: parts.flatMap((row) => textField(row.expression) ?? textField(row.columnName) ?? []),
+      ...(parts.some((row) => row.subPart !== null && row.subPart !== undefined) ? { partial: true } : {}),
+      ...(method === '' ? {} : { method }),
+    })
   }
-  const indexes: IndexInfo[] = [...byName.values()].map((acc) => ({
-    name: acc.name, kind: acc.kind, columns: [...acc.columns],
-    ...(acc.partial ? { partial: true } : {}), ...(acc.method === '' ? {} : { method: acc.method }),
-  }))
-  indexes.sort((a, b) => {
-    const rank = (index: IndexInfo): number => (index.kind === 'primary' ? 0 : 1)
-    return rank(a) - rank(b) || a.name.localeCompare(b.name)
-  })
+  indexes.sort((a, b) => Number(b.kind === 'primary') - Number(a.kind === 'primary') || a.name.localeCompare(b.name))
   return indexes
 }
 
 export function foldForeignKeys(rows: readonly ObjectRow[]): ForeignKeyInfo[] {
-  const byName = new Map<string, { name: string; columns: string[]; references: { namespace: string[]; table: string; columns: string[] } }>()
-  for (const row of rows) {
-    const name = String(row.name ?? '')
-    let key = byName.get(name)
-    if (key === undefined) {
-      const schema = textField(row.refSchema)
-      key = {
-        name, columns: [],
-        references: { namespace: schema === undefined ? [] : [schema], table: String(row.refTable ?? ''), columns: [] },
-      }
-      byName.set(name, key)
-    }
-    const column = textField(row.columnName)
-    const refColumn = textField(row.refColumn)
-    if (column !== undefined) key.columns.push(column)
-    if (refColumn !== undefined) key.references.columns.push(refColumn)
+  const keys: ForeignKeyInfo[] = []
+  for (const [name, parts] of groupRows(rows, (row) => String(row.name ?? ''))) {
+    const schema = textField(parts[0]?.refSchema)
+    keys.push({
+      name,
+      columns: parts.flatMap((row) => textField(row.columnName) ?? []),
+      references: {
+        namespace: schema === undefined ? [] : [schema], table: String(parts[0]?.refTable ?? ''),
+        columns: parts.flatMap((row) => textField(row.refColumn) ?? []),
+      },
+    })
   }
-  return [...byName.values()]
+  return keys
 }
 
 export function rowIdentityOf(indexes: readonly IndexInfo[], columns: readonly ColumnMetadata[]): RowIdentity {
-  const primary = indexes.find((index) => index.kind === 'primary' && index.columns.length > 0)
-  if (primary !== undefined) return { columns: [...primary.columns], kind: 'primary-key' }
-  const nullable = new Map(columns.map((column) => [column.name, column.nullable]))
-  for (const index of indexes) {
-    if (index.kind !== 'unique' || index.partial === true || index.columns.length === 0) continue
-    if (index.columns.every((name) => nullable.get(name) === false)) return { columns: [...index.columns], kind: 'unique-key' }
-  }
-  return { columns: [], kind: 'none' }
+  return deriveRowIdentity(indexes, columns).rowIdentity
 }
 
 /** Non-primary UNIQUE indexes that are complete, NOT NULL and therefore valid row-locator candidates. */
 export function uniqueKeyCandidatesOf(indexes: readonly IndexInfo[], columns: readonly ColumnMetadata[]): UniqueKeyCandidate[] {
-  const nullable = new Map(columns.map((column) => [column.name, column.nullable]))
-  const out: UniqueKeyCandidate[] = []
-  for (const index of indexes) {
-    if (index.kind !== 'unique' || index.partial === true || index.columns.length === 0) continue
-    if (!index.columns.every((name) => nullable.get(name) === false)) continue
-    out.push({ index: index.name, columns: [...index.columns] })
-  }
-  return out
+  return [...deriveRowIdentity(indexes, columns).rowIdentityCandidates]
 }
 
 function pickCreateSql(row: ObjectRow | undefined): string | undefined {
@@ -199,7 +161,7 @@ function isInTransactionUnavailable(error: unknown): boolean {
 function isExplainFormatUnsupported(error: unknown): boolean {
   const code = errorCode(error) ?? ''
   if (code === 'ER_NOT_SUPPORTED_YET' || code === 'ER_PARSE_ERROR' || code === 'ER_SYNTAX_ERROR' || code === 'ER_WRONG_USAGE' || code === 'ER_UNKNOWN_ERROR') return true
-  if (isDriverFault(error)) return error.kind === 'unsupported'
+  if (isDriverError(error)) return error.kind === 'unsupported'
   return false
 }
 
@@ -217,6 +179,13 @@ function probeUnavailable(error: unknown, missingIsUnsupported = false): Feature
   return unavailable('probe-failed', classified.message)
 }
 
+export interface MysqlSessionDeps {
+  /** Test seam: replaces `mysql.createConnection` for the secondary (cancel / session-kill) connections. */
+  readonly createSecondary?: (options: ConnectionOptions) => Promise<MysqlConnection>
+}
+
+export type CancelOutcome = 'idle' | 'killed' | 'already-finished' | 'failed'
+
 export class MysqlSession {
   readonly #conn: MysqlConnection
   readonly #config: MysqlConnectConfig
@@ -231,11 +200,15 @@ export class MysqlSession {
   #activeQueries = 0
   #cancelPromise: Promise<void> | undefined
   #cancelConfirmedAtCount: number | undefined
+  /** Statements in flight on the connection, oldest first; the head is what the server is executing. */
+  readonly #active: { readonly sql: string }[] = []
+  #lastCancelOutcome: CancelOutcome = 'idle'
   #cursor: CursorState | undefined
   #manualInTransaction = false
   #inTransactionProbe: 'unknown' | 'server' | 'unavailable' = 'unknown'
   #readOnlyVerified = false
   #routinesAvailable: boolean | undefined
+  readonly #createSecondary: (options: ConnectionOptions) => Promise<MysqlConnection>
 
   readonly continuation: ContinuationFacet
   readonly transaction: TransactionFacet
@@ -244,11 +217,16 @@ export class MysqlSession {
   readonly sessions: SessionAdminFacet
   readonly edit: EditFacet
 
-  constructor(conn: MysqlConnection, config: MysqlConnectConfig, profile: MysqlProductProfile, connectionOptions: ConnectionOptions) {
+  constructor(conn: MysqlConnection, config: MysqlConnectConfig, profile: MysqlProductProfile, connectionOptions: ConnectionOptions, deps: MysqlSessionDeps = {}) {
     this.#conn = conn
     this.#config = config
     this.#profile = profile
     this.#connectionOptions = connectionOptions
+    this.#createSecondary = deps.createSecondary ?? ((options) => {
+      const pending = mysql.createConnection({ ...options }) as Promise<MysqlConnection>
+      pending.then((connection) => { try { connection.on('error', () => undefined) } catch { /* best effort */ } }, () => undefined)
+      return pending
+    })
     this.#threadId = Number(conn.threadId)
     this.#defaultDatabase = config.database
     try { conn.on('error', () => { this.#broken = true }) } catch { /* an already closed socket is handled per call */ }
@@ -297,28 +275,35 @@ export class MysqlSession {
     if (this.#config.readOnly) await this.#establishReadOnly(signal)
   }
 
+  /** What the last `cancel()` did; `already-finished` means the target statement had ended before the kill was issued. */
+  get lastCancelOutcome(): CancelOutcome { return this.#lastCancelOutcome }
+
   #assertOpen(): void {
-    if (this.#closed) throw new DriverFault('disconnect', 'The MySQL session is closed.', 'DC_SESSION_CLOSED')
-    if (this.#broken) throw new DriverFault('disconnect', 'The MySQL connection is no longer usable.', 'DC_CONNECTION_BROKEN')
+    if (this.#closed) throw new DriverFault('disconnect', 'The MySQL session is closed.', { driverCode: 'DC_SESSION_CLOSED' })
+    if (this.#broken) throw new DriverFault('disconnect', 'The MySQL connection is no longer usable.', { driverCode: 'DC_CONNECTION_BROKEN' })
   }
 
-  #releaseActive(): void {
+  #releaseActive(entry: { readonly sql: string }): void {
+    const index = this.#active.indexOf(entry)
+    if (index >= 0) this.#active.splice(index, 1)
     this.#activeQueries = Math.max(0, this.#activeQueries - 1)
     if (this.#activeQueries === 0) this.#cancelConfirmedAtCount = undefined
   }
 
-  #track<T>(start: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  #track<T>(sql: string, start: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     this.#activeQueries += 1
+    const entry = { sql }
+    this.#active.push(entry)
     let raw: Promise<T>
     try { raw = start() } catch (error) {
-      this.#releaseActive()
+      this.#releaseActive(entry)
       return Promise.reject(error)
     }
     const tracked = raw.then(
-      (value) => { this.#releaseActive(); return value },
+      (value) => { this.#releaseActive(entry); return value },
       (error: unknown) => {
-        this.#releaseActive()
-        if (!isDriverFault(error)) {
+        this.#releaseActive(entry)
+        if (!isDriverError(error)) {
           const kind = classifyMysqlError(error).kind
           if (kind === 'disconnect' || kind === 'protocol') this.#broken = true
         }
@@ -326,32 +311,9 @@ export class MysqlSession {
       },
     )
     tracked.catch(() => undefined)
-    return this.#raceWithAbort(tracked, signal)
-  }
-
-  #raceWithAbort<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-    if (signal === undefined) return work
-    if (signal.aborted) {
-      void this.cancel('target-invalidated').catch(() => undefined)
-      return Promise.reject(cancelledFault())
-    }
-    const abortSignal = signal
-    return new Promise<T>((resolve, reject) => {
-      let settled = false
-      function cleanup(): void { abortSignal.removeEventListener('abort', onAbort) }
-      function onAbort(): void {
-        if (settled) return
-        settled = true
-        cleanup()
-        void session.cancel('target-invalidated').catch(() => undefined)
-        reject(cancelledFault())
-      }
-      const session = this
-      abortSignal.addEventListener('abort', onAbort, { once: true })
-      work.then(
-        (value) => { if (settled) return; settled = true; cleanup(); resolve(value) },
-        (error: unknown) => { if (settled) return; settled = true; cleanup(); reject(error) },
-      )
+    return raceAbort(tracked, signal, {
+      onAbort: () => { void this.cancel('target-invalidated').catch(() => undefined) },
+      abortedError: () => cancelledFault(),
     })
   }
 
@@ -360,15 +322,15 @@ export class MysqlSession {
     if (signal?.aborted === true) throw cancelledFault()
     const params = values !== undefined && values.length > 0 ? values : undefined
     try {
-      return await this.#track(async () => {
+      return await this.#track(sql, async () => {
         const options: Record<string, unknown> = { sql, rowsAsArray }
         if (params !== undefined) options.values = params
         return await (this.#conn.execute(options as never) as unknown as Promise<RawResult>)
       }, signal)
     } catch (error) {
-      if (isDriverFault(error) || aborted(signal)) throw error
+      if (isDriverError(error) || aborted(signal)) throw error
       if (params === undefined && isUnsupportedPreparedError(error)) {
-        return await this.#track(async () => await (this.#conn.query({ sql, rowsAsArray } as never) as unknown as Promise<RawResult>), signal)
+        return await this.#track(sql, async () => await (this.#conn.query({ sql, rowsAsArray } as never) as unknown as Promise<RawResult>), signal)
       }
       throw error
     }
@@ -385,7 +347,9 @@ export class MysqlSession {
   }
 
   #applyManualTransaction(sql: string): void {
-    this.#manualInTransaction = nextManualTransaction(sql, this.#manualInTransaction)
+    const effect = mysqlTransactionEffect(sql)
+    if (effect === 'begin') this.#manualInTransaction = true
+    else if (effect === 'end') this.#manualInTransaction = false
   }
 
   #headerOutcome(result: unknown): StatementOutcome {
@@ -398,6 +362,12 @@ export class MysqlSession {
     }
   }
 
+  /**
+   * Asks the server while it exposes `@@session.in_transaction` (MySQL 5.7+, MariaDB and OceanBase-MySQL do;
+   * a proxy or an older server answers "unknown system variable", after which this session relies on the
+   * manual mirror that `execute()` maintains for good). The mirror is only a fallback, never blended with the
+   * server answer.
+   */
   async #readInTransaction(): Promise<boolean> {
     this.#assertOpen()
     if (this.#inTransactionProbe !== 'unavailable') {
@@ -406,7 +376,7 @@ export class MysqlSession {
         this.#inTransactionProbe = 'server'
         return isTruthyFlag(rows[0]?.in_transaction)
       } catch (error) {
-        if (isDriverFault(error) || isConnectionFatal(error)) throw error
+        if (isDriverError(error) || isConnectionFatal(error)) throw error
         if (!isInTransactionUnavailable(error)) throw error
         this.#inTransactionProbe = 'unavailable'
       }
@@ -431,7 +401,7 @@ export class MysqlSession {
       try {
         result = await this.#invoke(pageSql, undefined, true, request.signal)
       } catch (error) {
-        if (request.signal.aborted || isDriverFault(error) || !isWrapRefusal(error)) throw error
+        if (request.signal.aborted || isDriverError(error) || !isWrapRefusal(error)) throw error
         // SHOW-like or other syntax the wrapper cannot express: run the original statement uncapped.
       }
       if (result !== undefined) {
@@ -465,19 +435,19 @@ export class MysqlSession {
   async #fetch(request: ContinueRequest): Promise<RowsChunk> {
     this.#assertOpen()
     const cursor = this.#cursor
-    if (cursor === undefined) throw new DriverFault('unsupported', 'No paginated read is active on this session; continuation is unavailable.', 'DC_NO_CURSOR')
+    if (cursor === undefined) throw new DriverFault('unsupported', 'No paginated read is active on this session; continuation is unavailable.', { driverCode: 'DC_NO_CURSOR' })
     if (request.signal.aborted) { this.#cursor = undefined; throw cancelledFault() }
     const maxRows = intLimit(request.maxRows, 1)
     try {
       const [raw, fields] = await this.#invoke(paginateRead(cursor.sql, maxRows, cursor.offset), undefined, true, request.signal)
-      if (!Array.isArray(raw)) throw new DriverFault('protocol', 'The continued read no longer returns rows.', 'DC_CURSOR_INVALID')
+      if (!Array.isArray(raw)) throw new DriverFault('protocol', 'The continued read no longer returns rows.', { driverCode: 'DC_CURSOR_INVALID' })
       const columns = columnsFromFields(fields)
       if (columns.length !== cursor.columns.length || columns.some((column, index) => {
         const original = cursor.columns[index]!
         return column.name !== original.name || column.nativeType !== original.nativeType || column.logicalType !== original.logicalType
       })) {
         this.#cursor = undefined
-        throw new DriverFault('protocol', 'The columns of the continued read changed; run the query again.', 'DC_CURSOR_COLUMNS_CHANGED')
+        throw new DriverFault('protocol', 'The columns of the continued read changed; run the query again.', { driverCode: 'DC_CURSOR_COLUMNS_CHANGED' })
       }
       const rawRows = raw as unknown[]
       const hasMore = rawRows.length > maxRows
@@ -496,32 +466,50 @@ export class MysqlSession {
   async cancel(reason: 'user' | 'timeout' | 'target-invalidated' | 'shutdown' | 'client-disconnected'): Promise<void> {
     void reason
     if (this.#closed || this.#broken) return
-    if (this.#activeQueries === 0) return
+    if (this.#activeQueries === 0) { this.#lastCancelOutcome = 'idle'; return }
     if (this.#cancelConfirmedAtCount === this.#activeQueries) return
     if (this.#cancelPromise !== undefined) { await this.#cancelPromise; return }
     const activeAtStart = this.#activeQueries
-    const attempt = this.#killQuery(activeAtStart)
+    // Snapshot of what this cancel is about: the statement the server is executing right now.
+    const attempt = this.#killQuery(activeAtStart, this.#active[0]?.sql)
     this.#cancelPromise = attempt
     try { await attempt } finally { if (this.#cancelPromise === attempt) this.#cancelPromise = undefined }
   }
 
-  async #killQuery(activeAtStart: number): Promise<void> {
+  /**
+   * Cancelling opens a *new* connection, which takes time. Meanwhile the statement this cancel is about may
+   * have completed and the (single, serialised) connection may already be executing the next one; a blind
+   * `KILL QUERY` would then hit the wrong statement. So the killer connection first asks the server what the
+   * target connection is running right now (`information_schema.PROCESSLIST.INFO`) and compares it with the
+   * statement snapshot this cancel was taken for. Only a match is killed; anything else means the target
+   * already finished and nothing is killed. A resident pre-warmed killer connection would close the window
+   * further but is a larger change (pool lifecycle), so this check is the honest minimum.
+   */
+  async #killQuery(activeAtStart: number, target: string | undefined): Promise<void> {
     const threadId = this.#threadId
     if (!Number.isSafeInteger(threadId) || threadId <= 0) {
+      this.#lastCancelOutcome = 'failed'
       this.#invalidateAfterCancelFailure()
       return
     }
     let killer: MysqlConnection | undefined
     try {
       killer = await this.#connectSecondary(undefined)
+      const [processRows] = await killer.query('SELECT INFO AS info FROM information_schema.PROCESSLIST WHERE ID = ?', [threadId]) as unknown as [ObjectRow[], unknown]
+      const running = textField(processRows[0]?.info)
+      if (running === undefined || target === undefined || !sameStatement(running, target)) {
+        this.#lastCancelOutcome = 'already-finished'
+        return
+      }
       await killer.query(`KILL QUERY ${threadId}`)
+      this.#lastCancelOutcome = 'killed'
       if (this.#activeQueries >= activeAtStart) this.#cancelConfirmedAtCount = this.#activeQueries
     } catch {
+      this.#lastCancelOutcome = 'failed'
       this.#invalidateAfterCancelFailure()
     } finally {
-      if (killer !== undefined) {
-        try { await killer.end() } catch { try { killer.destroy() } catch { /* already gone */ } }
-      }
+      const secondary = killer
+      if (secondary !== undefined) await closeWithGrace(() => secondary.end(), () => secondary.destroy(), 250)
     }
   }
 
@@ -532,31 +520,11 @@ export class MysqlSession {
   }
 
   async #connectSecondary(signal: AbortSignal | undefined): Promise<MysqlConnection> {
-    const pending = mysql.createConnection({ ...this.#connectionOptions }) as Promise<MysqlConnection>
-    pending.then((conn) => { try { conn.on('error', () => undefined) } catch { /* best effort */ } }, () => undefined)
-    if (signal === undefined) return await pending
-    if (signal.aborted) { pending.then((conn) => conn.destroy(), () => undefined); throw cancelledFault() }
-    const abortSignal = signal
-    return await new Promise<MysqlConnection>((resolve, reject) => {
-      let settled = false
-      function cleanup(): void { abortSignal.removeEventListener('abort', onAbort) }
-      function onAbort(): void {
-        if (settled) return
-        settled = true
-        cleanup()
-        pending.then((conn) => conn.destroy(), () => undefined)
-        reject(cancelledFault())
-      }
-      abortSignal.addEventListener('abort', onAbort, { once: true })
-      pending.then(
-        (conn) => {
-          if (settled) { try { conn.destroy() } catch { /* closed */ } return }
-          settled = true
-          cleanup()
-          resolve(conn)
-        },
-        (error: unknown) => { if (settled) return; settled = true; cleanup(); reject(error) },
-      )
+    const pending = this.#createSecondary({ ...this.#connectionOptions })
+    return await raceAbort(pending, signal, {
+      abortedError: () => cancelledFault(),
+      // A connection that finishes connecting after the caller stopped waiting must not stay open.
+      onLate: (settled) => { if (settled.ok) { try { settled.value.destroy() } catch { /* closed */ } } },
     })
   }
 
@@ -564,26 +532,12 @@ export class MysqlSession {
     if (signal?.aborted === true) throw cancelledFault()
     const conn = await this.#connectSecondary(signal)
     try {
-      if (signal === undefined) return await action(conn)
-      const abortSignal = signal
-      return await new Promise<T>((resolve, reject) => {
-        let settled = false
-        function cleanup(): void { abortSignal.removeEventListener('abort', onAbort) }
-        function onAbort(): void {
-          if (settled) return
-          settled = true
-          cleanup()
-          try { conn.destroy() } catch { /* closed */ }
-          reject(cancelledFault())
-        }
-        abortSignal.addEventListener('abort', onAbort, { once: true })
-        action(conn).then(
-          (value) => { if (settled) return; settled = true; cleanup(); resolve(value) },
-          (error: unknown) => { if (settled) return; settled = true; cleanup(); reject(error) },
-        )
+      return await raceAbort(Promise.resolve().then(() => action(conn)), signal, {
+        abortedError: () => cancelledFault(),
+        onAbort: () => { try { conn.destroy() } catch { /* closed */ } },
       })
     } finally {
-      try { await conn.end() } catch { try { conn.destroy() } catch { /* closed */ } }
+      await closeWithGrace(() => conn.end(), () => conn.destroy(), 250)
     }
   }
 
@@ -615,7 +569,7 @@ export class MysqlSession {
     }
 
     if (this.#config.readOnly && !signal.aborted) await this.#establishReadOnly(signal)
-    if (this.#broken) throw new DriverFault('disconnect', 'The MySQL connection is no longer usable.', 'DC_CONNECTION_BROKEN')
+    if (this.#broken) throw new DriverFault('disconnect', 'The MySQL connection is no longer usable.', { driverCode: 'DC_CONNECTION_BROKEN' })
     const readOnlyEnforcement: ProbeResult['facts']['readOnlyEnforcement'] =
       this.#config.readOnly && this.#readOnlyVerified ? 'server' : 'policy-only'
 
@@ -644,7 +598,7 @@ export class MysqlSession {
     let analyze: FeatureState
     if (signal.aborted) {
       analyze = unavailable('probe-failed', 'The probe was cancelled before EXPLAIN ANALYZE could be checked.')
-    } else if (this.#profile.analyzeGate.kind === 'version' && compareVersion(serverVersion, this.#profile.analyzeGate.minimum) < 0) {
+    } else if (this.#profile.analyzeGate.kind === 'version' && compareVersions(serverVersion, this.#profile.analyzeGate.minimum.join('.')) < 0) {
       analyze = unavailable('version', `EXPLAIN ANALYZE requires MySQL ${this.#profile.analyzeGate.minimum.join('.')} or later.`)
     } else {
       try {
@@ -675,29 +629,18 @@ export class MysqlSession {
       }
     }
 
-    const features: Record<string, FeatureState> = {
-      'query.execute': { state: 'supported' },
-      'query.cancel': { state: 'supported', limits: { mode: 'protocol' } },
-      'result.continue': { state: 'supported', limits: { mode: 'offset' } },
-      'transaction.managed': { state: 'supported' },
-      'catalog.browse': { state: 'supported' },
-      'catalog.ddl': { state: 'supported' },
-      'catalog.routines': routines,
-      'catalog.search': { state: 'supported' },
-      'planner.estimated': estimated,
-      'planner.analyze': analyze,
-      'session.list': { state: 'supported' },
-      'session.kill': { state: 'supported' },
-      'data.edit': { state: 'supported' },
-    }
+    // Every declared feature gets an entry; only the three probed ones differ from their declaration.
+    const features = deriveFeatureStates({ features: declaredFeatures() }, {
+      'catalog.routines': routines, 'planner.estimated': estimated, 'planner.analyze': analyze,
+    })
     return { serverVersion, features, facts: { readOnlyEnforcement, stringEscapes } }
   }
 
   #databaseFor(namespace: readonly string[]): string {
-    if (namespace.length > 1) throw new DriverFault('protocol', 'MySQL object names have one namespace level: the database.', 'DC_INVALID_NAMESPACE')
+    if (namespace.length > 1) throw new DriverFault('protocol', 'MySQL object names have one namespace level: the database.', { driverCode: 'DC_INVALID_NAMESPACE' })
     const candidate = namespace[0]
     const database = typeof candidate === 'string' && candidate !== '' ? candidate : this.#defaultDatabase
-    if (database === undefined || database === '') throw new DriverFault('protocol', 'A database namespace is required.', 'DC_INVALID_NAMESPACE')
+    if (database === undefined || database === '') throw new DriverFault('protocol', 'A database namespace is required.', { driverCode: 'DC_INVALID_NAMESPACE' })
     return database
   }
 
@@ -728,7 +671,7 @@ export class MysqlSession {
     )
     const head = headRows[0]
     if (head === undefined) {
-      throw new DriverFault('unknown', `Table "${name}" was not found in database "${database}", or the account cannot see it.`, 'DC_OBJECT_NOT_FOUND')
+      throw new DriverFault('unknown', `Table "${name}" was not found in database "${database}", or the account cannot see it.`, { driverCode: 'DC_OBJECT_NOT_FOUND' })
     }
     const kind = objectKindOf(String(head.type ?? ''))
     const columnRows = await this.#rows(
@@ -773,8 +716,7 @@ export class MysqlSession {
       [database, name], signal,
     )
     const foreignKeys = foldForeignKeys(foreignRows)
-    const rowIdentity = rowIdentityOf(indexes, columns)
-    const rowIdentityCandidates = uniqueKeyCandidatesOf(indexes, columns)
+    const { rowIdentity, rowIdentityCandidates } = deriveRowIdentity(indexes, columns)
     const comment = kind === 'table' ? textField(head.comment) : undefined
     return {
       ref: { namespace: [database], name, kind },
@@ -790,14 +732,14 @@ export class MysqlSession {
       'SELECT TABLE_TYPE AS type FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?', [database, ref.name], signal,
     )
     if (typeRows[0] === undefined) {
-      throw new DriverFault('unknown', `Table "${ref.name}" was not found in database "${database}", or the account cannot see it.`, 'DC_OBJECT_NOT_FOUND')
+      throw new DriverFault('unknown', `Table "${ref.name}" was not found in database "${database}", or the account cannot see it.`, { driverCode: 'DC_OBJECT_NOT_FOUND' })
     }
     const view = ref.kind === 'view' || String(typeRows[0]!.type ?? '').toUpperCase().includes('VIEW')
     const rows = await this.#rows(
       `SHOW CREATE ${view ? 'VIEW' : 'TABLE'} ${quoteIdentifier(database)}.${quoteIdentifier(ref.name)}`, undefined, signal,
     )
     const ddl = pickCreateSql(rows[0])
-    if (ddl === undefined) throw new DriverFault('unsupported', `The server returned no DDL for "${ref.name}".`, 'DC_DDL_UNAVAILABLE')
+    if (ddl === undefined) throw new DriverFault('unsupported', `The server returned no DDL for "${ref.name}".`, { driverCode: 'DC_DDL_UNAVAILABLE' })
     return ddl
   }
 
@@ -825,14 +767,14 @@ export class MysqlSession {
       const type = String(rows[0]?.type ?? '').toUpperCase()
       if (type === 'PROCEDURE') kind = 'procedure'
       else if (type === 'FUNCTION') kind = 'function'
-      else throw new DriverFault('unknown', `Routine "${ref.name}" was not found in database "${database}".`, 'DC_ROUTINE_NOT_FOUND')
+      else throw new DriverFault('unknown', `Routine "${ref.name}" was not found in database "${database}".`, { driverCode: 'DC_ROUTINE_NOT_FOUND' })
     }
     const rows = await this.#rows(
       `SHOW CREATE ${kind.toUpperCase()} ${quoteIdentifier(database)}.${quoteIdentifier(ref.name)}`, undefined, signal,
     )
     const source = pickRoutineSource(rows[0])
     if (source === undefined) {
-      throw new DriverFault('permission', `The server returned no source for ${kind} "${ref.name}". The account needs SHOW_ROUTINE (or SELECT on mysql.proc).`, 'DC_ROUTINE_SOURCE_UNAVAILABLE')
+      throw new DriverFault('permission', `The server returned no source for ${kind} "${ref.name}". The account needs SHOW_ROUTINE (or SELECT on mysql.proc).`, { driverCode: 'DC_ROUTINE_SOURCE_UNAVAILABLE' })
     }
     return { ref: { namespace: [database], name: ref.name, kind }, source }
   }
@@ -929,10 +871,10 @@ export class MysqlSession {
     this.#assertOpen()
     const numericId = typeof id === 'number' ? id : (/^\d+$/.test(id.trim()) ? Number(id.trim()) : NaN)
     if (!Number.isSafeInteger(numericId) || numericId <= 0) {
-      throw new DriverFault('protocol', 'A session id must be a positive integer.', 'DC_INVALID_SESSION_ID')
+      throw new DriverFault('protocol', 'A session id must be a positive integer.', { driverCode: 'DC_INVALID_SESSION_ID' })
     }
     if (numericId === this.#threadId) {
-      throw new DriverFault('permission', 'The workbench cannot kill its own session through session administration.', 'DC_SELF_KILL')
+      throw new DriverFault('permission', 'The workbench cannot kill its own session through session administration.', { driverCode: 'DC_SELF_KILL' })
     }
     await this.#withSecondary(signal, async (conn) => { await conn.query(`KILL ${numericId}`) })
   }
@@ -942,12 +884,12 @@ export class MysqlSession {
     this.#closed = true
     this.#cursor = undefined
     this.#closePromise = (async () => {
-      try {
-        if (this.#broken || this.#activeQueries > 0) this.#conn.destroy()
-        else await this.#conn.end()
-      } catch {
-        try { this.#conn.destroy() } catch { /* already closed */ }
-      }
+      if (this.#broken || this.#activeQueries > 0) { this.#conn.destroy(); return }
+      // A graceful end is preferred; a backend that does not answer it is dropped after the grace period.
+      await closeWithGrace(
+        () => this.#conn.end().catch((error: unknown) => { this.#conn.destroy(); throw error }),
+        () => this.#conn.destroy(), 800,
+      )
     })()
     return this.#closePromise
   }

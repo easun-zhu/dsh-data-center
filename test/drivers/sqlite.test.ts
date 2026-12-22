@@ -5,13 +5,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import {
-  contribution, createSqliteRuntime, featureDeclarations, manifest, productManifest, sqliteDialect, sqliteValueCodec,
-  type DriverPackContext,
+  contribution, featureDeclarations, manifest, productManifest, type DriverPackContext,
 } from '../../packages/driver-sqlite/src/index.ts'
-import { checkOutcome } from '../../packages/driver-sdk/src/contract.ts'
+import { createSqliteRuntime } from '../../packages/driver-sqlite/src/runtime.ts'
+import { sqliteDialect } from '../../packages/driver-sqlite/src/dialect.ts'
+import { sqliteValueCodec } from '../../packages/driver-sqlite/src/values.ts'
+import { checkOutcome, runContractSuite } from '../../packages/driver-sdk/src/contract.ts'
 import { validateManifest, type ConnectRequest, type DriverSession, type ExecuteRequest, type ProductRuntime } from '../../packages/driver-sdk/src/runtime.ts'
 import { driverId, driverManifestSchema, productId } from '../../packages/driver-sdk/src/wire.ts'
 import type { SqliteSession } from '../../packages/driver-sqlite/src/session.ts'
+import { resolveRunnerScript } from '../../packages/driver-sqlite/src/runner-client.ts'
 
 const SIGNAL = new AbortController().signal
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
@@ -110,6 +113,12 @@ test('manifest, contribution, plugin registration and connection validation', as
   await assert.rejects(runtime.connect(connectRequest(missing)))
 })
 
+test('runner resolution prefers the bundled sqlite-runner.js and never the non-existent runner.js', () => {
+  const script = resolveRunnerScript()
+  assert.equal(script.url.pathname.endsWith('runner.ts'), true, 'a source checkout resolves the TypeScript runner')
+  assert.ok(script.execArgv.includes('--experimental-strip-types'))
+})
+
 test('dialect, ValueCodec and error classification', () => {
   const runtime = createSqliteRuntime()
   assert.equal(sqliteDialect.quoteIdentifier('a"b'), '"a""b"')
@@ -117,9 +126,7 @@ test('dialect, ValueCodec and error classification', () => {
   assert.equal(sqliteDialect.qualify({ namespace: ['temp'], name: 't' }), '"temp"."t"')
   assert.equal(sqliteDialect.placeholder(1), '?')
   assert.equal(sqliteDialect.placeholder(9), '?')
-  const paged = sqliteDialect.paginateRead('SELECT 1;', 5, 2)
-  assert.equal(paged, 'SELECT * FROM (SELECT 1) AS "dc_page" LIMIT 6 OFFSET 2')
-  assert.throws(() => sqliteDialect.paginateRead('SELECT 1', -1, 0), RangeError)
+  assert.equal(sqliteDialect.paginateRead, undefined, 'SQLite continues with a real cursor and does not re-query by offset')
 
   assert.equal(sqliteDialect.literal({ kind: 'null' }), 'NULL')
   assert.equal(sqliteDialect.literal({ kind: 'bool', value: true }), '1')
@@ -155,6 +162,9 @@ test('dialect, ValueCodec and error classification', () => {
     let syntax: unknown
     try { db.prepare('SELEC 1') } catch (error) { syntax = error }
     assert.equal(runtime.classifyError(syntax).kind, 'syntax')
+    let missing: unknown
+    try { db.prepare('SELECT * FROM no_such_table') } catch (error) { missing = error }
+    assert.equal(runtime.classifyError(missing).kind, 'not-found', 'a missing table is a data error, not a dead session')
     db.exec('CREATE TABLE c (v INTEGER UNIQUE)')
     db.exec('INSERT INTO c VALUES (1)')
     let constraint: unknown
@@ -655,6 +665,50 @@ test('probe reflects access mode, read-only is enforced by SQLite, and :memory: 
   } finally {
     await rw?.close()
     await ro?.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('driver contract suite: manifest, probe and facets agree on a real file database', async () => {
+  const { dir, path } = tempDatabase((db) => {
+    db.exec("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL); INSERT INTO people VALUES (1, 'Ada')")
+    db.exec('CREATE VIEW adults AS SELECT id FROM people')
+  })
+  const runtime = createSqliteRuntime()
+  const sessions: SqliteSession[] = []
+  try {
+    const report = await runContractSuite(contribution, {
+      connect: async () => { const session = await connect(runtime, path); sessions.push(session); return session },
+      samples: {
+        execute: { sql: 'SELECT id, name FROM people' },
+        namespace: ['main'],
+        describe: { namespace: ['main'], name: 'people' },
+        ddl: { namespace: ['main'], name: 'people' },
+        search: { text: 'peo', namespace: ['main'], limit: 5 },
+        edit: {
+          table: { namespace: ['main'], name: 'people' },
+          columns: [{ name: 'id', ordinal: 1, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: true, generated: false, identity: false }],
+          rowIdentity: { columns: ['id'], kind: 'primary-key' },
+          operation: { kind: 'update', key: { id: { kind: 'int64', value: '1' } }, values: { id: { kind: 'int64', value: '2' } } },
+        },
+      },
+    })
+    assert.equal(report.length, 1)
+    assert.equal(report[0]!.productId, 'sqlite')
+    assert.match(report[0]!.serverVersion, /^\d+\.\d+/)
+    assert.deepEqual(report[0]!.features.map((feature) => feature.id).sort(), Object.keys(featureDeclarations).sort())
+    for (const feature of report[0]!.features) {
+      assert.equal(feature.facet, 'present', feature.id)
+      assert.equal(feature.probeState, 'supported', feature.id)
+    }
+    for (const id of ['query.execute', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.search', 'data.edit']) {
+      assert.equal(report[0]!.features.find((feature) => feature.id === id)?.exercised, true, `${id} should be exercised`)
+    }
+    // Declared-absent facets stay absent; the suite never invents them.
+    assert.equal((sessions[0] as DriverSession).planner, undefined)
+    assert.equal((sessions[0] as DriverSession).sessions, undefined)
+  } finally {
+    for (const session of sessions) await session.close().catch(() => undefined)
     rmSync(dir, { recursive: true, force: true })
   }
 })

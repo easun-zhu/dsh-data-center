@@ -1,0 +1,89 @@
+/** Object-name search hits for the selected connection (needs a session, a target snapshot and `catalog.search`). */
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import type { ObjectInfo } from '@dsh-data-center/driver-sdk/wire'
+import { toUiError, type UiError } from '../api.ts'
+import { useStoreSelector } from '../store/react.ts'
+import { useWorkbench } from './bridge.ts'
+import { useTargetSnapshot } from './catalog-hooks.ts'
+import { isSupported, objectKindGlyph, objectKindLabel, targetFromConnection, targetKey } from './helpers.ts'
+import { errorText } from './ui.tsx'
+
+const SEARCH_DEBOUNCE_MS = 300
+const MIN_QUERY = 2
+const HIT_LIMIT = 100
+
+interface HitInfo { readonly loading: boolean; readonly maybeMore?: boolean; readonly error?: UiError; readonly text?: string }
+const IDLE: HitInfo = { loading: false }
+
+export function ObjectSearchBox({ query, connectionId }: { readonly query: string; readonly connectionId: string }): ReactNode | null {
+  const { api, stores } = useWorkbench()
+  const connection = useStoreSelector(stores.connections.store, (state) => state.connections.find((candidate) => candidate.id === connectionId))
+  const drivers = useStoreSelector(stores.connections.store, (state) => state.drivers)
+  const session = useStoreSelector(stores.connections.store, (state) => (connectionId === '' ? undefined : state.sessions[connectionId]))
+  const target = useMemo(() => (connection === undefined ? undefined : targetFromConnection(connection, drivers)), [connection, drivers])
+  const snapshot = useTargetSnapshot(target)
+  const [hits, setHits] = useState<readonly ObjectInfo[]>([])
+  const [info, setInfo] = useState<HitInfo>(IDLE)
+  const objectQuery = query.trim()
+  const canSearch = objectQuery.length >= MIN_QUERY && target !== undefined && session !== undefined && snapshot !== undefined && isSupported(snapshot.capabilities, 'catalog.search')
+  const targetKeyText = target === undefined ? '' : targetKey(target)
+  const generation = snapshot?.generationId
+  const epoch = snapshot?.catalogEpoch
+
+  useEffect(() => {
+    setHits([]); setInfo(IDLE)
+    if (!canSearch || target === undefined) return
+    let cancelled = false
+    setInfo({ loading: true, text: objectQuery })
+    const timer = setTimeout(() => {
+      void api.searchObjects({ target, text: objectQuery, limit: HIT_LIMIT }).then((result) => {
+        if (cancelled) return
+        setHits(result.items)
+        setInfo({ loading: false, maybeMore: result.maybeMore, text: objectQuery })
+      }).catch((cause) => { if (!cancelled) setInfo({ loading: false, error: toUiError(cause), text: objectQuery }) })
+    }, SEARCH_DEBOUNCE_MS)
+    return () => { cancelled = true; clearTimeout(timer) }
+  }, [api, canSearch, objectQuery, targetKeyText, generation, epoch, target])
+
+  if (objectQuery === '') return null
+  const open = (hit: ObjectInfo, section: 'columns' | 'data'): void => {
+    stores.editor.openObjectDetail(connectionId, hit, section, hit.schema === undefined || hit.schema === '' ? undefined : hit.schema)
+  }
+  return (
+    <div style={{ borderTop: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' }} data-dc-object-search="" data-dc-object-search-connection={connectionId}>
+      <div className="dc-header" style={{ padding: '6px 10px 2px' }} data-dc-object-search-title="">
+        <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {objectQuery.length < MIN_QUERY ? '对象搜索：再输入至少 2 个字符' : info.loading ? `正在搜索对象「${objectQuery}」…` : `对象搜索：${objectQuery}`}
+        </span>
+        {info.loading && <span className="dc-muted">正在读取…</span>}
+        {info.maybeMore === true && !info.loading && <span className="dc-muted" title={`只返回前 ${HIT_LIMIT} 个命中，请输入更精确的名称`}>结果已截断</span>}
+      </div>
+      {objectQuery.length >= MIN_QUERY && !info.loading && !canSearch && (
+        <div className="dc-muted" style={{ padding: '2px 10px 6px' }}>
+          {connection === undefined ? '请先选择一个连接。' : snapshot === undefined ? '等待当前连接的读取/能力探测完成后可搜索对象。' : '当前驱动未声明 catalog.search，无法搜索对象。'}
+        </div>
+      )}
+      {info.error !== undefined && <div className="dc-error" role="alert" style={{ padding: '2px 10px' }} data-dc-object-search-error="">{errorText(info.error)}</div>}
+      {canSearch && !info.loading && info.error === undefined && info.text === objectQuery && hits.length === 0 && <div className="dc-muted" style={{ padding: '2px 10px 6px' }} data-dc-object-search-empty="">没有匹配的对象。</div>}
+      {hits.length > 0 && (
+        <div role="listbox" aria-label={`对象搜索结果：${objectQuery}`} data-dc-object-search-results="">
+          {hits.map((hit) => {
+            const hitLabel = hit.schema === undefined || hit.schema === '' ? hit.name : `${hit.schema}.${hit.name}`
+            return (
+              <div key={`${hit.schema ?? ''}.${hit.kind}.${hit.name}`} role="option" aria-selected={false} tabIndex={0}
+                data-dc-hit={`${hit.schema ?? ''}.${hit.kind}.${hit.name}`} data-dc-object-kind={hit.kind} data-dc-object-name={hit.name}
+                title={`${hitLabel} · ${objectKindLabel(hit.kind)} · 点击查看结构，Alt / ⌘+点击查看数据`}
+                onClick={(event) => open(hit, event.altKey || event.metaKey ? 'data' : 'columns')}
+                onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(hit, event.altKey || event.metaKey ? 'data' : 'columns') } }}
+                style={{ padding: '2px 10px 2px 18px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span className="dc-muted dc-mono" style={{ width: 10 }} aria-hidden="true">{objectKindGlyph(hit.kind)}</span>
+                <span className="dc-mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{hitLabel}</span>
+                <span className="dc-muted" style={{ marginLeft: 'auto', whiteSpace: 'nowrap' }}>{objectKindLabel(hit.kind)}</span>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}

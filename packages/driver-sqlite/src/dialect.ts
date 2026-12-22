@@ -1,11 +1,11 @@
 /** SQLite quoting, placeholders, read pagination and preview-safe literals. */
 import type { CellValue, ColumnMetadata, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
-import type { DialectRuntime } from '@dsh-data-center/driver-sdk/runtime'
-import { bytesFromBase64Cell, cellToJson } from './values.ts'
+import { bytesFromBase64Cell, cellToPlainJson } from '@dsh-data-center/driver-sdk/cells'
+import { quoteIdentifier as quoteWith, type DialectRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import { unsupportedError } from './errors.ts'
 
 export function quoteIdentifier(name: string): string {
-  return `"${String(name).replaceAll('"', '""')}"`
+  return quoteWith(name, '"')
 }
 
 function literalText(value: string): string {
@@ -33,20 +33,15 @@ export function literal(value: CellValue, _column?: ColumnMetadata): string {
       return value.value
     case 'text': return literalText(value.value)
     case 'bytes': {
-      const bytes = bytesFromBase64Cell(value.base64, value.length)
+      const bytes = bytesFromBase64Cell(value)
       return `X'${Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('hex')}'`
     }
     case 'temporal': return literalText(value.value)
     case 'json': return literalText(JSON.stringify(value.value))
-    case 'array': return literalText(JSON.stringify(value.value.map(cellToJson)))
+    case 'array': return literalText(JSON.stringify(value.value.map(cellToPlainJson)))
     case 'opaque': throw unsupportedError('An opaque value cannot be rendered as a SQLite literal.', 'DC_OPAQUE_LITERAL')
     default: throw unsupportedError(`Cannot render CellValue kind "${String((value as { kind?: unknown }).kind)}".`, 'DC_BAD_CELL')
   }
-}
-
-function nonNegativeInteger(value: number, label: string): number {
-  if (!Number.isSafeInteger(value) || value < 0) throw new RangeError(`${label} must be a non-negative safe integer.`)
-  return value
 }
 
 export const sqliteDialect: DialectRuntime = {
@@ -56,12 +51,5 @@ export const sqliteDialect: DialectRuntime = {
     return `${namespace.map(quoteIdentifier).join('.')}.${quoteIdentifier(ref.name)}`
   },
   placeholder(_index: number): string { return '?' },
-  paginateRead(sql: string, limit: number, offset: number): string {
-    nonNegativeInteger(limit, 'limit')
-    nonNegativeInteger(offset, 'offset')
-    if (limit >= Number.MAX_SAFE_INTEGER) throw new RangeError('limit is too large to ask for one more row.')
-    const body = sql.trim().replace(/;+\s*$/, '')
-    return `SELECT * FROM (${body}) AS "dc_page" LIMIT ${limit + 1} OFFSET ${offset}`
-  },
   literal,
 }

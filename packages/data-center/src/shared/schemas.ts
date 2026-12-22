@@ -7,7 +7,9 @@ import {
   cellValueSchema, columnMetadataSchema, effectiveCapabilitiesSchema, featureStateSchema, jsonObjectSchema,
   jsonValueSchema, localizedTextSchema, objectDescriptionSchema, objectInfoSchema, planOutcomeSchema,
   probeResultSchema, cellValueSchema as cellSchema,
+  DRIVER_ERROR_KINDS,
 } from '@dsh-data-center/driver-sdk/wire'
+import { ERROR_CODES } from './error-codes.ts'
 import type * as T from './types.ts'
 import type { RoutineSource } from '@dsh-data-center/driver-sdk/wire'
 
@@ -96,7 +98,7 @@ export const queryRunRequestSchema = z.object({
   cancelOnDetach: z.boolean().optional(),
 }) as unknown as z.ZodType<T.QueryRunRequest>
 const failureSchema = z.object({
-  code: z.string(), message: z.string(), kind: z.string().optional(), driverCode: z.string().optional(),
+  code: z.enum(ERROR_CODES), message: z.string(), kind: z.enum(DRIVER_ERROR_KINDS).optional(), driverCode: z.string().optional(),
   sqlState: z.string().optional(), retryable: z.boolean().optional(),
 }) as unknown as z.ZodType<T.RunFailure>
 const truncatedReason = z.enum(['row-limit', 'byte-limit', 'total-bytes', 'statement-limit', 'not-continuable', 'projection'])

@@ -224,6 +224,10 @@ export interface KeyInfo { readonly name: string; readonly columns: readonly str
 export interface ForeignKeyInfo extends KeyInfo {
   readonly references: { readonly namespace: readonly string[]; readonly table: string; readonly columns: readonly string[] }
 }
+export const foreignKeyInfoSchema: z.ZodType<ForeignKeyInfo> = z.object({
+  name: z.string(), columns: z.array(z.string()),
+  references: z.object({ namespace: z.array(z.string()), table: z.string(), columns: z.array(z.string()) }),
+})
 export interface IndexInfo {
   readonly name: string
   readonly kind: 'primary' | 'unique' | 'nonUnique' | 'fulltext' | 'spatial'
@@ -231,6 +235,10 @@ export interface IndexInfo {
   readonly partial?: boolean
   readonly method?: string
 }
+export const indexInfoSchema: z.ZodType<IndexInfo> = z.object({
+  name: z.string(), kind: z.enum(['primary', 'unique', 'nonUnique', 'fulltext', 'spatial']),
+  columns: z.array(z.string()), partial: z.boolean().optional(), method: z.string().optional(),
+})
 export interface RowIdentity {
   readonly columns: readonly string[]
   readonly kind: 'primary-key' | 'unique-key' | 'rowid' | 'none'
@@ -262,15 +270,23 @@ export interface ObjectDescription {
   readonly rowIdentityCandidates?: readonly UniqueKeyCandidate[]
   readonly comment?: string
 }
+const indexInfoWireSchema = z.object({
+  name: z.string(), kind: z.string() as z.ZodType<IndexInfo['kind']>, columns: z.array(z.string()),
+  partial: z.boolean().optional(), method: z.string().optional(),
+})
 export const objectDescriptionSchema: z.ZodType<ObjectDescription> = z.object({
   ref: objectRefSchema, kind: z.string() as z.ZodType<ObjectKind>, columns: z.array(columnMetadataSchema),
-  indexes: z.array(z.object({ name: z.string(), kind: z.string() as z.ZodType<IndexInfo['kind']>, columns: z.array(z.string()), partial: z.boolean().optional(), method: z.string().optional() })),
-  foreignKeys: z.array(z.object({ name: z.string(), columns: z.array(z.string()), references: z.object({ namespace: z.array(z.string()), table: z.string(), columns: z.array(z.string()) }) })) as z.ZodType<readonly ForeignKeyInfo[]>,
+  indexes: z.array(indexInfoWireSchema),
+  foreignKeys: z.array(foreignKeyInfoSchema) as z.ZodType<readonly ForeignKeyInfo[]>,
   rowIdentity: rowIdentitySchema, rowIdentityCandidates: z.array(uniqueKeyCandidateSchema).optional(), comment: z.string().optional(),
 }) as z.ZodType<ObjectDescription>
 
 export interface RoutineInfo { readonly namespace: readonly string[]; readonly name: string; readonly kind: 'procedure' | 'function'; readonly signature?: string }
 export interface RoutineSource { readonly ref: ObjectRef; readonly source: string }
+export const routineInfoSchema: z.ZodType<RoutineInfo> = z.object({
+  namespace: z.array(z.string()), name: z.string(), kind: z.enum(['procedure', 'function']), signature: z.string().optional(),
+})
+export const routineSourceSchema: z.ZodType<RoutineSource> = z.object({ ref: objectRefSchema, source: z.string() })
 
 export interface PlanSummary {
   readonly totalCost?: number
@@ -336,6 +352,11 @@ export interface ServerSession {
   readonly statement?: string | null
   readonly self?: boolean
 }
+export const serverSessionSchema: z.ZodType<ServerSession> = z.object({
+  id: z.union([z.string(), z.number()]), user: z.string().optional(), host: z.string().optional(),
+  namespace: z.string().nullable().optional(), command: z.string().optional(), state: z.string().nullable().optional(),
+  elapsedSeconds: z.number().optional(), statement: z.string().nullable().optional(), self: z.boolean().optional(),
+})
 
 /* -------------------------------------------------------------------------- */
 /* Data editing                                                               */
@@ -363,6 +384,10 @@ export interface BuiltStatement {
 export interface EditPlan {
   readonly statements: readonly BuiltStatement[]
 }
+export const builtStatementSchema: z.ZodType<BuiltStatement> = z.object({
+  sql: z.string(), params: z.array(cellValueSchema), preview: z.string(), summary: z.string(),
+})
+export const editPlanSchema: z.ZodType<EditPlan> = z.object({ statements: z.array(builtStatementSchema) })
 
 /* -------------------------------------------------------------------------- */
 /* Manifest and SQL authoring facts                                           */
@@ -371,6 +396,16 @@ export interface EditPlan {
 export type StatementCategory =
   | 'read' | 'insert' | 'update' | 'delete' | 'create' | 'alter' | 'drop' | 'grant' | 'call'
   | 'maintain' | 'transaction' | 'explain' | 'unknown'
+
+/** How a product spells literal values in generated SQL (INSERT export, previews). Pure data for the Client. */
+export interface SqlLiteralProfile {
+  readonly booleanLiteral: 'keywords' | 'integers'
+  readonly bytesLiteral:
+    | { readonly kind: 'hex-string' }                            // X'abcd' — standard SQL, MySQL, SQLite
+    | { readonly kind: 'backslash-hex'; readonly cast?: string } // '\xabcd'::bytea — PostgreSQL
+    | { readonly kind: 'function'; readonly name: string }       // HEXTORAW('abcd') — Oracle
+  readonly arrayLiteral: 'json-text' | 'brace-list'              // '[1,2]' — '{1,2}'
+}
 
 export interface SqlAuthoringProfile {
   readonly version: 1
@@ -386,6 +421,7 @@ export interface SqlAuthoringProfile {
   readonly statementCategories: Readonly<Record<string, StatementCategory>>
   /** Extra words for syntax highlight, upper-case. */
   readonly keywords: readonly string[]
+  readonly literals: SqlLiteralProfile
 }
 export const sqlAuthoringProfileSchema: z.ZodType<SqlAuthoringProfile> = z.object({
   version: z.literal(1), editorLanguageId: z.string().min(1),
@@ -394,14 +430,26 @@ export const sqlAuthoringProfileSchema: z.ZodType<SqlAuthoringProfile> = z.objec
   supportsDollarQuote: z.boolean(), batchSeparator: z.string().optional(),
   statementCategories: z.record(z.string(), z.enum(['read', 'insert', 'update', 'delete', 'create', 'alter', 'drop', 'grant', 'call', 'maintain', 'transaction', 'explain', 'unknown'])),
   keywords: z.array(z.string()),
+  literals: z.object({
+    booleanLiteral: z.enum(['keywords', 'integers']),
+    bytesLiteral: z.union([
+      z.object({ kind: z.literal('hex-string') }),
+      z.object({ kind: z.literal('backslash-hex'), cast: z.string().optional() }),
+      z.object({ kind: z.literal('function'), name: z.string().min(1) }),
+    ]),
+    arrayLiteral: z.enum(['json-text', 'brace-list']),
+  }),
 })
 
 export type FieldKind = 'text' | 'integer' | 'boolean' | 'enum' | 'path' | 'url' | 'keyValue'
+/** Semantic hint for generic display (connection summaries, @mentions); never a authorisation or routing input. */
+export type FieldRole = 'host' | 'port' | 'user' | 'database' | 'service' | 'path'
 export interface FieldOption { readonly value: string; readonly label: LocalizedText }
 export interface FieldSpec {
   readonly key: string
   readonly label: LocalizedText
   readonly kind: FieldKind
+  readonly role?: FieldRole
   readonly required?: boolean
   readonly default?: JsonValue
   readonly options?: readonly FieldOption[]
@@ -415,6 +463,7 @@ export interface FieldSpec {
 }
 export const fieldSpecSchema: z.ZodType<FieldSpec> = z.object({
   key: z.string().regex(/^[a-z][a-zA-Z0-9]*$/), label: localizedTextSchema, kind: z.enum(['text', 'integer', 'boolean', 'enum', 'path', 'url', 'keyValue']),
+  role: z.enum(['host', 'port', 'user', 'database', 'service', 'path']).optional(),
   required: z.boolean().optional(), default: jsonValueSchema.optional(),
   options: z.array(z.object({ value: z.string(), label: localizedTextSchema })).optional(),
   min: z.number().optional(), max: z.number().optional(), pattern: z.string().optional(),
@@ -492,6 +541,10 @@ export interface StatementOutcome {
   /** True when the session's continuation facet now owns a cursor for this statement. */
   readonly continuation: boolean
 }
+export const statementOutcomeSchema: z.ZodType<StatementOutcome> = z.object({
+  columns: z.array(columnMetadataSchema), rows: z.array(z.array(cellValueSchema)),
+  affectedRows: z.number().optional(), insertId: z.string().optional(), hasMore: z.boolean(), continuation: z.boolean(),
+})
 
 export interface ContinueRequest {
   readonly maxRows: number
@@ -502,17 +555,17 @@ export interface RowsChunk {
   readonly rows: readonly (readonly CellValue[])[]
   readonly hasMore: boolean
 }
+export const rowsChunkSchema: z.ZodType<RowsChunk> = z.object({ rows: z.array(z.array(cellValueSchema)), hasMore: z.boolean() })
 
 export interface ConnectionIssue { readonly path: string; readonly message: string; readonly code?: string }
 
-export interface DriverError {
-  readonly kind: 'auth' | 'permission' | 'syntax' | 'constraint' | 'cancelled' | 'timeout' | 'disconnect'
-    | 'transient' | 'unsupported' | 'protocol' | 'unknown'
-  readonly driverCode?: string
-  readonly sqlState?: string
-  readonly message: string
-  readonly retryable: boolean
-}
+// The error vocabulary lives in a zod-free module so `./cells` (browser-safe) can raise DriverFaults.
+import { DRIVER_ERROR_KINDS } from './kinds.ts'
+export { DRIVER_ERROR_KINDS, type DriverError, type DriverErrorKind } from './kinds.ts'
+export const driverErrorSchema = z.object({
+  kind: z.enum(DRIVER_ERROR_KINDS), driverCode: z.string().optional(), sqlState: z.string().optional(),
+  message: z.string(), retryable: z.boolean(), featureId: z.string().optional(),
+})
 
 export type ScanResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: string }
 

@@ -1,7 +1,8 @@
 /** Settings section in the old card-less layout: live AI policy first, then workbench preferences and results. */
 import { useEffect, useState, type ReactNode } from 'react'
 import type { AiPolicySettings, FormatPreferences } from '../../shared/types.ts'
-import { useWorkbench } from './bridge.ts'
+import { useStoreSelector } from '../store/react.ts'
+import type { PreferencesStore } from '../store/preferencesStore.ts'
 import { ConfirmDialog, errorText, ui } from './ui.tsx'
 import { toUiError, type UiError } from '../api.ts'
 
@@ -32,14 +33,17 @@ function NumberField(props: { readonly label: string; readonly value: number; re
   )
 }
 
-export function SettingsView(): ReactNode {
-  const { prefs, policy, savePolicy, savePrefs, clearHistory, configError } = useWorkbench()
+/** Mounted by the workbench and by the standalone settings entry; both drive the same single preferences writer. */
+export function SettingsView({ preferences }: { readonly preferences: PreferencesStore }): ReactNode {
+  const prefs = useStoreSelector(preferences.store, (state) => state.prefs)
+  const policy = useStoreSelector(preferences.store, (state) => state.policy)
+  const configError = useStoreSelector(preferences.store, (state) => state.configError)
+  const saving = useStoreSelector(preferences.store, (state) => state.saving)
   const [confirmingClear, setConfirmingClear] = useState(false)
-  const [saving, setSaving] = useState(false)
   const [storageOpen, setStorageOpen] = useState(false)
   const [historyError, setHistoryError] = useState<UiError>()
-  const save = async (fn: () => Promise<void>): Promise<void> => { setSaving(true); try { await fn() } finally { setSaving(false) } }
-  const clear = async (): Promise<void> => { setConfirmingClear(false); setHistoryError(undefined); try { await clearHistory() } catch (cause) { setHistoryError(toUiError(cause)) } }
+  const clear = async (): Promise<void> => { setConfirmingClear(false); setHistoryError(undefined); try { await preferences.clearHistory() } catch (cause) { setHistoryError(toUiError(cause)) } }
+  if (prefs === undefined || policy === undefined) return <section data-dc-settings="" className="dc-panel dc-muted" style={{ padding: 12 }}>正在读取设置…</section>
   return (
     <section data-dc-settings="" className="dc-panel" style={{ padding: 12, maxWidth: 620, gap: 6, flex: 1, overflow: 'auto' }}>
       <h3 className="dc-title">数据库 · AI 策略</h3>
@@ -47,7 +51,7 @@ export function SettingsView(): ReactNode {
       <p className="dc-muted" style={{ margin: 0 }}>策略存放在本机，修改后立即作用于下一次 AI 执行，不需要重载插件。当前修订 {policy.revision}。{saving ? ' · 保存中…' : ''}</p>
       {SWITCHES.map(({ key, label }) => (
         <label key={key} style={ui.row}>
-          <input type="checkbox" checked={policy[key]} disabled={saving} onChange={(event) => { void save(() => savePolicy({ [key]: event.target.checked })) }} />
+          <input type="checkbox" checked={policy[key]} disabled={saving} onChange={(event) => { void preferences.savePolicy({ [key]: event.target.checked }) }} />
           <span>{label}</span>
         </label>
       ))}
@@ -56,14 +60,14 @@ export function SettingsView(): ReactNode {
       <label style={ui.row}>
         <span className="dc-label" style={{ width: 142 }}>关键字大小写</span>
         <select className="dc-input" style={{ width: 'auto' }} value={prefs.preferences.format.keywordCase} data-dc-format-keyword-case=""
-          onChange={(event) => { void save(() => savePrefs({ format: { keywordCase: event.target.value as FormatPreferences['keywordCase'] } })) }}>
+          onChange={(event) => { void preferences.savePatch({ format: { keywordCase: event.target.value as FormatPreferences['keywordCase'] } }) }}>
           {(['upper', 'lower', 'preserve'] as const).map((value) => <option key={value} value={value}>{value === 'upper' ? '大写（SELECT）' : value === 'lower' ? '小写（select）' : '保持原样'}</option>)}
         </select>
       </label>
       <label style={ui.row}>
         <span className="dc-label" style={{ width: 142 }}>缩进</span>
         <select className="dc-input" style={{ width: 'auto' }} value={String(prefs.preferences.format.indent)} data-dc-format-indent=""
-          onChange={(event) => { void save(() => savePrefs({ format: { indent: (event.target.value === 'tab' ? 'tab' : Number(event.target.value)) as FormatPreferences['indent'] } })) }}>
+          onChange={(event) => { void preferences.savePatch({ format: { indent: (event.target.value === 'tab' ? 'tab' : Number(event.target.value)) as FormatPreferences['indent'] } }) }}>
           {(['2', '4', 'tab'] as const).map((value) => <option key={value} value={value}>{value === 'tab' ? 'Tab' : `${value} 空格`}</option>)}
         </select>
       </label>
@@ -72,18 +76,18 @@ export function SettingsView(): ReactNode {
       <label style={ui.row}>
         <span className="dc-label" style={{ width: 142 }}>每次取回</span>
         <select className="dc-input" style={{ width: 'auto' }} value={String(prefs.preferences.results.fetchSize)} data-dc-results-fetch-size=""
-          onChange={(event) => { void save(() => savePrefs({ results: { fetchSize: Number(event.target.value) } })) }}>
+          onChange={(event) => { void preferences.savePatch({ results: { fetchSize: Number(event.target.value) } }) }}>
           {!FETCH_SIZES.includes(prefs.preferences.results.fetchSize) && <option value={prefs.preferences.results.fetchSize}>{prefs.preferences.results.fetchSize} 行</option>}
           {FETCH_SIZES.map((value) => <option key={value} value={value}>{value} 行</option>)}
         </select>
       </label>
-      <NumberField label="单结果行数上限" value={prefs.preferences.results.maxRows} min={1000} max={1_000_000} testId="max-rows" onCommit={(value) => { void save(() => savePrefs({ results: { maxRows: value } })) }} />
-      <NumberField label="单结果大小上限（MB）" value={prefs.preferences.results.maxMb} min={8} max={4096} testId="max-mb" onCommit={(value) => { void save(() => savePrefs({ results: { maxMb: value } })) }} />
+      <NumberField label="单结果行数上限" value={prefs.preferences.results.maxRows} min={1000} max={1_000_000} testId="max-rows" onCommit={(value) => { void preferences.savePatch({ results: { maxRows: value } }) }} />
+      <NumberField label="单结果大小上限（MB）" value={prefs.preferences.results.maxMb} min={8} max={4096} testId="max-mb" onCommit={(value) => { void preferences.savePatch({ results: { maxMb: value } }) }} />
       <h4 className="dc-header" style={{ paddingLeft: 0, paddingTop: 10 }} data-dc-settings-history="">执行历史</h4>
       <p className="dc-muted" style={{ margin: 0 }}>记录你在工作台手动运行的 SQL 原文（含语句里的字面量数据）到本机 DSH 的工作区存储，注意敏感信息；可关闭、可清空。AI 运行不记录。</p>
       <label style={ui.row}>
         <input type="checkbox" checked={prefs.preferences.historyEnabled} data-dc-history-enabled="" disabled={saving}
-          onChange={(event) => { void save(() => savePrefs({ historyEnabled: event.target.checked })) }} />
+          onChange={(event) => { void preferences.savePatch({ historyEnabled: event.target.checked }) }} />
         <span>记录我手动运行的 SQL</span>
       </label>
       <div><button type="button" className="dc-btn dc-btn-danger" onClick={() => setConfirmingClear(true)} data-dc-settings-history-clear="">清空历史</button></div>

@@ -2,8 +2,9 @@
 import type { CatalogFacet } from '@dsh-data-center/driver-sdk/runtime'
 import type {
   ColumnMetadata, ForeignKeyInfo, IndexInfo, NamespaceInfo, ObjectDescription,
-  ObjectInfo, ObjectRef, RowIdentity,
+  ObjectInfo, ObjectRef,
 } from '@dsh-data-center/driver-sdk/wire'
+import { deriveRowIdentity, groupRows } from '@dsh-data-center/driver-sdk/runtime'
 import type { RunnerColumn } from './protocol.ts'
 
 export interface CatalogQuery {
@@ -127,40 +128,36 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
       })
 
       const indexes: IndexInfo[] = []
-      const listRows = recordsOf(await deps.query(
-        'SELECT seq, name, "unique" AS is_unique, origin, partial FROM pragma_index_list(?, ?) ORDER BY seq', [ref.name, schema], signal,
+      // One correlated join instead of one IPC round trip per index: the child process is a separate
+      // process, so every statement costs a full round trip.
+      const infoRows = recordsOf(await deps.query(
+        'SELECT il.seq AS index_seq, il.name AS index_name, il."unique" AS is_unique, il.origin AS origin, il.partial AS partial, '
+        + 'ii.seqno AS seqno, ii.name AS column_name '
+        + 'FROM pragma_index_list(?, ?) AS il JOIN pragma_index_info(il.name, ?) AS ii ORDER BY il.seq, ii.seqno',
+        [ref.name, schema, schema], signal,
       ))
-      for (const entry of listRows) {
-        const indexName = text(entry.name)
-        const infoRows = recordsOf(await deps.query(
-          'SELECT seqno, cid, name FROM pragma_index_info(?, ?) ORDER BY seqno', [indexName, schema], signal,
-        ))
+      for (const [indexName, parts] of groupRows(infoRows, (row) => text(row.index_name))) {
+        const entry = parts[0]!
         const origin = text(entry.origin)
         const unique = integer(entry.is_unique) === 1
         const indexKind: IndexInfo['kind'] = origin === 'pk' ? 'primary' : unique ? 'unique' : 'nonUnique'
-        const indexColumns = infoRows.map((row) => text(row.name)).filter((name) => name.length > 0)
+        const indexColumns = parts.map((row) => text(row.column_name)).filter((name) => name.length > 0)
         indexes.push({
           name: indexName, kind: indexKind, columns: indexColumns, method: 'BTREE',
           ...(integer(entry.partial) === 1 ? { partial: true } : {}),
         })
       }
+      // A rowid-table primary key (INTEGER PRIMARY KEY) is not an index; surface it like every other driver.
       if (!indexes.some((index) => index.kind === 'primary') && pkColumns.length > 0) {
         indexes.unshift({ name: 'PRIMARY', kind: 'primary', columns: pkColumns, method: 'BTREE' })
       }
 
       const foreignKeys: ForeignKeyInfo[] = []
-      const fkRows = recordsOf(await deps.query(
+      const fkGroups = groupRows(recordsOf(await deps.query(
         'SELECT id, seq, "table" AS ref_table, "from" AS from_col, "to" AS to_col FROM pragma_foreign_key_list(?, ?) ORDER BY id, seq',
         [ref.name, schema], signal,
-      ))
-      const fkGroups = new Map<number, Record<string, unknown>[]>()
-      for (const row of fkRows) {
-        const id = integer(row.id)
-        const group = fkGroups.get(id)
-        if (group === undefined) fkGroups.set(id, [row])
-        else group.push(row)
-      }
-      for (const [id, rows] of [...fkGroups.entries()].sort((left, right) => left[0] - right[0])) {
+      )), (row) => text(row.id))
+      for (const [id, rows] of [...fkGroups.entries()].sort((left, right) => Number(left[0]) - Number(right[0]))) {
         const refTable = text(rows[0]?.ref_table)
         const fromColumns = rows.map((row) => text(row.from_col)).filter((name) => name.length > 0)
         let referencedColumns = rows.map((row) => (row.to_col == null ? undefined : text(row.to_col)))
@@ -177,14 +174,11 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
         })
       }
 
-      let rowIdentity: RowIdentity
-      if (pkColumns.length > 0) rowIdentity = { kind: 'primary-key', columns: pkColumns }
-      else if (kind === 'view' || withoutRowid) rowIdentity = { kind: 'none', columns: [] }
-      else {
-        const lowerNames = new Set(columns.map((column) => column.name.toLowerCase()))
-        const alias = ['rowid', '_rowid_', 'oid'].find((candidate) => !lowerNames.has(candidate))
-        rowIdentity = alias === undefined ? { kind: 'none', columns: [] } : { kind: 'rowid', columns: [alias] }
-      }
+      // SQLite locates rows by INTEGER PRIMARY KEY or by the implicit rowid; it never trusts a unique index.
+      const { rowIdentity } = deriveRowIdentity(indexes, columns, {
+        uniqueKeyFallback: false,
+        rowidAliases: kind === 'view' || withoutRowid ? [] : ['rowid', '_rowid_', 'oid'],
+      })
       // rowid is a real hidden column. Expose its metadata when it is the row identity so Host
       // edit validation and the workbench can type and bind the key like any other column.
       if (rowIdentity.kind === 'rowid') {

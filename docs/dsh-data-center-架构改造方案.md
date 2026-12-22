@@ -206,7 +206,7 @@ interface DriverContribution {
 
 ### 5.3 能力表：声明 + 探测
 
-`FeatureId` 不是核心里的一个封闭枚举或大 `switch`。`FeatureRegistry` 由各功能切片在启动时贡献 `FeatureDefinition<F>`：命名空间化的 id（如 `catalog.snapshot`、`planner.analyze`）、带版本的 limits/payload schema 与 TypeScript 类型映射、能力门禁和可选的 UI/命令贡献；核心只做 id 唯一性、schema 与已安装模块的一致性校验。驱动只能声明**已注册**的能力 id，不能在 manifest 里凭空造一个 UI 不认识的 id；因此“加驱动不改核心”适用于核心已提供的能力，“新增能力”则需要新增功能切片（及可选 UI/驱动 facet），但不需要改既有驱动。首版至少注册下表：
+`FeatureId` 不是核心里的一个封闭枚举或大 `switch`。`FeatureRegistry` 由各功能切片在启动时贡献 `FeatureDefinition`：命名空间化的 id、描述与 limits 校验；带版本的 payload schema 与 TypeScript 类型映射在有真实消费者时再加，不预先造。**只注册核心有消费者的 id**：没有 facet、没有用例的 id 不进注册表。核心只做 id 唯一性与已安装模块的一致性校验。驱动只能声明**已注册**的能力 id，不能在 manifest 里凭空造一个 UI 不认识的 id；因此“加驱动不改核心”适用于核心已提供的能力，“新增能力”则需要新增功能切片（及可选 UI/驱动 facet），但不需要改既有驱动。首版至少注册下表：
 
 | 能力 ID | 含义 / limits 示例 | 必需还是可选 |
 |---|---|---|
@@ -219,7 +219,9 @@ interface DriverContribution {
 | `catalog.ddl` | 返回数据库原始 DDL | 可选 |
 | `catalog.routines` | 过程/函数和源码 | 可选 |
 | `catalog.search` | 对象名搜索 | 可选 |
-| `catalog.snapshot` | 规范化结构快照：对象、列 logical type、默认值、生成/标识列、约束、索引与身份；用于可靠的结构对比，不只是 DDL 文本 | 可选 |
+| `data.edit` | 提供可定位行身份、参数绑定和 INSERT/UPDATE/DELETE 构建；缺失时 UI 不显示编辑网格 | 可选 |
+
+`catalog.snapshot`（规范化结构快照，供 Schema Diff）是**后续能力**：它随 Schema Diff 用例一起以新 facet 注册，v2 首版不注册占位 id。
 | `planner.estimated` | 预估计划；返回格式由 planner 归一 | 可选 |
 | `planner.analyze` | 实际执行计划；仅允许核心判定为安全只读的语句 | 可选 |
 | `session.list` / `session.kill` | 服务端会话管理 | 可选 |
@@ -449,7 +451,7 @@ interface Lease {
 1. **纯用例组合**：只依赖既有 facet。例如新的导出格式 = 读取 `CellValue` + 格式 writer；只在核心增加一个功能目录，驱动不用改。
 2. **新可选 facet**：只有部分产品原生提供的能力（账号权限管理、原生备份、批量装载、执行计划提示等）。在 SDK 定义窄 facet + FeatureId + capabilities/limits，受影响驱动实现并过契约测试，其他驱动不实现；UI 与 Host 按能力隐藏/拒绝。
 3. **新语句类别/策略**：在核心 feature 的分类规则（按方言词法）与 Policy 表登记，默认未知类别仍拒绝；所有驱动自动受益，不往驱动里写授权逻辑。
-4. **新 UI/结果视图**：在对应应用功能和 Client 里新增独立目录、store 与 `ResultViewContribution`/tab 类型，不往闭合的 `ResultTab.kind` 或 `RunEvent` 加字段。核心必需功能直接编译进核心 Client；可选重功能使用 8.4 节定义的第一方 `DataCenterClientFeature` 包。两种方式都在同一个贡献注册表中登记，UI 仍由 capability 决定是否可用。
+4. **新 UI/结果视图**：在对应应用功能和 Client 里新增独立目录、store 与 `ResultViewContribution`/tab 类型，不往闭合的 `ResultTab.kind` 或 `RunEvent` 加字段。核心必需功能直接编译进核心 Client（v2 唯一的 UI 落点，见 8.4），结果视图通过 Client 内部 `resultViewRegistry` 登记。UI 仍由 capability 决定是否可用。
 
 每个功能至少交付：共享 DTO 与 schema、Host 应用服务、能力门禁、RPC 定义、Client store/UI（有 UI 时）、失败与权限测试、对受影响数据库的真实集成用例、支持矩阵条目。功能代码不能直接 `new DatabaseConnection()` 或 import 驱动包。
 
@@ -497,7 +499,7 @@ interface Lease {
 
 ### 8.4 前端体积与拆包
 
-- **v2 有两种且只有两种 UI 落点**：① 日常必需功能（连接、查询、结果、目录、编辑、计划、历史、设置、任务列表）是核心 Client 的编译期 feature 目录；② 可选重功能（图表、ER、Schema Diff、复杂可视化等）是第一方独立 `dsh.client` 包，使用核心 Client 导出的版本化 Cordis 服务 `dataCenterUi`，在 `ctx.effect` 中调用 `registerClientFeature()` 注册。贡献类型首版为 `resultView`、`catalogPanel`、`settingsSection`、`command`、`taskDetail`，每个贡献声明 id、所需 host feature id、标题/图标和组件；`dataCenterUi` 提供 slot 渲染、只读 store 选择器、RPC 调用与主题/locale helpers，不暴露 DOM body/全局写权限。插件卸载自动撤销贡献与订阅。v2 不把此 API 承诺给第三方；至少一个不在核心包里的第一方功能（Schema Diff 的 UI）必须实际走通，否则删掉该 API 并把可选包收回核心，不能留下半套承诺。
+- **v2 只有一种 UI 落点**：所有功能（连接、查询、结果、目录、编辑、计划、历史、设置、任务列表）编译进核心 Client，按 feature 目录拆 store，结果视图经 Client 内部 `resultViewRegistry` 登记。**可选 UI 包的扩展 API（`dataCenterUi` / `registerClientFeature`）按本节自己的规则执行：没有真实走通的第一方可选功能，就不承诺这套 API。** 它随第一个真实的可选功能（Schema Diff UI）一起引入，届时须满足：版本化 Cordis 服务、贡献类型 `resultView`/`catalogPanel`/`settingsSection`/`command`/`taskDetail`、插件卸载自动撤销贡献与订阅、不暴露 DOM body/全局写权限、不承诺给第三方。
 - 核心 Client bundle 只保留工作台骨架与上述必需模块；独立功能包单独计量，不占核心体积。核心 `lib/client.js` 保留 warning 850 KiB / hard 900 KiB 门槛并逐步降低预算；构建输出 per-feature/per-bundle 报告，新增功能必须声明是“核心必需”还是“独立可选包”，禁止以“顺手多打进来一个重库”的方式超预算。
 
 ---
@@ -569,7 +571,7 @@ type SecretBinding = { kind: 'record' } | { kind: 'env'; ref: string }
 重启恢复：非终态记录 → interrupted（不自动执行 SQL）
 ```
 
-- 任务由 `TaskCenter` 的 worker 执行；UI 只订阅 `tasks.watch(taskId, afterSeq)`，刷新或重开页面按 id 续看进度/日志/结果。日志用有界 append-only ring/文件，按 absolute offset/seq 增量读取并标 `lossy`，不要无限累积。取消幂等；任务终止语义与 Run 一样等驱动/worker 确认或强制销毁资源，不把 stopping 当完成。
+- 任务的 SQL 作为 `ExecutionSupervisor` 的 stream run 执行（`sink` 逐批写入产物文件），`TaskCenter` 只管准入、状态、事件与产物，不再自己持有租约或取消逻辑；UI 只订阅 `tasks.watch(taskId, afterSeq)`，刷新或重开页面按 id 续看进度/日志/结果。日志用有界 append-only ring/文件，按 absolute offset/seq 增量读取并标 `lossy`，不要无限累积。取消幂等；任务终止语义与 Run 一样等驱动/worker 确认或强制销毁资源，不把 stopping 当完成。
 - 元数据按需持久化到 tasks 域；输入中的秘密不入记录，只存引用；scope、配置、SQL 快照/摘要和审批绑定要能审计。重启后保留记录用于查看与“创建新任务重试”；不自动重试非幂等操作，重试前做幂等键/状态检查。
 - **任务产物是一等契约**：`TaskArtifact { id, taskId, kind, filename, mime, bytes, createdAt, expiresAt, state:'ready' }` 由 TaskCenter 写入 Host 管理的专属数据目录并登记所有权；`tasks.listArtifacts(taskId)` 和可取消的流式下载 RPC 只允许同一 owner 读取。成功完成后可在保留期内任意重看/重新下载，不再依赖浏览器持有一个 Blob；任务被取消/失败时默认删除不完整文件，不提供半成品下载（若以后要支持，必须另立 `partial` 合同、标注与校验，不在 v2 隐式存在）。任务删除、过期、启动对账都会删除对应文件；删除失败有日志/指标，不吞。产物的字节数、TTL、总容量进部署配额表。
 - 任务与查询共用 `ExecutionSupervisor`、配额与取消语义，但任务可有自己的并发上限和拥有者；任务不套用 DSH `ctx.jobs`（它归属活 Agent、面向文本输出），只借鉴其准入、first-wins terminal、bounded ring 的纪律。
@@ -624,7 +626,7 @@ type SecretBinding = { kind: 'record' } | { kind: 'env'; ref: string }
 
 ### 阶段 F：用新驱动/新功能反向验证（并入合并门槛）
 
-至少完成一个**不修改核心**的新驱动走通原型（SQL Server 最推荐：两级命名空间、Windows/实例认证、T-SQL、`GO`、分页/占位符/类型都不同于现有四库；时间有限可先 DuckDB 验连接/值模型，但 SQL Server 才能验证产品差异）。再完成一个只消费既有 facet 的新功能（建议一种新的导出格式，例如 Parquet/NDJSON 里的一个），以及 Schema Diff（新增 `catalog.snapshot` 可选 facet 与独立可选 UI 包，用来验证跨驱动 facet 和 `dataCenterUi`）；流式导出迁入 TaskCenter 作为任务类基线。若走通需要改核心 engine 分支或加特例，则架构未完成，不能以“先特殊处理”合并。
+至少完成一个**不修改核心**的新驱动走通原型（SQL Server 最推荐：两级命名空间、Windows/实例认证、T-SQL、`GO`、分页/占位符/类型都不同于现有四库；时间有限可先 DuckDB 验连接/值模型，但 SQL Server 才能验证产品差异）。再完成一个只消费既有 facet 的新功能（建议一种新的导出格式，例如 Parquet/NDJSON 里的一个），以及 Schema Diff（新增 `catalog.snapshot` 可选 facet 与独立可选 UI 包，用来验证跨驱动 facet 和届时才引入的 `dataCenterUi`）；流式导出已作为 supervisor 的 stream run 落地。若走通需要改核心 engine 分支或加特例，则架构未完成，不能以“先特殊处理”合并。
 
 ---
 
@@ -674,7 +676,7 @@ type SecretBinding = { kind: 'record' } | { kind: 'env'; ref: string }
 - 表编辑：无键/视图只读，生成列不误编辑，Host 预览/客户端显示一致，事务应用/冲突回滚。
 - TaskCenter：导出/导入可刷新后按 id 继续看、进度/取消/失败可恢复；未重连时不丢结果。
 - TaskCenter 产物：完成文件刷新后仍可按 owner 下载、取消/失败不残留半成品、过期与删除真正回收文件；不同 owner 不能下载。
-- 可选 UI 包：`dataCenterUi` 注册的 Schema Diff 在独立 `dsh.client` 包中工作，插件卸载撤销全部贡献；无 `catalog.snapshot` 的产品不显示入口。
+- 可选 UI 包（随 Schema Diff 一起引入）：`dataCenterUi` 注册的 Schema Diff 在独立 `dsh.client` 包中工作，插件卸载撤销全部贡献；无 `catalog.snapshot` 的产品不显示入口。v2 首版无此项。
 - 键盘/可访问性/主题既有基线不回退；主链接、空态、错误态与中断态文案中英齐全。
 - 真实安装：核心 + 四个驱动 bundle 的 stage/install、只装核心、卸载一个驱动、重启 DSH 后新域生效；浏览器端无旧 bundle 缓存错误。
 
@@ -705,6 +707,7 @@ type SecretBinding = { kind: 'record' } | { kind: 'env'; ref: string }
 | Config 项（建议键） | 初始默认 | 允许范围 | 生效 | 超限/触发结果 |
 |---|---:|---:|---|---|
 | `connections.connectTimeoutMs` | 15 s | 1–120 s | 热 | 连接阶段报 `database/timeout`，不留下半开会话 |
+| `connections.closeTimeoutMs` | 3 s | 0.1–30 s | 热 | `session.close()` 超过即放弃等待：租约关闭、句柄进 zombie 列表，shutdown 再试一次后记录并放手；挂起的驱动永远不能钉住 run、槽位或卸载 |
 | `query.statementTimeoutMs` | 60 s | 0.1–3,600 s | 热 | 取消该语句；run 终态 `failed(error=timeout)`，状态不明则销毁会话 |
 | `query.runTimeoutMs` | 300 s | 1–3,600 s | 热，随 run 创建快照 | 到总 deadline 取消当前语句并终态 failed(timeout)；不继续后续语句 |
 | `query.cancelGraceMs` | 5 s | 0.1–30 s | 热，随取消创建快照 | 驱动未在该时间内确认结束则销毁会话，再发唯一终态；`release=destroyed` |

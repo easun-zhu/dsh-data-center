@@ -4,7 +4,7 @@
  * loading SQLite.
  */
 import type {
-  DeclaredFeature, DriverContribution, DriverId, DriverManifest, FeatureState, ProductId, ProductManifest,
+  DeclaredFeature, DriverContribution, DriverId, DriverManifest, ProductId, ProductManifest,
   SqlAuthoringProfile, StatementCategory,
 } from '@dsh-data-center/driver-sdk/wire'
 
@@ -86,6 +86,7 @@ export const authoring: SqlAuthoringProfile = Object.freeze({
   supportsDollarQuote: false,
   statementCategories,
   keywords,
+  literals: { booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text' } as const,
 })
 
 /**
@@ -116,6 +117,7 @@ export const productManifest: ProductManifest = {
       key: 'path',
       label: { zh: '数据库文件', en: 'Database file' },
       kind: 'path',
+      role: 'path',
       required: true,
       placeholder: ':memory: 或数据库文件路径',
       help: {
@@ -136,20 +138,6 @@ export const manifest: DriverManifest = {
   version: DRIVER_VERSION,
   label: driverLabel,
   products: [productManifest],
-}
-
-/** Feature-state map returned by `DriverSession.probe`; keys mirror the manifest declarations. */
-export function probeFeatureStates(): Readonly<Record<string, FeatureState>> {
-  return {
-    'query.execute': { state: 'supported' },
-    'query.cancel': { state: 'supported', limits: { mode: 'destroy-session' } },
-    'result.continue': { state: 'supported', limits: { mode: 'cursor' } },
-    'transaction.managed': { state: 'supported' },
-    'catalog.browse': { state: 'supported' },
-    'catalog.ddl': { state: 'supported' },
-    'catalog.search': { state: 'supported' },
-    'data.edit': { state: 'supported' },
-  }
 }
 
 export const contribution: DriverContribution = {

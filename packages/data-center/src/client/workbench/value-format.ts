@@ -1,21 +1,19 @@
 /** Pure formatting helpers restored for the richer read-only value viewer. */
 import type { CellValue } from '@dsh-data-center/driver-sdk/wire'
-import { clipboardValue, displayValue } from '@dsh-data-center/driver-sdk/cells'
+import { base64ToBytes, clipboardValue, displayValue } from '@dsh-data-center/driver-sdk/cells'
 import { jsonValueOf } from './copy-format.ts'
 
 export type ValueMode = 'text' | 'json' | 'hex' | 'image'
 export interface ValuePreview {
+  readonly kind: CellValue['kind']
   readonly text: string
   readonly bytes: Uint8Array
   readonly jsonAvailable: boolean
   readonly jsonValue?: unknown
   readonly imageMime?: string
 }
-function bytesFromBase64(base64: string): Uint8Array {
-  const binary = atob(base64); const bytes = new Uint8Array(binary.length)
-  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
-  return bytes
-}
+/** Text cells are JSON-parsed only up to this size; larger values stay text until copied explicitly. */
+const JSON_SNIFF_LIMIT = 256 * 1024
 export function sniffImageMime(bytes: Uint8Array): string | undefined {
   if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png'
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
@@ -27,20 +25,24 @@ export function sniffImageMime(bytes: Uint8Array): string | undefined {
 function jsonCandidate(cell: CellValue): { ok: boolean; value?: unknown } {
   if (cell.kind === 'json') return { ok: true, value: cell.value }
   if (cell.kind === 'array') return { ok: true, value: cell.value.map(jsonValueOf) }
-  if (cell.kind === 'null') return { ok: false }
-  try { return { ok: true, value: JSON.parse(clipboardValue(cell)) as unknown } } catch { return { ok: false } }
+  if (cell.kind === 'null' || cell.kind === 'bytes') return { ok: false }
+  const raw = clipboardValue(cell)
+  if (raw.length > JSON_SNIFF_LIMIT) return { ok: false }
+  const head = raw.trimStart()
+  if (!head.startsWith('{') && !head.startsWith('[')) return { ok: false }
+  try { return { ok: true, value: JSON.parse(head) as unknown } } catch { return { ok: false } }
 }
 export function previewValue(cell: CellValue): ValuePreview {
   const text = displayValue(cell)
-  const bytes = cell.kind === 'bytes' ? bytesFromBase64(cell.base64) : new TextEncoder().encode(clipboardValue(cell))
+  const bytes = cell.kind === 'bytes' ? base64ToBytes(cell.base64) : new TextEncoder().encode(clipboardValue(cell))
   const json = jsonCandidate(cell)
   const imageMime = cell.kind === 'bytes' ? sniffImageMime(bytes) : undefined
-  return { text, bytes, jsonAvailable: json.ok, ...(json.value === undefined ? {} : { jsonValue: json.value }), ...(imageMime === undefined ? {} : { imageMime }) }
+  return { kind: cell.kind, text, bytes, jsonAvailable: json.ok, ...(json.value === undefined ? {} : { jsonValue: json.value }), ...(imageMime === undefined ? {} : { imageMime }) }
 }
 export function initialMode(preview: ValuePreview): ValueMode {
   if (preview.imageMime !== undefined) return 'image'
   if (preview.jsonAvailable && typeof preview.jsonValue === 'object' && preview.jsonValue !== null) return 'json'
-  if (preview.bytes.length > 0 && preview.text.startsWith('bytes[')) return 'hex'
+  if (preview.kind === 'bytes') return 'hex'
   return 'text'
 }
 export function prettyJson(value: unknown): string { return JSON.stringify(value, null, 2) ?? '' }
@@ -96,7 +98,7 @@ export function buildJsonTree(value: unknown, limit = 500, maxDepth = 12): JsonT
   return { root, count, truncated }
 }
 export function copyPayload(cell: CellValue, what: 'value' | 'json' | 'hex'): string {
-  if (what === 'hex') return [...(cell.kind === 'bytes' ? bytesFromBase64(cell.base64) : new TextEncoder().encode(clipboardValue(cell)))].map((byte) => HEX[byte]).join('')
+  if (what === 'hex') return [...(cell.kind === 'bytes' ? base64ToBytes(cell.base64) : new TextEncoder().encode(clipboardValue(cell)))].map((byte) => HEX[byte]).join('')
   if (what === 'json') return cell.kind === 'json' ? prettyJson(cell.value) : JSON.stringify(jsonValueOf(cell), null, 2)
   return clipboardValue(cell)
 }

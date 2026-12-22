@@ -7,7 +7,7 @@ import type { Volatile } from '@deepseek-ai/cordis'
 import type { RuntimeLimitsView } from '../shared/types.ts'
 
 export interface RuntimeConfig {
-  readonly connections: { readonly connectTimeoutMs: number }
+  readonly connections: { readonly connectTimeoutMs: number; readonly closeTimeoutMs: number }
   readonly query: {
     readonly statementTimeoutMs: number
     readonly runTimeoutMs: number
@@ -37,6 +37,7 @@ export interface RuntimeConfig {
 
 export const CONFIG_RANGES = {
   'connections.connectTimeoutMs': [1_000, 120_000, 15_000],
+  'connections.closeTimeoutMs': [100, 30_000, 3_000],
   'query.statementTimeoutMs': [100, 3_600_000, 60_000],
   'query.runTimeoutMs': [1_000, 3_600_000, 300_000],
   'query.cancelGraceMs': [100, 30_000, 5_000],
@@ -71,7 +72,9 @@ function n(key: RangeKey) {
 }
 
 export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = Object.freeze({
-  connections: Object.freeze({ connectTimeoutMs: CONFIG_RANGES['connections.connectTimeoutMs'][2] }),
+  connections: Object.freeze({
+    connectTimeoutMs: CONFIG_RANGES['connections.connectTimeoutMs'][2], closeTimeoutMs: CONFIG_RANGES['connections.closeTimeoutMs'][2],
+  }),
   query: Object.freeze({
     statementTimeoutMs: CONFIG_RANGES['query.statementTimeoutMs'][2], runTimeoutMs: CONFIG_RANGES['query.runTimeoutMs'][2],
     cancelGraceMs: CONFIG_RANGES['query.cancelGraceMs'][2], maxActiveRuns: CONFIG_RANGES['query.maxActiveRuns'][2],
@@ -95,7 +98,7 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = Object.freeze({
 })
 
 export const RuntimeConfigSchema = Schema.object({
-  connections: Schema.object({ connectTimeoutMs: n('connections.connectTimeoutMs') }),
+  connections: Schema.object({ connectTimeoutMs: n('connections.connectTimeoutMs'), closeTimeoutMs: n('connections.closeTimeoutMs') }),
   query: Schema.object({
     statementTimeoutMs: n('query.statementTimeoutMs'), runTimeoutMs: n('query.runTimeoutMs'), cancelGraceMs: n('query.cancelGraceMs'),
     maxActiveRuns: n('query.maxActiveRuns'), maxQueuedRuns: n('query.maxQueuedRuns'), queueWaitTimeoutMs: n('query.queueWaitTimeoutMs'),

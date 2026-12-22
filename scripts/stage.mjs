@@ -1,15 +1,14 @@
 /**
- * Build installable folder copies for the core bundle and four DriverPacks. This never touches a
- * DSH profile; the output is only local packaging material.
+ * Build installable folder copies for the core bundle and every DriverPack (packages/driver-*).
+ * This never touches a DSH profile; the output is only local packaging material.
  */
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { discoverDriverDirs } from './packages.mjs'
 
 const packages = [
   { dir: 'packages/data-center', dest: 'stage/dsh-data-center' },
-  ...['mysql', 'postgres', 'sqlite', 'oracle'].map((name) => ({
-    dir: `packages/driver-${name}`, dest: `stage/dsh-data-center-driver-${name}`,
-  })),
+  ...discoverDriverDirs().map((dir) => ({ dir: `packages/${dir}`, dest: `stage/dsh-data-center-${dir}` })),
 ]
 
 for (const { dir, dest } of packages) {

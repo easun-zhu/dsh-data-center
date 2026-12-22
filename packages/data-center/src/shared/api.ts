@@ -14,20 +14,7 @@ export const API_VERSION = 1
 export const REMOTE_NAMESPACE = 'database'
 export const REMOTE_PACKAGE = 'dsh-data-center'
 
-export const ERROR_CODES = [
-  'database/bad-request', 'database/not-found', 'database/permission-denied', 'database/internal',
-  'database/busy', 'database/timeout', 'database/cancelled', 'database/driver',
-  'database/driver-unavailable', 'database/driver-api-incompatible', 'database/driver-manifest-invalid',
-  'database/product-not-found', 'database/target-stale', 'database/connection-not-found', 'database/credentials-unavailable',
-  'database/credentials-api-incompatible', 'database/secret-missing', 'database/unsupported',
-  'database/feature-unavailable', 'database/approval-required', 'database/approval-stale',
-  'database/policy-denied', 'database/tx-busy', 'database/tx-lost', 'database/events-resync-required',
-  'database/result-source-closed', 'database/result-busy', 'database/result-not-found', 'database/run-not-found',
-  'database/task-not-found', 'database/artifact-not-found', 'database/artifact-expired', 'database/artifact-quota',
-  'database/invalid-connection', 'database/already-exists', 'database/shutdown',
-  'database/row-key-required', 'database/row-key-invalid',
-] as const
-export type ErrorCode = (typeof ERROR_CODES)[number]
+export { ERROR_CODES, type ErrorCode } from './error-codes.ts'
 
 /**
  * Strongly typed function signatures. Implementations live in feature application services;
@@ -107,6 +94,11 @@ export interface RouteSpec {
   readonly key: keyof ApiFunctions
   readonly method: string
   readonly stream?: true
+  /**
+   * Audited actions: the Remote layer records actor, outcome, duration and error kind for these
+   * routes around the handler call, so no security-relevant call can forget its audit entry.
+   */
+  readonly audit?: string
   /** Serializable parameters in call order; the injected trailing signal is not listed. */
   readonly params: readonly RouteParameter[]
   /** Unary result schema, or stream item schema when stream is true. */
@@ -130,11 +122,11 @@ export const ROUTES = [
   { key: 'listConnectionSessions', method: 'listConnectionSessions', params: [], result: z.array(s.connectionSessionViewSchema) },
   { key: 'connectConnection', method: 'connectConnection', params: [{ name: 'connectionId', schema: idSchema() }, { name: 'expectedRevision', schema: z.number().int().nonnegative().optional() }], result: s.connectionSessionViewSchema },
   { key: 'disconnectConnection', method: 'disconnectConnection', params: [{ name: 'connectionId', schema: idSchema() }], result: z.undefined() },
-  { key: 'saveConnection', method: 'saveConnection', params: [{ name: 'input', schema: s.connectionSaveInputSchema }], result: s.connectionViewSchema },
-  { key: 'deleteConnection', method: 'deleteConnection', params: [{ name: 'connectionId', schema: idSchema() }], result: z.undefined() },
-  { key: 'testConnection', method: 'testConnection', params: [{ name: 'input', schema: s.connectionTestInputSchema }], result: s.connectionTestResultSchema },
-  { key: 'exportConnections', method: 'exportConnections', params: [], result: s.connectionsExportSchema },
-  { key: 'importConnections', method: 'importConnections', params: [{ name: 'file', schema: s.connectionsExportSchema }], result: z.array(s.connectionViewSchema) },
+  { key: 'saveConnection', method: 'saveConnection', audit: 'connection.save', params: [{ name: 'input', schema: s.connectionSaveInputSchema }], result: s.connectionViewSchema },
+  { key: 'deleteConnection', method: 'deleteConnection', audit: 'connection.delete', params: [{ name: 'connectionId', schema: idSchema() }], result: z.undefined() },
+  { key: 'testConnection', method: 'testConnection', audit: 'connection.test', params: [{ name: 'input', schema: s.connectionTestInputSchema }], result: s.connectionTestResultSchema },
+  { key: 'exportConnections', method: 'exportConnections', audit: 'connection.export', params: [], result: s.connectionsExportSchema },
+  { key: 'importConnections', method: 'importConnections', audit: 'connection.import', params: [{ name: 'file', schema: s.connectionsExportSchema }], result: z.array(s.connectionViewSchema) },
   { key: 'getCapabilities', method: 'getCapabilities', params: [{ name: 'target', schema: s.targetRequestSchema }], result: s.effectiveCapabilitiesSchema },
   { key: 'getTargetSnapshot', method: 'getTargetSnapshot', params: [{ name: 'target', schema: s.targetRequestSchema }], result: s.targetSnapshotSchema },
 
@@ -146,7 +138,7 @@ export const ROUTES = [
   { key: 'getRoutineSource', method: 'getRoutineSource', params: [{ name: 'req', schema: s.catalogRoutineSourceRequestSchema }], result: s.routineSourceSchema },
   { key: 'searchObjects', method: 'searchObjects', params: [{ name: 'req', schema: s.catalogSearchRequestSchema }], result: s.catalogSearchHitsSchema },
   { key: 'listServerSessions', method: 'listServerSessions', params: [{ name: 'req', schema: s.catalogListRequestSchema }], result: s.catalogSessionsSchema },
-  { key: 'killServerSession', method: 'killServerSession', params: [{ name: 'req', schema: s.serverSessionKillRequestSchema }], result: z.undefined() },
+  { key: 'killServerSession', method: 'killServerSession', audit: 'session.kill', params: [{ name: 'req', schema: s.serverSessionKillRequestSchema }], result: z.undefined() },
 
   { key: 'startRun', method: 'startRun', params: [{ name: 'req', schema: s.queryRunRequestSchema }], result: s.runStartSchema },
   { key: 'watchRun', method: 'watchRun', stream: true, params: [{ name: 'runId', schema: idSchema() }, { name: 'afterSeq', schema: afterSeqSchema() }], result: s.runEventSchema },
@@ -158,33 +150,33 @@ export const ROUTES = [
   { key: 'releaseRunResults', method: 'releaseRunResults', params: [{ name: 'runId', schema: idSchema() }], result: z.undefined() },
 
   { key: 'beginTransaction', method: 'beginTransaction', params: [{ name: 'req', schema: s.transactionBeginRequestSchema }], result: s.transactionViewSchema },
-  { key: 'commitTransaction', method: 'commitTransaction', params: [{ name: 'ref', schema: s.transactionRefSchema }], result: s.transactionViewSchema },
-  { key: 'rollbackTransaction', method: 'rollbackTransaction', params: [{ name: 'ref', schema: s.transactionRefSchema }], result: s.transactionViewSchema },
+  { key: 'commitTransaction', method: 'commitTransaction', audit: 'transaction.commit', params: [{ name: 'ref', schema: s.transactionRefSchema }], result: s.transactionViewSchema },
+  { key: 'rollbackTransaction', method: 'rollbackTransaction', audit: 'transaction.rollback', params: [{ name: 'ref', schema: s.transactionRefSchema }], result: s.transactionViewSchema },
   { key: 'listTransactions', method: 'listTransactions', params: [], result: z.array(s.transactionViewSchema) },
-  { key: 'explain', method: 'explain', params: [{ name: 'req', schema: s.explainRequestSchema }], result: s.explainResultSchema },
+  { key: 'explain', method: 'explain', audit: 'explain', params: [{ name: 'req', schema: s.explainRequestSchema }], result: s.explainResultSchema },
   { key: 'previewEdit', method: 'previewEdit', params: [{ name: 'req', schema: s.tableEditRequestSchema }], result: s.tableEditPreviewSchema },
   { key: 'previewEditBatch', method: 'previewEditBatch', params: [{ name: 'req', schema: s.tableEditBatchRequestSchema }], result: s.tableEditPreviewSchema },
-  { key: 'applyEdit', method: 'applyEdit', params: [{ name: 'req', schema: s.tableEditApplyRequestSchema }], result: s.tableEditApplyResultSchema },
+  { key: 'applyEdit', method: 'applyEdit', audit: 'edit.apply', params: [{ name: 'req', schema: s.tableEditApplyRequestSchema }], result: s.tableEditApplyResultSchema },
 
   { key: 'getPreferences', method: 'getPreferences', params: [], result: s.preferencesViewSchema },
   { key: 'savePreferences', method: 'savePreferences', params: [{ name: 'patch', schema: s.preferencesPatchSchema }], result: s.preferencesViewSchema },
   { key: 'listHistory', method: 'listHistory', params: [{ name: 'req', schema: s.historyListRequestSchema }], result: s.historyListSchema },
   { key: 'clearHistory', method: 'clearHistory', params: [], result: z.undefined() },
   { key: 'aiPolicy', method: 'aiPolicy', params: [], result: s.aiPolicySchema },
-  { key: 'updateAiPolicy', method: 'updateAiPolicy', params: [{ name: 'patch', schema: s.aiPolicyPatchSchema }], result: s.aiPolicySchema },
+  { key: 'updateAiPolicy', method: 'updateAiPolicy', audit: 'policy.update', params: [{ name: 'patch', schema: s.aiPolicyPatchSchema }], result: s.aiPolicySchema },
 
   { key: 'listSessionBindings', method: 'listSessionBindings', params: [{ name: 'sessionId', schema: idSchema() }], result: z.array(s.sessionBindingRecordSchema) },
-  { key: 'bindSession', method: 'bindSession', params: [{ name: 'input', schema: s.sessionBindingInputSchema }], result: s.sessionBindingRecordSchema },
-  { key: 'removeSessionBinding', method: 'removeSessionBinding', params: [{ name: 'sessionId', schema: idSchema() }, { name: 'connectionId', schema: idSchema() }], result: z.undefined() },
+  { key: 'bindSession', method: 'bindSession', audit: 'binding.bind', params: [{ name: 'input', schema: s.sessionBindingInputSchema }], result: s.sessionBindingRecordSchema },
+  { key: 'removeSessionBinding', method: 'removeSessionBinding', audit: 'binding.remove', params: [{ name: 'sessionId', schema: idSchema() }, { name: 'connectionId', schema: idSchema() }], result: z.undefined() },
 
-  { key: 'startExport', method: 'startExport', params: [{ name: 'req', schema: s.exportTaskRequestSchema }], result: s.taskViewSchema },
+  { key: 'startExport', method: 'startExport', audit: 'task.export.start', params: [{ name: 'req', schema: s.exportTaskRequestSchema }], result: s.taskViewSchema },
   { key: 'listTasks', method: 'listTasks', params: [], result: s.taskListSchema },
   { key: 'getTask', method: 'getTask', params: [{ name: 'req', schema: s.taskRequestSchema }], result: s.taskStatusViewSchema },
   { key: 'watchTask', method: 'watchTask', stream: true, params: [{ name: 'req', schema: s.taskWatchRequestSchema }], result: s.taskEventSchema },
-  { key: 'cancelTask', method: 'cancelTask', params: [{ name: 'req', schema: s.taskRequestSchema }], result: s.taskViewSchema },
+  { key: 'cancelTask', method: 'cancelTask', audit: 'task.cancel', params: [{ name: 'req', schema: s.taskRequestSchema }], result: s.taskViewSchema },
   { key: 'listTaskArtifacts', method: 'listTaskArtifacts', params: [{ name: 'req', schema: s.taskRequestSchema }], result: s.taskArtifactListSchema },
-  { key: 'deleteArtifact', method: 'deleteArtifact', params: [{ name: 'req', schema: s.taskArtifactDeleteRequestSchema }], result: z.undefined() },
-  { key: 'downloadArtifact', method: 'downloadArtifact', stream: true, params: [{ name: 'req', schema: s.downloadArtifactRequestSchema }], result: s.artifactChunkSchema },
+  { key: 'deleteArtifact', method: 'deleteArtifact', audit: 'artifact.delete', params: [{ name: 'req', schema: s.taskArtifactDeleteRequestSchema }], result: z.undefined() },
+  { key: 'downloadArtifact', method: 'downloadArtifact', audit: 'artifact.download', stream: true, params: [{ name: 'req', schema: s.downloadArtifactRequestSchema }], result: s.artifactChunkSchema },
 
   { key: 'diagnostics', method: 'diagnostics', params: [], result: s.diagnosticsViewSchema },
 ] as const satisfies readonly RouteSpec[]
@@ -203,5 +195,3 @@ export interface RemoteResult<T> {
 export interface StreamHandle<T> extends AsyncIterable<T> {
   dispose?(): void
 }
-
-export const STREAM_ROUTES = new Set<string>(ROUTES.filter((route) => 'stream' in route && route.stream === true).map((route) => route.key))

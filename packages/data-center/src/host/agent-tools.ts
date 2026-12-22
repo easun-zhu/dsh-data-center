@@ -32,7 +32,10 @@ interface PreparedManifest {
   readonly actor: OwnerRef
   readonly target: TargetRequest
   readonly binding: SessionBindingRecord
+  /** The resolved target without its secrets: the body re-resolves the target itself, so plaintext credentials never wait in memory for an approval. */
   readonly definition: ResolvedConnection
+  /** The exact SQL text that was classified; the body executes this and nothing else. */
+  readonly sql: string
   readonly slices: readonly SqlSlice[]
   readonly analyze: boolean
   readonly decision: 'allow' | 'ask'
@@ -144,29 +147,23 @@ export class AgentToolSet {
     return { kind: 'agent', id, sessionId: id }
   }
 
-  async #binding(kernel: RuntimeKernel, actor: Extract<OwnerRef, { kind: 'agent' }>, targetArg: string | undefined): Promise<{ binding: SessionBindingRecord; connection: ConnectionView; namespace: string[] | undefined }> {
+  async #binding(kernel: RuntimeKernel, actor: Extract<OwnerRef, { kind: 'agent' }>, targetArg: string | undefined): Promise<{ binding: SessionBindingRecord; connection: ConnectionView }> {
     const rows = kernel.bindings.list(actor.sessionId)
     if (rows.length === 0) throw new DomainError('database/permission-denied', 'No database connection is bound to this conversation. Ask the user to mention one with @ in the composer or bind one in the workbench.')
     const connections = await kernel.connectionService.list()
     const findByName = (name: string): ConnectionView | undefined => connections.find((connection) => connection.name === name || connection.id === name)
-    let requested = targetArg
-    let requestedNamespace: string[] | undefined
-    if (requested !== undefined && requested.includes('/')) {
-      const index = requested.lastIndexOf('/')
-      const name = requested.slice(0, index)
-      if (findByName(name) !== undefined) { requestedNamespace = [requested.slice(index + 1)]; requested = name }
-    }
-    const chosen = requested === undefined
+    // The model may only pick among the Host-bound connections; the namespace comes from the binding
+    // alone (the user narrows it with @connection/namespace), never from a model-supplied path.
+    const chosen = targetArg === undefined
       ? rows.find((binding) => binding.role === 'primary') ?? rows[0]
       : (() => {
-        const connection = findByName(requested)
-        return connection === undefined ? undefined : rows.find((binding) => binding.connectionId === connection.id)
-      })()
-    if (chosen === undefined) throw new DomainError('database/permission-denied', `The target "${requested ?? 'primary'}" is not bound to this conversation.`)
+          const connection = findByName(targetArg)
+          return connection === undefined ? undefined : rows.find((binding) => binding.connectionId === connection.id)
+        })()
+    if (chosen === undefined) throw new DomainError('database/permission-denied', `The target "${targetArg ?? 'primary'}" is not bound to this conversation.`)
     const connection = connections.find((candidate) => candidate.id === chosen.connectionId)
     if (connection === undefined) throw new DomainError('database/connection-not-found', `Connection "${chosen.connectionId}" was not found.`, { connectionId: chosen.connectionId })
-    const namespace = requestedNamespace ?? (chosen.namespace.length > 0 ? [...chosen.namespace] : undefined)
-    return { binding: chosen, connection, namespace }
+    return { binding: chosen, connection }
   }
 
   async #prepare(exec: ToolExecLike, tool: ToolName): Promise<PrepareResult> {
@@ -174,7 +171,7 @@ export class AgentToolSet {
     const actor = this.#actor(exec) as Extract<OwnerRef, { kind: 'agent' }>
     const args = argsOf(exec.arguments)
     const found = await this.#binding(kernel, actor, stringArg(args, 'target'))
-    const target: TargetRequest = { connectionId: found.binding.connectionId, ...(found.namespace === undefined ? {} : { namespace: found.namespace }), expectedRevision: found.connection.revision }
+    const target: TargetRequest = { connectionId: found.binding.connectionId, ...(found.binding.namespace.length === 0 ? {} : { namespace: [...found.binding.namespace] }), expectedRevision: found.connection.revision }
     const definition = await kernel.resolver.resolve(target, { bindingRole: found.binding.role })
     const policy = await kernel.policy.get()
     const capabilities = await kernel.capabilities.get(definition)
@@ -206,7 +203,7 @@ export class AgentToolSet {
     }
     const generationId = generationIdFor(definition)
     const core = {
-      tool, actor, target, binding: found.binding, definition, slices, analyze, policyRevision: policy.revision, generationId,
+      tool, actor, target, binding: found.binding, definition: { ...definition, secrets: Object.freeze({}) }, sql, slices, analyze, policyRevision: policy.revision, generationId,
     }
     // Digest only the security-relevant, stable fields. Never feed plaintext secrets (the definition
     // carries them for connect) into a value that may later be written to audit or logs.
@@ -230,21 +227,22 @@ export class AgentToolSet {
     this.#pending.delete(key)
     if (prior === undefined) throw toolError('database/approval-required', 'This tool call has no unconsumed Host-prepared manifest. Call it again so the approval gate can prepare it.')
     if (prior.tool !== tool || prior.expiresAt <= this.#now()) throw toolError('database/approval-stale', 'The prepared manifest is expired or belongs to another tool call.')
+    // The manifest was valid when it was frozen, so any preparation failure now is drift of the
+    // target, binding, policy or credentials: stale, never a second kind of refusal.
     let fresh: PrepareResult | undefined
     try { fresh = await this.#prepare(exec, tool) } catch (error) {
-      if (error instanceof PolicyDeny) throw toolError('database/approval-stale', `The target or policy changed after preparation: ${error.message}`)
-      throw error
+      const code = error instanceof PolicyDeny || (error as { code?: string }).code !== undefined ? (error as { code: string }).code : 'database/internal'
+      throw toolError('database/approval-stale', `The target, binding or policy changed after preparation (${code}): ${error instanceof Error ? error.message : String(error)}`)
     }
     if (fresh.manifest.digest !== prior.digest) throw toolError('database/approval-stale', 'The target, SQL, generation, binding or policy changed after preparation; call the tool again.')
     return prior
   }
 
-  async #execute(rawArgs: unknown, exec: ToolExecLike, tool: 'db_read' | 'db_execute'): Promise<unknown> {
+  /** The body ignores `rawArgs` on purpose: only the SQL frozen in the manifest is ever executed. */
+  async #execute(_rawArgs: unknown, exec: ToolExecLike, tool: 'db_read' | 'db_execute'): Promise<unknown> {
     const manifest = await this.#consume(exec, tool)
     const kernel = await this.#kernel()
-    const args = argsOf(rawArgs)
-    const sql = stringArg(args, 'sql') ?? ''
-    const started = await kernel.query.startRun({ target: manifest.target, sql, cancelOnDetach: false }, manifest.actor, { bindingRole: manifest.binding.role, approvalDigest: manifest.digest })
+    const started = await kernel.query.startRun({ target: manifest.target, sql: manifest.sql, cancelOnDetach: false }, manifest.actor, { bindingRole: manifest.binding.role, approvalDigest: manifest.digest })
     const snapshot = await kernel.supervisor.waitForTerminal(started.runId)
     return this.#runResult(kernel, snapshot, manifest)
   }
@@ -297,12 +295,11 @@ export class AgentToolSet {
     }
   }
 
-  async #explain(rawArgs: unknown, exec: ToolExecLike): Promise<unknown> {
+  async #explain(_rawArgs: unknown, exec: ToolExecLike): Promise<unknown> {
     const manifest = await this.#consume(exec, 'db_explain')
     const kernel = await this.#kernel()
-    const args = argsOf(rawArgs)
     const result = await kernel.explain.explain({
-      target: manifest.target, sql: stringArg(args, 'sql') ?? '', analyze: boolArg(args, 'analyze'),
+      target: manifest.target, sql: manifest.sql, analyze: manifest.analyze,
     })
     const connection = connectionMetaFor(kernel, manifest)
     const value: CanonicalExplainResult = {

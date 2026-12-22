@@ -1,6 +1,7 @@
 /** MySQL wire values → canonical CellValue, column metadata, and parameter encoding. */
 import type { CellValue, ColumnMetadata, JsonValue, LogicalType } from '@dsh-data-center/driver-sdk/wire'
 import type { ValueCodec } from '@dsh-data-center/driver-sdk/runtime'
+import { bytesFromBase64Cell, cellToPlainJson } from '@dsh-data-center/driver-sdk/cells'
 
 export interface FieldLike {
   readonly name: string
@@ -196,22 +197,6 @@ function normalizeJson(raw: unknown): JsonValue | undefined {
   try { return JSON.parse(JSON.stringify(raw)) as JsonValue } catch { return String(raw) }
 }
 
-export function plainJson(value: CellValue): JsonValue {
-  switch (value.kind) {
-    case 'null': return null
-    case 'bool': return value.value
-    case 'number': return value.value
-    case 'int64': { const n = Number(value.value); return Number.isSafeInteger(n) ? n : value.value }
-    case 'decimal': { const n = Number(value.value); return Number.isFinite(n) ? n : value.value }
-    case 'text': return value.value
-    case 'bytes': return Buffer.from(value.base64, 'base64').toString('utf8')
-    case 'temporal': return value.value
-    case 'json': return value.value
-    case 'array': return value.value.map((cell) => plainJson(cell))
-    case 'opaque': return value.display
-  }
-}
-
 export const valueCodec: ValueCodec = {
   decode(raw: unknown, column: Pick<ColumnMetadata, 'nativeType' | 'logicalType'>): CellValue {
     if (raw === null || raw === undefined) return { kind: 'null' }
@@ -277,10 +262,10 @@ export const valueCodec: ValueCodec = {
       case 'int64': return value.value
       case 'decimal': return value.value
       case 'text': return value.value
-      case 'bytes': return Buffer.from(value.base64, 'base64')
+      case 'bytes': return Buffer.from(bytesFromBase64Cell(value))
       case 'temporal': return value.value
       case 'json': return JSON.stringify(value.value)
-      case 'array': return JSON.stringify(value.value.map((entry) => plainJson(entry)))
+      case 'array': return JSON.stringify(value.value.map(cellToPlainJson))
       case 'opaque': return value.display
     }
   },

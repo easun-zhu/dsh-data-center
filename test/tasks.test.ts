@@ -29,7 +29,9 @@ test('export task streams from a continuation, writes an artifact, and can be do
     assert.ok(artifact.bytes > 0)
     let text = ''
     const controller = new AbortController()
-    for await (const chunk of env.kernel.tasks.download({ artifactId: artifact.id }, controller.signal)) {
+    const owner = { kind: 'user', id: 'local' } as const
+    await assert.rejects(() => (async () => { for await (const _ of env.kernel.tasks.download({ artifactId: artifact.id }, { kind: 'user', id: 'someone-else' }, controller.signal)) { /* empty */ } })(), (error: { code?: string }) => error.code === 'database/permission-denied', 'another owner cannot download the artifact')
+    for await (const chunk of env.kernel.tasks.download({ artifactId: artifact.id }, owner, controller.signal)) {
       text += Buffer.from(chunk.base64, 'base64').toString('utf8')
     }
     const lines = text.trimEnd().split('\n')
@@ -40,7 +42,7 @@ test('export task streams from a continuation, writes an artifact, and can be do
 
     await env.kernel.tasks.deleteArtifact(artifact.id)
     assert.equal(env.kernel.tasks.artifacts(started.id).length, 0)
-    await assert.rejects(() => (async () => { for await (const _ of env.kernel.tasks.download({ artifactId: artifact.id }, controller.signal)) { /* empty */ } })(), (error: { code?: string }) => error.code === 'database/artifact-not-found')
+    await assert.rejects(() => (async () => { for await (const _ of env.kernel.tasks.download({ artifactId: artifact.id }, owner, controller.signal)) { /* empty */ } })(), (error: { code?: string }) => error.code === 'database/artifact-not-found')
   } finally { await env.close() }
 })
 

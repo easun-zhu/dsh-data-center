@@ -1,19 +1,12 @@
 /**
  * Cordis entry for the first-party SQLite DriverPack. Only the dataCenterDrivers registry channel
- * is used; no DSH runtime package is imported here.
+ * is used; no DSH runtime package is imported here. Only manifest data is re-exported: the product
+ * runtime lives behind `contribution.load()` so importing this entry never touches node:sqlite.
  */
 import type { DriverRegistrar } from '@dsh-data-center/driver-sdk/wire'
 import { contribution } from './manifest.ts'
 
-export {
-  authoring, contribution, featureDeclarations, featureDeclarations as features, manifest, productManifest,
-  probeFeatureStates, statementCategories, keywords,
-} from './manifest.ts'
-export { createSqliteRuntime, sqliteRuntime } from './runtime.ts'
-export { buildEditPlan, createEditFacet } from './edit.ts'
-export { classifyError, SqliteDriverError } from './errors.ts'
-export { sqliteDialect, quoteIdentifier, literal } from './dialect.ts'
-export { sqliteValueCodec, logicalTypeForNativeType } from './values.ts'
+export { authoring, contribution, featureDeclarations, manifest, productManifest, statementCategories, keywords } from './manifest.ts'
 
 export interface DriverPackContext {
   effect<T>(callback: () => T): T

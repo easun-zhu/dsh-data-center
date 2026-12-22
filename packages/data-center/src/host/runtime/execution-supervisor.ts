@@ -1,9 +1,12 @@
 /**
- * ExecutionSupervisor owns every run worker, its ordered event journal and its terminal state.
- * RPC streams and tools are only subscribers: returning from a stream never runs resource cleanup.
+ * ExecutionSupervisor owns every run worker, its ordered event journal and its terminal state —
+ * interactive runs and task (export) runs alike. RPC streams and tools are only subscribers:
+ * returning from a stream never runs resource cleanup. A run either stores its final result in the
+ * ResultStore (interactive) or streams every batch to a task-owned sink (export); the lease,
+ * cancel, grace and terminal discipline are identical for both.
  */
 import { randomUUID } from 'node:crypto'
-import type { CellValue } from '@dsh-data-center/driver-sdk/wire'
+import { DRIVER_ERROR_KINDS, type CellValue, type DriverErrorKind } from '@dsh-data-center/driver-sdk/wire'
 import type {
   CancelReason, LeaseDisposition, OwnerRef, QueryRunOptions, ResultId, RiskLevel, RunCancelResult, RunEvent,
   RunFailure, RunId, RunSnapshot, RunStart, RunState, RunStatusView, StatementCategory, StatementSummary,
@@ -11,19 +14,31 @@ import type {
 } from '../../shared/types.ts'
 import { DomainError, driverFailure, errorMessage } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
-import { generationIdFor, type ConnectionManager, type Lease, type ResolvedConnection } from './connection-manager.ts'
+import { DeadlineScheduler, MAX_TIMER_MS, type DeadlineHandle } from './deadline.ts'
+import { generationIdFor, type ConnectionManager, type FenceReason, type Lease, type ResolvedConnection } from './connection-manager.ts'
 import type { ResultStore } from './result-store.ts'
 import type { ResultSourceManager } from './result-sources.ts'
 import type { TransactionManager, TransactionPermit } from './transactions.ts'
-import { withDeadline } from './deadline.ts'
 
 const MB = 1024 * 1024
+const STREAM_FETCH = 500
 
 export interface SupervisorStatement {
   readonly sql: string
   readonly category: StatementCategory
   readonly risk: RiskLevel
   readonly params?: readonly CellValue[]
+}
+
+/**
+ * Where a run's rows go. Interactive runs use the ResultStore (budgeted, continuable by the UI).
+ * A streaming run hands every batch to the sink and keeps fetching until the sink says stop or the
+ * cursor is exhausted; it never touches the ResultStore and leaves no continuable source behind.
+ */
+export type RunSink = { readonly kind: 'result-store' } | {
+  readonly kind: 'stream'
+  /** Consume one batch; resolve false to stop fetching (the cursor is then closed by the run). */
+  write(rows: readonly (readonly CellValue[])[], columns: readonly { readonly name: string }[]): Promise<boolean>
 }
 
 export interface SupervisorPlan {
@@ -33,6 +48,7 @@ export interface SupervisorPlan {
   readonly options: QueryRunOptions
   readonly transactionId?: TransactionId
   readonly approvalDigest?: string
+  readonly sink?: RunSink
 }
 
 type EventInput<E extends RunEvent = RunEvent> = E extends unknown ? Omit<E, 'seq' | 'runId' | 'at'> : never
@@ -67,10 +83,10 @@ interface RunRecord {
   terminal?: Extract<RunEvent, { type: 'run/terminal' }>
   abort: AbortController
   cancelReason?: CancelReason
-  cancelGraceTimer?: ReturnType<typeof setTimeout>
-  queueTimer?: ReturnType<typeof setTimeout>
-  runTimer?: ReturnType<typeof setTimeout>
-  statementTimer?: ReturnType<typeof setTimeout>
+  cancelGraceTimer?: DeadlineHandle
+  queueTimer?: DeadlineHandle
+  runTimer?: DeadlineHandle
+  statementTimer?: DeadlineHandle
   lease?: Lease
   txPermit?: TransactionPermit
   handedOff: boolean
@@ -92,7 +108,7 @@ function runFailureFromDomain(error: DomainError): RunFailure {
   const details = error.details as { kind?: unknown; driverCode?: unknown; sqlState?: unknown; retryable?: unknown }
   return {
     code: error.code, message: error.message,
-    ...(typeof details.kind === 'string' ? { kind: details.kind } : {}),
+    ...(typeof details.kind === 'string' && (DRIVER_ERROR_KINDS as readonly string[]).includes(details.kind) ? { kind: details.kind as DriverErrorKind } : {}),
     ...(typeof details.driverCode === 'string' ? { driverCode: details.driverCode } : {}),
     ...(typeof details.sqlState === 'string' ? { sqlState: details.sqlState } : {}),
     ...(typeof details.retryable === 'boolean' ? { retryable: details.retryable } : {}),
@@ -106,13 +122,14 @@ function failureOf(error: unknown): RunFailure {
 
 function cancellationFailure(reason: CancelReason): { readonly state: 'failed' | 'cancelled'; readonly failure: RunFailure } {
   switch (reason) {
-    case 'timeout': return { state: 'failed', failure: { code: 'database/timeout', message: 'The operation timed out.' } }
+    case 'timeout': return { state: 'failed', failure: { code: 'database/timeout', message: 'The statement or the run timed out.' } }
     case 'target-invalidated': return { state: 'failed', failure: { code: 'database/target-stale', message: 'The target changed while this run was active.' } }
     case 'shutdown': return { state: 'failed', failure: { code: 'database/shutdown', message: 'The database runtime was shut down.' } }
     case 'user': case 'client-disconnected': return { state: 'cancelled', failure: { code: 'database/cancelled', message: 'The run was cancelled.' } }
   }
 }
 
+/** Failures after which a transaction's state is unknown and must be lost rather than left open. */
 function isFatalDriverFailure(failure: RunFailure | undefined): boolean {
   if (failure === undefined) return false
   return failure.code === 'database/timeout' || failure.code === 'database/cancelled' || failure.code === 'database/shutdown'
@@ -127,6 +144,7 @@ export class ExecutionSupervisor {
   readonly #config: () => RuntimeConfig
   readonly #now: () => number
   readonly #logger: { warn?(message: string): void; error?(message: string): void }
+  readonly #scheduler: DeadlineScheduler
   readonly #runs = new Map<RunId, RunRecord>()
   readonly #queue: RunRecord[] = []
   readonly #workers = new Set<Promise<void>>()
@@ -136,7 +154,7 @@ export class ExecutionSupervisor {
   /** Application hooks (history/audit) attach here; failures never affect the terminal transition. */
   onTerminal?: (snapshot: RunSnapshot) => void | Promise<void>
 
-  constructor(connections: ConnectionManager, store: ResultStore, sources: ResultSourceManager, transactions: TransactionManager, config: () => RuntimeConfig, logger: { warn?(message: string): void; error?(message: string): void } = {}, now: () => number = Date.now) {
+  constructor(connections: ConnectionManager, store: ResultStore, sources: ResultSourceManager, transactions: TransactionManager, config: () => RuntimeConfig, scheduler: DeadlineScheduler, logger: { warn?(message: string): void; error?(message: string): void } = {}, now: () => number = Date.now) {
     this.#connections = connections
     this.#store = store
     this.#sources = sources
@@ -144,11 +162,19 @@ export class ExecutionSupervisor {
     this.#config = config
     this.#logger = logger
     this.#now = now
+    this.#scheduler = scheduler
   }
 
   startRun(plan: SupervisorPlan): Promise<RunStart> {
     if (this.#closed) return Promise.reject(new DomainError('database/shutdown', 'The database runtime is shutting down.'))
     if (plan.statements.length === 0) return Promise.reject(new DomainError('database/bad-request', 'A run needs at least one SQL statement.'))
+    const streaming = plan.sink?.kind === 'stream'
+    if (streaming && (plan.statements.length !== 1 || plan.transactionId !== undefined)) {
+      return Promise.reject(new DomainError('database/bad-request', 'A streaming run executes exactly one autocommit statement.'))
+    }
+    if (streaming && plan.definition.manifest.features['result.continue']?.available !== true) {
+      return Promise.reject(new DomainError('database/unsupported', 'This product cannot stream a result; it needs the result.continue capability.', { featureId: 'result.continue', reason: 'unsupported' }))
+    }
     const cfg = this.#config()
     if (this.#activeWorkers >= cfg.query.maxActiveRuns && this.#queue.length >= cfg.query.maxQueuedRuns) {
       return Promise.reject(new DomainError('database/busy', 'Too many active and queued runs.', { active: this.#activeWorkers, queued: this.#queue.length }))
@@ -175,7 +201,7 @@ export class ExecutionSupervisor {
       run.inQueue = true
       this.#queue.push(run)
       this.#counters.queued += 1
-      run.queueTimer = setTimeout(() => { void this.#queueTimedOut(run) }, cfg.query.queueWaitTimeoutMs)
+      run.queueTimer = this.#scheduler.setTimeout(() => { void this.#queueTimedOut(run) }, cfg.query.queueWaitTimeoutMs)
     }
     return Promise.resolve({ runId: id, state: run.inQueue ? 'queued' : 'running' })
   }
@@ -183,14 +209,16 @@ export class ExecutionSupervisor {
   #launch(run: RunRecord): void {
     run.inQueue = false
     run.launched = true
-    if (run.queueTimer !== undefined) { clearTimeout(run.queueTimer); run.queueTimer = undefined }
+    run.queueTimer?.clear()
+    run.queueTimer = undefined
     this.#activeWorkers += 1
     this.#counters.started += 1
     const worker = this.#execute(run).catch((error) => {
       // #execute handles normal errors itself; this is a last-resort failure of the supervisor.
       this.#logger.error?.(`db.run.worker-failed: ${errorMessage(error)}`)
       if (run.terminal === undefined) {
-        this.#terminalize(run, 'failed', run.handedOff ? 'held-for-result-feed' : 'destroyed', { code: 'database/internal', message: errorMessage(error) })
+        void this.#sources.invalidateResults(run.resultIds, 'closed').catch(() => undefined)
+        this.#terminalize(run, 'failed', 'destroyed', { code: 'database/internal', message: errorMessage(error) })
       }
     }).finally(() => { this.#workers.delete(worker) })
     this.#workers.add(worker)
@@ -211,7 +239,6 @@ export class ExecutionSupervisor {
     if (run.state !== 'queued' || run.terminal !== undefined) return
     const index = this.#queue.indexOf(run)
     if (index >= 0) this.#queue.splice(index, 1)
-    run.state = 'queued'
     this.#terminalize(run, 'failed', 'released', { code: 'database/busy', message: 'Timed out waiting for a run slot.' })
   }
 
@@ -223,7 +250,8 @@ export class ExecutionSupervisor {
       run.state = 'running'
       run.startedAt = this.#now()
       this.#emit(run, { type: 'run/started', generationId: run.generationId })
-      run.runTimer = setTimeout(() => { void this.#requestCancel(run, 'timeout') }, run.plan.options.runTimeoutMs)
+      // A plan may opt out of the run deadline by asking for more than any timer can represent.
+      if (run.plan.options.runTimeoutMs < MAX_TIMER_MS) run.runTimer = this.#scheduler.setTimeout(() => { void this.#requestCancel(run, 'timeout') }, run.plan.options.runTimeoutMs)
 
       if (run.plan.transactionId !== undefined) {
         const permit = await this.#transactions.checkout(run.plan.transactionId, run.abort.signal)
@@ -247,21 +275,23 @@ export class ExecutionSupervisor {
         summary.status = 'running'
         const started = this.#now()
         this.#emit(run, { type: 'statement/started', index })
-        run.statementTimer = setTimeout(() => { void this.#requestCancel(run, 'timeout') }, run.plan.options.statementTimeoutMs)
+        run.statementTimer = this.#scheduler.setTimeout(() => { void this.#requestCancel(run, 'timeout') }, run.plan.options.statementTimeoutMs)
         const isLast = index === run.plan.statements.length - 1
+        const streaming = run.plan.sink?.kind === 'stream'
         const continuable = isLast && run.plan.transactionId === undefined && run.plan.definition.manifest.features['result.continue']?.available === true
         let outcome
         try {
           outcome = await Promise.race([
             this.#connections.execute(lease, {
               sql: planned.sql, ...(planned.params === undefined ? {} : { params: planned.params }),
-              maxRows: Math.min(run.plan.options.maxRows, run.plan.options.fetchSize), fetchSize: run.plan.options.fetchSize, offset: 0,
+              maxRows: streaming ? STREAM_FETCH : Math.min(run.plan.options.maxRows, run.plan.options.fetchSize), fetchSize: streaming ? STREAM_FETCH : run.plan.options.fetchSize, offset: 0,
               continuable, signal: run.abort.signal,
             }),
             run.forceCancel.then(() => { throw new CancellationSignal() }),
           ])
         } finally {
-          if (run.statementTimer !== undefined) { clearTimeout(run.statementTimer); run.statementTimer = undefined }
+          run.statementTimer?.clear()
+          run.statementTimer = undefined
         }
         if (run.cancelReason !== undefined) {
           if (outcome.continuation) await this.#connections.continuationFacet(lease)?.close().catch(() => undefined)
@@ -271,7 +301,11 @@ export class ExecutionSupervisor {
         summary.durationMs = this.#now() - started
         if (outcome.affectedRows !== undefined) summary.affectedRows = outcome.affectedRows
         summary.rowCount = outcome.rows.length
-        if (outcome.columns.length > 0) {
+        if (streaming && outcome.columns.length > 0 && isLast) {
+          summary.rowCount = await this.#stream(run, lease, outcome)
+          // Cancellation may have been requested while batches were streaming; never report it as a completion.
+          if (run.cancelReason !== undefined) throw new CancellationSignal()
+        } else if (outcome.columns.length > 0) {
           const result = this.#store.create({
             runId: run.id, statementIndex: index, columns: outcome.columns, scope: run.target, generationId: run.generationId,
             ...(outcome.affectedRows === undefined ? {} : { affectedRows: outcome.affectedRows }),
@@ -320,7 +354,7 @@ export class ExecutionSupervisor {
           })
         } else {
           this.#emit(run, {
-            type: 'statement/completed', index, status: 'completed', rowCount: 0, hasMore: false, truncated: [],
+            type: 'statement/completed', index, status: 'completed', rowCount: summary.rowCount, hasMore: false, truncated: [],
             ...(outcome.affectedRows === undefined ? {} : { affectedRows: outcome.affectedRows }),
           })
         }
@@ -337,14 +371,14 @@ export class ExecutionSupervisor {
       }
       this.#markCurrentFailed(run, failure)
       if (run.plan.transactionId !== undefined && isFatalDriverFailure(failure)) {
-        await this.#transactions.lose(run.plan.transactionId, failure).catch((loseError) => { this.#logger.warn?.(`db.tx.lose-failed: ${errorMessage(loseError)}`) })
+        await this.#transactions.lose(run.plan.transactionId, failure, run.cancelReason ?? 'target-invalidated').catch((loseError) => { this.#logger.warn?.(`db.tx.lose-failed: ${errorMessage(loseError)}`) })
       }
     }
     try {
       run.finishing = true
-      if (run.runTimer !== undefined) clearTimeout(run.runTimer)
-      if (run.statementTimer !== undefined) clearTimeout(run.statementTimer)
-      if (run.cancelGraceTimer !== undefined) clearTimeout(run.cancelGraceTimer)
+      run.runTimer?.clear()
+      run.statementTimer?.clear()
+      run.cancelGraceTimer?.clear()
       for (const summary of run.statements) {
         if (summary.status === 'pending') summary.status = 'skipped'
         if (summary.status === 'running') { summary.status = 'failed'; summary.error = failure }
@@ -356,15 +390,49 @@ export class ExecutionSupervisor {
       } else if (run.lease !== undefined) {
         const lease = run.lease
         run.lease = undefined
-        disposition = run.forcedCancel || (run.plan.transactionId !== undefined && isFatalDriverFailure(failure)) || (terminalState === 'failed' && isFatalDriverFailure(failure)) ? 'destroyed' : 'released'
+        disposition = run.forcedCancel || (terminalState === 'failed' && isFatalDriverFailure(failure)) ? 'destroyed' : 'released'
+        // Bounded by the ConnectionManager: a driver that cannot close never pins this worker.
         await this.#connections.release(lease, disposition)
+      }
+      // A failed or cancelled run never keeps a continuable source, even if the handoff already happened.
+      if (run.handedOff && terminalState !== 'completed') {
+        await this.#sources.invalidateResults(run.resultIds, 'closed').catch(() => undefined)
+        run.handedOff = false
+        disposition = 'destroyed'
       }
       if (run.handedOff) disposition = 'held-for-result-feed'
       this.#terminalize(run, terminalState, disposition, failure)
     } catch (error) {
       this.#logger.error?.(`db.run.finish-failed: ${errorMessage(error)}`)
-      if (run.terminal === undefined) this.#terminalize(run, 'failed', 'destroyed', { code: 'database/internal', message: errorMessage(error) })
+      if (run.terminal === undefined) {
+        void this.#sources.invalidateResults(run.resultIds, 'closed').catch(() => undefined)
+        this.#terminalize(run, 'failed', 'destroyed', { code: 'database/internal', message: errorMessage(error) })
+      }
     }
+  }
+
+  /** Stream every remaining batch to the sink; the cursor is always closed here, never handed off. Returns the total row count. */
+  async #stream(run: RunRecord, lease: Lease, first: { readonly rows: readonly (readonly CellValue[])[]; readonly hasMore: boolean; readonly columns: readonly { readonly name: string }[] }): Promise<number> {
+    const sink = run.plan.sink
+    if (sink?.kind !== 'stream') throw new DomainError('database/internal', 'Streaming run without a sink.')
+    let total = first.rows.length
+    let more = await sink.write(first.rows, first.columns)
+    let hasMore = first.hasMore
+    const facet = this.#connections.continuationFacet(lease)
+    try {
+      while (more && hasMore && run.cancelReason === undefined) {
+        if (facet === undefined) throw new DomainError('database/unsupported', 'The driver did not provide a continuation source for streaming.', { featureId: 'result.continue', reason: 'unsupported' })
+        const chunk = await Promise.race([
+          this.#connections.use(lease, () => facet.fetch({ maxRows: STREAM_FETCH, fetchSize: STREAM_FETCH, signal: run.abort.signal })),
+          run.forceCancel.then(() => { throw new CancellationSignal() }),
+        ])
+        if (chunk.rows.length > 0) { total += chunk.rows.length; more = await sink.write(chunk.rows, first.columns) }
+        hasMore = chunk.hasMore && chunk.rows.length > 0
+      }
+    } finally {
+      if (facet !== undefined) await facet.close().catch((error) => { this.#logger.warn?.(`db.result.cursor-close-failed: ${errorMessage(error)}`) })
+    }
+    return total
   }
 
   #markCurrentFailed(run: RunRecord, failure: RunFailure): void {
@@ -402,7 +470,8 @@ export class ExecutionSupervisor {
     run.terminal = terminal
     run.events.push(terminal)
     this.#trimEvents(run)
-    if (run.queueTimer !== undefined) { clearTimeout(run.queueTimer); run.queueTimer = undefined }
+    run.queueTimer?.clear()
+    run.queueTimer = undefined
     for (const wake of [...run.notify]) wake()
     if (state === 'completed') this.#counters.completed += 1
     else if (state === 'cancelled') this.#counters.cancelled += 1
@@ -484,6 +553,7 @@ export class ExecutionSupervisor {
       this.#terminalize(run, cancel.state, 'released', cancel.failure)
       return { accepted: true, state: run.state }
     }
+    if (run.finishing) return { accepted: false, state: run.state }
     void this.#requestCancel(run, reason)
     return { accepted: true, state: run.state }
   }
@@ -498,20 +568,19 @@ export class ExecutionSupervisor {
   }
 
   async #requestCancel(run: RunRecord, reason: CancelReason): Promise<void> {
-    if (run.terminal !== undefined) return
-    if (run.finishing) return
+    if (run.terminal !== undefined || run.finishing) return
     if (run.cancelReason === undefined) {
       run.cancelReason = reason
       run.state = 'stopping'
       this.#emit(run, { type: 'run/stopping', reason })
       run.abort.abort()
       if (run.plan.transactionId !== undefined) {
-        void this.#transactions.lose(run.plan.transactionId, cancellationFailure(reason).failure).catch(() => undefined)
+        void this.#transactions.lose(run.plan.transactionId, cancellationFailure(reason).failure, reason).catch(() => undefined)
       } else if (run.lease !== undefined) {
         this.#connections.fenceLease(run.lease, reason)
       }
       const grace = Math.max(1, run.plan.options.cancelGraceMs)
-      run.cancelGraceTimer = setTimeout(() => { void this.#forceCancel(run) }, grace)
+      run.cancelGraceTimer = this.#scheduler.setTimeout(() => { void this.#forceCancel(run) }, grace)
     }
   }
 
@@ -548,12 +617,13 @@ export class ExecutionSupervisor {
     }
   }
 
+  /** Bounded: cancel everything, wait for the grace plus one close, and never throw. */
   async shutdown(): Promise<void> {
     if (this.#closed) return
     this.#closed = true
+    const failure: RunFailure = { code: 'database/shutdown', message: 'The database runtime was shut down.' }
     for (const queued of [...this.#queue]) {
       if (queued.terminal === undefined) {
-        const failure: RunFailure = { code: 'database/shutdown', message: 'The database runtime was shut down.' }
         this.#markCurrentFailed(queued, failure)
         this.#terminalize(queued, 'failed', 'released', failure)
       }
@@ -561,13 +631,17 @@ export class ExecutionSupervisor {
     this.#queue.length = 0
     const active = [...this.#runs.values()].filter((run) => run.terminal === undefined)
     await Promise.all(active.map((run) => this.#requestCancel(run, 'shutdown')))
-    await withDeadline(Promise.allSettled(active.map((run) => run.terminalPromise)), this.#config().query.cancelGraceMs + 1_500)
-    await Promise.allSettled([...this.#workers])
+    const cfg = this.#config()
+    const budget = cfg.query.cancelGraceMs + cfg.connections.closeTimeoutMs * 2
+    const settled = await this.#scheduler.race(Promise.allSettled([...this.#workers]), budget)
+    if (!settled.ok) this.#logger.error?.(`db.shutdown.workers-timeout: ${this.#workers.size} run worker(s) did not settle within ${budget} ms; their sessions are destroyed by the connection manager`)
     for (const run of this.#runs.values()) {
-      if (run.queueTimer !== undefined) clearTimeout(run.queueTimer)
-      if (run.runTimer !== undefined) clearTimeout(run.runTimer)
-      if (run.statementTimer !== undefined) clearTimeout(run.statementTimer)
-      if (run.cancelGraceTimer !== undefined) clearTimeout(run.cancelGraceTimer)
+      run.queueTimer?.clear()
+      run.runTimer?.clear()
+      run.statementTimer?.clear()
+      run.cancelGraceTimer?.clear()
     }
   }
 }
+
+export type { FenceReason }

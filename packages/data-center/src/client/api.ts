@@ -26,20 +26,3 @@ export function shortCode(error: UiError | undefined | null): string {
   if (error === undefined || error === null) return ''
   return error.code.startsWith('database/') ? error.code.slice('database/'.length) : error.code
 }
-
-export function isCode(error: UiError | undefined | null, code: string): boolean {
-  return shortCode(error) === code
-}
-
-export function isTargetProblem(error: UiError | undefined | null): boolean {
-  const code = shortCode(error)
-  return code === 'target-stale' || code === 'connection-not-found'
-}
-
-export function errorLine(error: UiError): string {
-  return `[${error.code}] ${error.message}`
-}
-
-export function validationError(message: string): UiError {
-  return { code: 'client/validation', message }
-}

@@ -40,6 +40,10 @@ export function createSessionAdminFacet(run: QueryRunner, currentPid: number): S
       if (!Number.isInteger(pid) || pid <= 0) {
         throw makeDriverError('unsupported', 'A PostgreSQL session id must be a positive integer backend PID.', { driverCode: 'DC_INVALID_SESSION_ID', retryable: false })
       }
+      // Terminating our own backend would destroy the session the workbench is running in.
+      if (pid === currentPid) {
+        throw makeDriverError('permission', 'The workbench cannot terminate its own session through session administration.', { driverCode: 'DC_SELF_KILL', retryable: false })
+      }
       const result = await run.query('SELECT pg_terminate_backend($1)', [pid], signal)
       if (result.rows[0]?.[0] !== true) {
         throw makeDriverError('permission', 'PostgreSQL did not terminate the requested session (pg_terminate_backend returned false); it may have ended already or the account may lack permission.', { driverCode: 'DC_SESSION_NOT_TERMINATED', retryable: false })

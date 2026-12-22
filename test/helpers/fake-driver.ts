@@ -15,11 +15,15 @@ export interface FakeBehavior {
   readonly ignoreCancel?: boolean
   readonly failWith?: Error
   readonly closeHangs?: boolean
+  /** The dial never settles (and ignores its signal): exercises the connect timeout and late-close paths. */
+  readonly connectHangs?: boolean
   readonly probeFail?: boolean
   readonly rows?: number
   readonly serverSessions?: readonly ServerSession[]
   readonly killSessionError?: Error
   readonly failOnExecuteCall?: number
+  /** Vendor code carried by the failOnExecuteCall error; the fake classifier maps it like a real driver. */
+  readonly failWithCode?: string
   readonly describe?: Partial<ObjectDescription>
   readonly plan?: PlanOutcome
 }
@@ -34,6 +38,7 @@ const AUTHORING = {
     ALTER: 'alter' as const, DROP: 'drop' as const, BEGIN: 'transaction' as const, COMMIT: 'transaction' as const, ROLLBACK: 'transaction' as const,
   },
   keywords: ['SELECT', 'FROM', 'WHERE', 'INSERT', 'UPDATE', 'DELETE', 'BEGIN', 'COMMIT', 'ROLLBACK'],
+  literals: { booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text' } as const,
 }
 
 export interface FakeDriverState {
@@ -48,7 +53,7 @@ export function createFakeDriver(productId = 'fake', behavior: FakeBehavior = {}
     products: [{
       id: productId as never, label: { zh: '测试产品', en: 'Fake product' }, namespaces: [{ key: 'database', label: '数据库' }],
       fields: [
-        { key: 'host', label: 'Host', kind: 'text', default: 'localhost', required: true },
+        { key: 'host', label: 'Host', kind: 'text', role: 'host', default: 'localhost', required: true },
         { key: 'port', label: 'Port', kind: 'integer', default: 1234, min: 1, max: 65535 },
       ],
       secretSlots: [{ key: 'password', label: 'Password', required: false }], authoring: AUTHORING,
@@ -109,6 +114,7 @@ export class FakeRuntime implements ProductRuntime {
   constructor(productId = 'fake', behavior: FakeBehavior = {}) { this.#productId = productId; this.#behavior = behavior }
   async validateConnection(input: ConnectionDraft) { return input.options.host === 'invalid' ? [{ path: 'host', message: 'invalid host' }] : [] }
   async connect(request: ConnectRequest): Promise<DriverSession> {
+    if (this.#behavior.connectHangs === true) return await new Promise<DriverSession>(() => undefined)
     const session = new FakeSession(request, this.#productId, this.#behavior, this.killedSessionIds)
     this.opened.push(session)
     return session
@@ -120,6 +126,7 @@ export class FakeRuntime implements ProductRuntime {
     if (candidate?.code === '23505') return { kind: 'constraint', message, driverCode: candidate.code, retryable: false }
     if (candidate?.code === '233' || candidate?.code === '08006') return { kind: 'disconnect', message, driverCode: candidate.code, retryable: false }
     if (candidate?.code === '42601') return { kind: 'syntax', message, driverCode: candidate.code, retryable: false }
+    if (candidate?.code === '42P01') return { kind: 'not-found', message, driverCode: candidate.code, retryable: false }
     return { kind: 'unknown', message, retryable: false }
   }
 }
@@ -203,7 +210,7 @@ export class FakeSession implements DriverSession {
     this.executed.push(request)
     this.executeCalls += 1
     if (this.closed) throw new Error('The session is closed.')
-    if (this.behavior.failOnExecuteCall === this.executeCalls) throw Object.assign(new Error('fake execute failed'), { code: '42601' })
+    if (this.behavior.failOnExecuteCall === this.executeCalls) throw Object.assign(new Error('fake execute failed'), { code: this.behavior.failWithCode ?? '42601' })
     if (this.behavior.failWith !== undefined) throw this.behavior.failWith
     const sql = request.sql.trim()
     if (sql === 'HANG') return await new Promise<StatementOutcome>(() => undefined)

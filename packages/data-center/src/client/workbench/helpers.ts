@@ -1,8 +1,15 @@
 /** Small pure helpers shared by the v2 workbench views. No DOM access, no Node builtins. */
 import type {
-  EffectiveCapabilities, FeatureState, JsonObject, LocalizedText, ProductManifest,
+  EffectiveCapabilities, FeatureState, JsonObject, LocalizedText, ObjectKind, ProductManifest,
 } from '@dsh-data-center/driver-sdk/wire'
 import type { ConnectionView, DriverCatalogView as CatalogView, TargetRequest } from '../../shared/types.ts'
+import { addressSummary } from './connection-address.ts'
+
+/** Tab title from the first non-empty SQL line; keeps the current (or a numbered) fallback when empty. */
+export function titleOf(text: string, fallback: string): string {
+  const line = text.split('\n').find((candidate) => candidate.trim() !== '')?.trim() ?? ''
+  return line === '' ? fallback : line.slice(0, 48)
+}
 
 /** The SDK's `localized()` lives in the runtime wire module; the browser only imports wire types. */
 export function localized(text: LocalizedText | undefined, language = 'zh'): string {
@@ -54,8 +61,11 @@ export function targetFromConnection(connection: ConnectionView, drivers: Catalo
   }
 }
 
-export function featureOf(capabilities: EffectiveCapabilities | undefined, id: string): FeatureState | undefined {
-  return capabilities?.features[id]
+/** One address line for a connection (sidebar rows, status bar, detail headers): manifest roles first, product label last. */
+export function connectionAddress(connection: Pick<ConnectionView, 'options' | 'driverId' | 'productId' | 'productLabel'>, drivers: CatalogView): string {
+  const manifest = manifestFor(drivers, connection.driverId, connection.productId)
+  const fallback = connection.productLabel ?? productLabelOf(drivers, connection.driverId, connection.productId)
+  return addressSummary(connection.options, manifest, fallback)
 }
 
 export function isSupported(capabilities: EffectiveCapabilities | undefined, id: string): boolean {
@@ -78,6 +88,35 @@ export function featureReason(feature: FeatureState | undefined, language = 'zh'
   const message = localized(feature.message, language)
   const base = REASONS[feature.reason] ?? feature.reason
   return message === '' || message === base ? base : `${base}：${message}`
+}
+
+/** Chinese labels for catalog object kinds; unknown kinds keep their raw name. */
+export function objectKindLabel(kind: string): string {
+  switch (kind) {
+    case 'table': return '表'
+    case 'view': return '视图'
+    case 'materialized-view': return '物化视图'
+    case 'procedure': return '存储过程'
+    case 'function': return '函数'
+    default: return kind
+  }
+}
+
+/** One-letter glyph for compact object lists (search hits). */
+export function objectKindGlyph(kind: string): string {
+  switch (kind) {
+    case 'table': return 'T'
+    case 'view': return 'V'
+    case 'materialized-view': return 'M'
+    case 'procedure': return 'P'
+    case 'function': return 'F'
+    default: return 'O'
+  }
+}
+
+/** Stable identity of a catalog object reference inside one namespace listing. */
+export function objectInfoKey(kind: ObjectKind | string, schema: string | undefined, name: string): string {
+  return `${kind}.${schema ?? ''}.${name}`
 }
 
 export function formatClock(value: number): string {
@@ -111,16 +150,4 @@ export function newId(prefix: string): string {
   const cryptoLike = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto
   const random = cryptoLike?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
   return `${prefix}-${random}`
-}
-
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
-
-export function cloneJson<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T
-}
-
-export function stripId<T extends { readonly id: string }>(items: readonly T[], id: string): T[] {
-  return items.filter((item) => item.id !== id)
 }

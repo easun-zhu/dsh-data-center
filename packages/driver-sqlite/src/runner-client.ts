@@ -4,8 +4,9 @@ import { existsSync } from 'node:fs'
 import type {
   RunnerCloseReply, RunnerErrorPayload, RunnerOkReply, RunnerOpenReply, RunnerReply, RunnerRequest,
 } from './protocol.ts'
+import { settleWithin } from '@dsh-data-center/driver-sdk/runtime'
 import {
-  SqliteDriverError, cancellationError, disconnectedError, sessionClosedError, timeoutError,
+  DriverFault, cancellationError, disconnectedError, sessionClosedError, timeoutError,
 } from './errors.ts'
 
 export class RunnerClientError extends Error {
@@ -32,13 +33,12 @@ interface RunnerScript { readonly url: URL; readonly execArgv: string[] }
 export function resolveRunnerScript(): RunnerScript {
   const here = new URL('./', import.meta.url)
   const candidates: RunnerScript[] = [
-    { url: new URL('runner.js', here), execArgv: ['--no-warnings'] },
     { url: new URL('sqlite-runner.js', here), execArgv: ['--no-warnings'] },
     { url: new URL('runner.ts', here), execArgv: ['--no-warnings', '--experimental-strip-types'] },
     { url: new URL('../src/runner.ts', here), execArgv: ['--no-warnings', '--experimental-strip-types'] },
   ]
   for (const candidate of candidates) if (existsSync(candidate.url)) return candidate
-  throw new SqliteDriverError('unknown', 'The SQLite runner script was not found next to the driver bundle.', {
+  throw new DriverFault('unknown', 'The SQLite runner script was not found next to the driver bundle.', {
     driverCode: 'DC_RUNNER_NOT_FOUND', retryable: false,
   })
 }
@@ -157,20 +157,7 @@ export class RunnerClient {
     if (this.#exited) return Promise.resolve(true)
     const exitPromise = this.#exitPromise
     if (exitPromise === undefined) return Promise.resolve(true)
-    return new Promise<boolean>((resolve) => {
-      let settled = false
-      const timer = setTimeout(() => {
-        if (settled) return
-        settled = true
-        resolve(false)
-      }, Math.max(1, milliseconds))
-      void exitPromise.then(() => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        resolve(true)
-      })
-    })
+    return settleWithin(exitPromise, milliseconds)
   }
 
   /** Force-stop the runner. Pending requests reject with `error` at once; the process is awaited. */
@@ -243,7 +230,7 @@ export async function openRunnerClient(options: OpenRunnerOptions): Promise<{ cl
     ? Math.floor(options.connectMs) : 15000
   const client = new RunnerClient()
   let timedOut = false
-  const timeout = (): SqliteDriverError => timeoutError(`The SQLite connection timed out after ${connectMs} ms.`)
+  const timeout = (): DriverFault => timeoutError(`The SQLite connection timed out after ${connectMs} ms.`)
   const onAbort = (): void => {
     const aborted = isTimeoutReason(options.signal?.reason) ? timeout() : cancellationError('connect')
     void client.kill(aborted).catch(() => undefined)

@@ -1,10 +1,12 @@
 /** Browser half entry: generated v2 Remote descriptors, the restored workbench, settings and embedded AI slot. */
-import { createElement, type ReactNode } from 'react'
+import { createElement, useEffect, useMemo, type ReactNode } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import { createDatabaseApi, databaseContribution, type DatabaseApi, type RemoteLike } from './generated-api.ts'
+import { createPreferencesStore } from './store/preferencesStore.ts'
 import { WORKBENCH_STYLES, WORKBENCH_STYLE_ID } from './styles.ts'
 import { Workbench } from './workbench/Workbench.tsx'
 import { ErrorBoundary } from './workbench/ErrorBoundary.tsx'
+import { SettingsView } from './workbench/SettingsView.tsx'
 import { EmbeddedConversationEntry, type AiSessionServices, type RenderConversationSlot, type SessionProviderLike, type SessionReferenceLike, type WorkspaceItem } from './workbench/AiPanel.tsx'
 import {
   COLUMN_COPY_FORMATS, ROW_COPY_FORMATS, connectionMenuActions, gridMenuActionsFor, type ContextMenusLike, type ContextMenuTargetMap, type MenuAction, type OpenContextMenu,
@@ -29,6 +31,7 @@ interface ScopeLike {
 interface RemoteAccessLike { whenAccess(action: string, install: () => Iterator<unknown>): unknown }
 
 const CONVERSATION_SLOT = 'database.ai.conversation'
+const EMPTY_WORKSPACE = { schemaVersion: 1 as const, tabs: [], activeTabId: null }
 
 /** DSH session / workspace services, when mounted: the embedded AI pane needs sessions, uiWorkspace and the Workspace list. */
 function sessionServicesOf(ctx: Context): AiSessionServices | undefined {
@@ -87,8 +90,19 @@ function MainEntry(props: EntryProps): ReactNode {
     ...(props.openContextMenu === undefined ? {} : { openContextMenu: props.openContextMenu }),
   }))
 }
+/**
+ * The settings section mounts only the preferences writer (`load()`): no workbench bootstrap, no
+ * session poll and no workspace auto-save, so there is exactly one writer implementation and no
+ * second one running behind the settings page.
+ */
 function SettingsEntry(props: EntryProps): ReactNode {
-  return createElement(ErrorBoundary, { report: props.report }, createElement(Workbench, { api: props.api, initialView: 'settings', ...(props.report === undefined ? {} : { report: props.report }) }))
+  const api = props.api
+  const preferences = useMemo(() => {
+    const store = createPreferencesStore({ api, workspace: () => store.store.get().prefs?.workspace ?? EMPTY_WORKSPACE })
+    return store
+  }, [api])
+  useEffect(() => { void preferences.load() }, [preferences])
+  return createElement(ErrorBoundary, { report: props.report }, createElement(SettingsView, { preferences }))
 }
 function ConversationEntry(props: Parameters<typeof EmbeddedConversationEntry>[0]): ReactNode {
   return createElement(ErrorBoundary, { report: props.report }, createElement(EmbeddedConversationEntry, props))
@@ -193,14 +207,12 @@ export async function apply(ctx: Context): Promise<void> {
       if (triggers === undefined) return
       ;(triggersCtx as unknown as ScopeLike).effect(() => triggers.registerSource(createConnectionMentionSource({ api, report })), 'database: @ connection source')
     })
-    child.effect(() => remoteAccess.whenAccess('database/listConnections', function* () {
-      yield slots.inject('main', () => slots.register({ name: 'main', key: 'database', locale: NS, inject: entry, children: { [CONVERSATION_SLOT]: { kind: 'single', scope: 'session' } } }, MainEntry as (props: never) => ReactNode))
-      yield slots.inject('sidebar.panellist', () => slots.register({ name: 'sidebar.panellist', id: 'database', order: 1, locale: NS, label: () => '数据库' }, PanelIcon))
-      yield slots.inject('settings.section', () => slots.register({ name: 'settings.section', id: 'database', order: 80, locale: NS, label: () => '数据库工作台', inject: entry }, SettingsEntry as (props: never) => ReactNode))
-      yield slots.inject(CONVERSATION_SLOT, () => slots.register({ name: CONVERSATION_SLOT, locale: NS, inject: entry }, ConversationEntry as (props: never) => ReactNode))
-      yield slots.inject('tool.call.toolview', () => slots.register({ name: 'tool.call.toolview', key: 'db_read', id: 'dsh-data-center/toolview/db_read', locale: NS, inject: entry }, DbRunToolCard as (props: never) => ReactNode))
-      yield slots.inject('tool.call.toolview', () => slots.register({ name: 'tool.call.toolview', key: 'db_execute', id: 'dsh-data-center/toolview/db_execute', locale: NS, inject: entry }, DbRunToolCard as (props: never) => ReactNode))
-      yield slots.inject('tool.call.toolview', () => slots.register({ name: 'tool.call.toolview', key: 'db_explain', id: 'dsh-data-center/toolview/db_explain', locale: NS, inject: entry }, DbExplainToolCard as (props: never) => ReactNode))
+    // Tool cards only render the bounded presentation metadata the Host attached to the tool result;
+    // they make no Remote call, so they must not wait for (or depend on) connection access.
+    for (const [key, component] of [['db_read', DbRunToolCard], ['db_execute', DbRunToolCard], ['db_explain', DbExplainToolCard]] as const) {
+      child.effect(() => slots.inject('tool.call.toolview', () => slots.register({ name: 'tool.call.toolview', key, id: `dsh-data-center/toolview/${key}`, locale: NS, inject: entry }, component as (props: never) => ReactNode)), `database: ${key} tool card`)
+    }
+    child.effect(() => remoteAccess.whenAccess('database/listSessionBindings', function* () {
       yield slots.inject('conversation.chat.markdown.fence', () => slots.register({
         name: 'conversation.chat.markdown.fence', key: 'sql', id: 'dsh-data-center/fence/sql', locale: NS,
         inject: () => ({
@@ -208,6 +220,14 @@ export async function apply(ctx: Context): Promise<void> {
           showWorkbench,
         }),
       }, SqlFenceLayer as (props: never) => ReactNode))
+    }) as unknown as Iterator<unknown>, 'database: sql fence slot')
+    child.effect(() => remoteAccess.whenAccess('database/getPreferences', function* () {
+      yield slots.inject('settings.section', () => slots.register({ name: 'settings.section', id: 'database', order: 80, locale: NS, label: () => '数据库工作台', inject: entry }, SettingsEntry as (props: never) => ReactNode))
+    }) as unknown as Iterator<unknown>, 'database: settings slot')
+    child.effect(() => remoteAccess.whenAccess('database/listConnections', function* () {
+      yield slots.inject('main', () => slots.register({ name: 'main', key: 'database', locale: NS, inject: entry, children: { [CONVERSATION_SLOT]: { kind: 'single', scope: 'session' } } }, MainEntry as (props: never) => ReactNode))
+      yield slots.inject('sidebar.panellist', () => slots.register({ name: 'sidebar.panellist', id: 'database', order: 1, locale: NS, label: () => '数据库' }, PanelIcon))
+      yield slots.inject(CONVERSATION_SLOT, () => slots.register({ name: CONVERSATION_SLOT, locale: NS, inject: entry }, ConversationEntry as (props: never) => ReactNode))
     }) as unknown as Iterator<unknown>, 'database: workbench slots')
   })
 }

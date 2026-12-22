@@ -3,6 +3,9 @@ import type { PostgresQueryConfig, PostgresQueryTypes } from './client-config.ts
 
 export type { PostgresQueryConfig, PostgresQueryTypes } from './client-config.ts'
 
+/** One deadline for a cancel: the killer connection's dial and the whole cancel attempt share it. */
+export const CANCEL_TIMEOUT_MS = 3000
+
 export interface PostgresField {
   readonly name: string
   readonly dataTypeID: number

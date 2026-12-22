@@ -6,9 +6,9 @@ import type { CatalogFacet } from '@dsh-data-center/driver-sdk/runtime'
 import type { ObjectRef, ObjectInfo, RoutineSource } from '@dsh-data-center/driver-sdk/wire'
 import type {
   CatalogDescription, CatalogDdl, CatalogList, CatalogListRequest, CatalogObjects, CatalogObjectsRequest,
-  CatalogDescribeRequest, CatalogRoutineSourceRequest, CatalogRoutines, CatalogSearchHits, CatalogSearchRequest, CatalogSessions, ServerSessionKillRequest,
+  CatalogDescribeRequest, CatalogRoutineSourceRequest, CatalogRoutines, CatalogSearchHits, CatalogSearchRequest, CatalogSessions, RunSnapshot, ServerSessionKillRequest,
 } from '../../shared/types.ts'
-import { DomainError, driverFailure } from '../errors.ts'
+import { DomainError } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
 import type { ConnectionResolver } from './connections.ts'
 import type { CapabilityService } from './capabilities.ts'
@@ -42,25 +42,25 @@ export class CatalogService {
     }
   }
 
+  /** A committed DDL statement in an autocommit run may have changed structure: drop that connection's list cache. */
+  onRunTerminal(snapshot: RunSnapshot): void {
+    if (snapshot.state !== 'completed' || snapshot.transactionId !== undefined) return
+    if (snapshot.statements.some((statement) => statement.category === 'create' || statement.category === 'alter' || statement.category === 'drop')) {
+      this.invalidateConnection(snapshot.target.connectionId)
+    }
+  }
+
   async #withCatalog<T>(target: CatalogListRequest['target'], bindingRole: 'primary' | 'comparison' | undefined, feature: string, work: (facet: CatalogFacet, definition: Awaited<ReturnType<ConnectionResolver['resolve']>>) => Promise<T>): Promise<T> {
     const definition = await this.#resolver.resolve(target, bindingRole === undefined ? {} : { bindingRole })
     const capabilities = await this.#capabilities.get(definition)
     this.#capabilities.assertSupported(capabilities, feature)
-    const checkout = await this.#sessions.checkout(definition)
-    const lease = checkout.lease
-    let failure: unknown
-    try {
-      const facet = this.#connections.catalogFacet(lease)
+    // Every metadata read runs through ConnectionManager.use(): the lease is busy while it runs and
+    // a raw driver failure is classified (and retires a warm pin) in exactly one place.
+    return this.#sessions.browse(definition, async (session) => {
+      const facet = session.catalog
       if (facet === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide a catalog facet.', { featureId: feature, reason: 'unsupported' })
-      try { return await work(facet, definition) }
-      catch (error) {
-        failure = error
-        if (error instanceof DomainError) throw error
-        throw driverFailure(this.#connections.classifyError(lease, error))
-      }
-    } finally {
-      await checkout.release(failure).catch(() => undefined)
-    }
+      return work(facet, definition)
+    })
   }
 
   #signal(): AbortSignal { return AbortSignal.timeout(Math.max(1_000, Math.min(this.#config().query.statementTimeoutMs, 60_000))) }
@@ -145,13 +145,11 @@ export class CatalogService {
     const definition = await this.#resolver.resolve(request.target)
     const capabilities = await this.#capabilities.get(definition)
     this.#capabilities.assertSupported(capabilities, 'session.list')
-    const lease = await this.#connections.acquire(definition, 'browse', { kind: 'user', id: 'server-sessions' })
-    try {
-      const facet = this.#connections.sessionsFacet(lease)
+    return this.#sessions.browse(definition, async (session) => {
+      const facet = session.sessions
       if (facet === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide session administration.', { featureId: 'session.list', reason: 'unsupported' })
-      try { return { items: await facet.list(this.#signal()) } }
-      catch (error) { if (error instanceof DomainError) throw error; throw driverFailure(this.#connections.classifyError(lease, error)) }
-    } finally { await this.#connections.release(lease, 'released').catch(() => undefined) }
+      return { items: await facet.list(this.#signal()) }
+    })
   }
 
   /** Kill one other server session. The current workbench connection is always refused, even if a driver would allow it. */
@@ -159,18 +157,20 @@ export class CatalogService {
     const definition = await this.#resolver.resolve(request.target)
     const capabilities = await this.#capabilities.get(definition)
     this.#capabilities.assertSupported(capabilities, 'session.kill')
+    if (definition.scope.access === 'read-only') throw new DomainError('database/permission-denied', 'This connection is read-only; it cannot end server sessions.')
+    // Killing a session is an administration write, so it never borrows the warm browse pin.
     const lease = await this.#connections.acquire(definition, 'browse', { kind: 'user', id: 'server-sessions' })
     try {
-      const facet = this.#connections.sessionsFacet(lease)
-      if (facet === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide session administration.', { featureId: 'session.kill', reason: 'unsupported' })
-      try {
+      await this.#connections.use(lease, async (session) => {
+        const facet = session.sessions
+        if (facet === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide session administration.', { featureId: 'session.kill', reason: 'unsupported' })
         const sessions = await facet.list(this.#signal())
         if (sessions.some((candidate) => String(candidate.id) === String(request.sessionId) && candidate.self === true)) {
           throw new DomainError('database/permission-denied', 'The current workbench session cannot end itself.')
         }
         await facet.kill(request.sessionId, this.#signal())
-      } catch (error) { if (error instanceof DomainError) throw error; throw driverFailure(this.#connections.classifyError(lease, error)) }
-    } finally { await this.#connections.release(lease, 'released').catch(() => undefined) }
+      })
+    } finally { await this.#connections.release(lease, this.#connections.isBroken(lease) ? 'destroyed' : 'released').catch(() => undefined) }
   }
 }
 

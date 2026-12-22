@@ -1,4 +1,5 @@
 import type { ConnectionDraft, ConnectionIssue, DriverSession, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
+import { raceAbort } from '@dsh-data-center/driver-sdk/runtime'
 import type { OraConnection } from './oracledb-types.ts'
 import { oracle as oracledb } from './oracledb.ts'
 import { connectStringFor, readOracleConfig, tlsProtocols, validateOracleConnection, type OracleConnectionConfig } from './config.ts'
@@ -7,13 +8,6 @@ import { profileOf, type OracleProfile } from './profile.ts'
 import { oracleDialect } from './dialect.ts'
 import { oracleValueCodec } from './values.ts'
 import { OracleSession } from './session.ts'
-
-const NLS_ORACLE = "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF' NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM'"
-const NLS_SEPARATE = [
-  "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS'",
-  "ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF'",
-  "ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM'",
-] as const
 
 function connectTimeoutMs(value: number): number {
   return Number.isFinite(value) && value > 0 ? Math.max(1, Math.trunc(value)) : 15_000
@@ -29,7 +23,7 @@ async function openOnce(config: OracleConnectionConfig, protocol: 'tcp' | 'tcps'
       return await connectAttempt(config, protocols[index]!, timeoutMs, signal)
     } catch (error) {
       lastError = error
-      if (signal.aborted || error instanceof Error && error.name === 'OracleConnectAbort') throw error
+      if (signal.aborted) throw error
       if (index === protocols.length - 1) break
       const num = oraNumber(error)
       // Credentials reached a live server: falling back to another transport would only mask it.
@@ -40,44 +34,18 @@ async function openOnce(config: OracleConnectionConfig, protocol: 'tcp' | 'tcps'
 }
 
 function connectAttempt(config: OracleConnectionConfig, protocol: 'tcp' | 'tcps', timeoutMs: number, signal: AbortSignal): Promise<OraConnection> {
-  return new Promise<OraConnection>((resolve, reject) => {
-    let settled = false
-    let abandoned = false
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const cleanup = (): void => {
-      if (timer !== undefined) clearTimeout(timer)
-      signal.removeEventListener('abort', onAbort)
-    }
-    const finish = (error: unknown, conn?: OraConnection): void => {
-      if (settled) return
-      settled = true
-      cleanup()
-      if (error !== undefined) reject(error)
-      else resolve(conn!)
-    }
-    const onAbort = (): void => {
-      abandoned = true
-      finish(fault('cancelled', 'DC-CONNECT-CANCELLED', 'Connecting was cancelled.'))
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-    timer = setTimeout(() => {
-      abandoned = true
-      finish(fault('timeout', 'DC-CONNECT-TIMEOUT', `Connecting timed out after ${timeoutMs} ms.`))
-    }, timeoutMs)
-    timer.unref?.()
-    const pending = oracledb.getConnection({
-      user: config.user,
-      ...(config.password === undefined ? {} : { password: config.password }),
-      connectString: connectStringFor(config, protocol),
-      connectTimeout: timeoutMs,
-    })
-    pending.then((conn) => {
-      if (abandoned) void conn.close().catch(() => undefined)
-      finish(undefined, conn)
-    }, (error: unknown) => {
-      if (abandoned) finish(new Error('abandoned'))
-      else finish(error)
-    })
+  const pending = oracledb.getConnection({
+    user: config.user,
+    ...(config.password === undefined ? {} : { password: config.password }),
+    connectString: connectStringFor(config, protocol),
+    connectTimeout: timeoutMs,
+  })
+  // The dial is never abandoned: a connection that still arrives after the caller stopped waiting is closed.
+  return raceAbort(pending, signal, {
+    abortedError: () => fault('cancelled', 'DC-CONNECT-CANCELLED', 'Connecting was cancelled.'),
+    timeoutMs,
+    timeoutError: () => fault('timeout', 'DC-CONNECT-TIMEOUT', `Connecting timed out after ${timeoutMs} ms.`),
+    onLate: (settled) => { if (settled.ok) void settled.value.close().catch(() => undefined) },
   })
 }
 
@@ -100,10 +68,11 @@ async function probeCurrentSchema(conn: OraConnection): Promise<{ schema?: strin
 }
 
 async function setupConnection(conn: OraConnection, profile: OracleProfile): Promise<{ schema?: string; sid?: number }> {
-  if (!profile.oceanbase) {
-    await conn.execute(NLS_ORACLE, [], { outFormat: oracledb.OUT_FORMAT_OBJECT })
-  } else {
-    for (const statement of NLS_SEPARATE) await conn.execute(statement, [], { outFormat: oracledb.OUT_FORMAT_OBJECT }).catch(() => undefined)
+  // A product whose NLS form is not validated must not fail the connect on it (the decoder handles defaults).
+  for (const statement of profile.nlsSetup) {
+    const setup = conn.execute(statement, [], { outFormat: oracledb.OUT_FORMAT_OBJECT })
+    if (profile.nlsSetupTolerant) await setup.catch(() => undefined)
+    else await setup
   }
   return probeCurrentSchema(conn)
 }
@@ -125,7 +94,6 @@ function createRuntime(profile: OracleProfile): ProductRuntime {
       try {
         conn = await openOnce(config, 'try', timeoutMs, request.signal)
       } catch (error) {
-        if (error instanceof Error && error.name === 'OracleConnectAbort') throw fault('cancelled', 'DC-CONNECT-CANCELLED', 'Connecting was cancelled.')
         throw error
       }
       try {
@@ -145,7 +113,6 @@ function createRuntime(profile: OracleProfile): ProductRuntime {
     dialect: oracleDialect,
     valueCodec: oracleValueCodec,
     classifyError: classifyOracleError,
-    supportedFeatures: { 'query.cancel.protocol': true },
   }
   return runtime
 }

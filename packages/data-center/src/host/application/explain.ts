@@ -1,5 +1,5 @@
 import type { ExplainRequest, ExplainResult } from '../../shared/types.ts'
-import { DomainError, driverFailure } from '../errors.ts'
+import { DomainError } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
 import { generationIdFor, type ConnectionManager } from '../runtime/connection-manager.ts'
 import type { ConnectionResolver } from './connections.ts'
@@ -28,16 +28,16 @@ export class ExplainService {
     this.#capabilities.assertSupported(capabilities, capability)
     const lease = await this.#connections.acquire(definition, 'browse', { kind: 'user', id: 'explain' })
     try {
-      const facet = this.#connections.plannerFacet(lease)
-      if (facet === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide a planner facet.', { featureId: capability, reason: 'unsupported' })
-      this.#connections.setBusy(lease, true)
-      try {
-        const outcome = await facet.explain(slice.sql, { analyze, signal: AbortSignal.timeout(Math.max(1_000, this.#config().query.statementTimeoutMs)) })
-        return { ...outcome, analyze, scope: definition.scope, generationId: generationIdFor(definition) }
-      } catch (error) {
-        if (error instanceof DomainError) throw error
-        throw driverFailure(this.#connections.classifyError(lease, error))
-      } finally { this.#connections.setBusy(lease, false) }
-    } finally { await this.#connections.release(lease, 'released').catch(() => undefined) }
+      // The planner call runs through ConnectionManager.use(): the lease is busy while it runs and a
+      // raw driver failure is classified in exactly one place.
+      const outcome = await this.#connections.use(lease, async (session) => {
+        const facet = session.planner
+        if (facet === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide a planner facet.', { featureId: capability, reason: 'unsupported' })
+        return facet.explain(slice.sql, { analyze, signal: AbortSignal.timeout(Math.max(1_000, this.#config().query.statementTimeoutMs)) })
+      })
+      return { ...outcome, analyze, scope: definition.scope, generationId: generationIdFor(definition) }
+    } finally {
+      await this.#connections.release(lease, this.#connections.isBroken(lease) ? 'destroyed' : 'released').catch(() => undefined)
+    }
   }
 }

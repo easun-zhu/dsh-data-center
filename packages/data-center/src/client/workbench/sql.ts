@@ -10,11 +10,83 @@ export interface StatementRange {
   readonly sql: string
 }
 
+export interface Token { readonly kind: 'word' | 'string' | 'identifier' | 'comment' | 'ws' | 'symbol'; readonly text: string; readonly upper: string; readonly start: number; readonly end: number }
+
+const LINE_BREAK = /\r\n|\r|\n/
+
+/**
+ * The one lexer behind statement boundaries and the formatter: whitespace runs, comments, quoted
+ * strings / identifiers, dollar-quoted strings, words and single symbols, each with its span.
+ */
+export function lexTokens(sql: string, profile: SqlAuthoringProfile): Token[] {
+  const out: Token[] = []
+  const push = (kind: Token['kind'], start: number, end: number): void => {
+    const text = sql.slice(start, end)
+    out.push({ kind, text, upper: text.toUpperCase(), start, end })
+  }
+  let i = 0
+  while (i < sql.length) {
+    const ch = sql[i]!
+    const start = i
+    if (/\s/.test(ch)) {
+      while (i < sql.length && /\s/.test(sql[i]!)) i += 1
+      push('ws', start, i)
+      continue
+    }
+    const line = profile.lineComments.find((marker) => sql.startsWith(marker, i))
+    if (line !== undefined) {
+      const end = sql.indexOf('\n', i + line.length)
+      i = end < 0 ? sql.length : end
+      push('comment', start, i)
+      continue
+    }
+    const block = profile.blockComments.find((candidate) => sql.startsWith(candidate.start, i))
+    if (block !== undefined) {
+      const at = sql.indexOf(block.end, i + block.start.length)
+      i = at < 0 ? sql.length : at + block.end.length
+      push('comment', start, i)
+      continue
+    }
+    if (ch === profile.stringQuote || ch === profile.identifierQuote) {
+      const quote = ch
+      i += 1
+      while (i < sql.length) {
+        if (sql[i] === quote) {
+          if (sql[i + 1] === quote) { i += 2; continue }
+          i += 1
+          break
+        }
+        if (profile.stringEscape === 'backslash' && sql[i] === '\\') { i += 2; continue }
+        i += 1
+      }
+      push(quote === profile.stringQuote ? 'string' : 'identifier', start, i)
+      continue
+    }
+    if (profile.supportsDollarQuote && ch === '$') {
+      const tag = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i))?.[0]
+      if (tag !== undefined) {
+        const end = sql.indexOf(tag, i + tag.length)
+        i = end < 0 ? sql.length : end + tag.length
+        push('string', start, i)
+        continue
+      }
+    }
+    if (/[A-Za-z_\u0080-\uffff]/.test(ch)) {
+      i += 1
+      while (i < sql.length && /[A-Za-z0-9_$#\u0080-\uffff]/.test(sql[i]!)) i += 1
+      push('word', start, i)
+      continue
+    }
+    i += 1
+    push('symbol', start, i)
+  }
+  return out
+}
+
 /** Mirrors the v2 Host splitter so "current statement" selects exactly what the user sees. */
 export function statementRanges(sql: string, profile: SqlAuthoringProfile): StatementRange[] {
   const ranges: StatementRange[] = []
   let segmentStart = 0
-  let i = 0
   const push = (from: number, to: number): void => {
     const raw = sql.slice(from, to)
     const leading = raw.search(/\S/)
@@ -23,71 +95,24 @@ export function statementRanges(sql: string, profile: SqlAuthoringProfile): Stat
     const start = from + leading
     ranges.push({ start, end: start + text.length, sql: text })
   }
-  while (i < sql.length) {
-    const atLineStart = i === 0 || sql[i - 1] === '\n' || sql[i - 1] === '\r'
-    if (profile.batchSeparator !== undefined && atLineStart) {
-      const newline = sql.indexOf('\n', i)
-      const lineEnd = newline < 0 ? sql.length : newline
-      if (sql.slice(i, lineEnd).trim().toUpperCase() === profile.batchSeparator.toUpperCase()) {
-        push(segmentStart, i)
-        i = newline < 0 ? sql.length : newline + 1
-        segmentStart = i
-        continue
-      }
-    }
-    const ch = sql[i]!
-    const line = profile.lineComments.find((marker) => sql.startsWith(marker, i))
-    if (line !== undefined) {
-      const end = sql.indexOf('\n', i + line.length)
-      i = end < 0 ? sql.length : end + 1
+  const separator = profile.batchSeparator?.toUpperCase()
+  const tokens = lexTokens(sql, profile)
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!
+    if (token.kind === 'symbol' && token.text === ';') {
+      push(segmentStart, token.start)
+      segmentStart = token.end
       continue
     }
-    const block = profile.blockComments.find((candidate) => sql.startsWith(candidate.start, i))
-    if (block !== undefined) {
-      const end = sql.indexOf(block.end, i + block.start.length)
-      i = end < 0 ? sql.length : end + block.end.length
-      continue
-    }
-    if (ch === profile.stringQuote) {
-      i += 1
-      while (i < sql.length) {
-        if (sql[i] === profile.stringQuote) {
-          if (sql[i + 1] === profile.stringQuote) { i += 2; continue }
-          i += 1
-          break
-        }
-        if (profile.stringEscape === 'backslash' && sql[i] === '\\') { i += 2; continue }
-        i += 1
-      }
-      continue
-    }
-    if (ch === profile.identifierQuote) {
-      i += 1
-      while (i < sql.length) {
-        if (sql[i] === profile.identifierQuote) {
-          if (sql[i + 1] === profile.identifierQuote) { i += 2; continue }
-          i += 1
-          break
-        }
-        i += 1
-      }
-      continue
-    }
-    if (profile.supportsDollarQuote && ch === '$') {
-      const tag = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i))?.[0]
-      if (tag !== undefined) {
-        const end = sql.indexOf(tag, i + tag.length)
-        i = end < 0 ? sql.length : end + tag.length
-        continue
-      }
-    }
-    if (ch === ';') {
-      push(segmentStart, i)
-      i += 1
-      segmentStart = i
-      continue
-    }
-    i += 1
+    if (separator === undefined || token.kind !== 'word' || token.upper !== separator) continue
+    // A batch separator is a word alone on its line (only whitespace around it on that line).
+    const lineStart = sql.lastIndexOf('\n', token.start - 1) + 1
+    const lineBreak = LINE_BREAK.exec(sql.slice(token.end))
+    const lineEnd = lineBreak === null ? sql.length : token.end + lineBreak.index
+    if (sql.slice(lineStart, token.start).trim() !== '' || sql.slice(token.end, lineEnd).trim() !== '') continue
+    push(segmentStart, token.start)
+    segmentStart = Math.min(sql.length, lineEnd + (lineBreak?.[0].length ?? 0))
+    while (index + 1 < tokens.length && tokens[index + 1]!.start < segmentStart) index += 1
   }
   push(segmentStart, sql.length)
   return ranges
@@ -114,6 +139,13 @@ export function statementAtCaret(sql: string, ranges: readonly StatementRange[],
 
 export interface EditorSelection { readonly from: number; readonly to: number }
 
+/** The SQL a run / explain / AI quote uses: everything, or (with a profile) the caret's statement; without a profile only an explicit selection narrows it. */
+export function sqlToRun(sql: string, selection: EditorSelection, profile: SqlAuthoringProfile | undefined, mode: 'current' | 'all' = 'current'): string {
+  if (mode === 'all') return sql
+  if (profile === undefined) return selection.to > selection.from ? sql.slice(selection.from, selection.to) : sql
+  return resolveScope(sql, selection, profile).sql
+}
+
 /** Selection first, else the caret's statement, else (no statement) the whole script. */
 export function resolveScope(sql: string, selection: EditorSelection, profile: SqlAuthoringProfile): { readonly mode: 'selection' | 'current' | 'all'; readonly sql: string; readonly index: number } {
   const from = Math.max(0, Math.min(sql.length, selection.from))
@@ -123,88 +155,6 @@ export function resolveScope(sql: string, selection: EditorSelection, profile: S
   const index = statementAtCaret(sql, ranges, from)
   const current = index >= 0 ? ranges[index] : undefined
   return current === undefined ? { mode: 'all', sql, index: -1 } : { mode: 'current', sql: current.sql, index }
-}
-
-interface Token { readonly kind: 'word' | 'string' | 'identifier' | 'comment' | 'ws' | 'symbol'; readonly text: string; readonly upper: string }
-
-function tokens(sql: string, profile: SqlAuthoringProfile): Token[] {
-  const out: Token[] = []
-  const push = (kind: Token['kind'], text: string): void => { out.push({ kind, text, upper: text.toUpperCase() }) }
-  let i = 0
-  while (i < sql.length) {
-    const ch = sql[i]!
-    if (/\s/.test(ch)) {
-      const start = i
-      while (i < sql.length && /\s/.test(sql[i]!)) i += 1
-      push('ws', sql.slice(start, i))
-      continue
-    }
-    const line = profile.lineComments.find((marker) => sql.startsWith(marker, i))
-    if (line !== undefined) {
-      const end = sql.indexOf('\n', i + line.length)
-      const next = end < 0 ? sql.length : end
-      push('comment', sql.slice(i, next))
-      i = next
-      continue
-    }
-    const block = profile.blockComments.find((candidate) => sql.startsWith(candidate.start, i))
-    if (block !== undefined) {
-      const at = sql.indexOf(block.end, i + block.start.length)
-      const end = at < 0 ? sql.length : at + block.end.length
-      push('comment', sql.slice(i, end))
-      i = end
-      continue
-    }
-    if (ch === profile.stringQuote) {
-      const start = i
-      i += 1
-      while (i < sql.length) {
-        if (sql[i] === profile.stringQuote) {
-          if (sql[i + 1] === profile.stringQuote) { i += 2; continue }
-          i += 1
-          break
-        }
-        if (profile.stringEscape === 'backslash' && sql[i] === '\\') { i += 2; continue }
-        i += 1
-      }
-      push('string', sql.slice(start, i))
-      continue
-    }
-    if (ch === profile.identifierQuote) {
-      const start = i
-      i += 1
-      while (i < sql.length) {
-        if (sql[i] === profile.identifierQuote) {
-          if (sql[i + 1] === profile.identifierQuote) { i += 2; continue }
-          i += 1
-          break
-        }
-        i += 1
-      }
-      push('identifier', sql.slice(start, i))
-      continue
-    }
-    if (profile.supportsDollarQuote && ch === '$') {
-      const tag = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i))?.[0]
-      if (tag !== undefined) {
-        const start = i
-        const end = sql.indexOf(tag, i + tag.length)
-        i = end < 0 ? sql.length : end + tag.length
-        push('string', sql.slice(start, i))
-        continue
-      }
-    }
-    if (/[A-Za-z_\u0080-\uffff]/.test(ch)) {
-      const start = i
-      i += 1
-      while (i < sql.length && /[A-Za-z0-9_$#\u0080-\uffff]/.test(sql[i]!)) i += 1
-      push('word', sql.slice(start, i))
-      continue
-    }
-    i += 1
-    push('symbol', ch)
-  }
-  return out
 }
 
 const CLAUSE_WORDS = new Set(['SELECT', 'FROM', 'WHERE', 'GROUP', 'ORDER', 'HAVING', 'LIMIT', 'OFFSET', 'FETCH', 'VALUES', 'SET', 'RETURNING', 'UNION', 'EXCEPT', 'INTERSECT', 'JOIN', 'INSERT', 'UPDATE', 'DELETE', 'CREATE', 'ALTER', 'DROP', 'MERGE', 'WITH', 'WINDOW', 'QUALIFY'])
@@ -219,7 +169,7 @@ export function formatSqlText(sql: string, profile: SqlAuthoringProfile, options
   const keywordCase = options.keywordCase ?? 'upper'
   const indentUnit = options.indent === 'tab' ? '\t' : ' '.repeat(options.indent ?? 2)
   const keywords = new Set(profile.keywords.map((word) => word.toUpperCase()))
-  const pieces = tokens(sql, profile)
+  const pieces = lexTokens(sql, profile)
   let out = ''
   let depth = 0
   let pendingSpace = false

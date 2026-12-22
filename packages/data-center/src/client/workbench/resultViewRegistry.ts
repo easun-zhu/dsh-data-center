@@ -1,0 +1,101 @@
+/**
+ * Result views are contributions, not a closed set of tab-id prefixes. Each contribution owns one
+ * `kind`, lists the items it can show for the current run and renders them; the result pane asks the
+ * registry for every contribution in order and resolves a tab id back to its contribution. The
+ * registry is internal to the Client (no public plugin API in v2).
+ */
+import type { ReactNode } from 'react'
+import type { ExportTaskRequest, StatementSummary } from '../../shared/types.ts'
+import type { UiError } from '../api.ts'
+import type { PlanView, ResultView, RunTerminalEvent, RunView } from './view-model.ts'
+
+export type ResultViewKind = 'result' | 'plan' | 'messages'
+
+export interface ResultViewItem {
+  readonly kind: ResultViewKind
+  readonly key: string
+  readonly label: ReactNode
+  readonly closeLabel: string
+  readonly title?: string
+  /** DOM marker for tests and styles (`data` / `messages` / `plan`). */
+  readonly dataKind: string
+  readonly warn?: boolean
+}
+
+export interface ResultViewActions {
+  fetchMore(resultId: string): void
+  fetchAll(resultId: string): Promise<void>
+  release(resultId: string): void
+  startExport(format: ExportTaskRequest['format'], sql?: string): void
+}
+
+/** Everything a contribution may read for the active SQL tab; built once per result pane render. */
+export interface ResultViewContext {
+  readonly tabId: string
+  readonly run: RunView | undefined
+  readonly plan: PlanView | undefined
+  readonly error: UiError | undefined
+  readonly running: boolean
+  readonly terminal: RunTerminalEvent | undefined
+  readonly statements: readonly StatementSummary[]
+  /** Result sets ordered by statement index. */
+  readonly results: readonly ResultView[]
+  readonly fetching: Readonly<Record<string, boolean>>
+  readonly sqlText: string
+  readonly targetUsable: boolean
+  readonly actions: ResultViewActions
+}
+
+export interface ResultViewContribution {
+  readonly kind: ResultViewKind
+  readonly order: number
+  /** Items this contribution can show now; empty hides it. */
+  items(ctx: ResultViewContext): readonly ResultViewItem[]
+  render(item: ResultViewItem, ctx: ResultViewContext): ReactNode
+  /** Kind-specific close (a result releases its Host cursor); when absent the pane only dismisses the tab. */
+  close?(item: ResultViewItem, ctx: ResultViewContext): void
+}
+
+export interface ResultViewRegistry {
+  register(contribution: ResultViewContribution): () => void
+  get(kind: string): ResultViewContribution | undefined
+  /** Registered contributions ordered by `order`, then registration. */
+  list(): readonly ResultViewContribution[]
+  has(kind: string): boolean
+}
+
+export function createResultViewRegistry(): ResultViewRegistry {
+  const contributions = new Map<string, ResultViewContribution>()
+  const order = (left: ResultViewContribution, right: ResultViewContribution): number => left.order - right.order
+  return {
+    register: (contribution) => {
+      contributions.set(contribution.kind, contribution)
+      return () => { if (contributions.get(contribution.kind) === contribution) contributions.delete(contribution.kind) }
+    },
+    get: (kind) => contributions.get(kind),
+    list: () => [...contributions.values()].sort(order),
+    has: (kind) => contributions.has(kind),
+  }
+}
+
+export const resultViewRegistry: ResultViewRegistry = createResultViewRegistry()
+
+export function resultViewId(kind: string, key: string | number): string {
+  return `${kind}:${key}`
+}
+
+/** Splits a tab id into its registered contribution and item key; unknown kinds are not result views. */
+export function parseResultViewId(registry: ResultViewRegistry, id: string): { readonly kind: ResultViewKind; readonly key: string } | undefined {
+  const at = id.indexOf(':')
+  if (at <= 0) return undefined
+  const kind = id.slice(0, at)
+  if (!registry.has(kind)) return undefined
+  return { kind: kind as ResultViewKind, key: id.slice(at + 1) }
+}
+
+/** Every visible item across contributions, in registry order (the tab order of the result pane). */
+export function collectResultItems(registry: ResultViewRegistry, ctx: ResultViewContext): readonly ResultViewItem[] {
+  const out: ResultViewItem[] = []
+  for (const contribution of registry.list()) out.push(...contribution.items(ctx))
+  return out
+}

@@ -59,12 +59,10 @@ export class ResultStore {
   readonly #results = new Map<ResultId, InternalResult>()
   readonly #config: () => RuntimeConfig
   readonly #now: () => number
-  readonly #onExpire: (ids: readonly ResultId[]) => void
   #totalBytes = 0
 
-  constructor(config: () => RuntimeConfig, onExpire: (ids: readonly ResultId[]) => void = () => undefined, now: () => number = Date.now) {
+  constructor(config: () => RuntimeConfig, now: () => number = Date.now) {
     this.#config = config
-    this.#onExpire = onExpire
     this.#now = now
   }
 
@@ -116,11 +114,11 @@ export class ResultStore {
     const result = this.require(id)
     const reasons = new Set<TruncatedReason>()
     let added = 0
+    const totalCap = this.#totalCap(result)
     for (const row of rows) {
       if (result.rows.length >= result.maxRows) { reasons.add('row-limit'); break }
       const size = rowBytes(row)
       if (result.byteCount + size > result.maxBytes) { reasons.add('byte-limit'); break }
-      const totalCap = Math.min(this.#config().results.maxTotalMb * MB, Math.max(32 * MB, result.totalLimitBytes))
       if (this.#totalBytes + size > totalCap) { reasons.add('total-bytes'); break }
       result.rows.push([...row])
       result.byteCount += size
@@ -143,7 +141,7 @@ export class ResultStore {
 
   hasRowRoom(id: ResultId): boolean {
     const result = this.require(id)
-    const totalCap = Math.min(this.#config().results.maxTotalMb * MB, Math.max(32 * MB, result.totalLimitBytes))
+    const totalCap = this.#totalCap(result)
     return result.rows.length < result.maxRows && result.byteCount < result.maxBytes && this.#totalBytes < totalCap
   }
 
@@ -151,9 +149,14 @@ export class ResultStore {
     const result = this.require(id)
     if (result.rows.length >= result.maxRows) return 'row-limit'
     if (result.byteCount >= result.maxBytes) return 'byte-limit'
-    const totalCap = Math.min(this.#config().results.maxTotalMb * MB, Math.max(32 * MB, result.totalLimitBytes))
+    const totalCap = this.#totalCap(result)
     if (this.#totalBytes >= totalCap) return 'total-bytes'
     return undefined
+  }
+
+  /** Store-wide byte budget in effect for one result: the deployment cap, never below its own single-result allowance. */
+  #totalCap(result: InternalResult): number {
+    return Math.min(this.#config().results.maxTotalMb * MB, Math.max(32 * MB, result.totalLimitBytes))
   }
 
   page(id: ResultId, offset: number, limit: number): ResultPage {
@@ -187,13 +190,11 @@ export class ResultStore {
     const expired: ResultId[] = []
     for (const result of this.#results.values()) {
       if (result.expiresAt <= now) {
-        result.sourceClosed = true
-        result.hasMore = false
-        result.sourceState = 'expired'
         expired.push(result.id)
       }
     }
-    if (expired.length > 0) { this.#onExpire(expired); for (const id of expired) this.delete(id) }
+    // The caller releases the sources of these ids; the rows are gone either way.
+    for (const id of expired) this.delete(id)
     return expired
   }
 

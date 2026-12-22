@@ -2,6 +2,7 @@
 import mysql from 'mysql2/promise'
 import type { Connection as MysqlConnection } from 'mysql2/promise'
 import type { ConnectRequest, DriverContribution, DriverSession, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
+import { raceAbort } from '@dsh-data-center/driver-sdk/runtime'
 import { valueCodec } from './codec.ts'
 import { connectionOptionsFor, resolveConnectConfig, validateConnectionInput } from './config.ts'
 import { dialectRuntime } from './dialect.ts'
@@ -13,35 +14,17 @@ import { MysqlSession } from './session.ts'
 async function connectWithSignal(request: ConnectRequest, profile: MysqlProductProfile): Promise<MysqlSession> {
   if (request.signal.aborted) throw cancelledFault('Connecting was cancelled.')
   if (request.productId !== profile.productId) {
-    throw new DriverFault('protocol', `This runtime serves product "${profile.productId}", not "${String(request.productId)}".`, 'DC_PRODUCT_MISMATCH')
+    throw new DriverFault('protocol', `This runtime serves product "${profile.productId}", not "${String(request.productId)}".`, { driverCode: 'DC_PRODUCT_MISMATCH' })
   }
   const config = resolveConnectConfig(request)
   const connectionOptions = connectionOptionsFor(config)
-  const pending = mysql.createConnection({ ...connectionOptions }) as Promise<MysqlConnection>
-  let conn: MysqlConnection
-  if (request.signal.aborted) { pending.then((c) => c.destroy(), () => undefined); throw cancelledFault('Connecting was cancelled.') }
-  conn = await new Promise<MysqlConnection>((resolve, reject) => {
-    let settled = false
-    function cleanup(): void { request.signal.removeEventListener('abort', onAbort) }
-    function onAbort(): void {
-      if (settled) return
-      settled = true
-      cleanup()
-      pending.then((c) => c.destroy(), () => undefined)
-      reject(cancelledFault('Connecting was cancelled.'))
-    }
-    request.signal.addEventListener('abort', onAbort, { once: true })
-    pending.then(
-      (connection) => {
-        if (settled) { try { connection.destroy() } catch { /* closed */ } return }
-        settled = true
-        cleanup()
-        resolve(connection)
-      },
-      (error: unknown) => { if (settled) return; settled = true; cleanup(); reject(error) },
-    )
+  // The dial is never abandoned: if the caller stops waiting, a connection that still arrives is destroyed.
+  const conn = await raceAbort(mysql.createConnection({ ...connectionOptions }) as Promise<MysqlConnection>, request.signal, {
+    abortedError: () => cancelledFault('Connecting was cancelled.'),
+    onLate: (settled) => { if (settled.ok) { try { settled.value.destroy() } catch { /* closed */ } } },
   })
   try {
+    conn.on('error', () => undefined)
     const session = new MysqlSession(conn, config, profile, connectionOptions)
     await session.initialize(request.signal)
     if (request.signal.aborted) { await session.close(); throw cancelledFault('Connecting was cancelled.') }
@@ -63,17 +46,13 @@ export function createProductRuntime(profile: MysqlProductProfile): ProductRunti
   }
 }
 
-const runtimes = new Map<string, ProductRuntime>()
-
-/** Product-specific code is loaded lazily; constructing a runtime opens no physical connection. */
+/**
+ * Product-specific code is loaded lazily; constructing a runtime opens no physical connection. Core's
+ * DriverCatalog caches the runtime per product, so no second cache lives here.
+ */
 export async function loadProduct(productId: string): Promise<ProductRuntime> {
   if (!isMysqlProductId(productId)) throw new Error(`Unknown MySQL DriverPack product "${productId}".`)
-  let runtime = runtimes.get(productId)
-  if (runtime === undefined) {
-    runtime = createProductRuntime(MYSQL_PROFILES[productId])
-    runtimes.set(productId, runtime)
-  }
-  return runtime
+  return createProductRuntime(MYSQL_PROFILES[productId])
 }
 
 export const contribution: DriverContribution = Object.freeze({ manifest, load: loadProduct })

@@ -2,6 +2,7 @@
 import { types as pgTypes } from 'pg'
 import type { CellValue, ColumnMetadata, JsonValue, LogicalType } from '@dsh-data-center/driver-sdk/wire'
 import type { ValueCodec } from '@dsh-data-center/driver-sdk/runtime'
+import { bytesFromBase64Cell } from '@dsh-data-center/driver-sdk/cells'
 import { pgArrayLiteralFromCells } from './dialect.ts'
 
 export interface PgTypeInfo {
@@ -358,7 +359,7 @@ export function encodeCell(value: CellValue, column?: ColumnMetadata): unknown {
       if (!DECIMAL_RE.test(value.value)) throw new TypeError(`Invalid decimal value: ${value.value}`)
       return value.value
     case 'text': return value.value
-    case 'bytes': return Buffer.from(value.base64, 'base64')
+    case 'bytes': return Buffer.from(bytesFromBase64Cell(value))
     case 'temporal': return value.value
     case 'json': return JSON.stringify(value.value)
     case 'array': return pgArrayLiteralFromCells(value.value)

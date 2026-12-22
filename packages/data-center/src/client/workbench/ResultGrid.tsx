@@ -3,21 +3,21 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
 import { clipboardValue, compareCells, displayValue } from '@dsh-data-center/driver-sdk/cells'
 import type { ResultSetInfo } from '../../shared/types.ts'
+import type { UiError } from '../api.ts'
+import { selectActiveSqlTab } from '../store/editorStore.ts'
+import { useStoreSelector } from '../store/react.ts'
 import { copyText, cx, errorText, Modal, ui } from './ui.tsx'
 import { useWorkbench } from './bridge.ts'
 import { manifestFor } from './helpers.ts'
+import { gridViewCache, type FilterRule, type SortKey } from './grid-views.ts'
 import { bindGridMenu, gridCellTarget, gridColumnTarget, gridRowTarget, type CopyFormat } from './context-menu.ts'
 import { copyTextOf, toInsert } from './copy-format.ts'
 import { EXPORT_FORMATS, exportRows, type ExportFile, type ExportFormat } from './exporters.ts'
 import { ValueViewer } from './ValueViewer.tsx'
 
 type FilterOperator = 'contains' | 'notContains' | 'equals' | 'notEquals' | 'startsWith' | 'endsWith' | 'isEmpty' | 'notEmpty' | 'eq' | 'ne' | 'lt' | 'le' | 'gt' | 'ge'
-interface FilterRule { readonly column: string; readonly op: FilterOperator; readonly value: string }
-interface SortKey { readonly column: string; readonly direction: 'asc' | 'desc' }
-interface GridViewCache { readonly sort: readonly SortKey[]; readonly filters: readonly FilterRule[]; readonly hidden: readonly string[]; readonly widths: Readonly<Record<string, number>> }
-
-/** Local grid view survives switching result tabs; it is keyed by the Host result id and never touches the database. */
-const GRID_VIEWS = new Map<string, GridViewCache>()
+type GridSortKey = SortKey
+type GridFilterRule = FilterRule & { readonly op: FilterOperator }
 
 const TEXT_OPS: readonly FilterOperator[] = ['contains', 'notContains', 'equals', 'notEquals', 'startsWith', 'endsWith', 'isEmpty', 'notEmpty']
 const NUMBER_OPS: readonly FilterOperator[] = ['eq', 'ne', 'lt', 'le', 'gt', 'ge', 'isEmpty', 'notEmpty']
@@ -75,9 +75,11 @@ function gridFocusStep(key: string, focus: GridFocus, rows: number, cols: number
   }
 }
 
-export function ResultGrid({ result, rows, busy, fetching, tabKey, onFetchMore, onFetchAll, onRelease }: {
+export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetchMore, onFetchAll, onRelease }: {
   readonly result: ResultSetInfo
   readonly rows: readonly (readonly CellValue[])[]
+  /** Last page / continuation failure for this result. */
+  readonly error?: UiError
   readonly busy: boolean
   readonly fetching: boolean
   readonly tabKey: string
@@ -85,10 +87,13 @@ export function ResultGrid({ result, rows, busy, fetching, tabKey, onFetchMore, 
   onFetchAll(): Promise<void>
   onRelease(): void
 }): ReactNode {
-  const cached = GRID_VIEWS.get(result.resultId)
-  const { activeSqlTab, connections, drivers, contextMenu } = useWorkbench()
-  const [sort, setSort] = useState<readonly SortKey[]>(() => cached?.sort ?? [])
-  const [filters, setFilters] = useState<readonly FilterRule[]>(() => cached?.filters ?? [])
+  const cached = gridViewCache.get(result.resultId)
+  const { stores, contextMenu } = useWorkbench()
+  const activeSqlTab = useStoreSelector(stores.editor.store, selectActiveSqlTab)
+  const connections = useStoreSelector(stores.connections.store, (state) => state.connections)
+  const drivers = useStoreSelector(stores.connections.store, (state) => state.drivers)
+  const [sort, setSort] = useState<readonly GridSortKey[]>(() => cached?.sort ?? [])
+  const [filters, setFilters] = useState<readonly GridFilterRule[]>(() => (cached?.filters ?? []) as readonly GridFilterRule[])
   const [hidden, setHidden] = useState<readonly string[]>(() => cached?.hidden ?? [])
   const [manualWidths, setManualWidths] = useState<Readonly<Record<string, number>>>(() => cached?.widths ?? {})
   const [editing, setEditing] = useState<{ column: string; op: FilterOperator; value: string }>()
@@ -109,7 +114,8 @@ export function ResultGrid({ result, rows, busy, fetching, tabKey, onFetchMore, 
   const swallowedClick = useRef(false)
 
   useEffect(() => {
-    GRID_VIEWS.set(result.resultId, { sort, filters, hidden, widths: manualWidths })
+    // Bounded LRU keyed by Host result id; the result store evicts on release/clear/close.
+    gridViewCache.set(result.resultId, { sort, filters, hidden, widths: manualWidths })
   }, [result.resultId, sort, filters, hidden, manualWidths])
 
   const indexes = useMemo(() => new Map(result.columns.map((column, index) => [column.name, index] as const)), [result.columns])
@@ -130,6 +136,7 @@ export function ResultGrid({ result, rows, busy, fetching, tabKey, onFetchMore, 
   const windowStart = Math.max(0, Math.floor(scrollTop / rowHeight) - overscan)
   const windowEnd = Math.min(displayed.length, Math.max(windowStart + 1, Math.ceil((scrollTop + viewportHeight) / rowHeight) + overscan))
   const visibleRows = displayed.slice(windowStart, windowEnd)
+  const hasRows = displayed.length > 0
   useEffect(() => {
     const element = gridScroll.current
     if (element === null) return
@@ -142,10 +149,11 @@ export function ResultGrid({ result, rows, busy, fetching, tabKey, onFetchMore, 
     measure()
     const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(measure)
     observer?.observe(element)
+    // Observe the row that is actually rendered first right now (the virtual window can start anywhere).
     const firstRow = element.querySelector<HTMLElement>('tbody tr[data-dc-row]')
     if (firstRow !== null) observer?.observe(firstRow)
     return () => { observer?.disconnect() }
-  }, [displayed.length > 0])
+  }, [hasRows, windowStart])
   useEffect(() => {
     const pending = pendingGridFocus.current
     if (pending === undefined) return
@@ -180,7 +188,7 @@ export function ResultGrid({ result, rows, busy, fetching, tabKey, onFetchMore, 
   }
   const applyFilter = (): void => {
     if (editing === undefined) return
-    const rule: FilterRule = { column: editing.column, op: editing.op, value: VALUELESS.includes(editing.op) ? '' : editing.value }
+    const rule: GridFilterRule = { column: editing.column, op: editing.op, value: VALUELESS.includes(editing.op) ? '' : editing.value }
     setFilters((current) => [...current.filter((item) => item.column !== rule.column), rule]); setEditing(undefined)
   }
   const toggleSort = (column: string, additive: boolean): void => {
@@ -207,14 +215,23 @@ export function ResultGrid({ result, rows, busy, fetching, tabKey, onFetchMore, 
     event.preventDefault(); event.stopPropagation()
     const startX = event.clientX
     let moved = false
+    // Mousemove outpaces React commits: coalesce width updates into one commit per animation frame.
+    let frame: number | undefined
+    let pendingWidth = startWidth
+    const flush = (): void => {
+      frame = undefined
+      setManualWidths((current) => ({ ...current, [column]: pendingWidth }))
+    }
     const move = (e: MouseEvent): void => {
       const delta = e.clientX - startX
       if (!moved && Math.abs(delta) < 3) return
       moved = true
-      setManualWidths((current) => ({ ...current, [column]: Math.min(1000, Math.max(60, Math.round(startWidth + delta))) }))
+      pendingWidth = Math.min(1000, Math.max(60, Math.round(startWidth + delta)))
+      frame ??= requestAnimationFrame(flush)
     }
     const up = (): void => {
       window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up)
+      if (frame !== undefined) { cancelAnimationFrame(frame); flush() }
       if (moved) swallowedClick.current = true
     }
     window.addEventListener('mousemove', move); window.addEventListener('mouseup', up)
@@ -234,7 +251,7 @@ export function ResultGrid({ result, rows, busy, fetching, tabKey, onFetchMore, 
     const source = scope === 'view' ? displayed.map((rowIndex) => rows[rowIndex] ?? []) : rows
     try {
       const file = exportRows(format, columns, source, {
-        ...(profile === undefined ? {} : { dialect: { ...profile, driverId: connection?.driverId } }),
+        ...(profile === undefined ? {} : { dialect: profile }),
         ...(connection === undefined ? {} : { connection: connection.name }), ...(activeSqlTab === undefined ? {} : { statement: activeSqlTab.text }),
       })
       downloadExport(file)
@@ -244,7 +261,7 @@ export function ResultGrid({ result, rows, busy, fetching, tabKey, onFetchMore, 
   }
   const confirmInsert = (): void => {
     if (insertTable.trim() === '') return
-    const dialect = profile === undefined ? undefined : { ...profile, driverId: connection?.driverId }
+    const dialect = profile
     if (insertFor !== undefined) {
       const row = rows[insertFor]
       if (row === undefined) return
@@ -274,7 +291,7 @@ export function ResultGrid({ result, rows, busy, fetching, tabKey, onFetchMore, 
     }
     const position = displayed.indexOf(rowIndex)
     if (position < 0) return
-    const page = Math.max(1, Math.floor((gridScroll.current?.clientHeight ?? 300) / 25) - 1)
+    const page = Math.max(1, Math.floor((gridScroll.current?.clientHeight ?? 300) / rowHeight) - 1)
     const next = gridFocusStep(event.key, { row: position, col }, displayed.length, visibleColumns.length + 1, page, event)
     if (next === null) return
     event.preventDefault()
@@ -347,6 +364,7 @@ export function ResultGrid({ result, rows, busy, fetching, tabKey, onFetchMore, 
         <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={onRelease} title="立即释放 Host 为该结果保留的游标与缓冲">释放结果</button>
         {fetching && <span className="dc-muted">正在获取下一批…</span>}
       </div>
+      {error !== undefined && <div className="dc-error" role="alert" style={{ padding: '4px 10px', flex: 'none' }} data-dc-grid-error="">{errorText(error)}</div>}
       {editing !== undefined && (
         <div className="dc-grid-panel" data-dc-grid-filter-editor="" onKeyDown={(event) => { if (event.key === 'Escape') setEditing(undefined) }}>
           <select className="dc-input" value={editing.column} aria-label="筛选列" onChange={(event) => { const column = result.columns.find((candidate) => candidate.name === event.target.value); setEditing({ ...editing, column: event.target.value, op: numeric(column) ? 'eq' : 'contains' }) }}>{result.columns.map((column) => <option key={column.name} value={column.name}>{column.name}</option>)}</select>

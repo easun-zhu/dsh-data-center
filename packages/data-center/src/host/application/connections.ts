@@ -2,7 +2,7 @@
  * Connection CRUD, test, import/export v2, secret binding management and authoritative target
  * resolution (`TargetRequest` → `ResolvedConnection`).
  */
-import { createHash, randomBytes } from 'node:crypto'
+import { createHmac, randomBytes } from 'node:crypto'
 import type { ConnectionDraft, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import { localized, type FieldSpec, type JsonObject, type JsonValue, type ProductManifest } from '@dsh-data-center/driver-sdk/wire'
 import type {
@@ -147,10 +147,17 @@ export class ConnectionResolver {
 // Imported late to keep the resolver's public surface compact; credential keys never derive from a name.
 import { credentialRecordKey as credentialKey } from '../storage/credentials.ts'
 
+/**
+ * Fingerprint of the resolved secrets for generation identity. Keyed with a salt that lives only in
+ * this process: the fingerprint reaches the client inside generationId, and an unkeyed hash of a
+ * low-entropy password would let anyone who sees it verify guesses offline. Nothing persists the
+ * fingerprint, so a fresh salt per process costs nothing.
+ */
+const FINGERPRINT_SALT = randomBytes(32)
 export function hashSecrets(values: Readonly<Record<string, string>>): string {
-  const hash = createHash('sha256')
-  for (const key of Object.keys(values).sort()) hash.update(key).update('\0').update(values[key]!).update('\0')
-  return hash.digest('hex')
+  const mac = createHmac('sha256', FINGERPRINT_SALT)
+  for (const key of Object.keys(values).sort()) mac.update(key).update('\0').update(values[key]!).update('\0')
+  return mac.digest('hex')
 }
 
 export interface ConnectionChangedHook { (connectionId: string): Promise<void> }
@@ -209,27 +216,31 @@ export class ConnectionService {
     let secretBindings: Record<string, import('../../shared/types.ts').SecretBinding> = { ...(existing?.secretBindings ?? {}) }
     if (input.secretBindings !== undefined) secretBindings = { ...input.secretBindings }
     if (manifest !== undefined) {
-      if (input.secrets !== undefined) {
-        for (const [slot, value] of Object.entries(input.secrets)) {
-          if (!manifest.secretSlots.some((candidate) => candidate.key === slot)) throw new DomainError('database/bad-request', `Unknown secret slot "${slot}".`)
-          if (value.length === 0) continue
-          await setSecretRecord(this.#credentials, id, slot, value)
-          secretBindings[slot] = { kind: 'record' }
-        }
+      // 1. Validate everything before anything is written: declared slots, field values, product rules.
+      //    A failed save must never leave an orphaned credential record behind.
+      const declared = new Set(manifest.secretSlots.map((slot) => slot.key))
+      const requireDeclared = (label: string, slots: readonly string[]): void => {
+        for (const slot of slots) if (!declared.has(slot)) throw new DomainError('database/bad-request', `Unknown secret slot "${slot}" in ${label}.`)
       }
-      if (input.clearSecrets !== undefined) {
-        for (const slot of input.clearSecrets) {
-          if (!manifest.secretSlots.some((candidate) => candidate.key === slot)) throw new DomainError('database/bad-request', `Unknown secret slot "${slot}".`)
-          await deleteSecretRecord(this.#credentials, id, slot)
-          delete secretBindings[slot]
-        }
-      }
+      requireDeclared('secretBindings', Object.keys(secretBindings))
+      requireDeclared('secrets', Object.keys(input.secrets ?? {}))
+      requireDeclared('clearSecrets', input.clearSecrets ?? [])
       if (!sameUnavailable) {
         const issues = validateFields(manifest.fields, options)
         const loaded = await this.#catalog.load(input.driverId, input.productId)
         const runtimeIssues = await loaded.runtime.validateConnection({ driverId: input.driverId, productId: input.productId, options, secrets: input.secrets ?? {}, readOnly: input.readOnly })
         const all = [...issues, ...runtimeIssues.map((issue) => `${issue.path}: ${issue.message}`)]
         if (all.length > 0) throw new DomainError('database/invalid-connection', `The connection fields are invalid: ${all.join('; ')}`, { issues: all })
+      }
+      // 2. Only after validation: new secret values first, then removals, then the record.
+      for (const [slot, value] of Object.entries(input.secrets ?? {})) {
+        if (value.length === 0) continue
+        await setSecretRecord(this.#credentials, id, slot, value)
+        secretBindings[slot] = { kind: 'record' }
+      }
+      for (const slot of input.clearSecrets ?? []) {
+        await deleteSecretRecord(this.#credentials, id, slot)
+        delete secretBindings[slot]
       }
     } else {
       // Missing driver: only envelopes may be edited. Existing options are kept unless explicitly unchanged.
@@ -289,18 +300,34 @@ export class ConnectionService {
       let name = item.name
       let suffix = 1
       while (names.has(name.toLowerCase())) { name = `${item.name} (${++suffix})` }
+      // An import file is not the user naming an environment variable: only record bindings travel, and
+      // they arrive unconfigured. A file claiming `env` refs would otherwise send a host variable to
+      // whatever server the file points at the moment the user tests the connection.
+      const secretBindings = Object.fromEntries(Object.entries(item.secretBindings).filter(([, binding]) => binding.kind === 'record'))
       const record = await this.save({
         name, driverId: item.driverId, productId: item.productId, options: item.options, readOnly: item.readOnly,
         ...(item.environment === undefined ? {} : { environment: item.environment }), color: item.color,
-        secretBindings: item.secretBindings,
+        secretBindings,
       })
       imported.push(record)
     }
     return imported
   }
 
-  /** Called by the credential event listener; connection revisions do not change on rotation. */
-  async invalidateForCredential(): Promise<void> { /* kernel handles credential invalidation globally */ }
+  /**
+   * Connections bound to a credential that just changed (record key or explicit env ref). Revisions
+   * do not change on rotation; the kernel drains their generations through onChanged's invalidation.
+   */
+  connectionsForCredential(subject: string, reference: boolean): string[] {
+    const ids: string[] = []
+    for (const record of this.#records.list()) {
+      for (const [slot, binding] of Object.entries(record.secretBindings)) {
+        if (!reference && binding.kind === 'record' && credentialKey(record.id, slot) === subject) { ids.push(record.id); break }
+        if (reference && binding.kind === 'env' && binding.ref === subject) { ids.push(record.id); break }
+      }
+    }
+    return ids
+  }
 
   async acquireProbe(definition: ResolvedConnection, owner: OwnerRef, signal?: AbortSignal) {
     const lease = await this.#connections.acquire(definition, 'probe', owner, signal)

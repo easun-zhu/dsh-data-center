@@ -1,6 +1,13 @@
 /**
  * Driver runtime interfaces and manifest validation (Host-only subpath).
  * Must not be imported by the browser half.
+ *
+ * It is also the one subpath the DriverPacks import for host-side helpers: the error carrier (`DriverFault`,
+ * `isDriverError`), promise plumbing (`raceAbort`, `closeWithGrace`), SQL text helpers, plan normalisation,
+ * feature-state derivation, row identity and the shared edit builder are re-exported here. The architecture
+ * gate whitelists exactly the `wire`, `cells`, `runtime` and `contract` subpaths for DriverPacks, so new
+ * host-side helpers go into a module under `src/` and are re-exported from this file rather than getting a
+ * new subpath (which would also need a build entry).
  */
 import type {
   BuiltStatement, CellValue, ColumnMetadata, ConnectionIssue, ContinueRequest,
@@ -15,6 +22,27 @@ export type {
   ObjectKind, PlanOutcome, ProbeResult, ProductManifest, RoutineInfo, RoutineSource, RowIdentity, RowsChunk, ServerSession,
   StatementOutcome, BuiltStatement,
 } from './wire.ts'
+export type { DriverErrorKind } from './wire.ts'
+export {
+  DriverFault, isDriverError, isDriverErrorKind, defaultRetryable, unsupportedFeature, cancelledFault, timeoutFault, asDriverError,
+} from './errors.ts'
+export type { DriverFaultOptions } from './errors.ts'
+export { settleWithin, raceAbort, closeWithGrace } from './async.ts'
+export type { RaceAbortOptions, Settled } from './async.ts'
+export {
+  quoteIdentifier, skipLeadingTrivia, leadingKeyword, leadingStatement, sameStatement, transactionEffect,
+} from './sql.ts'
+export type { SqlTriviaSyntax, LeadingTokenOptions, TransactionRules, TransactionEffect } from './sql.ts'
+export { numberish, planNormalizer } from './plan.ts'
+export type { PlanAccumulator } from './plan.ts'
+export { declaredFeatureState, deriveFeatureStates } from './features.ts'
+export type { DeriveFeatureStatesOptions } from './features.ts'
+export { deriveRowIdentity, uniqueKeyCandidates, isCompleteNotNullIndex, groupRows } from './identity.ts'
+export type { RowIdentityOptions, DerivedRowIdentity } from './identity.ts'
+export { buildSimpleEdit } from './edit.ts'
+export type { EditDialectHooks, EditSummaries, EditTarget } from './edit.ts'
+export { parseVersion, compareVersions } from './versions.ts'
+export { cellToPlainJson, bytesFromBase64Cell } from './cells.ts'
 
 export interface ConnectionDraft {
   readonly driverId: string
@@ -43,8 +71,11 @@ export interface DialectRuntime {
   quoteIdentifier(name: string): string
   qualify(ref: ObjectRef): string
   placeholder(index: number): string
-  /** Wraps a read statement so the server produces no more than limit+1 rows from offset. */
-  paginateRead(sql: string, limit: number, offset: number): string
+  /**
+   * Wraps a read statement so the server produces no more than limit+1 rows from offset. Only
+   * products that continue by re-querying (offset mode) provide it; cursor products do not.
+   */
+  paginateRead?(sql: string, limit: number, offset: number): string
   /** Safely renders one value as a literal, used only for previews (execution binds parameters). */
   literal(value: CellValue, column?: ColumnMetadata): string
 }
@@ -114,8 +145,6 @@ export interface ProductRuntime {
   readonly dialect: DialectRuntime
   readonly valueCodec: ValueCodec
   classifyError(error: unknown): DriverError
-  /** Factory-time static facts, if a product has any (e.g. cancel mode). */
-  readonly supportedFeatures?: Readonly<Record<string, boolean>>
 }
 
 export interface ManifestIssue { readonly path: string; readonly message: string }

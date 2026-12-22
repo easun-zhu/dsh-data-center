@@ -3,19 +3,19 @@ import type {
   CatalogFacet, ContinuationFacet, ContinueRequest, DriverSession, EditFacet, ExecuteRequest, PlannerFacet, ProbeResult,
   RowsChunk, SessionAdminFacet, StatementOutcome, TransactionFacet,
 } from '@dsh-data-center/driver-sdk/runtime'
+import { deriveFeatureStates, isDriverError, raceAbort, sameStatement, transactionEffect } from '@dsh-data-center/driver-sdk/runtime'
 import type { CellValue, ColumnMetadata, EffectiveCapabilities, FeatureState } from '@dsh-data-center/driver-sdk/wire'
+import { leadingStatement } from '@dsh-data-center/driver-sdk/runtime'
 import { closeClientQuietly, destroyClientStream } from './async-util.ts'
+import { firstKeyword, isWrappableRead, paginateRead, postgresDialect } from './dialect.ts'
+import { postgresProduct, MIN_SERVER_VERSION } from './manifest.ts'
 import { createSessionAdminFacet } from './admin.ts'
 import { createCatalogFacet } from './catalog.ts'
-import type { PostgresClientLike, PostgresQueryResult, QueryRunner } from './client.ts'
+import { CANCEL_TIMEOUT_MS, type PostgresClientLike, type PostgresQueryResult, type QueryRunner } from './client.ts'
 import { columnsFromFields, decodeCell, encodeCell, postgresQueryTypes } from './codec.ts'
-import { firstKeyword, isWrappableRead, paginateRead, postgresDialect } from './dialect.ts'
 import { postgresEditFacet } from './edit.ts'
 import { cancelledError, classifyError, makeDriverError } from './errors.ts'
-import { MIN_SERVER_VERSION, manifest } from './manifest.ts'
 import { createPlannerFacet } from './planner.ts'
-
-const CANCEL_TIMEOUT_MS = 3000
 
 export interface PostgresSessionOptions {
   readonly client: PostgresClientLike
@@ -45,43 +45,11 @@ function textOf(value: unknown): string | undefined {
   return String(value)
 }
 
-function stripLeadingTrivia(sql: string): string {
-  let i = 0
-  const n = sql.length
-  while (i < n) {
-    const ch = sql[i]!
-    if (/\s/.test(ch)) { i += 1; continue }
-    if (ch === '-' && sql[i + 1] === '-') {
-      i += 2
-      while (i < n && sql[i] !== '\n' && sql[i] !== '\r') i += 1
-      continue
-    }
-    if (ch === '/' && sql[i + 1] === '*') {
-      i += 2
-      let depth = 1
-      while (i < n && depth > 0) {
-        if (sql[i] === '/' && sql[i + 1] === '*') { depth += 1; i += 2 }
-        else if (sql[i] === '*' && sql[i + 1] === '/') { depth -= 1; i += 2 }
-        else i += 1
-      }
-      continue
-    }
-    break
-  }
-  return sql.slice(i)
-}
-
-/** Fallback transaction flag when the pg client has no getTransactionStatus(). */
-function transactionFlagAfterSuccess(sql: string): boolean | undefined {
-  const keyword = firstKeyword(sql)
-  if (keyword === 'BEGIN' || keyword === 'START') return true
-  if (keyword === 'COMMIT' || keyword === 'END') return /\bCHAIN\b/i.test(sql)
-  if (keyword === 'ROLLBACK' || keyword === 'ABORT') {
-    const stripped = stripLeadingTrivia(sql)
-    if (/^(?:ROLLBACK|ABORT)\b(?:\s+(?:WORK|TRANSACTION))?\s+TO\b/i.test(stripped)) return undefined
-    return /\bCHAIN\b/i.test(stripped)
-  }
-  return undefined
+/** Fallback transaction flag when the pg client has no getTransactionStatus(): PostgreSQL has no implicit-commit DDL. */
+const TRANSACTION_RULES = {
+  keyword: firstKeyword,
+  statement: (sql: string): string => leadingStatement(sql, { lineComments: postgresProduct.authoring.lineComments, blockComments: postgresProduct.authoring.blockComments }, { skipParentheses: true }),
+  implicitCommit: (): boolean => false,
 }
 
 const PROBE_SQL = 'SELECT current_setting(\'server_version\') AS server_version, '
@@ -113,6 +81,8 @@ export class PostgresSession implements DriverSession {
   #lastPaginated: PaginationState | undefined
   #fetching = false
   #cancelInFlight: Promise<void> | undefined
+  /** Statements in flight on the backend, oldest first; the head is what the backend is executing. */
+  readonly #active: string[] = []
 
   constructor(options: PostgresSessionOptions) {
     this.#client = options.client
@@ -182,52 +152,34 @@ export class PostgresSession implements DriverSession {
     const status = this.#client.getTransactionStatus?.()
     if (status === 'I' || status === 'T' || status === 'E') { this.#inTransaction = status !== 'I'; return }
     if (!succeeded) return
-    const next = transactionFlagAfterSuccess(sql)
-    if (next !== undefined) this.#inTransaction = next
+    const effect = transactionEffect(sql, TRANSACTION_RULES)
+    if (effect === 'begin') this.#inTransaction = true
+    else if (effect === 'end') this.#inTransaction = false
   }
 
   #decodeRows(rows: readonly unknown[][], columns: readonly ColumnMetadata[]): CellValue[][] {
     return rows.map((row) => columns.map((column, index) => decodeCell(row[index], column)))
   }
 
-  #awaitQuery<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-    if (signal === undefined) return promise
-    if (signal.aborted) { promise.catch(() => undefined); return Promise.reject(cancelledError()) }
-    return new Promise<T>((resolve, reject) => {
-      let settled = false
-      const onAbort = (): void => {
-        if (settled) return
-        settled = true
-        signal.removeEventListener('abort', onAbort)
-        void this.cancel('user').catch(() => undefined)
-        reject(cancelledError())
-      }
-      signal.addEventListener('abort', onAbort, { once: true })
-      promise.then((value) => {
-        if (settled) return
-        settled = true
-        signal.removeEventListener('abort', onAbort)
-        resolve(value)
-      }, (error: unknown) => {
-        if (settled) return
-        settled = true
-        signal.removeEventListener('abort', onAbort)
-        reject(error)
-      })
-    })
-  }
-
   async #rawQuery(text: string, values: readonly unknown[] = [], signal?: AbortSignal): Promise<PostgresQueryResult> {
     this.#assertUsable()
     if (signal?.aborted) throw cancelledError()
+    this.#active.push(text)
+    const release = (): void => { const index = this.#active.indexOf(text); if (index >= 0) this.#active.splice(index, 1) }
     const promise = this.#client.query({ text, values: [...values], rowMode: 'array', queryMode: 'extended', types: postgresQueryTypes })
+    let result: PostgresQueryResult
     try {
-      const result = await this.#awaitQuery(promise, signal)
+      result = await raceAbort(promise, signal, {
+        onAbort: () => { void this.cancel('user').catch(() => undefined) },
+        abortedError: () => cancelledError(),
+      })
       this.#settleTransaction(text, true)
       return result
     } catch (error) {
       this.#settleTransaction(text, false)
       throw error
+    } finally {
+      release()
     }
   }
 
@@ -301,43 +253,47 @@ export class PostgresSession implements DriverSession {
     }
   }
 
-  async #doCancel(): Promise<void> {
+  /**
+   * Cancelling dials a *second* client, which takes time; the statement this cancel is about may have
+   * completed meanwhile and the backend may be executing the next one. `pg_cancel_backend(pid)` knows
+   * nothing about statements, so the killer first reads `pg_stat_activity.query` for our own pid and
+   * compares it with the statement snapshot this cancel was taken for. Only a match is cancelled; a
+   * different or idle backend means the target already finished and nothing is cancelled.
+   */
+  async #doCancel(target: string): Promise<void> {
     if (this.#closed) return
     let killer: PostgresClientLike | undefined
     try {
       killer = this.#createCancelClient()
       const client = killer
       client.on('error', () => undefined)
-      const work = (async () => {
+      const work = (async (): Promise<'cancelled' | 'finished'> => {
         await client.connect()
+        const running = await client.query({
+          text: 'SELECT query FROM pg_stat_activity WHERE pid = $1 AND state = \'active\'', values: [this.#pid], rowMode: 'array', queryMode: 'extended', types: postgresQueryTypes,
+        })
+        const query = running.rows[0]?.[0]
+        if (typeof query !== 'string' || !sameStatement(query, target)) return 'finished'
         const result = await client.query({
           text: 'SELECT pg_cancel_backend($1)', values: [this.#pid], rowMode: 'array', queryMode: 'extended', types: postgresQueryTypes,
         })
-        return result.rows[0]?.[0] === true
+        if (result.rows[0]?.[0] !== true) throw new Error('pg_cancel_backend returned false')
+        return 'cancelled'
       })()
       void work.catch(() => undefined)
-      const outcome = await new Promise<{ readonly kind: 'ok' | 'failed' | 'timeout'; readonly confirmed?: boolean }>((resolve) => {
-        let done = false
-        const timer = setTimeout(() => {
-          if (done) return
-          done = true
-          destroyClientStream(client)
-          resolve({ kind: 'timeout' })
-        }, Math.max(50, this.#cancelTimeoutMs))
-        work.then((confirmed) => {
-          if (done) return
-          done = true
-          clearTimeout(timer)
-          resolve({ kind: 'ok', confirmed })
-        }, () => {
-          if (done) return
-          done = true
-          clearTimeout(timer)
-          resolve({ kind: 'failed' })
+      let outcome: 'cancelled' | 'finished' | 'failed' | 'timeout'
+      try {
+        outcome = await raceAbort(work, undefined, {
+          timeoutMs: Math.max(50, this.#cancelTimeoutMs),
+          onTimeout: () => destroyClientStream(client),
+          timeoutError: () => makeDriverError('timeout', 'The cancel deadline passed.', { driverCode: 'DC_CANCEL_DEADLINE', retryable: true }),
         })
-      })
-      if (outcome.kind !== 'ok' || outcome.confirmed !== true) {
-        this.#invalidReason = outcome.kind === 'timeout'
+      } catch (error) {
+        outcome = isDriverError(error) && error.driverCode === 'DC_CANCEL_DEADLINE' ? 'timeout' : 'failed'
+      }
+      if (outcome === 'finished') return
+      if (outcome !== 'cancelled') {
+        this.#invalidReason = outcome === 'timeout'
           ? 'The statement cancellation could not be confirmed before the cancel deadline.'
           : 'The statement cancellation could not be sent.'
         this.#invalidated = true
@@ -353,7 +309,9 @@ export class PostgresSession implements DriverSession {
   cancel(_reason: 'user' | 'timeout' | 'target-invalidated' | 'shutdown' | 'client-disconnected'): Promise<void> {
     if (this.#closed) return Promise.resolve()
     if (this.#cancelInFlight !== undefined) return this.#cancelInFlight
-    const pending = this.#doCancel()
+    // Nothing in flight: nothing to cancel, and no killer connection is dialled for an idle backend.
+    if (this.#active.length === 0) return Promise.resolve()
+    const pending = this.#doCancel(this.#active[0])
     this.#cancelInFlight = pending
     return pending.finally(() => { if (this.#cancelInFlight === pending) this.#cancelInFlight = undefined })
   }
@@ -388,27 +346,23 @@ export class PostgresSession implements DriverSession {
     const schema = textOf(row[7])
     const inRecovery = row[8] === true || row[8] === 't' || row[8] === 'true'
 
-    const features: Record<string, FeatureState> = {}
-    const declaredFeatures = manifest.products[0]?.features ?? {}
-    for (const [id, declared] of Object.entries(declaredFeatures)) {
-      if (!versionSupported) {
-        features[id] = {
-          state: 'unavailable', reason: 'version',
-          message: `PostgreSQL ${shortVersion || 'unknown'} 低于最低支持版本 ${MIN_SERVER_VERSION}。`,
+    // The probe reads the session's real read-only state; the connection's access mode only asked for it.
+    const readOnlyEnforcement: ProbeResult['facts']['readOnlyEnforcement'] = transactionReadOnly === 'on' ? 'server' : 'policy-only'
+    const features = deriveFeatureStates(postgresProduct, {}, {
+      baseline: (id): FeatureState | undefined => {
+        if (!versionSupported) {
+          return { state: 'unavailable', reason: 'version', message: `PostgreSQL ${shortVersion || 'unknown'} 低于最低支持版本 ${MIN_SERVER_VERSION}。` }
         }
-      } else if (id === 'data.edit' && this.#access === 'read-only') {
-        features[id] = { state: 'unavailable', reason: 'configuration', message: '只读连接不提供表数据编辑。' }
-      } else {
-        features[id] = {
-          state: 'supported',
-          ...(declared.limits === undefined ? {} : { limits: declared.limits }),
-          ...(id === 'planner.analyze' ? { note: 'EXPLAIN ANALYZE 仅用于核心判定为只读的语句。' } : {}),
+        if (id === 'data.edit' && this.#access === 'read-only') {
+          return { state: 'unavailable', reason: 'configuration', message: '只读连接不提供表数据编辑。' }
         }
-      }
-    }
+        return undefined
+      },
+      note: (id) => (id === 'planner.analyze' ? 'EXPLAIN ANALYZE 仅用于核心判定为只读的语句。' : undefined),
+    })
 
     const facts: EffectiveCapabilities['facts'] = {
-      readOnlyEnforcement: this.#access === 'read-only' ? 'server' : 'policy-only',
+      readOnlyEnforcement,
       stringEscapes: standardConforming === 'on' ? 'standard' : standardConforming === 'off' ? 'backslash' : 'unknown',
       serverVersion: shortVersion || 'unknown',
       ...(versionNumber === undefined ? {} : { serverVersionNum: versionNumber }),

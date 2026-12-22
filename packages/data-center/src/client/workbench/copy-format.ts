@@ -1,11 +1,15 @@
-/** Clipboard block formats restored from the old grid menus, over v2's typed CellValue. */
+/** Clipboard block formats over v2's typed CellValue. SQL literals follow the product's manifest `literals`. */
 import type { CellValue, ColumnMetadata, SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
 import { clipboardValue } from '@dsh-data-center/driver-sdk/cells'
 import type { CopyFormat } from './context-menu.ts'
 
 type NamedColumn = Pick<ColumnMetadata, 'name'>
-type CopyDialect = Pick<SqlAuthoringProfile, 'identifierQuote' | 'stringEscape'> & { readonly driverId?: string }
-const DEFAULT_DIALECT: CopyDialect = { identifierQuote: '"', stringEscape: 'standard' }
+export type CopyDialect = Pick<SqlAuthoringProfile, 'identifierQuote' | 'stringEscape' | 'literals'>
+/** Standard SQL when no connection is bound: the product-neutral baseline every manifest specialises. */
+export const STANDARD_SQL_DIALECT: CopyDialect = {
+  identifierQuote: '"', stringEscape: 'standard',
+  literals: { booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text' },
+}
 
 function csvCell(text: string): string {
   return /[",\r\n]/.test(text) || text.trim() !== text ? `"${text.replaceAll('"', '""')}"` : text
@@ -61,24 +65,47 @@ function quoteString(value: string, dialect: CopyDialect): string {
   const escaped = dialect.stringEscape === 'backslash' ? value.replaceAll('\\', '\\\\').replaceAll("'", "''") : value.replaceAll("'", "''")
   return `'${escaped}'`
 }
-export function sqlLiteralOf(cell: CellValue, dialect: CopyDialect = DEFAULT_DIALECT): string {
-  const mysql = dialect.driverId === 'mysql' || dialect.identifierQuote === '`'
-  const hex = cell.kind === 'bytes' ? [...atob(cell.base64)].map((char) => char.charCodeAt(0).toString(16).padStart(2, '0')).join('') : ''
+
+/** One element of a brace-list array literal: NULL unquoted, numbers/booleans bare, text quoted only when required. */
+function braceElement(item: unknown): string {
+  if (item === null || item === undefined) return 'NULL'
+  if (Array.isArray(item)) return `{${item.map(braceElement).join(',')}}`
+  if (typeof item === 'number' || typeof item === 'boolean') return String(item)
+  const text = typeof item === 'string' ? item : JSON.stringify(item)
+  if (text !== '' && !/[\s,{"}\\]/.test(text) && !/^null$/i.test(text)) return text
+  return `"${text.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
+}
+
+export function sqlLiteralOf(cell: CellValue, dialect: CopyDialect = STANDARD_SQL_DIALECT): string {
+  const { literals } = dialect
+  const hex = (value: string): string => [...atob(value)].map((char) => char.charCodeAt(0).toString(16).padStart(2, '0')).join('')
   switch (cell.kind) {
     case 'null': return 'NULL'
     case 'number': return Number.isFinite(cell.value) ? String(cell.value) : 'NULL'
     case 'int64': case 'decimal': return cell.value
-    case 'bool': return mysql ? (cell.value ? '1' : '0') : (cell.value ? 'TRUE' : 'FALSE')
-    case 'bytes': return dialect.driverId === 'postgres' ? `'\\x${hex}'::bytea` : dialect.driverId === 'oracle' ? `HEXTORAW('${hex}')` : `X'${hex}'`
+    case 'bool': {
+      if (literals.booleanLiteral === 'integers') return cell.value ? '1' : '0'
+      return cell.value ? 'TRUE' : 'FALSE'
+    }
+    case 'bytes': {
+      const digits = hex(cell.base64)
+      const spec = literals.bytesLiteral
+      if (spec.kind === 'backslash-hex') return `'\\x${digits}'${spec.cast === undefined ? '' : `::${spec.cast}`}`
+      if (spec.kind === 'function') return `${spec.name}('${digits}')`
+      return `X'${digits}'`
+    }
     case 'text': case 'temporal': return quoteString(cell.value, dialect)
     case 'json': return quoteString(JSON.stringify(cell.value), dialect)
-    case 'array': return quoteString(JSON.stringify(cell.value.map(jsonValueOf)), dialect)
+    case 'array': {
+      const items = cell.value.map(jsonValueOf)
+      return quoteString(literals.arrayLiteral === 'brace-list' ? `{${items.map(braceElement).join(',')}}` : JSON.stringify(items), dialect)
+    }
     case 'opaque': return quoteString(cell.display, dialect)
   }
 }
 
 /** One row as a multi-column INSERT; identifiers follow the connection manifest's authoring facts. */
-export function toInsert(columns: readonly NamedColumn[], row: readonly CellValue[], table: string, dialect: CopyDialect = DEFAULT_DIALECT): string {
+export function toInsert(columns: readonly NamedColumn[], row: readonly CellValue[], table: string, dialect: CopyDialect = STANDARD_SQL_DIALECT): string {
   const target = `INSERT INTO ${quoteIdentifier(table.trim(), dialect)} (${columns.map((column) => quoteIdentifier(column.name, dialect)).join(', ')})`
   return `${target} VALUES\n  (${columns.map((_column, index) => sqlLiteralOf(row[index] ?? { kind: 'null' }, dialect)).join(', ')});\n`
 }

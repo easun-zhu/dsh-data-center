@@ -7,7 +7,8 @@ import { useEffect, useRef, type ReactNode } from 'react'
 import { Compartment, EditorState, Prec, RangeSetBuilder, StateEffect, StateField, type Extension, type Text, type TransactionSpec } from '@codemirror/state'
 import { Decoration, EditorView, keymap, placeholder as placeholderExtension, type DecorationSet } from '@codemirror/view'
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
-import { MySQL, PLSQL, PostgreSQL, SQLite, StandardSQL, sql, type SQLNamespace } from '@codemirror/lang-sql'
+import { sql, type SQLNamespace } from '@codemirror/lang-sql'
+import { dialectFor } from './editor-dialects.ts'
 import { tags } from '@lezer/highlight'
 import { basicSetup } from 'codemirror'
 import type { SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
@@ -110,16 +111,6 @@ function syncStatement(state: EditorState, config: CurrentConfig): TransactionSp
   const doc = state.doc
   if (doc.length > CURRENT_STATEMENT_LIMIT) return { effects: setKnown.of(null) }
   return { effects: setKnown.of(knownOf(doc.toString(), config)) }
-}
-
-function dialectFor(profile: SqlAuthoringProfile | undefined) {
-  if (profile === undefined) return StandardSQL
-  const id = profile.editorLanguageId.toLowerCase()
-  if (id.includes('mysql')) return MySQL
-  if (id.includes('postgres')) return PostgreSQL
-  if (id.includes('sqlite')) return SQLite
-  if (id.includes('oracle') || id.includes('plsql')) return PLSQL
-  return StandardSQL
 }
 
 function languageExtension(profile: SqlAuthoringProfile | undefined, namespace: SQLNamespace | undefined, defaultSchema: string | undefined): Extension {

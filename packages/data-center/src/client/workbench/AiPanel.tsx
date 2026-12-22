@@ -1,9 +1,11 @@
 /** The restored right-hand AI pane, bound through the v2 SessionBinding API and DSH's own session services. */
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import type { SessionBindingRecord } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
+import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { targetFromConnection } from './helpers.ts'
+import { useNamespaces } from './catalog-hooks.ts'
 import { EnvTag, errorText, Splitter, SPLITTER_STEP } from './ui.tsx'
 
 export interface SessionReferenceLike {
@@ -47,7 +49,13 @@ const AI_WIDTH = { min: 320, default: 420, max: 880 } as const
 function widthOf(raw: string | undefined): number { const n = Number(raw); return raw !== undefined && raw !== '' && Number.isFinite(n) ? Math.min(AI_WIDTH.max, Math.max(AI_WIDTH.min, Math.round(n))) : AI_WIDTH.default }
 
 export function RefAiPanel({ bridge }: { readonly bridge: AiPanelBridge }): ReactNode {
-  const { layout, setLayoutValue, selectedConnection } = useWorkbench()
+  const { stores } = useWorkbench()
+  const { connections, editor, preferences } = stores
+  const layout = useStoreSelector(preferences.store, (state) => state.layout)
+  const connectionList = useStoreSelector(connections.store, (state) => state.connections)
+  const selectedConnectionId = useStoreSelector(editor.store, (state) => state.selectedConnectionId)
+  const selectedConnection = connectionList.find((candidate) => candidate.id === selectedConnectionId)
+  const setLayoutValue = (key: string, value: string): void => preferences.setLayoutValue(key, value)
   const collapsed = layout.aiCollapsed === '1'
   const width = widthOf(layout.aiWidth)
   const dragStart = useRef(width)
@@ -77,14 +85,18 @@ export function RefAiPanel({ bridge }: { readonly bridge: AiPanelBridge }): Reac
 }
 
 function Conversation({ bridge, services, connectionId, connectionName }: { readonly bridge: AiPanelBridge; readonly services: AiSessionServices; readonly connectionId: string; readonly connectionName: string }): ReactNode {
-  const { api, layout, setLayoutValue, drivers, connections } = useWorkbench()
+  const { api, stores } = useWorkbench()
+  const { connections, preferences } = stores
+  const layout = useStoreSelector(preferences.store, (state) => state.layout)
+  const drivers = useStoreSelector(stores.connections.store, (state) => state.drivers)
+  const connectionList = useStoreSelector(stores.connections.store, (state) => state.connections)
+  const setLayoutValue = (key: string, value: string): void => preferences.setLayoutValue(key, value)
   const { renderSlot, SessionProvider } = bridge
   const [reference, setReference] = useState<SessionReferenceLike | null>(null)
   const [failure, setFailure] = useState<UiError>()
   const [connecting, setConnecting] = useState(true)
   const [primary, setPrimary] = useState<SessionBindingRecord>()
   const [comparisons, setComparisons] = useState<readonly SessionBindingRecord[]>([])
-  const [namespaces, setNamespaces] = useState<readonly string[]>([])
   const [generation, setGeneration] = useState(0)
   const freshRef = useRef(false)
   const bridgeRef = useRef(bridge); bridgeRef.current = bridge
@@ -122,15 +134,9 @@ function Conversation({ bridge, services, connectionId, connectionName }: { read
     return () => { alive = false; held?.release() }
   }, [connectionId, generation, api, services])
 
-  const connection = connections.find((candidate) => candidate.id === connectionId)
-  useEffect(() => {
-    let cancelled = false
-    setNamespaces([])
-    if (connection === undefined) return
-    const target = targetFromConnection(connection, drivers)
-    void api.listNamespaces({ target }).then((result) => { if (!cancelled) setNamespaces(result.items) }).catch(() => { if (!cancelled) setNamespaces([]) })
-    return () => { cancelled = true }
-  }, [connectionId, connection?.revision])
+  const connection = connectionList.find((candidate) => candidate.id === connectionId)
+  const target = useMemo(() => (connection === undefined ? undefined : targetFromConnection(connection, drivers)), [connection, drivers])
+  const namespaces = useNamespaces(target)
   const currentNamespace = primary?.namespace[0] ?? ''
   const chooseNamespace = (value: string): void => {
     if (reference === null) return
@@ -156,10 +162,10 @@ function Conversation({ bridge, services, connectionId, connectionName }: { read
           </select>
         )}
         <select className="dc-input" style={{ marginLeft: 'auto', maxWidth: 160 }} value={currentNamespace} onChange={(event) => chooseNamespace(event.target.value)} disabled={reference === null} title="这个会话的主连接命名空间" data-dc-ai-database="">
-          <option value="">整个连接</option>{namespaces.map((name) => <option key={name} value={name}>{name}</option>)}
+          <option value="">整个连接</option>{(namespaces.value ?? []).map((name) => <option key={name} value={name}>{name}</option>)}
         </select>
       </div>
-      {comparisons.length > 0 && <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, padding: '4px 10px', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1)', flex: 'none', alignItems: 'center' }} data-dc-ai-comparisons={comparisons.length}><span className="dc-muted">只读对比</span>{comparisons.map((binding) => <span key={binding.connectionId} className="dc-pill dc-mono">{connections.find((item) => item.id === binding.connectionId)?.name ?? binding.connectionId}<button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 2px' }} onClick={() => removeComparison(binding.connectionId)} aria-label="移除对比连接">×</button></span>)}</div>}
+      {comparisons.length > 0 && <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, padding: '4px 10px', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1)', flex: 'none', alignItems: 'center' }} data-dc-ai-comparisons={comparisons.length}><span className="dc-muted">只读对比</span>{comparisons.map((binding) => <span key={binding.connectionId} className="dc-pill dc-mono">{connectionList.find((item) => item.id === binding.connectionId)?.name ?? binding.connectionId}<button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 2px' }} onClick={() => removeComparison(binding.connectionId)} aria-label="移除对比连接">×</button></span>)}</div>}
       {failure !== undefined && <div role="alert" className="dc-error" style={{ padding: 12, whiteSpace: 'pre-wrap' }} data-dc-ai-error="">AI 对话暂不可用：{errorText(failure)}</div>}
       {failure === undefined && connecting && <div className="dc-muted" style={{ padding: 12 }}>正在准备绑定到当前连接的 AI 对话…</div>}
       {failure === undefined && reference !== null && (

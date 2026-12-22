@@ -4,86 +4,38 @@
  * v2 has no general connection pool. Every lease is a dedicated session, closed when released;
  * dirty/unknown sessions are always destroyed. A generation is derived from the authoritative
  * TargetScope, revision, options, secret fingerprint and driver version. Invalidation fences all
- * existing leases immediately and waits for them to close.
+ * existing leases immediately and waits for them to close. `LeaseTable` is the single ledger of
+ * leases (reservations included); every count is a derived view of it.
  */
 import { createHash, randomUUID } from 'node:crypto'
 import type {
-  ContinuationFacet, DriverSession, EditFacet, PlannerFacet, ProductManifest, ProductRuntime, CatalogFacet,
-  JsonObject, SessionAdminFacet, StatementOutcome, TransactionFacet,
-  ExecuteRequest, ProbeResult, ConnectRequest,
+  ContinuationFacet, DriverError, DriverSession, EditFacet, PlannerFacet, CatalogFacet,
+  SessionAdminFacet, StatementOutcome, TransactionFacet, ExecuteRequest, ProbeResult, ConnectRequest,
 } from '@dsh-data-center/driver-sdk/runtime'
 import type { LeaseDisposition, TargetScope, OwnerRef } from '../../shared/types.ts'
 import { DomainError, driverFailure, errorMessage } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
-import { withDeadline } from './deadline.ts'
+import { DeadlineScheduler, type DeadlineHandle } from './deadline.ts'
+import { LeaseTable, type FenceReason, type Generation, type Lease, type LeaseKind, type LeaseState, type LeasePhase, type ResolvedConnection } from './lease-table.ts'
 
-export type LeaseKind = 'ephemeral-run' | 'transaction' | 'result-feed' | 'browse' | 'pinned-browse' | 'probe' | 'task-run'
-export type LeasePhase = 'opening' | 'idle' | 'busy' | 'releasing' | 'closed'
-type FenceReason = 'user' | 'timeout' | 'target-invalidated' | 'shutdown' | 'client-disconnected'
-
-export interface Lease {
-  readonly id: string
-  readonly generationId: string
-  readonly scope: TargetScope
-  readonly kind: LeaseKind
-  readonly owner: OwnerRef
-  readonly createdAt: number
-  readonly lastUsedAt: number
-  readonly phase: LeasePhase
-  readonly fenced: boolean
-}
-
-export interface ResolvedConnection {
-  readonly connectionId: string
-  readonly connectionName: string
-  readonly environment?: string
-  readonly scope: TargetScope
-  readonly options: JsonObject
-  readonly secrets: Readonly<Record<string, string>>
-  readonly secretFingerprint: string
-  readonly manifest: ProductManifest
-  readonly driverVersion: string
-  readonly runtime: ProductRuntime
-}
-
-interface LeaseState {
-  lease: Lease
-  readonly generation: Generation
-  readonly session: DriverSession
-  readonly abort: AbortController
-  phase: LeasePhase
-  fenced: boolean
-  lastUsedAt: number
-  broken: boolean
-  closed: boolean
-  closePromise?: Promise<void>
-  cancelPromise?: Promise<void>
-}
-
-interface Generation {
-  readonly id: string
-  readonly connectionId: string
-  readonly driverId: string
-  readonly scope: TargetScope
-  readonly runtime: ProductRuntime
-  readonly manifest: ProductManifest
-  readonly definition: ResolvedConnection
-  readonly createdAt: number
-  state: 'active' | 'draining' | 'closed'
-  readonly leases: Set<string>
-}
+export type { FenceReason, Generation, Lease, LeaseKind, LeasePhase, LeaseState, ResolvedConnection } from './lease-table.ts'
 
 interface CapacityWaiter {
   readonly connectionId: string
+  readonly signal?: AbortSignal
   resolve(): void
+  reject(error: Error): void
   settled: boolean
-  timer?: ReturnType<typeof setTimeout>
+  timer?: DeadlineHandle
+  onAbort?: () => void
 }
 
 export interface ConnectionMetrics {
   readonly openSessions: number
   readonly busySessions: number
   readonly idleSessions: number
+  readonly openingSessions: number
+  readonly zombieSessions: number
   readonly generations: readonly { readonly id: string; readonly connectionId: string; readonly state: string; readonly leases: number }[]
 }
 
@@ -107,28 +59,31 @@ export function generationIdFor(definition: ResolvedConnection): string {
   const material = JSON.stringify({
     scope, options: definition.options, secretFingerprint: definition.secretFingerprint,
     driverVersion: definition.driverVersion, driverId: scope.driverId, productId: scope.productId,
-    manifestVersion: definition.manifest.id,
   })
   return `g_${createHash('sha256').update(material).digest('hex').slice(0, 40)}`
 }
 
 function abortError(): Error { const error = new Error('The operation was aborted.'); error.name = 'AbortError'; return error }
+/** Outside the method that assigned `busy`, so TypeScript does not narrow the phase away. */
+function stillOpen(state: LeaseState): boolean { return state.phase !== 'closed' && state.phase !== 'releasing' }
 
 export class ConnectionManager {
   readonly #config: () => RuntimeConfig
   readonly #logger: RuntimeLogger
-  readonly #meta = new WeakMap<Lease, LeaseState>()
-  readonly #states = new Map<string, LeaseState>()
+  readonly #scheduler: DeadlineScheduler
+  readonly #table = new LeaseTable()
   readonly #generations = new Map<string, Generation>()
-  readonly #activeByConnection = new Map<string, Set<string>>()
   readonly #waiters: CapacityWaiter[] = []
   readonly #drainWaiters = new Set<() => void>()
+  /** Sessions whose close did not finish in time; shutdown retries them once, then lets go. */
+  readonly #zombies: LeaseState[] = []
   #closed = false
   #leaseSeq = 0
   #metrics = { opened: 0, released: 0, destroyed: 0, closeFailures: 0, queued: 0 }
 
-  constructor(config: () => RuntimeConfig, logger: RuntimeLogger = {}) {
+  constructor(config: () => RuntimeConfig, scheduler: DeadlineScheduler, logger: RuntimeLogger = {}) {
     this.#config = config
+    this.#scheduler = scheduler
     this.#logger = logger
   }
 
@@ -149,26 +104,32 @@ export class ConnectionManager {
       const remaining = waitUntil - Date.now()
       if (remaining <= 0) throw new DomainError('database/busy', 'No database session slot is available.', { connectionId: generation.connectionId })
       this.#metrics.queued += 1
-      await this.#raceAbort(this.#waitForSlot(generation.connectionId, remaining), signal)
+      try {
+        await this.#waitForSlot(generation.connectionId, remaining, signal)
+      } catch (error) {
+        if (signal?.aborted) throw new DomainError('database/cancelled', 'The operation was cancelled while waiting for a session.')
+        if (this.#closed) throw new DomainError('database/shutdown', 'The database runtime is shutting down.')
+        throw error
+      }
       if (this.#closed) throw new DomainError('database/shutdown', 'The database runtime is shutting down.')
       if (signal?.aborted) throw new DomainError('database/cancelled', 'The operation was cancelled while waiting for a session.')
       if (generation.state !== 'active') throw new DomainError('database/target-stale', 'The target generation is draining; resolve the target again.', { connectionId: definition.connectionId })
     }
 
-    // A generation can begin draining while a session is opening. Take the reservation before the
-    // first await, then re-check after connect resolves.
+    // Capacity is consumed from the reservation on: the ledger row exists before the first await,
+    // so a generation that starts draining mid-connect still sees and fences this lease.
     const leaseId = `lease_${++this.#leaseSeq}_${randomUUID().slice(0, 8)}`
     const abort = new AbortController()
-    generation.leases.add(leaseId)
-    const placeholder = {
-      id: leaseId, generationId: generation.id, scope, kind, owner,
-      createdAt: Date.now(), lastUsedAt: Date.now(), phase: 'opening' as const, fenced: false,
+    const state: LeaseState = {
+      id: leaseId, generation, kind, owner, createdAt: Date.now(), abort, phase: 'opening', fenced: false,
+      lastUsedAt: Date.now(), broken: false, closed: false,
     }
+    this.#table.add(state)
     const timeoutMs = cfg.connections.connectTimeoutMs
     let timedOut = false
-    const timer = setTimeout(() => { timedOut = true; abort.abort() }, timeoutMs)
     const onExternalAbort = (): void => { abort.abort() }
     signal?.addEventListener('abort', onExternalAbort, { once: true })
+    const timer = this.#scheduler.setTimeout(() => { timedOut = true; abort.abort() }, timeoutMs)
     const request: ConnectRequest = {
       connectionId: definition.connectionId, revision: scope.connectionRevision, driverId: scope.driverId as never,
       productId: scope.productId as never, options: definition.options, secrets: definition.secrets,
@@ -179,7 +140,7 @@ export class ConnectionManager {
       const connectPromise = generation.runtime.connect(request)
       // If the connect call ignores its signal and resolves later, close that late session here.
       connectPromise.then((late) => {
-        if (abort.signal.aborted || generation.state !== 'active' || this.#closed) void late.close().catch(() => undefined)
+        if (abort.signal.aborted || generation.state !== 'active' || this.#closed) void this.#closeLate(late)
       }, () => undefined)
       const session = await Promise.race([
         connectPromise,
@@ -188,47 +149,40 @@ export class ConnectionManager {
           else abort.signal.addEventListener('abort', () => reject(abortError()), { once: true })
         }),
       ])
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', onExternalAbort)
       if (abort.signal.aborted || generation.state !== 'active' || this.#closed) {
-        await session.close().catch(() => undefined)
-        throw new DomainError(generation.state !== 'active' || this.#closed ? 'database/target-stale' : timedOut ? 'database/timeout' : 'database/cancelled', 'The connection was fenced while opening.')
+        void this.#closeLate(session)
+        throw new DomainError(
+          generation.state !== 'active' || this.#closed ? 'database/target-stale' : timedOut ? 'database/timeout' : 'database/cancelled',
+          timedOut ? `Connecting timed out after ${timeoutMs} ms.` : 'The connection was fenced while opening.',
+          timedOut ? { timeoutMs } : {},
+        )
       }
-      const state: LeaseState = {
-        lease: placeholder, generation, session, abort, phase: 'idle', fenced: false, lastUsedAt: Date.now(), broken: false, closed: false,
-      }
-      // A mutable facade: readonly TypeScript fields are backed by a stable state object.
-      const lease: Lease = {
-        id: leaseId, generationId: generation.id, scope, kind, owner, createdAt: placeholder.createdAt,
+      state.session = session
+      state.phase = 'idle'
+      state.lease = {
+        id: leaseId, generationId: generation.id, scope, kind, owner, createdAt: state.createdAt,
         get lastUsedAt() { return state.lastUsedAt }, get phase() { return state.phase }, get fenced() { return state.fenced },
       }
-      state.lease = lease
-      this.#meta.set(lease, state)
-      this.#meta.set(placeholder, state)
-      this.#states.set(leaseId, state)
       this.#metrics.opened += 1
-      return lease
+      return state.lease
     } catch (error) {
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', onExternalAbort)
-      generation.leases.delete(leaseId)
+      this.#table.remove(leaseId)
+      this.#retireIfIdle(generation)
       this.#wakeCapacity()
       if (error instanceof DomainError) throw error
       if (signal?.aborted) throw new DomainError('database/cancelled', 'Connecting was cancelled.')
       if (timedOut) throw new DomainError('database/timeout', `Connecting timed out after ${timeoutMs} ms.`, { timeoutMs })
       const classified = generation.runtime.classifyError(error)
       throw driverFailure(classified, 'connect failed')
+    } finally {
+      timer.clear()
+      signal?.removeEventListener('abort', onExternalAbort)
     }
   }
 
-  #raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-    if (signal === undefined) return promise
-    if (signal.aborted) return Promise.reject(new DomainError('database/cancelled', 'The operation was cancelled.'))
-    return new Promise<T>((resolve, reject) => {
-      const onAbort = (): void => { signal.removeEventListener('abort', onAbort); reject(new DomainError('database/cancelled', 'The operation was cancelled.')) }
-      signal.addEventListener('abort', onAbort, { once: true })
-      promise.then((value) => { signal.removeEventListener('abort', onAbort); resolve(value) }, (error) => { signal.removeEventListener('abort', onAbort); reject(error) })
-    })
+  async #closeLate(session: DriverSession): Promise<void> {
+    const outcome = await this.#scheduler.race(Promise.resolve().then(() => session.close()), this.#config().connections.closeTimeoutMs).catch(() => ({ ok: false as const, timedOut: true as const }))
+    if (!outcome.ok) this.#logger.warn?.('db.lease.late-close-timeout: a session that connected after its lease was fenced did not close in time')
   }
 
   #ensureGeneration(definition: ResolvedConnection): Generation {
@@ -238,85 +192,85 @@ export class ConnectionManager {
     const generation: Generation = {
       id, connectionId: definition.connectionId, driverId: definition.scope.driverId, scope: definition.scope,
       runtime: definition.runtime, manifest: definition.manifest, definition,
-      createdAt: Date.now(), state: 'active', leases: new Set(),
+      createdAt: Date.now(), state: 'active',
     }
     this.#generations.set(id, generation)
-    let set = this.#activeByConnection.get(definition.connectionId)
-    if (set === undefined) { set = new Set(); this.#activeByConnection.set(definition.connectionId, set) }
-    set.add(id)
     // A newer definition for the same connection (namespace/access included) fences older
     // generations only when their identity differs. Different namespaces can coexist.
-    for (const other of [...(set ?? [])]) {
-      if (other === id) continue
-      const candidate = this.#generations.get(other)
-      if (candidate === undefined) continue
+    for (const candidate of this.#generations.values()) {
+      if (candidate === generation || candidate.connectionId !== definition.connectionId || candidate.state !== 'active') continue
       const sameDefinition = candidate.scope.connectionRevision === definition.scope.connectionRevision
         && candidate.scope.driverId === definition.scope.driverId && candidate.scope.productId === definition.scope.productId
         && candidate.definition.secretFingerprint === definition.secretFingerprint && candidate.scope.driverVersion === definition.scope.driverVersion
-      if (!sameDefinition) { void this.#drainGeneration(candidate, 'target-invalidated') }
+        && JSON.stringify(candidate.scope.namespace) === JSON.stringify(definition.scope.namespace) && candidate.scope.access === definition.scope.access
+      if (!sameDefinition) void this.drainGeneration(candidate, 'target-invalidated').catch((error) => { this.#logger.warn?.(`db.generation.drain-failed: ${errorMessage(error)}`) })
     }
     return generation
   }
 
   #hasCapacity(connectionId: string, cfg: RuntimeConfig): boolean {
-    let open = 0
-    for (const gen of this.#generations.values()) if (gen.state !== 'closed') open += gen.leases.size
-    if (open >= cfg.query.maxOpenSessions) return false
-    let perConnection = 0
-    for (const gen of this.#generations.values()) if (gen.connectionId === connectionId) perConnection += gen.leases.size
-    return perConnection < cfg.query.maxSessionsPerConnection
+    if (this.#table.size >= cfg.query.maxOpenSessions) return false
+    return this.#table.countForConnection(connectionId) < cfg.query.maxSessionsPerConnection
   }
 
-  #waitForSlot(connectionId: string, timeoutMs: number): Promise<void> {
-    return new Promise((resolve, reject) => {
+  #waitForSlot(connectionId: string, timeoutMs: number, signal: AbortSignal | undefined): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
       const waiter: CapacityWaiter = {
         connectionId,
+        ...(signal === undefined ? {} : { signal }),
         settled: false,
         resolve: () => {
           if (waiter.settled) return
           waiter.settled = true
-          clearTimeout(timer)
-          this.#waiters.splice(this.#waiters.indexOf(waiter) >>> 0, 1)
+          waiter.timer?.clear()
+          this.#removeWaiter(waiter)
           resolve()
         },
+        reject: (error) => {
+          if (waiter.settled) return
+          waiter.settled = true
+          waiter.timer?.clear()
+          this.#removeWaiter(waiter)
+          reject(error)
+        },
       }
-      const timer = setTimeout(() => {
-        if (waiter.settled) return
-        waiter.settled = true
-        const index = this.#waiters.indexOf(waiter)
-        if (index >= 0) this.#waiters.splice(index, 1)
-        reject(new DomainError('database/busy', 'Timed out waiting for a database session slot.', { connectionId }))
-      }, timeoutMs)
-      waiter.timer = timer
+      waiter.timer = this.#scheduler.setTimeout(() => waiter.reject(new DomainError('database/busy', 'Timed out waiting for a database session slot.', { connectionId })), timeoutMs)
+      if (signal !== undefined) {
+        waiter.onAbort = () => waiter.reject(new DomainError('database/cancelled', 'The operation was cancelled while waiting for a session.'))
+        signal.addEventListener('abort', waiter.onAbort, { once: true })
+      }
       this.#waiters.push(waiter)
     })
   }
 
+  #removeWaiter(waiter: CapacityWaiter): void {
+    if (waiter.onAbort !== undefined && waiter.signal !== undefined) waiter.signal.removeEventListener('abort', waiter.onAbort)
+    const index = this.#waiters.indexOf(waiter)
+    if (index >= 0) this.#waiters.splice(index, 1)
+  }
+
+  /** Hand the next still-interested waiter a slot; a waiter cancelled while queued is skipped, never served. */
   #wakeCapacity(): void {
-    for (const waiter of this.#waiters) {
-      if (waiter.settled || waiter.connectionId === undefined) continue
+    for (const waiter of [...this.#waiters]) {
+      if (waiter.settled) continue
       if (this.#hasCapacity(waiter.connectionId, this.#config())) { waiter.resolve(); break }
     }
   }
 
-  #state(lease: Lease): LeaseState {
-    const state = this.#meta.get(lease)
-    if (state === undefined) throw new DomainError('database/internal', 'Unknown or released lease.')
-    return state
+  #state(lease: Lease): LeaseState & { readonly session: DriverSession } {
+    const state = this.#table.get(lease.id)
+    if (state === undefined || state.session === undefined) throw new DomainError('database/internal', 'Unknown or released lease.')
+    return state as LeaseState & { readonly session: DriverSession }
   }
 
-  phaseOf(lease: Lease): LeasePhase { return this.#state(lease).phase }
-  setBusy(lease: Lease, busy: boolean): void {
-    const state = this.#state(lease)
-    if (state.phase === 'releasing' || state.phase === 'closed') return
-    state.phase = busy ? 'busy' : 'idle'
-    state.lastUsedAt = Date.now()
+  /** A session the driver reported gone (disconnect/protocol) is never used again; fenced or drained ones likewise. */
+  #assertUsable(state: LeaseState): void {
+    if (state.fenced || state.generation.state !== 'active') throw new DomainError('database/cancelled', 'The target generation was invalidated.', { reason: 'target-invalidated' })
+    if (state.broken || state.closed) throw new DomainError('database/driver', 'The session is no longer usable; the driver reported it gone.', { reason: 'session-broken' })
   }
-  rejectOnFence(lease: Lease, reason: FenceReason): void {
-    const state = this.#state(lease)
-    state.fenced = true
-    state.session.cancel(reason).catch(() => undefined)
-  }
+
+  isBusy(lease: Lease): boolean { return this.#table.get(lease.id)?.phase === 'busy' }
+  isBroken(lease: Lease): boolean { return this.#table.get(lease.id)?.broken === true }
 
   /** Issues the driver's true cancel; idempotent. */
   async cancel(lease: Lease, reason: FenceReason): Promise<void> {
@@ -328,73 +282,45 @@ export class ConnectionManager {
     await state.cancelPromise
   }
 
-  /** Fences immediately (non-blocking). The returned promise settles when all leases are released. */
-  fenceLease(lease: Lease, reason: FenceReason): void {
-    const state = this.#meta.get(lease)
-    if (state === undefined || state.closed) return
+  /** Fences immediately (non-blocking); the in-flight driver call sees the abort, the next use is refused. */
+  #fenceState(state: LeaseState | undefined, reason: FenceReason): void {
+    if (state === undefined || state.closed || state.fenced) return
     state.fenced = true
     state.abort.abort()
-    void state.session.cancel(reason).catch((error) => { this.#logger.warn?.(`db.lease.cancel-failed: ${errorMessage(error)}`) })
+    if (state.session !== undefined) void state.session.cancel(reason).catch((error) => { this.#logger.warn?.(`db.lease.cancel-failed: ${errorMessage(error)}`) })
   }
+  fenceLease(lease: Lease, reason: FenceReason): void { this.#fenceState(this.#table.get(lease.id), reason) }
 
-  async drainGeneration(generation: Generation, reason: FenceReason): Promise<void> {
-    generation.state = 'draining'
-    const set = this.#activeByConnection.get(generation.connectionId)
-    set?.delete(generation.id)
-    this.#wakeCapacity()
-    for (const lease of this.#states.values()) {
-      if (lease.generation === generation) this.fenceLease(lease.lease, reason)
-    }
-    await this.whenConnectionDrained(generation.connectionId, new Set([generation.id]))
-  }
-
-  async #drainGeneration(generation: Generation, reason: FenceReason): Promise<void> {
-    return this.drainGeneration(generation, reason)
-  }
-
-  async whenConnectionDrained(connectionId: string, only?: ReadonlySet<string>): Promise<void> {
-    while (true) {
-      const remaining = [...this.#states.values()].filter((state) => state.generation.connectionId === connectionId && (only === undefined || only.has(state.generation.id)) && !state.closed)
-      if (remaining.length === 0) return
-      await new Promise<void>((resolve) => {
-        const wake = (): void => { this.#drainWaiters.delete(wake); resolve() }
-        this.#drainWaiters.add(wake)
-      })
-    }
-  }
-
-  async beginInvalidateConnection(connectionId: string, reason: FenceReason = 'target-invalidated'): Promise<void> {
-    const ids = [...(this.#activeByConnection.get(connectionId) ?? [])]
-    const generations: Generation[] = []
-    for (const id of ids) {
-      const generation = this.#generations.get(id)
-      if (generation === undefined) continue
-      generation.state = 'draining'
-      generations.push(generation)
-    }
-    this.#activeByConnection.delete(connectionId)
-    for (const generation of generations) {
-      for (const state of this.#states.values()) {
-        if (state.generation === generation) {
-          state.fenced = true
-          state.abort.abort()
-          void state.session.cancel(reason).catch(() => undefined)
-        }
+  /**
+   * Run one operation on the lease's session. The lease is busy for the duration; a raw driver
+   * failure is classified with the product's table (and marks the lease broken when the driver says
+   * the session is gone) and rethrown as a DomainError. Every caller that touches the session or a
+   * facet goes through here, so no operation can run on an unusable lease or leak a raw error.
+   */
+  async use<T>(lease: Lease, operation: (session: DriverSession) => Promise<T>): Promise<T> {
+    const state = this.#state(lease)
+    this.#assertUsable(state)
+    state.phase = 'busy'
+    state.lastUsedAt = Date.now()
+    try {
+      const value = await operation(state.session)
+      if (state.abort.signal.aborted && !state.closed) throw abortError()
+      return value
+    } catch (error) {
+      if (state.abort.signal.aborted || state.fenced) {
+        throw new DomainError('database/cancelled', 'The operation was cancelled.', { reason: 'target-invalidated' })
       }
+      if (error instanceof DomainError) throw error
+      throw driverFailure(this.classifyError(lease, error))
+    } finally {
+      if (stillOpen(state)) state.phase = 'idle'
+      state.lastUsedAt = Date.now()
     }
-    await this.whenConnectionDrained(connectionId, new Set(generations.map((generation) => generation.id)))
-    for (const generation of generations) generation.state = 'closed'
-  }
-
-  /** Evicts all generations of a driver; called by DriverCatalog.unregister before it returns. */
-  async evictDriver(driverId: string): Promise<void> {
-    const connectionIds = new Set([...this.#generations.values()].filter((generation) => generation.driverId === driverId && generation.state !== 'closed').map((generation) => generation.connectionId))
-    await Promise.all([...connectionIds].map((connectionId) => this.beginInvalidateConnection(connectionId, 'target-invalidated')))
   }
 
   async execute(lease: Lease, request: ExecuteRequest): Promise<StatementOutcome> {
     const state = this.#state(lease)
-    if (state.fenced || state.generation.state !== 'active') throw new DomainError('database/cancelled', 'The target generation was invalidated.', { reason: 'target-invalidated' })
+    this.#assertUsable(state)
     state.phase = 'busy'
     state.lastUsedAt = Date.now()
     const signal = AbortSignal.any([state.abort.signal, request.signal])
@@ -407,113 +333,174 @@ export class ConnectionManager {
         const timedOut = request.signal.aborted && !state.fenced
         throw new DomainError(timedOut ? 'database/timeout' : 'database/cancelled', timedOut ? 'The statement timed out.' : 'The statement was cancelled.', {})
       }
-      const classified = state.generation.runtime.classifyError(error)
-      if (classified.kind === 'disconnect' || classified.kind === 'protocol' || classified.kind === 'unknown') state.broken = true
-      throw driverFailure(classified)
+      if (error instanceof DomainError) throw error
+      throw driverFailure(this.classifyError(lease, error))
     } finally {
-      if ((state.phase as LeasePhase) !== 'closed' && (state.phase as LeasePhase) !== 'releasing') state.phase = 'idle'
+      if (stillOpen(state)) state.phase = 'idle'
       state.lastUsedAt = Date.now()
     }
   }
 
   async probe(lease: Lease, signal: AbortSignal): Promise<ProbeResult> {
+    return this.use(lease, (session) => session.probe(AbortSignal.any([signal, AbortSignal.timeout(this.#config().query.statementTimeoutMs)])))
+  }
+
+  #facet<K extends 'continuation' | 'transaction' | 'catalog' | 'planner' | 'sessions' | 'edit'>(lease: Lease, key: K): DriverSession[K] {
+    return this.#state(lease).session[key]
+  }
+  continuationFacet(lease: Lease): ContinuationFacet | undefined { return this.#facet(lease, 'continuation') }
+  transactionFacet(lease: Lease): TransactionFacet | undefined { return this.#facet(lease, 'transaction') }
+  catalogFacet(lease: Lease): CatalogFacet | undefined { return this.#facet(lease, 'catalog') }
+  plannerFacet(lease: Lease): PlannerFacet | undefined { return this.#facet(lease, 'planner') }
+  sessionsFacet(lease: Lease): SessionAdminFacet | undefined { return this.#facet(lease, 'sessions') }
+  editFacet(lease: Lease): EditFacet | undefined { return this.#facet(lease, 'edit') }
+  dialectOf(lease: Lease) { return this.#state(lease).generation.runtime.dialect }
+  valueCodecOf(lease: Lease) { return this.#state(lease).generation.runtime.valueCodec }
+  /**
+   * The single place a driver failure is read: it classifies with the product's table and, when the
+   * driver says the session is gone (disconnect/protocol), marks the lease broken so nothing reuses it.
+   */
+  classifyError(lease: Lease, error: unknown): DriverError {
     const state = this.#state(lease)
-    state.phase = 'busy'
-    try {
-      return await state.session.probe(AbortSignal.any([state.abort.signal, signal]))
-    } catch (error) {
-      if (state.fenced || signal.aborted) throw new DomainError('database/cancelled', 'Probe was cancelled.')
-      throw driverFailure(state.generation.runtime.classifyError(error))
-    } finally {
-      if ((state.phase as LeasePhase) !== 'closed' && (state.phase as LeasePhase) !== 'releasing') state.phase = 'idle'
+    const classified = state.generation.runtime.classifyError(error)
+    if (classified.kind === 'disconnect' || classified.kind === 'protocol') state.broken = true
+    return classified
+  }
+
+  async drainGeneration(generation: Generation, reason: FenceReason): Promise<void> {
+    if (generation.state === 'closed') return
+    generation.state = 'draining'
+    this.#wakeCapacity()
+    for (const state of this.#table.forGeneration(generation.id)) this.#fenceState(state, reason)
+    await this.whenConnectionDrained(generation.connectionId, new Set([generation.id]))
+    generation.state = 'closed'
+    if (this.#table.forGeneration(generation.id).length === 0) this.#generations.delete(generation.id)
+  }
+
+  async whenConnectionDrained(connectionId: string, only?: ReadonlySet<string>): Promise<void> {
+    while (true) {
+      const remaining = this.#table.forConnection(connectionId).filter((state) => (only === undefined || only.has(state.generation.id)) && !state.closed)
+      if (remaining.length === 0) return
+      await new Promise<void>((resolve) => {
+        const wake = (): void => { this.#drainWaiters.delete(wake); resolve() }
+        this.#drainWaiters.add(wake)
+      })
     }
   }
 
-  continuationFacet(lease: Lease): ContinuationFacet | undefined { return this.#state(lease).session.continuation }
-  transactionFacet(lease: Lease): TransactionFacet | undefined { return this.#state(lease).session.transaction }
-  catalogFacet(lease: Lease): CatalogFacet | undefined { return this.#state(lease).session.catalog }
-  plannerFacet(lease: Lease): PlannerFacet | undefined { return this.#state(lease).session.planner }
-  sessionsFacet(lease: Lease): SessionAdminFacet | undefined { return this.#state(lease).session.sessions }
-  editFacet(lease: Lease): EditFacet | undefined { return this.#state(lease).session.edit }
-  dialectOf(lease: Lease) { return this.#state(lease).generation.runtime.dialect }
-  valueCodecOf(lease: Lease) { return this.#state(lease).generation.runtime.valueCodec }
-  classifyError(lease: Lease, error: unknown) { return this.#state(lease).generation.runtime.classifyError(error) }
+  async beginInvalidateConnection(connectionId: string, reason: FenceReason = 'target-invalidated'): Promise<void> {
+    const generations = [...this.#generations.values()].filter((generation) => generation.connectionId === connectionId && generation.state !== 'closed')
+    for (const generation of generations) generation.state = 'draining'
+    for (const state of this.#table.forConnection(connectionId)) this.#fenceState(state, reason)
+    this.#wakeCapacity()
+    await this.whenConnectionDrained(connectionId, new Set(generations.map((generation) => generation.id)))
+    for (const generation of generations) {
+      generation.state = 'closed'
+      if (this.#table.forGeneration(generation.id).length === 0) this.#generations.delete(generation.id)
+    }
+  }
 
-  /** Normal release; the session closes even if its driver reports a close failure. */
+  #retireIfIdle(generation: Generation): void {
+    if (generation.state === 'active' && this.#table.forGeneration(generation.id).length === 0) {
+      generation.state = 'closed'
+      this.#generations.delete(generation.id)
+    }
+  }
+
+  /** Evicts all generations of a driver; called by DriverCatalog.unregister before it returns. */
+  async evictDriver(driverId: string): Promise<void> {
+    const connectionIds = new Set([...this.#generations.values()].filter((generation) => generation.driverId === driverId && generation.state !== 'closed').map((generation) => generation.connectionId))
+    await Promise.all([...connectionIds].map((connectionId) => this.beginInvalidateConnection(connectionId, 'target-invalidated')))
+  }
+
+  /**
+   * Normal release. The driver's close is bounded: a session that does not close in time is
+   * abandoned to the zombie list (retried once at shutdown) and the lease is closed regardless, so
+   * a hung driver can never pin a run, a slot or the shutdown.
+   */
   async release(lease: Lease, disposition: LeaseDisposition = 'released'): Promise<void> {
-    const state = this.#meta.get(lease)
+    await this.#releaseState(this.#table.get(lease.id), disposition)
+  }
+
+  async #releaseState(state: LeaseState | undefined, disposition: LeaseDisposition): Promise<void> {
     if (state === undefined) return
     if (state.closePromise !== undefined) { await state.closePromise; return }
     state.phase = 'releasing'
-    state.closePromise = (async () => {
-      try {
-        await state.session.close()
-        if (disposition === 'destroyed' || state.broken || state.fenced) this.#metrics.destroyed += 1
-        else this.#metrics.released += 1
-      } catch (error) {
-        this.#metrics.closeFailures += 1
-        state.broken = true
-        this.#logger.warn?.(`db.lease.release-failed: ${errorMessage(error)}`)
-      } finally {
-        state.closed = true
-        state.phase = 'closed'
-        state.generation.leases.delete(lease.id)
-        this.#states.delete(lease.id)
-        for (const listener of [...this.#drainWaiters]) listener()
-        this.#wakeCapacity()
-      }
-    })()
+    state.closePromise = this.#close(state, disposition)
     await state.closePromise
   }
 
-  /** Forcibly drop a session (after cancel grace or a broken driver). Idempotent. */
+  async #close(state: LeaseState, disposition: LeaseDisposition): Promise<void> {
+    try {
+      if (state.session !== undefined) {
+        const outcome = await this.#scheduler.race(state.session.close(), this.#config().connections.closeTimeoutMs)
+        if (!outcome.ok) {
+          this.#metrics.closeFailures += 1
+          state.broken = true
+          this.#zombies.push(state)
+          this.#logger.warn?.('db.lease.close-timeout: the driver did not close the session in time; it was abandoned')
+        }
+      }
+      if (disposition === 'destroyed' || state.broken || state.fenced) this.#metrics.destroyed += 1
+      else this.#metrics.released += 1
+    } catch (error) {
+      this.#metrics.closeFailures += 1
+      state.broken = true
+      this.#logger.warn?.(`db.lease.release-failed: ${errorMessage(error)}`)
+    } finally {
+      state.closed = true
+      state.phase = 'closed'
+      this.#table.remove(state.id)
+      for (const listener of [...this.#drainWaiters]) listener()
+      this.#wakeCapacity()
+    }
+  }
+
+  /** Forcibly drop a session (after cancel grace or a broken driver): abort, then a bounded close. Idempotent. */
+  async #destroyState(state: LeaseState | undefined, reason: FenceReason): Promise<void> {
+    this.#fenceState(state, reason)
+    await this.#releaseState(state, 'destroyed')
+  }
   async destroy(lease: Lease, reason: FenceReason = 'shutdown'): Promise<void> {
-    const state = this.#meta.get(lease)
-    if (state === undefined) return
-    state.fenced = true
-    state.abort.abort()
-    const closing = this.release(lease, 'destroyed').catch((error) => { this.#logger.warn?.(`db.lease.destroy-failed: ${errorMessage(error)}`) })
-    await withDeadline(closing, 2_000)
+    const state = this.#table.get(lease.id)
+    await this.#destroyState(state, reason)
   }
 
   metrics(): ConnectionMetrics & { readonly counters: Readonly<Record<string, number>> } {
-    let busy = 0
-    let idle = 0
-    for (const state of this.#states.values()) {
-      if (state.phase === 'busy') busy += 1
-      else idle += 1
-    }
+    const busy = this.#table.busyCount()
+    const opening = this.#table.all().filter((state) => state.phase === 'opening').length
     return {
-      openSessions: busy + idle, busySessions: busy, idleSessions: idle,
+      openSessions: this.#table.size, busySessions: busy, idleSessions: this.#table.size - busy - opening, openingSessions: opening,
+      zombieSessions: this.#zombies.length,
       generations: [...this.#generations.values()].filter((generation) => generation.state !== 'closed').map((generation) => ({
-        id: generation.id, connectionId: generation.connectionId, state: generation.state, leases: generation.leases.size,
+        id: generation.id, connectionId: generation.connectionId, state: generation.state, leases: this.#table.forGeneration(generation.id).length,
       })),
       counters: { ...this.#metrics },
     }
   }
 
   /** Used by the idle sweeper: a warm browse pin must not expire while another operation holds a lease on the connection. */
-  leaseCountForConnection(connectionId: string): number {
-    let count = 0
-    for (const generation of this.#generations.values()) if (generation.connectionId === connectionId && generation.state !== 'closed') count += generation.leases.size
-    return count
-  }
+  leaseCountForConnection(connectionId: string): number { return this.#table.countForConnection(connectionId) }
 
+  /** Bounded, never throws: closes what it can, abandons the rest, and reports every failure in the log. */
   async shutdown(): Promise<void> {
     if (this.#closed) return
     this.#closed = true
-    for (const waiter of [...this.#waiters]) {
-      if (!waiter.settled) { waiter.settled = true; if (waiter.timer !== undefined) clearTimeout(waiter.timer); waiter.resolve() }
-    }
-    this.#waiters.length = 0
+    for (const waiter of [...this.#waiters]) waiter.reject(new DomainError('database/shutdown', 'The database runtime is shutting down.'))
     const connectionIds = new Set([...this.#generations.values()].filter((generation) => generation.state !== 'closed').map((generation) => generation.connectionId))
-    const drains = [...connectionIds].map((id) => this.beginInvalidateConnection(id, 'shutdown').catch((error) => { this.#logger.warn?.(`db.shutdown.drain-failed: ${errorMessage(error)}`) }))
-    await withDeadline(Promise.all(drains), 3_000)
-    // Anything still open after the deadline is forcibly closed.
-    const remaining = [...this.#states.values()]
-    await Promise.allSettled(remaining.map((state) => this.destroy(state.lease, 'shutdown')))
+    const drains = Promise.all([...connectionIds].map((id) => this.beginInvalidateConnection(id, 'shutdown').catch((error) => { this.#logger.warn?.(`db.shutdown.drain-failed: ${errorMessage(error)}`) })))
+    // Owners were shut down first; this drain only waits for leases whose owner is still finishing.
+    const closeTimeoutMs = this.#config().connections.closeTimeoutMs
+    const drained = await this.#scheduler.race(drains, closeTimeoutMs)
+    if (!drained.ok) this.#logger.warn?.(`db.shutdown.drain-timeout: ${this.#table.size} session(s) still open after the drain deadline`)
+    for (const state of this.#table.all()) await this.#destroyState(state, 'shutdown')
     for (const generation of this.#generations.values()) generation.state = 'closed'
     this.#generations.clear()
-    this.#activeByConnection.clear()
+    for (const zombie of this.#zombies.splice(0)) {
+      if (zombie.session === undefined) continue
+      const outcome = await this.#scheduler.race(zombie.session.close(), closeTimeoutMs).catch(() => ({ ok: false as const, timedOut: true as const }))
+      if (!outcome.ok) this.#logger.error?.('db.shutdown.zombie-close-timeout: a session never closed; its handle was released to the driver')
+    }
   }
+
 }

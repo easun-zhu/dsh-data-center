@@ -30,7 +30,7 @@ function isProductRuntime(value: unknown): value is ProductRuntime {
   const runtime = value as Partial<ProductRuntime>
   return typeof runtime.validateConnection === 'function' && typeof runtime.connect === 'function'
     && typeof runtime.classifyError === 'function' && typeof runtime.dialect?.quoteIdentifier === 'function'
-    && typeof runtime.dialect?.paginateRead === 'function' && typeof runtime.valueCodec?.decode === 'function'
+    && typeof runtime.valueCodec?.decode === 'function'
     && typeof runtime.valueCodec?.encode === 'function'
 }
 

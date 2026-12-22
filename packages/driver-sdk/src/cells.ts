@@ -6,6 +6,7 @@
  * into text by accident.
  */
 import type { CellValue, ColumnMetadata, JsonValue, LogicalType } from './wire.ts'
+import { DriverFault } from './errors.ts'
 
 export const NULL_CELL: CellValue = Object.freeze({ kind: 'null' })
 
@@ -150,6 +151,23 @@ export function cellMatches(cell: CellValue, query: string, logicalType?: Logica
 
 export function cellToJson(cell: CellValue): JsonValue { return cell as unknown as JsonValue }
 
+/**
+ * A cell as plain JSON for export / JSON-text array literals. int64 and decimal stay strings so no
+ * precision is lost; bytes become base64 (arbitrary bytes are not UTF-8 text); opaque uses its display text.
+ */
+export function cellToPlainJson(cell: CellValue): JsonValue {
+  switch (cell.kind) {
+    case 'null': return null
+    case 'bool': return cell.value
+    case 'number': return cell.value
+    case 'int64': case 'decimal': case 'text': case 'temporal': return cell.value
+    case 'bytes': return cell.base64
+    case 'json': return cell.value
+    case 'array': return cell.value.map(cellToPlainJson)
+    case 'opaque': return cell.display
+  }
+}
+
 /** Parse user text for editing into a typed value; null/opaque/unknown types are never coerced. */
 export function parseEditText(text: string, column: Pick<ColumnMetadata, 'logicalType'>): CellValue | undefined {
   if (column.logicalType === 'unknown') return undefined
@@ -179,3 +197,20 @@ export function bytesCell(data: Uint8Array): CellValue {
 
 export function bytesToBase64(data: Uint8Array): string { return bytesBase64(data) }
 export function base64ToBytes(base64: string): Uint8Array { return base64Bytes(base64) }
+
+const BASE64_CELL = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
+
+/**
+ * Decodes a canonical bytes cell. The payload must satisfy `cellValueSchema`'s base64 grammar and, when the
+ * cell carries a length, match it; anything else is a protocol fault rather than silently lenient bytes.
+ */
+export function bytesFromBase64Cell(cell: Pick<Extract<CellValue, { kind: 'bytes' }>, 'base64' | 'length'>): Uint8Array {
+  if (typeof cell.base64 !== 'string' || !BASE64_CELL.test(cell.base64)) {
+    throw new DriverFault('protocol', 'Invalid base64 bytes cell.', { driverCode: 'DC_BAD_CELL' })
+  }
+  const decoded = base64Bytes(cell.base64)
+  if (cell.length !== undefined && cell.length !== decoded.byteLength) {
+    throw new DriverFault('protocol', 'Bytes cell length does not match its base64 payload.', { driverCode: 'DC_BAD_CELL' })
+  }
+  return decoded
+}

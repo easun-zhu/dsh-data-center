@@ -10,6 +10,7 @@ import { DomainError, driverFailure, errorMessage } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
 import type { ConnectionManager, Lease } from './connection-manager.ts'
 import type { ResultStore } from './result-store.ts'
+import type { DeadlineScheduler } from './deadline.ts'
 
 interface SourceEntry {
   readonly resultId: ResultId
@@ -30,14 +31,16 @@ export class ResultSourceManager {
   readonly #config: () => RuntimeConfig
   readonly #now: () => number
   readonly #logger: { warn?(message: string): void }
+  readonly #scheduler: DeadlineScheduler
   #closed = false
 
-  constructor(connections: ConnectionManager, store: ResultStore, config: () => RuntimeConfig, logger: { warn?(message: string): void } = {}, now: () => number = Date.now) {
+  constructor(connections: ConnectionManager, store: ResultStore, config: () => RuntimeConfig, scheduler: DeadlineScheduler, logger: { warn?(message: string): void } = {}, now: () => number = Date.now) {
     this.#connections = connections
     this.#store = store
     this.#config = config
     this.#logger = logger
     this.#now = now
+    this.#scheduler = scheduler
   }
 
   /** Called exactly once by the supervisor when it transfers its lease to this manager. */
@@ -69,9 +72,8 @@ export class ResultSourceManager {
     const limit = Math.max(1, Math.min(Number.isFinite(requested) ? requested : 200, 5000, remainingRows, cfg.query.maxSessionsPerConnection * 5000))
     source.inFlight = true
     this.#store.setSource(resultId, { activeFetch: true })
-    this.#connections.setBusy(source.lease, true)
     const abort = new AbortController()
-    const timer = setTimeout(() => abort.abort(), Math.min(cfg.query.statementTimeoutMs, cfg.query.runTimeoutMs))
+    const timer = this.#scheduler.setTimeout(() => abort.abort(), Math.min(cfg.query.statementTimeoutMs, cfg.query.runTimeoutMs))
     try {
       if (!this.#store.hasRowRoom(resultId)) {
         this.#store.addTruncated(resultId, this.#store.limitReason(resultId) ?? 'byte-limit')
@@ -79,7 +81,7 @@ export class ResultSourceManager {
         return { result: this.#store.info(resultId), rows: [], offset: info.rowCount }
       }
       const startOffset = info.rowCount
-      const chunk = await source.facet.fetch({ maxRows: limit, fetchSize: limit, signal: abort.signal })
+      const chunk = await this.#connections.use(source.lease, () => source.facet.fetch({ maxRows: limit, fetchSize: limit, signal: abort.signal }))
       this.#store.append(resultId, chunk.rows)
       let hasMore = chunk.hasMore
       if (hasMore && !this.#store.hasRowRoom(resultId)) {
@@ -100,10 +102,9 @@ export class ResultSourceManager {
       await this.#finish(source, 'closed', 'destroyed').catch(() => undefined)
       throw domain
     } finally {
-      clearTimeout(timer)
+      timer.clear()
       source.inFlight = false
       if (this.#sources.has(resultId)) this.#store.setSource(resultId, { activeFetch: false })
-      this.#connections.setBusy(source.lease, false)
     }
   }
 
@@ -124,19 +125,22 @@ export class ResultSourceManager {
       if (this.#store.get(source.resultId) !== undefined) {
         this.#store.setSource(source.resultId, { hasMore: false, sourceClosed: true, sourceState: state, activeFetch: false })
       }
-      const abort = new AbortController()
-      const timer = setTimeout(() => abort.abort(), Math.min(this.#config().query.cancelGraceMs, 5_000))
       try {
         if (disposition === 'destroyed') await this.#connections.destroy(source.lease, 'shutdown')
         else {
-          await source.facet.close()
+          // Closing the cursor is bounded by the cancel grace; a driver that cannot close its cursor
+          // in time loses the session rather than keeping it pinned.
+          const closed = await this.#scheduler.race(source.facet.close(), this.#config().query.cancelGraceMs)
+          if (!closed.ok) {
+            this.#logger.warn?.('db.result.cursor-close-timeout: the driver did not close the cursor in time; the session was destroyed')
+            await this.#connections.destroy(source.lease, 'shutdown')
+            return
+          }
           await this.#connections.release(source.lease, disposition)
         }
       } catch (error) {
         this.#logger.warn?.(`db.result.release-failed: ${errorMessage(error)}`)
         await this.#connections.destroy(source.lease, 'shutdown').catch(() => undefined)
-      } finally {
-        clearTimeout(timer)
       }
     })()
     await source.closePromise

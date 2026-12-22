@@ -1,7 +1,7 @@
 {
   "name": "@dsh-data-center/driver-sdk",
   "version": "1.0.0",
-  "description": "Public Driver SDK for dsh-data-center: wire contracts, runtime interfaces and typed cell values.",
+  "description": "Public Driver SDK for dsh-data-center: wire contracts, typed cell values, host-side runtime helpers and the driver contract-test kit.",
   "type": "module",
   "private": true,
   "exports": {

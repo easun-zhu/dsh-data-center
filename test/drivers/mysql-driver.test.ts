@@ -9,10 +9,13 @@ import * as plugin from '../../packages/driver-mysql/src/index.ts'
 import { manifest, MYSQL_DRIVER_ID, MYSQL_DRIVER_VERSION } from '../../packages/driver-mysql/src/manifest.ts'
 import { MYSQL_PROFILES, MYSQL_PRODUCT_IDS } from '../../packages/driver-mysql/src/profiles.ts'
 import { createProductRuntime, loadProduct } from '../../packages/driver-mysql/src/runtime.ts'
-import { stringEscapesFromSqlMode } from '../../packages/driver-mysql/src/session.ts'
+import { MysqlSession, stringEscapesFromSqlMode } from '../../packages/driver-mysql/src/session.ts'
 import {
-  causesImplicitCommit, isPaginateCandidate, leadingKeyword, nextManualTransaction, paginateRead,
+  causesImplicitCommit, isPaginateCandidate, leadingKeyword, mysqlTransactionEffect, paginateRead,
 } from '../../packages/driver-mysql/src/sql.ts'
+import { checkOutcome, runContractSuite } from '../../packages/driver-sdk/src/contract.ts'
+import type { ProductManifest } from '../../packages/driver-sdk/src/wire.ts'
+import type { DriverSession } from '../../packages/driver-sdk/src/runtime.ts'
 
 const FEATURE_IDS = [
   'query.execute', 'query.cancel', 'result.continue', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.routines',
@@ -203,16 +206,18 @@ test('bounded reads: first-keyword scanning ignores comments and only SELECT/VAL
 test('sql_mode fact and manual transaction transitions', () => {
   assert.equal(stringEscapesFromSqlMode('STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES'), 'standard')
   assert.equal(stringEscapesFromSqlMode('STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'), 'backslash')
-  assert.equal(nextManualTransaction('BEGIN', false), true)
-  assert.equal(nextManualTransaction('SELECT 1', true), true)
-  assert.equal(nextManualTransaction('CREATE TABLE t (id int)', true), false)
-  assert.equal(nextManualTransaction('CREATE TEMPORARY TABLE t (id int)', true), true)
-  assert.equal(nextManualTransaction('DROP TEMPORARY TABLE t', true), true)
-  assert.equal(nextManualTransaction('ROLLBACK TO SAVEPOINT s1', true), true)
-  assert.equal(nextManualTransaction('ROLLBACK', true), false)
-  assert.equal(nextManualTransaction('COMMIT', true), false)
-  assert.equal(nextManualTransaction('START TRANSACTION', false), true)
-  assert.equal(nextManualTransaction('SET autocommit = 1', true), false)
+  assert.equal(mysqlTransactionEffect('BEGIN'), 'begin')
+  assert.equal(mysqlTransactionEffect('SELECT 1'), 'unchanged')
+  assert.equal(mysqlTransactionEffect('CREATE TABLE t (id int)'), 'end')
+  assert.equal(mysqlTransactionEffect('CREATE TEMPORARY TABLE t (id int)'), 'unchanged')
+  assert.equal(mysqlTransactionEffect('DROP TEMPORARY TABLE t'), 'unchanged')
+  assert.equal(mysqlTransactionEffect('ROLLBACK TO SAVEPOINT s1'), 'unchanged')
+  assert.equal(mysqlTransactionEffect('ROLLBACK'), 'end')
+  assert.equal(mysqlTransactionEffect('COMMIT'), 'end')
+  assert.equal(mysqlTransactionEffect('COMMIT AND CHAIN'), 'begin')
+  assert.equal(mysqlTransactionEffect('START TRANSACTION'), 'begin')
+  assert.equal(mysqlTransactionEffect('SET autocommit = 1'), 'end')
+  assert.equal(mysqlTransactionEffect('SET autocommit = 0'), 'unchanged')
   assert.equal(causesImplicitCommit('ALTER TABLE t ADD c int'), true)
   assert.equal(causesImplicitCommit('CREATE TEMPORARY TABLE t (id int)'), false)
 })
@@ -301,9 +306,14 @@ test('error mapping covers auth, permission, syntax, constraint, cancellation, d
   assert.equal(mapped({ code: 'ER_UNKNOWN_STORAGE_ENGINE', errno: 1286 }).kind, 'unsupported')
   assert.equal(mapped({ errno: 1062, sqlState: '23000', message: 'dup' }).kind, 'constraint')
   assert.equal(mapped(new Error('something else')).kind, 'unknown')
-  const fault = mapped(new DriverFault('unsupported', 'no cursor', 'DC_NO_CURSOR'))
+  const fault = mapped(new DriverFault('unsupported', 'no cursor', { driverCode: 'DC_NO_CURSOR' }))
   assert.deepEqual({ kind: fault.kind, driverCode: fault.driverCode, retryable: fault.retryable },
     { kind: 'unsupported', driverCode: 'DC_NO_CURSOR', retryable: false })
+  // Retry defaults are the SDK's: transient/timeout only; a disconnect needs a new connection first.
+  assert.equal(mapped({ code: 'PROTOCOL_CONNECTION_LOST' }).retryable, false)
+  assert.equal(mapped({ code: 'ER_LOCK_DEADLOCK' }).retryable, true)
+  assert.equal(mapped({ errno: 1289 }).kind, 'unsupported')
+  assert.equal(mapped({ errno: 1146 }).kind, 'not-found')
 })
 
 test('runtime facade: validateConnection, dialect/codec exposure and lazy product loading', async () => {
@@ -323,11 +333,16 @@ test('runtime facade: validateConnection, dialect/codec exposure and lazy produc
     assert.equal(typeof runtime.dialect.paginateRead, 'function')
     assert.equal(typeof runtime.valueCodec.decode, 'function')
     assert.equal(runtime.classifyError({ code: 'ER_PARSE_ERROR' }).kind, 'syntax')
+    for (const code of ['ER_NO_SUCH_TABLE', 'ER_BAD_FIELD_ERROR', 'ER_BAD_DB_ERROR']) assert.equal(runtime.classifyError({ code }).kind, 'not-found', code)
+    assert.equal(runtime.classifyError({ errno: 1146 }).kind, 'not-found')
   }
   const mysql = await loadProduct('mysql')
   const oceanbase = await loadProduct('oceanbase-mysql')
   assert.notEqual(mysql, oceanbase)
-  assert.equal(await loadProduct('mysql'), mysql)
+  // Core's catalog caches runtimes; the pack hands out a fresh stateless runtime per load.
+  const again = await loadProduct('mysql')
+  assert.notEqual(again, mysql)
+  assert.equal(typeof again.connect, 'function')
   await assert.rejects(loadProduct('not-a-product'))
 })
 
@@ -359,13 +374,90 @@ test('plugin entry: name/inject/apply register the contribution through ctx.effe
   assert.equal(await (effectResult as Promise<() => Promise<void>>), disposer)
   assert.ok(typeof effectLabel === 'string')
   assert.equal(plugin.contribution.manifest, manifest)
-  assert.equal(plugin.contribution.load, plugin.loadProduct)
+  const loaded = await plugin.contribution.load('mysql') as { dialect: { quoteIdentifier: (name: string) => string } }
+  assert.equal(loaded.dialect.quoteIdentifier('x'), '`x`')
+  await assert.rejects(plugin.contribution.load('not-a-product'))
 })
 
 test('selected dialect signature exposes paginateRead and literal on the runtime', () => {
   const runtime = createProductRuntime(MYSQL_PROFILES['oceanbase-mysql'])
   assert.equal(runtime.dialect.quoteIdentifier('x'), '`x`')
   assert.equal(runtime.dialect.qualify({ namespace: ['db'], name: 't' }), '`db`.`t`')
-  assert.equal(runtime.dialect.paginateRead('SELECT 1', 4, 8), 'SELECT * FROM (SELECT 1) AS `dc_page` LIMIT 5 OFFSET 8')
+  assert.equal(runtime.dialect.paginateRead?.('SELECT 1', 4, 8), 'SELECT * FROM (SELECT 1) AS `dc_page` LIMIT 5 OFFSET 8')
   assert.equal(runtime.dialect.literal(text("a'b")), "'a''b'")
+})
+
+/** Answers every statement the contract suite issues through a MysqlSession backed by a fake connection. */
+function contractSession(product: ProductManifest, version: string): DriverSession {
+  const idField: { name: string; type: number; flags: number } = { name: 'id', type: 8, flags: 1 }
+  const rows = (values: Record<string, unknown>[], asArray = false): unknown[] => (asArray ? values.map((row) => Object.values(row)) : values)
+  const createTable = 'CREATE TABLE items (id bigint NOT NULL)'
+  // No explicit tuple return type here: Node's type stripper mis-parses that combination.
+  function respond(options: { sql: string; rowsAsArray?: boolean }) {
+    const sql = options.sql
+    const asArray = options.rowsAsArray === true
+    if (sql.startsWith('SELECT VERSION()')) return [rows([{ version }], asArray), []]
+    if (sql.startsWith('SELECT @@sql_mode')) return [rows([{ sql_mode: 'STRICT_TRANS_TABLES' }], asArray), []]
+    if (sql.startsWith('EXPLAIN') || sql.includes('information_schema.ROUTINES') || sql.includes('information_schema.SCHEMATA')) return [[], undefined]
+    if (sql.startsWith('SELECT TABLE_TYPE AS type, TABLE_COMMENT')) return [rows([{ type: 'BASE TABLE', comment: 'items' }]), undefined]
+    if (sql.startsWith('SELECT TABLE_TYPE AS type FROM')) return [rows([{ type: 'BASE TABLE' }]), undefined]
+    if (sql.startsWith('SHOW CREATE TABLE')) return [rows([{ 'Create Table': createTable }]), undefined]
+    if (sql.includes('dc_page')) return [rows([{ id: '1' }, { id: '2' }], asArray), [idField]]
+    return [[], undefined]
+  }
+  const fake = {
+    threadId: 77,
+    on: () => undefined,
+    destroy: () => undefined,
+    end: async () => undefined,
+    execute: async (options: { sql: string; rowsAsArray?: boolean }) => respond(options),
+    query: async (options: { sql: string; rowsAsArray?: boolean }) => respond(options),
+  }
+  return new MysqlSession(fake as never, {
+    host: 'localhost', port: 3306, user: 'root', tls: 'disabled', connectTimeout: 1000, readOnly: false,
+  }, MYSQL_PROFILES[product.id as keyof typeof MYSQL_PROFILES], {} as never)
+}
+
+test('driver contract suite: manifest, probe and facets agree for both products', async () => {
+  const report = await runContractSuite(plugin.contribution, {
+    knownFeatureIds: new Set(FEATURE_IDS),
+    // EXPLAIN ANALYZE is gated by version for the mysql product (8.0.18+); OceanBase is probed.
+    connect: async (product: ProductManifest) => contractSession(product, product.id === 'mysql' ? '8.0.36' : '5.7.25-OceanBase_CE-v4.2.1.0'),
+    samples: {
+      namespace: ['shop'],
+      execute: { sql: 'SELECT * FROM t', maxRows: 1 },
+      describe: { namespace: ['shop'], name: 'items' },
+      ddl: { namespace: ['shop'], name: 'items' },
+      edit: {
+        table: { namespace: ['shop'], name: 'items' }, columns: [INT, TEXT, JSON_COLUMN],
+        rowIdentity: { columns: ['id'], kind: 'primary-key' },
+        operation: { kind: 'insert', values: { name: text('contract') } },
+      },
+    },
+  })
+  assert.deepEqual(report.map((entry) => entry.productId), ['mysql', 'oceanbase-mysql'])
+  for (const product of report) {
+    assert.equal(product.serverVersion.startsWith('8.0') || product.serverVersion.startsWith('5.7'), true)
+    assert.equal(product.features.length, FEATURE_IDS.length)
+    for (const feature of product.features) {
+      assert.equal(feature.facet, 'present', `${product.productId}/${feature.id}`)
+      assert.notEqual(feature.probeState, 'unknown', `${product.productId}/${feature.id}`)
+      assert.notEqual(feature.probeState, 'missing', `${product.productId}/${feature.id}`)
+    }
+    for (const id of ['query.execute', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.routines', 'catalog.search', 'planner.estimated', 'session.list', 'data.edit']) {
+      assert.equal(product.features.find((feature) => feature.id === id)?.exercised, true, `${product.productId}/${id} should be exercised`)
+    }
+    assert.equal(product.features.find((feature) => feature.id === 'planner.analyze')?.probeState, 'supported')
+  }
+})
+
+test('driver contract suite: an older mysql server reports EXPLAIN ANALYZE as version-gated, never unknown', async () => {
+  const report = await runContractSuite(plugin.contribution, {
+    products: ['mysql'],
+    connect: async (product: ProductManifest) => contractSession(product, '5.7.44-log'),
+    samples: { namespace: ['shop'] },
+  })
+  const analyze = report[0]!.features.find((feature) => feature.id === 'planner.analyze')
+  assert.equal(analyze?.probeState, 'unavailable')
+  assert.deepEqual(checkOutcome({ columns: [], rows: [], hasMore: false, continuation: false }), [])
 })

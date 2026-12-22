@@ -2,9 +2,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ConnectRequest, ContinueRequest, DriverError, ExecuteRequest } from '../../packages/driver-sdk/src/runtime.ts'
 import { driverId, productId } from '../../packages/driver-sdk/src/wire.ts'
+import { runContractSuite } from '../../packages/driver-sdk/src/contract.ts'
+import type { EditBuildRequest, ProductManifest } from '../../packages/driver-sdk/src/wire.ts'
 import type { PostgresClientConfig, PostgresClientLike, PostgresQueryConfig, PostgresQueryResult } from '../../packages/driver-postgres/src/client.ts'
 import { createPostgresProductRuntime, parsePostgresOptions, sslOption } from '../../packages/driver-postgres/src/runtime.ts'
 import { PostgresSession } from '../../packages/driver-postgres/src/session.ts'
+import { contribution } from '../../packages/driver-postgres/src/index.ts'
+import { paginateRead } from '../../packages/driver-postgres/src/dialect.ts'
 
 type Handler = (config: PostgresQueryConfig) => Promise<PostgresQueryResult> | PostgresQueryResult
 
@@ -220,45 +224,79 @@ test('postgres cancel: second client calls pg_cancel_backend(pid), repeats are s
       return killer
     },
   })
+  // An idle backend is never cancelled: no killer connection is dialled at all.
   await session.cancel('user')
-  assert.equal(cancelClients.length, 1)
-  assert.equal(cancelClients[0]!.connectCalls, 1)
-  assert.equal(cancelClients[0]!.queries[0]!.text, 'SELECT pg_cancel_backend($1)')
-  assert.deepEqual(cancelClients[0]!.queries[0]!.values, [42])
-  assert.equal(cancelClients[0]!.endCalls, 1)
-  await session.cancel('timeout')
-  assert.equal(cancelClients.length, 2)
+  assert.equal(cancelClients.length, 0)
   await session.close()
   await session.cancel('user')
-  assert.equal(cancelClients.length, 2)
+  assert.equal(cancelClients.length, 0)
 
   const badPrimary = new FakeClient()
-  const bad = makeSession(badPrimary, { createCancelClient: () => new FakeClient(() => result([[false]])) })
+  const badRunning = new FakeClient(() => new Promise<PostgresQueryResult>(() => undefined))
+  // The server reports the wrapped statement the session actually sent for a plain read.
+  const bad = makeSession(badRunning, { createCancelClient: () => scriptedKiller(paginateRead('SELECT pg_sleep(10)', 10, 0), false) })
+  const badPending = bad.execute(executeRequest('SELECT pg_sleep(10)'))
+  await new Promise<void>((resolve) => setImmediate(resolve))
   await bad.cancel('user')
   assert.equal(badPrimary.queries.length, 0)
   await assert.rejects(() => bad.execute(executeRequest('SELECT 1')), (error: unknown) =>
     (error as DriverError).kind === 'protocol' && (error as DriverError).driverCode === 'DC_SESSION_INVALIDATED')
+  void badPending.catch(() => undefined)
   await bad.close()
 })
 
+/** A killer client whose pg_stat_activity answer is scripted; records every pg_cancel_backend call. */
+function scriptedKiller(runningQuery: string | null, confirmed: boolean = true): FakeClient & { cancels: { pid: number }[] } {
+  const cancels: { pid: number }[] = []
+  const killer = new FakeClient((query) => {
+    if (query.text.includes('pg_stat_activity')) return result(runningQuery === null ? [] : [[runningQuery]])
+    if (query.text.includes('pg_cancel_backend')) { cancels.push({ pid: query.values[0] as number }); return result([[confirmed]]) }
+    throw new Error(`unexpected killer query: ${query.text}`)
+  }) as FakeClient & { cancels: { pid: number }[] }
+  killer.cancels = cancels
+  return killer
+}
+
 test('postgres cancel: aborting an in-flight execute rejects promptly and asks the cancel connection to stop the backend', async () => {
   const primary = new FakeClient(() => new Promise<PostgresQueryResult>(() => undefined))
-  const cancelClients: FakeClient[] = []
-  const session = makeSession(primary, { createCancelClient: () => { const killer = new FakeClient(() => result([[true]])); cancelClients.push(killer); return killer } })
+  const killer = scriptedKiller(paginateRead('SELECT pg_sleep(10)', 10, 0))
+  const session = makeSession(primary, { createCancelClient: () => killer })
   const controller = new AbortController()
   const pending = session.execute(executeRequest('SELECT pg_sleep(10)', { signal: controller.signal }))
   await new Promise<void>((resolve) => setImmediate(resolve))
   controller.abort()
   await assert.rejects(pending, (error: unknown) => (error as DriverError).kind === 'cancelled')
-  for (let index = 0; index < 20 && cancelClients.length === 0; index += 1) await new Promise<void>((resolve) => setTimeout(resolve, 5))
-  assert.equal(cancelClients.length, 1)
-  assert.deepEqual(cancelClients[0]!.queries[0]!.values, [42])
+  for (let index = 0; index < 20 && killer.cancels.length === 0; index += 1) await new Promise<void>((resolve) => setTimeout(resolve, 5))
+  assert.deepEqual(killer.cancels, [{ pid: 42 }])
+  assert.equal(killer.queries[0]!.text.includes('pg_stat_activity'), true)
+  await session.close()
+})
+
+test('postgres cancel: a statement that finished before the killer connected is not cancelled, the next one is left alone', async () => {
+  // The first statement never answers on its own; it is released only after cancel() took its snapshot.
+  let release!: (value: PostgresQueryResult) => void
+  const gate = new Promise<PostgresQueryResult>((resolve) => { release = resolve })
+  const primary = new FakeClient((query) => (query.text === 'SELECT first' ? gate : new Promise<PostgresQueryResult>(() => undefined)))
+  const killer = scriptedKiller('SELECT second')
+  const session = makeSession(primary, { createCancelClient: () => killer })
+  const first = session.execute(executeRequest('SELECT first', { params: [{ kind: 'int64', value: '1' }] }))
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  const cancelling = session.cancel('user')
+  release(result([[1]], [{ name: 'x', dataTypeID: 23 }]))
+  await first
+  const second = session.execute(executeRequest('SELECT second', { params: [{ kind: 'int64', value: '1' }] }))
+  await cancelling
+  assert.deepEqual(killer.cancels, [])
+  // The session was not invalidated by the skipped cancel and still answers.
+  assert.equal((await session.transaction.inTransaction()), false)
+  void second.catch(() => undefined)
   await session.close()
 })
 
 test('postgres probe: version, escape fact, read-only enforcement and feature gating', async () => {
   const row = (version: string, num: string, standard: string, tx: string) => result([[version, num, `PostgreSQL ${version} on x86_64`, standard, tx, tx, 'appdb', 'public', false]])
-  const session = makeSession(new FakeClient(() => row('17.2', '170002', 'on', 'off')), { access: 'read-only' })
+  // read-only access asked for `SET SESSION CHARACTERISTICS ... READ ONLY` at connect; the probe trusts the server.
+  const session = makeSession(new FakeClient(() => row('17.2', '170002', 'on', 'on')), { access: 'read-only' })
   const ready = await session.probe(SIGNAL)
   assert.equal(ready.serverVersion, '17.2')
   assert.equal(ready.facts.readOnlyEnforcement, 'server')
@@ -278,6 +316,11 @@ test('postgres probe: version, escape fact, read-only enforcement and feature ga
   assert.equal(rw.facts.readOnlyEnforcement, 'policy-only')
   assert.equal(rw.facts.stringEscapes, 'backslash')
   assert.equal(rw.features['data.edit']?.state, 'supported')
+  assert.equal(rw.facts.transactionReadOnly, 'off')
+
+  // A server whose default transaction is read-only enforces read-only even for a read-write connection.
+  const enforced = makeSession(new FakeClient(() => row('17.2', '170002', 'on', 'on')), { access: 'read-write' })
+  assert.equal((await enforced.probe(SIGNAL)).facts.readOnlyEnforcement, 'server')
 
   const old = makeSession(new FakeClient(() => row('11.9', '110009', 'on', 'off')))
   const legacy = await old.probe(SIGNAL)
@@ -366,4 +409,38 @@ test('postgres runtime: option validation, defaults, connect timeout and pre-abo
   authClient.connectError = Object.assign(new Error('password authentication failed'), { code: '28P01' })
   const authRuntime = createPostgresProductRuntime({ createClient: () => authClient })
   await assert.rejects(() => authRuntime.connect(connectRequest()), (error: unknown) => authRuntime.classifyError(error).kind === 'auth')
+})
+
+test('driver contract suite: manifest, probe and facets agree for the postgres product', async () => {
+  const probeRow = ['17.2', '170002', 'PostgreSQL 17.2 on x86_64', 'on', 'off', 'off', 'appdb', 'public', false]
+  const plan = [{ Plan: { 'Node Type': 'Seq Scan', 'Total Cost': 42.5, 'Plan Rows': 10, 'Actual Rows': 4, 'Actual Total Time': 0.25 }, 'Execution Time': 0.5 }]
+  const client = new FakeClient((query) => {
+    if (query.text.startsWith('SELECT current_setting')) return result([probeRow])
+    if (query.text.startsWith('EXPLAIN')) return result([[JSON.stringify(plan)]], [{ name: 'QUERY PLAN', dataTypeID: 114 }])
+    if (query.text.includes('pg_stat_activity') || query.text.includes('pg_namespace') || query.text.includes('information_schema.tables') || query.text.includes('pg_proc')) return result([])
+    if (query.text.includes('pg_class c JOIN pg_namespace')) return result([[16384, 'r', 'people table', 'public', 'people']])
+    return emptyResult()
+  })
+  const session = makeSession(client)
+  const edit: EditBuildRequest = {
+    table: { namespace: ['public'], name: 'people' },
+    columns: [{ name: 'id', ordinal: 1, nativeType: 'int4', logicalType: 'integer', nullable: false, editable: true, generated: false, identity: false }],
+    rowIdentity: { columns: ['id'], kind: 'primary-key' },
+    operation: { kind: 'update', key: { id: { kind: 'int64', value: '7' } }, values: { id: { kind: 'int64', value: '8' } } },
+  }
+  const report = await runContractSuite(contribution, {
+    connect: async (product: ProductManifest) => { assert.equal(product.id, 'postgres'); return session },
+    samples: { execute: { sql: 'SELECT 1' }, namespace: ['public'], explain: 'SELECT * FROM t', edit },
+  })
+  assert.equal(report.length, 1)
+  assert.equal(report[0]!.serverVersion, '17.2')
+  assert.equal(report[0]!.features.length, 13)
+  for (const feature of report[0]!.features) {
+    assert.equal(feature.facet, 'present', feature.id)
+    assert.equal(feature.probeState, 'supported', feature.id)
+  }
+  for (const id of ['query.execute', 'transaction.managed', 'catalog.browse', 'catalog.routines', 'catalog.search', 'planner.estimated', 'session.list', 'data.edit']) {
+    assert.equal(report[0]!.features.find((feature) => feature.id === id)?.exercised, true, `${id} should be exercised`)
+  }
+  assert.deepEqual(client.queries.filter((query) => query.text.startsWith('EXPLAIN')).map((query) => query.text), ['EXPLAIN (FORMAT JSON) SELECT * FROM t'])
 })

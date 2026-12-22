@@ -3,7 +3,8 @@
  * the returned text/bytes. These complement (not replace) the Host-owned CSV/JSONL export tasks.
  */
 import { zipSync } from 'fflate'
-import type { CellValue, ColumnMetadata, SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
+import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
+import type { CopyDialect } from './copy-format.ts'
 import { clipboardValue } from '@dsh-data-center/driver-sdk/cells'
 import { jsonValueOf, toCsv, toInsert, toJson, toMarkdown } from './copy-format.ts'
 
@@ -13,7 +14,7 @@ export interface ExportTextFile { readonly text: string; readonly filename: stri
 export interface ExportBinaryFile { readonly bytes: Uint8Array; readonly filename: string; readonly mime: string }
 export type ExportFile = ExportTextFile | ExportBinaryFile
 export interface ExportOptions {
-  readonly dialect?: Pick<SqlAuthoringProfile, 'identifierQuote' | 'stringEscape'> & { readonly driverId?: string }
+  readonly dialect?: CopyDialect
   readonly table?: string
   readonly connection?: string
   readonly statement?: string

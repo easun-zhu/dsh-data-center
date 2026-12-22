@@ -12,7 +12,7 @@ DeepSeek Harness 的数据库工作台插件。v2 按 [架构改造方案](<docs
 
 | 包 | 作用 |
 |---|---|
-| `@dsh-data-center/driver-sdk` | 公开边界：`./wire`（JSON-safe DTO/schema）、`./cells`（唯一 `CellValue` 操作层）、`./runtime`（Host/驱动接口与 manifest 校验） |
+| `@dsh-data-center/driver-sdk` | 公开边界：`./wire`（JSON-safe DTO/schema）、`./cells`（唯一 `CellValue` 操作层）、`./runtime`（Host/驱动接口、manifest 校验，以及所有驱动共用的纯工具：错误载体与分类、abort 竞速、有界关闭、标识符引用、前导关键字、事务效果、计划归一化、能力派生、行身份派生、编辑 DML 构造、版本比较）、`./contract`（`runContractSuite`：每个 DriverPack 必须通过的合约测试套件） |
 | `dsh-data-center` | 核心 DSH bundle：Host 内核、应用切片、生成的 Remote API、Client、DBA 预设工具 |
 | `@dsh-data-center/driver-mysql` | MySQL、OceanBase-MySQL DriverPack |
 | `@dsh-data-center/driver-postgres` | PostgreSQL DriverPack |
@@ -26,11 +26,11 @@ DeepSeek Harness 的数据库工作台插件。v2 按 [架构改造方案](<docs
 ```text
 Client (manifest forms, TargetRef SQL tabs, typed result grid, tasks)
    │ generated typed Remote descriptors (single source: shared/api.ts)
-Host generated controller → validation → application services
+Host generated controller → validation → audit of declared routes → application services
    │
-ExecutionSupervisor ─ ResultStore / ResultSourceManager / TransactionManager / TaskCenter
+ExecutionSupervisor(stream runs for queries and export tasks) ─ ResultStore / ResultSourceManager / TransactionManager / TaskCenter
    │
-ConnectionManager ─ generation / lease / quota / target invalidation
+ConnectionManager ─ LeaseTable (single ledger) / DeadlineScheduler (every timer) / generation / quota / target invalidation
    │
 DriverCatalog ── DriverContribution.manifest + lazy ProductRuntime
    │  Driver SDK apiVersion 1
@@ -38,16 +38,18 @@ driver-{mysql,postgres,sqlite,oracle}  (independent bundles)
 ```
 
 - **DriverPack → Product → ProductRuntime → DriverSession**：manifest 是连接表单、方言词法、能力声明的唯一来源；`load(productId)` 延迟加载；会话只暴露 `probe/execute/cancel/close` 和可选 facets。
-- **能力开放注册**：`FeatureRegistry` 由功能切片注册 id，驱动 manifest 只能声明已注册的能力；`EffectiveCapabilities` = 声明 + probe，Client 只做展示，Host 在每个入口再次校验。
+- **能力开放注册**：`FeatureRegistry` 由功能切片注册 id，驱动 manifest 只能声明已注册的能力；只注册核心有消费者的 id；`EffectiveCapabilities` = 声明 + probe，Client 只做展示，Host 在每个入口再次校验。
+- **Client 按 feature 拆 store**：`connections/editor/catalog/run/result/transaction/task/preferences/ui` 九个 store（`useSyncExternalStore` + 不可变快照 + 单调序列令牌）由 `createWorkbenchStores()` 显式组合；`Workbench.tsx` 只做组合（98 行、0 个 `useState`），每个组件用 `useStoreSelector` 只订阅自己的切片；迟到响应一律按令牌丢弃；SQL 标签的目标失效时执行/计划/导出按钮禁用并提示重绑，绝不回退到默认连接；`catalogStore` 按 `generation|catalogEpoch|kind|key` 缓存并合并并发请求，切标签不再触发 RPC 风暴；结果视图经内部 `resultViewRegistry` 登记；破坏性操作统一走 `ui.confirm` 对话框；品牌 id 经 `ids.ts` 构造，无 `as never`。
 - **规范值**：结果/编辑/导出统一使用 `CellValue` 判别联合和 SDK `CellValues`；二进制、精度整数、decimal、时间、JSON、数组、opaque 不再靠字符串前缀猜。
 - **权威目标**：Client 只发 `TargetRequest`。Host 由当前连接记录、凭据和绑定重建 `TargetScope` 与 generation；改连接/凭据/驱动/策略会 fence 旧 generation，使审批、表编辑预览和结果续取失效。
-- **受管运行时**：一次租约对应一条专用物理会话；v2 不做通用连接池。执行 worker 与 RPC 流、工具调用解耦，事件有 seq 的有界 journal；取消必须等驱动确认或超过宽限后销毁会话才终态。
+- **受管运行时**：一次租约对应一条专用物理会话；v2 不做通用连接池。`LeaseTable` 是租约的唯一账本（容量预留即入账，所有计数都是派生视图）；对会话与 facet 的每一次调用都经 `ConnectionManager.use()`——busy 相位、可用性守卫与错误分类只在这一处。执行 worker 与 RPC 流、工具调用解耦，事件有 seq 的有界 journal；取消必须等驱动确认或超过宽限后销毁会话才终态。`session.close()`、游标关闭、事务控制与 shutdown 全部有 deadline（`connections.closeTimeoutMs`）：挂起的驱动被放弃到 zombie 列表，永远钉不住 run、槽位或卸载。所有定时器归 `DeadlineScheduler` 一处，卸载时统一清理。
+- **任务只有一条执行路径**：导出任务的 SQL 作为 supervisor 的 stream run（`sink` 逐批写入产物文件）执行，`TaskCenter` 只管准入、状态、事件与产物，不再自己持有租约、取消或 grace 逻辑。
 - **可保留的浏览会话**：显式连接只保留一条 `pinned-browse` 给短元数据读取，默认空闲 15 分钟释放、全局上限 4 条，计入现有会话配额；运行、事务、游标、导出仍各自按需开关。断开是连接级取消，不删除保存的连接，也不改变它的 generation id。
 - **结果所有权**：只有自动提交 run 的最后一条语句可以保留游标；终态前把租约交给 `ResultSourceManager`，事件标 `held-for-result-feed`。结果 TTL 固定，读缓冲页不续期；结果源空闲只关闭源并释放连接。
 - **持久化**：`dsh_data_center_control`、`_workspace`、`_history`、`_tasks` 四个新域；域 version 1，每条记录 `schemaVersion: 1`，用户导入导出格式 version 2。旧 `dsh_data_center` 域不被打开或读取。
 - **凭据**：只通过 `CredentialStorePort` 访问 DSH rc.4 record API；记录键由稳定连接 id + slot 派生（如 `dsh-data-center/c<sha256>-password`），不按连接名。记录能力缺失 fail closed；显式 env 引用才读环境。
 - **长任务**：导出由 `TaskCenter` 的 worker 执行，产物是 `TaskArtifact`；重开页面按 task id 继续看，终态产物可重新下载，取消/失败删除半成品；重启把非终态任务标为 `interrupted` 而不重放 SQL。
-- **审计/历史/日志/指标分离**：用户历史可清空/关闭；日志使用 `ctx.logger` 字段；指标为快照；无旧诊断域写入和 `clientTrace` 写入口。
+- **审计/历史/日志/指标分离**：用户历史可清空/关闭；日志使用 `ctx.logger` 字段；指标为快照（含 zombie 会话与各计数器）；审计是 append-only JSONL，三类来源都会落盘——run/任务终态、凭据变更元事件，以及 `ROUTES` 里声明了 `audit` 的安全相关 RPC（连接增删测/导入导出、kill 会话、事务提交回滚、explain、表编辑应用、AI 策略、会话绑定、导出任务、产物下载/删除）由 Remote 层统一记录 actor/outcome/时长/错误码，应用服务无法遗漏。无旧诊断域写入和 `clientTrace` 写入口。
 
 更详细的契约、默认值和阶段划分见 [架构改造方案](<docs/dsh-data-center-架构改造方案.md>)。
 
@@ -102,7 +104,7 @@ npm run stage         # 输出可安装 folder：stage/dsh-data-center 及四个
 
 | 项 | 默认 |
 |---|---:|
-| 连接超时 | 15 s |
+| 连接超时 / 关闭超时 | 15 s / 3 s |
 | 语句超时 / run 超时 | 60 s / 300 s |
 | 取消确认宽限 | 5 s |
 | 最大活动 runs / 排队 runs / 队列等待 | 8 / 16 / 10 s |
@@ -129,8 +131,8 @@ npm run stage         # 输出可安装 folder：stage/dsh-data-center 及四个
 
 ## 测试与限制
 
-- `test/runtime-*.test.ts` 使用假驱动/内存存储验证：提前退流、取消确认宽限、超时、generation 失效、事务 FIFO 与 busy、结果续取/释放、表编辑 digest 重放、凭据轮换/中文连接名、导出任务/产物等。
+- `test/runtime-*.test.ts` 使用假驱动/内存存储验证：提前退流、取消确认宽限、超时、generation 失效、事务 FIFO 与 busy、结果续取/释放、表编辑 digest 重放、凭据轮换/中文连接名、导出任务/产物等。`test/runtime-contract.test.ts` 覆盖方案 §12.2 的其余场景：多语句游标与 held-for-result-feed 交接、配额/排队/取消 queued、容量等待者取消后不饿死、事件 ring 淘汰后的 resync、不可取消语句下的 shutdown、`close()` 挂起的 zombie 会话、断连销毁、拨号超时、事务按 generation 绑定与空闲回滚、导出取消不留半成品文件。
 - 四项恢复能力另有纯模型与 Host 测试：连接 pin 的去重/复用/idle/断开/配额，MySQL/OceanBase、PostgreSQL、Oracle 计划归一化，唯一键确认与 apply 重核，工具元数据有界投影和卡片降级。
-- 四个 DriverPack 各自有契约/单元测试；SQLite 的测试直接用真实 `node:sqlite` 子进程验证执行、取消、游标、事务、catalog 与编辑 DDL。
+- 四个 DriverPack 各自接入 SDK 的 `runContractSuite`（每个声明的能力必须有对应 facet 且 probe 为 supported/带 reason 的 unavailable，不可用能力调用必须返回带 `featureId` 的 `unsupported`，返回值逐项 zod 校验）并有自己的单元测试；SQLite 的测试直接用真实 `node:sqlite` 子进程验证执行、取消、游标、事务、catalog 与编辑 DDL。
 - 真实 MySQL/PostgreSQL/Oracle 服务器矩阵不在默认 CI 中强依赖；没有真实库凭证时，这些驱动的单元测试用 mock/纯算法覆盖 manifest、SQL、类型与错误分类。部署到真实库前应按各包 README/测试运行对应集成测试。
 - 已明确不在 v2：通用连接池、第三方不受信 DriverPack、DSH `ctx.jobs` 式持久重放、自动兼容旧 profile 数据或旧 import。数据编辑仅对驱动给出稳定 row identity 且列可编辑的对象开放；未知/opaque 类型只读。

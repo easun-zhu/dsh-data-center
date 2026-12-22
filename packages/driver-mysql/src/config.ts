@@ -27,7 +27,7 @@ export interface MysqlConnectConfig {
 }
 
 function invalid(message: string): DriverFault {
-  return new DriverFault('protocol', message, 'DC_INVALID_OPTIONS')
+  return new DriverFault('protocol', message, { driverCode: 'DC_INVALID_OPTIONS' })
 }
 
 function tlsOf(value: unknown): TlsMode {

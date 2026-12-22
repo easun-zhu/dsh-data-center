@@ -1,20 +1,11 @@
 /** EXPLAIN (FORMAT JSON) parsing: top-level summary plus a driver-neutral operator tree. */
-import type { PlannerFacet } from '@dsh-data-center/driver-sdk/runtime'
-import type { JsonValue, PlanNode, PlanOutcome, PlanSummary, PlanTable, PlanTree } from '@dsh-data-center/driver-sdk/wire'
+import { numberish, planNormalizer, type PlannerFacet } from '@dsh-data-center/driver-sdk/runtime'
+import type { JsonValue, PlanOutcome, PlanSummary, PlanTree } from '@dsh-data-center/driver-sdk/wire'
 import type { QueryRunner } from './client.ts'
 import { makeDriverError } from './errors.ts'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function numberish(value: unknown): number | undefined {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined
-  if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = Number(value)
-    return Number.isFinite(parsed) ? parsed : undefined
-  }
-  return undefined
 }
 
 function parseCell(raw: unknown): { ok: true; value: unknown } | { ok: false } {
@@ -25,9 +16,6 @@ function parseCell(raw: unknown): { ok: true; value: unknown } | { ok: false } {
   return { ok: false }
 }
 
-const MAX_NODES = 60
-const MAX_TABLES = 30
-
 function rounded(value: number | undefined, places = 2): number | undefined {
   if (value === undefined) return undefined
   const factor = 10 ** places
@@ -36,11 +24,9 @@ function rounded(value: number | undefined, places = 2): number | undefined {
 
 /** PostgreSQL owns the meaning of `Plan` / `Plans` / `Node Type` / `Relation Name`. */
 export function normalizePostgresPlan(parsed: unknown): PlanTree | undefined {
-  const nodes: PlanNode[] = []
-  const tables: PlanTable[] = []
-  const seen = new Set<string>()
+  const plan = planNormalizer()
   const visit = (value: unknown, depth: number): void => {
-    if (nodes.length >= MAX_NODES || !isRecord(value)) return
+    if (plan.isFull() || !isRecord(value)) return
     if (typeof value['Node Type'] !== 'string') return
     const table = typeof value['Relation Name'] === 'string' && value['Relation Name'] !== '' ? value['Relation Name'] as string : undefined
     const index = typeof value['Index Name'] === 'string' && value['Index Name'] !== '' ? value['Index Name'] as string : undefined
@@ -48,22 +34,21 @@ export function normalizePostgresPlan(parsed: unknown): PlanTree | undefined {
     const actualRows = numberish(value['Actual Rows'])
     const cost = rounded(numberish(value['Total Cost']))
     const actualTimeMs = rounded(numberish(value['Actual Total Time']), 3)
-    nodes.push({
+    plan.addNode({
       depth, operation: value['Node Type'],
       ...(table === undefined ? {} : { table }), ...(index === undefined ? {} : { index }),
       ...(estimatedRows === undefined ? {} : { estimatedRows }), ...(actualRows === undefined ? {} : { actualRows }),
       ...(cost === undefined ? {} : { cost }), ...(actualTimeMs === undefined ? {} : { actualTimeMs }),
     })
-    if (table !== undefined && !seen.has(table) && tables.length < MAX_TABLES) {
-      seen.add(table)
-      tables.push({ name: table, ...(index === undefined ? {} : { index }), ...(estimatedRows === undefined ? {} : { estimatedRows }), ...(actualRows === undefined ? {} : { actualRows }) })
+    if (table !== undefined) {
+      plan.addTable({ name: table, ...(index === undefined ? {} : { index }), ...(estimatedRows === undefined ? {} : { estimatedRows }), ...(actualRows === undefined ? {} : { actualRows }) })
     }
     const children = value.Plans
     if (Array.isArray(children)) for (const child of children) visit(child, depth + 1)
   }
   const roots = Array.isArray(parsed) ? parsed : [parsed]
   for (const root of roots) if (isRecord(root) && isRecord(root.Plan)) visit(root.Plan, 0)
-  return nodes.length === 0 ? undefined : { nodes, tables }
+  return plan.tree()
 }
 
 export function summarizePostgresPlan(parsed: unknown): PlanSummary | undefined {

@@ -2,15 +2,17 @@ import type {
   CatalogFacet, ContinueRequest, ContinuationFacet, DriverSession, EditFacet, ExecuteRequest,
   PlannerFacet, ProbeResult, RowsChunk, SessionAdminFacet, StatementOutcome, TransactionFacet,
 } from '@dsh-data-center/driver-sdk/runtime'
+import { deriveFeatureStates, leadingKeyword, leadingStatement, transactionEffect } from '@dsh-data-center/driver-sdk/runtime'
 import type { CellValue, ColumnMetadata, FeatureState } from '@dsh-data-center/driver-sdk/wire'
 import type { OraConnection, OraMetaData, OraResultSet } from './oracledb-types.ts'
 import type { OracleConnectionConfig } from './config.ts'
 import type { OracleProfile } from './profile.ts'
 import { oracle as oracledb } from './oracledb.ts'
-import { classifyOracleError, fault, isUnknownStatementError, oraNumber, OracleDriverFault } from './errors.ts'
+import { classifyOracleError, fault, isUnknownStatementError, oraNumber } from './errors.ts'
 import { columnMetadataFromOracleMeta, oracleValueCodec } from './values.ts'
 import { oracleEditFacet } from './dialect.ts'
 import { createCatalogFacet, createPlannerFacet, createSessionsFacet, rowValue, type OracleQuery, type OracleRow } from './catalog.ts'
+import { oracleAuthoring, oracleManifest } from './manifest.ts'
 
 export interface OracleSessionEnvironment {
   readonly profile: OracleProfile
@@ -25,29 +27,25 @@ const DML = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE'])
 const ROW_PRODUCING = new Set(['SELECT', 'WITH', 'TABLE', 'VALUES', 'EXPLAIN', 'SHOW', 'DESCRIBE', 'DESC'])
 const LOCKING_READ = /FOR\s+(?:NO\s+KEY\s+)?UPDATE\b|FOR\s+SHARE\b|LOCK\s+IN\s+SHARE\s+MODE\b/i
 
+const ORACLE_TRIVIA = { lineComments: oracleAuthoring.lineComments, blockComments: oracleAuthoring.blockComments }
+
 /** First SQL keyword, skipping whitespace, comments and leading parentheses. */
 export function firstSqlKeyword(sql: string): string | undefined {
-  let index = 0
-  while (index < sql.length) {
-    const ch = sql[index]!
-    if (/\s/.test(ch) || ch === '(') { index += 1; continue }
-    if (sql.startsWith('--', index)) {
-      const end = sql.indexOf('\n', index + 2)
-      index = end < 0 ? sql.length : end + 1
-      continue
-    }
-    if (sql.startsWith('/*', index)) {
-      const end = sql.indexOf('*/', index + 2)
-      index = end < 0 ? sql.length : end + 2
-      continue
-    }
-    break
-  }
-  const match = /^[A-Za-z_][A-Za-z0-9_$]*/.exec(sql.slice(index))
-  return match?.[0].toUpperCase()
+  return leadingKeyword(sql, ORACLE_TRIVIA, { skipParentheses: true })
 }
 
-function cancelledFault(): OracleDriverFault {
+/**
+ * Transaction effect of a control statement. A PL/SQL block (`BEGIN … END;`) is not a transaction
+ * statement; the DML inside it opens the transaction, which the server flag or the DML rule reports.
+ */
+const TRANSACTION_RULES = {
+  keyword: firstSqlKeyword,
+  statement: (sql: string): string => leadingStatement(sql, ORACLE_TRIVIA, { skipParentheses: true }),
+  implicitCommit: (keyword: string): boolean => IMPLICIT_COMMIT.has(keyword),
+  extra: (keyword: string) => (keyword === 'BEGIN' ? 'unchanged' as const : undefined),
+}
+
+function cancelledFault(): ReturnType<typeof fault> {
   return fault('cancelled', 'DC-CANCELLED', 'The operation was cancelled.')
 }
 
@@ -95,7 +93,7 @@ export class OracleSession implements DriverSession {
 
   get config(): OracleConnectionConfig { return this.#env.config }
 
-  #brokenFault(): OracleDriverFault {
+  #brokenFault(): ReturnType<typeof fault> {
     return fault('protocol', 'DC-SESSION-BROKEN', `The database session is no longer reusable: ${this.#broken?.message ?? 'unknown state'}`)
   }
 
@@ -110,20 +108,17 @@ export class OracleSession implements DriverSession {
   }
 
   #markBrokenIfFatal(error: unknown): void {
-    if (error instanceof OracleDriverFault) {
-      if (error.driverError.kind === 'protocol' && error.driverError.driverCode !== 'DC-BUSY') this.#broken ??= { message: error.message }
-      return
-    }
     const classified = classifyOracleError(error)
-    if (classified.kind === 'disconnect' || classified.kind === 'protocol' || classified.kind === 'unknown') {
+    if (classified.kind === 'disconnect' || classified.kind === 'protocol') {
+      if (classified.driverCode === 'DC-BUSY') return
       this.#broken ??= { message: classified.message }
     }
   }
 
   /**
-   * Waits for the driver's own promise. An abort asks the server to break the statement, but this
-   * method never rejects early: the real work must settle (or the host destroys the session).
-   */
+    * Waits for the driver's own promise. An abort asks the server to break the statement, but this
+    * method never rejects early: the real work must settle (or the host destroys the session).
+    */
   async #awaitWork<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
     if (signal?.aborted) {
       work.catch(() => undefined)
@@ -150,8 +145,8 @@ export class OracleSession implements DriverSession {
   }
 
   #syncAfterStatement(sql: string): void {
-    const first = firstSqlKeyword(sql)
-    if (first === 'COMMIT' || first === 'ROLLBACK' || (first !== undefined && IMPLICIT_COMMIT.has(first))) {
+    const effect = transactionEffect(sql, TRANSACTION_RULES)
+    if (effect === 'end') {
       this.#txActive = false
       return
     }
@@ -161,7 +156,7 @@ export class OracleSession implements DriverSession {
     }
     const serverFlag = this.#conn.transactionInProgress
     if (typeof serverFlag === 'boolean') this.#txActive = serverFlag
-    else if (first !== undefined && DML.has(first)) this.#txActive = true
+    else if (effect === 'begin' || DML.has(firstSqlKeyword(sql) ?? '')) this.#txActive = true
   }
 
   #syncAfterError(): void {
@@ -364,8 +359,8 @@ export class OracleSession implements DriverSession {
       try {
         await this.#internalQuery(statement, [], signal)
       } catch (error) {
-        if (!this.#env.profile.oceanbase || signal.aborted || !isUnknownStatementError(error)) throw error
-        // OceanBase may not accept SET TRANSACTION; autoCommit is already off, the first DML starts it.
+        if (!this.#env.profile.beginFallback || signal.aborted || !isUnknownStatementError(error)) throw error
+        // The server does not accept SET TRANSACTION; autoCommit is already off, the first DML starts it.
         await this.#internalQuery('SELECT 1 FROM DUAL', [], signal)
       }
       this.#txActive = true
@@ -386,45 +381,38 @@ export class OracleSession implements DriverSession {
   async probe(signal: AbortSignal): Promise<ProbeResult> {
     this.#assertIdle('probe capabilities')
     const serverVersion = await this.#probeVersion(signal)
-    const features: Record<string, FeatureState> = {
-      'query.execute': { state: 'supported' },
-      'query.cancel': { state: 'supported', limits: { mode: 'protocol' } },
-      'result.continue': { state: 'supported', limits: { mode: 'cursor' } },
-      'transaction.managed': { state: 'supported' },
-      'catalog.browse': { state: 'supported' },
-      'catalog.ddl': { state: 'supported' },
-      'catalog.routines': { state: 'supported' },
-      'catalog.search': { state: 'supported' },
-      'session.list': { state: 'supported' },
-      'session.kill': { state: 'supported' },
-      'data.edit': { state: 'supported' },
+    const profile = this.#env.profile
+    const overrides: Record<string, FeatureState> = {
+      // Declared absent in the manifest; the message tells the owner why instead of a bare "unsupported".
       'planner.analyze': { state: 'unavailable', reason: 'unsupported', message: 'Actual-plan analysis is not implemented by the Oracle DriverPack.' },
     }
-    const minimumMajor = this.#env.profile.minimumMajor
-    if (minimumMajor !== undefined) {
+    if (profile.minimumMajor !== undefined) {
       const major = Number(/^(\d+)/.exec(serverVersion)?.[1])
-      if (Number.isFinite(major) && major > 0 && major < minimumMajor) {
-        features['query.execute'] = {
+      if (Number.isFinite(major) && major > 0 && major < profile.minimumMajor) {
+        overrides['query.execute'] = {
           state: 'unavailable', reason: 'version',
-          message: `Oracle Database ${minimumMajor}c or later is required (server reported ${serverVersion}).`,
+          message: `Oracle Database ${profile.minimumMajor}c or later is required (server reported ${serverVersion}).`,
         }
       }
     }
-    if (this.#env.profile.plannerEstimated) {
+    if (profile.plannerEstimated) {
       const planProbe = await this.#optionalProbe('SELECT 1 AS ok FROM plan_table WHERE ROWNUM = 1', signal)
-      features['planner.estimated'] = planProbe.ok
+      overrides['planner.estimated'] = planProbe.ok
         ? { state: 'supported' }
         : { state: 'unavailable', reason: planProbe.reason, message: `PLAN_TABLE is not usable for EXPLAIN PLAN: ${planProbe.message}` }
     } else {
-      features['planner.estimated'] = { state: 'unavailable', reason: 'unsupported', message: 'Estimated plans are not verified for OceanBase Oracle mode.' }
+      overrides['planner.estimated'] = { state: 'unavailable', reason: 'unsupported', message: 'Estimated plans are not verified for OceanBase Oracle mode.' }
     }
     const sessionsProbe = await this.#optionalProbe('SELECT 1 AS ok FROM v$session WHERE ROWNUM = 1', signal)
     if (!sessionsProbe.ok) {
-      features['session.list'] = { state: 'unavailable', reason: sessionsProbe.reason, message: `V$SESSION is not readable: ${sessionsProbe.message}` }
-      features['session.kill'] = { state: 'unavailable', reason: sessionsProbe.reason, message: `V$SESSION is not readable: ${sessionsProbe.message}` }
+      const unavailableState: FeatureState = { state: 'unavailable', reason: sessionsProbe.reason, message: `V$SESSION is not readable: ${sessionsProbe.message}` }
+      overrides['session.list'] = unavailableState
+      overrides['session.kill'] = unavailableState
     }
+    const product = oracleManifest.products.find((entry) => entry.id === profile.id)
+    if (product === undefined) throw fault('protocol', 'DC-PRODUCT-MISMATCH', `No manifest product matches profile "${profile.id}".`)
     return {
-      serverVersion, features,
+      serverVersion, features: deriveFeatureStates(product, overrides),
       facts: { readOnlyEnforcement: 'policy-only', stringEscapes: 'standard', thin: true, cancelMode: 'protocol' },
     }
   }
@@ -446,18 +434,7 @@ export class OracleSession implements DriverSession {
   }
 
   async #probeVersion(signal: AbortSignal): Promise<string> {
-    const candidates: readonly string[] = this.#env.profile.oceanbase
-      ? [
-        'SELECT ob_version() AS v FROM dual',
-        'SELECT version AS v FROM product_component_version ORDER BY version DESC',
-        'SELECT banner AS v FROM v$version WHERE ROWNUM = 1',
-      ]
-      : [
-        "SELECT version AS v FROM product_component_version WHERE product LIKE '%Database%' ORDER BY version DESC",
-        'SELECT version AS v FROM product_component_version ORDER BY version DESC',
-        "SELECT banner AS v FROM v$version WHERE banner LIKE 'Oracle%' AND ROWNUM = 1",
-      ]
-    for (const sql of candidates) {
+    for (const sql of this.#env.profile.versionProbes) {
       try {
         const rows = await this.#internalQuery(sql, [], signal, 1)
         const value = rowValue(rows[0] ?? {}, 'V')
@@ -470,7 +447,7 @@ export class OracleSession implements DriverSession {
     }
     // Confirm the connection is alive before falling back to a generic product label.
     await this.#internalQuery('SELECT 1 AS ok FROM dual', [], signal, 1)
-    return this.#env.profile.oceanbase ? 'OceanBase (Oracle mode)' : 'Oracle'
+    return this.#env.profile.label
   }
 
   close(): Promise<void> {
@@ -489,15 +466,14 @@ export class OracleSession implements DriverSession {
   }
 }
 
+/** Dotted version text, else the product's own banner patterns, else the raw first line. */
 function cleanVersion(raw: string, profile: OracleProfile): string {
   const value = raw.trim().split(/\r?\n/)[0]!.trim()
   const dotted = /(?:^|\s)(\d+(?:\.\d+){1,4})(?:\s|$|-)/.exec(value)
   if (dotted !== null) return dotted[1]!
-  if (!profile.oceanbase) {
-    const release = /Release\s+(\d+(?:\.\d+)+)/i.exec(value)
-    if (release !== null) return release[1]!
-    const major = /(\d+)c\b/i.exec(value)
-    if (major !== null) return `${major[1]}.0.0.0.0`
+  for (const pattern of profile.versionPatterns) {
+    const match = pattern.exec(value)
+    if (match !== null) return match[1]!.includes('.') ? match[1]! : `${match[1]}.0.0.0.0`
   }
   return value
 }

@@ -1,9 +1,14 @@
 /**
  * Restored @connection[/namespace] composer source. Candidate identity and reference serialization
- * are local; picks use v2 SessionBinding, and namespace drill-down reads v2 listNamespaces.
+ * are local; picks use v2 SessionBinding, addresses come from the manifest `FieldSpec.role` hints,
+ * and namespace drill-down reads the v2 catalog through a catalog store (cached per generation).
  */
-import type { ConnectionView, SessionBindingRecord } from '../../shared/types.ts'
+import type { ConnectionView, DriverCatalogView, SessionBindingRecord } from '../../shared/types.ts'
 import type { DatabaseApi } from '../generated-api.ts'
+import { EMPTY_DRIVERS } from '../store/connectionsStore.ts'
+import { createCatalogStore, type CatalogStore } from '../store/catalogStore.ts'
+import { addressSummary } from './connection-address.ts'
+import { manifestFor } from './helpers.ts'
 
 export const MENTION_SOURCE = 'dsh-data-center'
 
@@ -20,19 +25,17 @@ export function parseMentionQuery(query: string): { readonly name: string; reado
   const at = query.indexOf('/')
   return at === -1 ? { name: query, database: undefined } : { name: query.slice(0, at), database: query.slice(at + 1) }
 }
-function addressOf(connection: ConnectionView): string {
-  const value = (key: string): string => { const found = connection.options[key]; return typeof found === 'string' || typeof found === 'number' ? String(found) : '' }
-  const host = value('host'); const port = value('port'); const database = value('database') || value('service') || value('path')
-  if (host !== '') return `${host}${port === '' ? '' : `:${port}`}${database === '' ? '' : `/${database}`}`
-  return database !== '' ? database : Object.values(connection.options).filter((item) => typeof item === 'string' && item !== '').slice(0, 3).join(' ')
+/** Manifest roles (host/port/service/path/database) with a product-label fallback; never option key names. */
+export function mentionAddress(connection: Pick<ConnectionView, 'options' | 'driverId' | 'productId'>, drivers: DriverCatalogView): string {
+  return addressSummary(connection.options, manifestFor(drivers, connection.driverId, connection.productId), connection.productId)
 }
-export function serializeMention(connections: readonly ConnectionView[], ref: string): string {
+export function serializeMention(connections: readonly ConnectionView[], ref: string, drivers: DriverCatalogView = EMPTY_DRIVERS): string {
   const { connectionId, database } = parseMentionRef(ref)
   const connection = connections.find((candidate) => candidate.id === connectionId)
   if (connection === undefined) return connectionId
   const configured = connection.options.database
   const scope = database ?? (typeof configured === 'string' && configured !== '' ? configured : null)
-  return `${mentionText(connection.name, database)} — database connection "${connection.name}" (${connection.productId} ${addressOf(connection)}${scope === null ? '' : `, database ${scope}`}). Use it through the database tools' \`target\` argument.`
+  return `${mentionText(connection.name, database)} — database connection "${connection.name}" (${connection.productId} ${mentionAddress(connection, drivers)}${scope === null ? '' : `, database ${scope}`}). Use it through the database tools' \`target\` argument.`
 }
 
 export interface MentionCandidate {
@@ -41,8 +44,10 @@ export interface MentionCandidate {
 }
 export interface MentionCrumb { readonly label: string; readonly value: string; readonly current?: boolean }
 export interface MentionSourceDependencies {
-  readonly api: Pick<DatabaseApi, 'listConnections' | 'listSessionBindings' | 'listNamespaces' | 'bindSession'>
+  readonly api: Pick<DatabaseApi, 'listConnections' | 'listSessionBindings' | 'listDrivers' | 'bindSession' | 'getTargetSnapshot' | 'listNamespaces' | 'listObjects' | 'describeObject'>
   readonly report?: (message: string) => void
+  /** Namespace source; defaults to a private catalog store over `api`. */
+  readonly catalog?: Pick<CatalogStore, 'namespaces'>
 }
 const ROLE_PRIMARY = '主连接'
 const ROLE_COMPARISON = '对比连接'
@@ -50,8 +55,11 @@ const ROLE_CURRENT = '当前目标'
 
 /** The subset of DSH's InputTriggerSource this source implements; kept local so the bundle needs no runtime import. */
 export function createConnectionMentionSource(deps: MentionSourceDependencies) {
+  const catalog = deps.catalog ?? createCatalogStore({ api: deps.api })
   let cachedConnections: readonly ConnectionView[] = []
+  let drivers: DriverCatalogView = EMPTY_DRIVERS
   const refreshConnections = async (): Promise<readonly ConnectionView[]> => { cachedConnections = await deps.api.listConnections(); return cachedConnections }
+  const warmDrivers = async (): Promise<void> => { try { drivers = await deps.api.listDrivers() } catch { /* addresses fall back to the product label */ } }
   const report = (error: unknown): void => { deps.report?.(`database @ source: ${error instanceof Error ? error.message : String(error)}`) }
   const findConnection = (needle: string): ConnectionView | undefined => {
     const cleaned = needle.replace(/^""/u, '').toLowerCase()
@@ -61,9 +69,10 @@ export function createConnectionMentionSource(deps: MentionSourceDependencies) {
     const binding = bindings.find((candidate) => candidate.connectionId === connectionId)
     return binding === undefined ? undefined : binding.role === 'primary' ? ROLE_PRIMARY : ROLE_COMPARISON
   }
+  const addressOf = (connection: ConnectionView): string => mentionAddress(connection, drivers)
   const source = {
     trigger: '@' as const, name: MENTION_SOURCE, order: 5, showGroupTitle: false,
-    warm(_session: { readonly sessionId: string }): void { void refreshConnections().catch(report) },
+    warm(_session: { readonly sessionId: string }): void { void Promise.all([refreshConnections(), warmDrivers()]).catch(report) },
     async candidates(session: { readonly sessionId: string }, req: { readonly query: string; readonly signal: AbortSignal }): Promise<readonly MentionCandidate[]> {
       const connections = await refreshConnections()
       if (req.signal.aborted) return []
@@ -80,7 +89,7 @@ export function createConnectionMentionSource(deps: MentionSourceDependencies) {
       const connection = findConnection(name)
       if (connection === undefined) return []
       let databases: readonly string[]
-      try { databases = (await deps.api.listNamespaces({ target: { connectionId: connection.id, expectedRevision: connection.revision } })).items } catch (error) { report(error); return [] }
+      try { databases = await catalog.namespaces({ connectionId: connection.id, expectedRevision: connection.revision }) } catch (error) { report(error); return [] }
       if (req.signal.aborted) return []
       const binding = bindings.find((candidate) => candidate.connectionId === connection.id)
       return databases.filter((candidate) => candidate.toLowerCase().includes(database.toLowerCase())).map((candidate): MentionCandidate => ({
@@ -115,8 +124,8 @@ export function createConnectionMentionSource(deps: MentionSourceDependencies) {
         return connection === undefined ? ref : mentionText(connection.name, database)
       },
       async serialize(ref: string, _signal: AbortSignal): Promise<string> {
-        try { await refreshConnections() } catch { /* use the last warmed snapshot */ }
-        return serializeMention(cachedConnections, ref)
+        try { await Promise.all([refreshConnections(), warmDrivers()]) } catch { /* use the last warmed snapshot */ }
+        return serializeMention(cachedConnections, ref, drivers)
       },
     },
   }

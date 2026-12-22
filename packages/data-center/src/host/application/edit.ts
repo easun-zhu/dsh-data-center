@@ -3,7 +3,7 @@ import type { BuiltStatement, CellValue, ColumnMetadata, EditOperation, EditPlan
 import type {
   OwnerRef, TableEditApplyRequest, TableEditApplyResult, TableEditBatchRequest, TableEditPreview, TableEditRequest,
 } from '../../shared/types.ts'
-import { DomainError, driverFailure } from '../errors.ts'
+import { DomainError, errorMessage } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
 import { generationIdFor, type ConnectionManager, type ResolvedConnection } from '../runtime/connection-manager.ts'
 import type { ExecutionSupervisor } from '../runtime/execution-supervisor.ts'
@@ -35,11 +35,13 @@ export class EditService {
   readonly #supervisor: ExecutionSupervisor
   readonly #workspace: WorkspaceRepository
   readonly #config: () => RuntimeConfig
+  readonly #logger: { warn?(message: string): void }
   readonly #previews = new Map<string, StoredPreview>()
 
-  constructor(deps: { resolver: ConnectionResolver; capabilities: CapabilityService; connections: ConnectionManager; transactions: TransactionManager; supervisor: ExecutionSupervisor; workspace: WorkspaceRepository; config: () => RuntimeConfig }) {
+  constructor(deps: { resolver: ConnectionResolver; capabilities: CapabilityService; connections: ConnectionManager; transactions: TransactionManager; supervisor: ExecutionSupervisor; workspace: WorkspaceRepository; config: () => RuntimeConfig; logger?: { warn?(message: string): void } }) {
     this.#resolver = deps.resolver; this.#capabilities = deps.capabilities; this.#connections = deps.connections
     this.#transactions = deps.transactions; this.#supervisor = deps.supervisor; this.#workspace = deps.workspace; this.#config = deps.config
+    this.#logger = deps.logger ?? {}
   }
 
   async preview(request: TableEditRequest): Promise<TableEditPreview> {
@@ -60,33 +62,34 @@ export class EditService {
     this.#capabilities.assertSupported(capabilities, 'catalog.browse')
     if (definition.scope.access !== 'read-write') throw new DomainError('database/permission-denied', 'This connection is read-only; data editing is unavailable.')
     const lease = await this.#connections.acquire(definition, 'browse', { kind: 'user', id: 'data-edit' })
-    let columns: readonly ColumnMetadata[]
-    let rowIdentity: RowIdentity
     const statements: BuiltStatement[] = []
     const statementKinds: EditOperation['kind'][] = []
+    let rowIdentity: RowIdentity | undefined
     try {
-      const catalog = this.#connections.catalogFacet(lease)
-      const edit = this.#connections.editFacet(lease)
-      if (catalog === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide catalog metadata.', { featureId: 'catalog.browse', reason: 'unsupported' })
-      if (edit === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide data editing.', { featureId: 'data.edit', reason: 'unsupported' })
-      const described = await catalog.describe(object, AbortSignal.timeout(this.#config().query.statementTimeoutMs))
-      columns = described.columns
-      rowIdentity = confirmedRowIdentity(described, confirmedKey)
-      for (const operation of operations) {
-        validateOperation(operation, columns, rowIdentity)
-        const built = await edit.build({ table: object, operation, columns, rowIdentity })
-        if (!Array.isArray(built.statements) || built.statements.length === 0) throw new DomainError('database/driver', 'The driver returned an empty edit plan.')
-        statements.push(...built.statements)
-        for (let index = 0; index < built.statements.length; index += 1) statementKinds.push(operation.kind)
-      }
-    } catch (error) {
-      if (error instanceof DomainError) throw error
-      throw driverFailure(this.#connections.classifyError(lease, error))
-    } finally { await this.#connections.release(lease, 'released').catch(() => undefined) }
+      rowIdentity = (await this.#connections.use(lease, async (session) => {
+        const catalog = session.catalog
+        const edit = session.edit
+        if (catalog === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide catalog metadata.', { featureId: 'catalog.browse', reason: 'unsupported' })
+        if (edit === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide data editing.', { featureId: 'data.edit', reason: 'unsupported' })
+        const described = await catalog.describe(object, AbortSignal.timeout(this.#config().query.statementTimeoutMs))
+        const columns = described.columns
+        const rowIdentity = confirmedRowIdentity(described, confirmedKey)
+        for (const operation of operations) {
+          validateOperation(operation, columns, rowIdentity)
+          const built = await edit.build({ table: object, operation, columns, rowIdentity })
+          if (!Array.isArray(built.statements) || built.statements.length === 0) throw new DomainError('database/driver', 'The driver returned an empty edit plan.')
+          statements.push(...built.statements)
+          for (let index = 0; index < built.statements.length; index += 1) statementKinds.push(operation.kind)
+        }
+        return { rowIdentity }
+      })).rowIdentity
+    } finally { await this.#connections.release(lease, this.#connections.isBroken(lease) ? 'destroyed' : 'released').catch(() => undefined) }
+    if (rowIdentity === undefined) throw new DomainError('database/internal', 'Edit planning produced no row identity.')
     const scope = definition.scope
     const generationId = generationIdFor(definition)
     const built: EditPlan = { statements }
-    const digest = createHash('sha256').update(JSON.stringify({ scope, generationId, table: object, operations, rowIdentity, statements: statements.map((statement) => statement.preview) })).digest('hex')
+    // The digest binds what will actually execute (sql + bound params), not only the human preview text.
+    const digest = createHash('sha256').update(JSON.stringify({ scope, generationId, table: object, operations, rowIdentity, statements: statements.map((statement) => ({ sql: statement.sql, params: statement.params ?? null })) })).digest('hex')
     const previewId = `edit_${randomUUID()}`
     const expiresAt = Date.now() + Math.max(60_000, Math.min(this.#config().transactions.idleMs, 300_000))
     this.#previews.set(previewId, { previewId, expiresAt, digest, definition, generationId, table: object, operations, ...(confirmedKey === undefined ? {} : { confirmedKey: [...confirmedKey] }), rowIdentity, built, statementKinds, used: false })
@@ -114,20 +117,20 @@ export class EditService {
     // the owner's chosen identity is no longer eligible.
     const verifyLease = await this.#connections.acquire(current, 'browse', { kind: 'user', id: 'data-edit-verify' })
     try {
-      const catalog = this.#connections.catalogFacet(verifyLease)
-      if (catalog === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide catalog metadata.', { featureId: 'catalog.browse', reason: 'unsupported' })
-      const described = await catalog.describe(preview.table, AbortSignal.timeout(this.#config().query.statementTimeoutMs))
-      const fresh = confirmedRowIdentity(described, preview.confirmedKey)
-      if (fresh.kind !== preview.rowIdentity.kind || fresh.columns.length !== preview.rowIdentity.columns.length || !fresh.columns.every((name, index) => name === preview.rowIdentity.columns[index])) {
-        throw new DomainError('database/approval-stale', 'The row identity changed after preview; preview the edit again.')
-      }
-    } catch (error) {
-      if (error instanceof DomainError) throw error
-      throw driverFailure(this.#connections.classifyError(verifyLease, error))
-    } finally { await this.#connections.release(verifyLease, 'released').catch(() => undefined) }
+      await this.#connections.use(verifyLease, async (session) => {
+        const catalog = session.catalog
+        if (catalog === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide catalog metadata.', { featureId: 'catalog.browse', reason: 'unsupported' })
+        const described = await catalog.describe(preview.table, AbortSignal.timeout(this.#config().query.statementTimeoutMs))
+        const fresh = confirmedRowIdentity(described, preview.confirmedKey)
+        if (fresh.kind !== preview.rowIdentity.kind || fresh.columns.length !== preview.rowIdentity.columns.length || !fresh.columns.every((name, index) => name === preview.rowIdentity.columns[index])) {
+          throw new DomainError('database/approval-stale', 'The row identity changed after preview; preview the edit again.')
+        }
+      })
+    } finally { await this.#connections.release(verifyLease, this.#connections.isBroken(verifyLease) ? 'destroyed' : 'released').catch(() => undefined) }
     preview.used = true
     const owner: OwnerRef = { kind: 'tab', id: preview.previewId }
     const tx = await this.#transactions.begin(current, owner)
+    let committed = false
     try {
       const preferences = this.#workspace.preferences().results
       const cfg = this.#config()
@@ -143,17 +146,22 @@ export class EditService {
       })
       const terminal = await this.#supervisor.waitForTerminal(started.runId)
       if (terminal.state !== 'completed') {
-        await this.#transactions.rollback(tx.id).catch(() => undefined)
         const failure = terminal.terminal?.error
         throw new DomainError(failure?.code ?? 'database/tx-lost', failure?.message ?? 'The edit failed and was rolled back.')
       }
       const settled = await this.#transactions.commit(tx.id)
       if (settled.state !== 'disposed') throw new DomainError('database/tx-lost', settled.error?.message ?? 'The edit transaction could not be committed.')
+      committed = true
       const affectedRows = terminal.statements.reduce((sum, statement) => sum + (statement.affectedRows ?? 0), 0)
       return { applied: true, affectedRows, replayed: false }
     } catch (error) {
+      // Any failure before the commit — a failed run, a busy supervisor, an unexpected throw — rolls
+      // the transaction back now instead of leaving it to the idle sweeper.
+      if (!committed && this.#transactions.get(tx.id)?.state === 'active') {
+        await this.#transactions.rollback(tx.id).catch((rollbackError) => { this.#logger.warn?.(`db.edit.rollback-failed: ${errorMessage(rollbackError)}`) })
+      }
       if (error instanceof DomainError) throw error
-      throw error
+      throw new DomainError('database/tx-lost', `The edit could not be applied: ${errorMessage(error)}`)
     }
   }
 

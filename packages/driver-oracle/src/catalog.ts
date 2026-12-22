@@ -2,7 +2,8 @@ import type {
   CatalogFacet, ColumnMetadata, ObjectDescription, ObjectInfo, ObjectKind,
   ObjectRef, PlanOutcome, PlannerFacet, RoutineInfo, RoutineSource, ServerSession, SessionAdminFacet,
 } from '@dsh-data-center/driver-sdk/runtime'
-import type { ForeignKeyInfo, IndexInfo, NamespaceInfo, PlanNode, PlanTable, PlanTree } from '@dsh-data-center/driver-sdk/wire'
+import type { ForeignKeyInfo, IndexInfo, NamespaceInfo, PlanTree } from '@dsh-data-center/driver-sdk/wire'
+import { deriveRowIdentity, groupRows, planNormalizer, quoteIdentifier as quoteWith, unsupportedFeature } from '@dsh-data-center/driver-sdk/runtime'
 import type { OracleProfile } from './profile.ts'
 import { fault, isUnknownIdentifierError, notFoundFault } from './errors.ts'
 import { logicalTypeForNativeType } from './values.ts'
@@ -17,13 +18,13 @@ export interface OracleQueryContext {
   readonly query: OracleQuery
 }
 
-/** OceanBase does not expose ORACLE_MAINTAINED; this is the conservative fallback list. */
+/** Servers that do not expose ORACLE_MAINTAINED (or reject the column) are filtered against this conservative list. */
 const OB_MAINTAINED_SCHEMAS = [
   'SYS', 'SYSTEM', 'ORAAUDITOR', 'LBACSYS', 'MDSYS', 'DBSNMP', 'OUTLN', 'AUDSYS', 'WMSYS', 'XDB', 'CTXSYS', 'ORDSYS',
   'ORDPLUGINS', 'ORDINTER', 'ORDDATA', 'OLAPSYS', 'EXFSYS', 'APPQOSSYS', 'DVSYS', 'DVFSYS', 'GSMCATUSER', 'GSMUSER',
   'OJVMSYS', 'DBSFWUSER', 'REMOTE_SCHEDULER_AGENT', 'SI_INFORMTN_SCHEMA', 'ANONYMOUS', 'DIP', 'ORACLE_OCM',
 ] as const
-const OB_MAINTAINED_SET = new Set<string>(OB_MAINTAINED_SCHEMAS)
+const KNOWN_MAINTAINED_SET = new Set<string>(OB_MAINTAINED_SCHEMAS)
 
 export function rowValue(row: OracleRow, name: string): unknown {
   if (name in row) return row[name]
@@ -94,23 +95,17 @@ function columnFromDictionary(row: OracleRow, ordinal: number): ColumnMetadata {
   }
 }
 
-function foldIndexes(rows: readonly OracleRow[], primaryKeyColumns: readonly string[]): IndexInfo[] {
-  const out: { name: string; unique: boolean; type: string; columns: string[] }[] = []
-  for (const row of rows) {
-    const name = String(rowValue(row, 'INDEX_NAME'))
-    let index = out.find((candidate) => candidate.name === name)
-    if (index === undefined) {
-      index = {
-        name, unique: String(rowValue(row, 'UNIQUENESS') ?? '').toUpperCase() === 'UNIQUE',
-        type: String(rowValue(row, 'INDEX_TYPE') ?? ''), columns: [],
-      }
-      out.push(index)
-    }
-    const column = textOf(rowValue(row, 'COLUMN_NAME'))
-    if (column !== undefined) index.columns.push(column)
+export function foldIndexes(rows: readonly OracleRow[], primaryKeyColumns: readonly string[]): IndexInfo[] {
+  const folded: { name: string; unique: boolean; type: string; columns: string[] }[] = []
+  for (const [name, parts] of groupRows(rows, (row) => String(rowValue(row, 'INDEX_NAME')))) {
+    folded.push({
+      name, unique: String(rowValue(parts[0] ?? {}, 'UNIQUENESS') ?? '').toUpperCase() === 'UNIQUE',
+      type: String(rowValue(parts[0] ?? {}, 'INDEX_TYPE') ?? ''),
+      columns: parts.flatMap((row) => textOf(rowValue(row, 'COLUMN_NAME')) ?? []),
+    })
   }
   const rank: Record<IndexInfo['kind'], number> = { primary: 0, unique: 1, nonUnique: 2, fulltext: 3, spatial: 4 }
-  return out.map((index) => {
+  return folded.map((index) => {
     const isPrimary = index.unique && primaryKeyColumns.length > 0
       && primaryKeyColumns.every((name, position) => index.columns[position] === name)
     const upperType = index.type.toUpperCase()
@@ -125,27 +120,18 @@ function foldIndexes(rows: readonly OracleRow[], primaryKeyColumns: readonly str
   }).sort((left, right) => rank[left.kind] - rank[right.kind] || left.name.localeCompare(right.name))
 }
 
-function foldForeignKeys(rows: readonly OracleRow[]): ForeignKeyInfo[] {
-  const out: { name: string; columns: string[]; owner: string; table: string; referenced: string[] }[] = []
-  for (const row of rows) {
-    const name = String(rowValue(row, 'CONSTRAINT_NAME'))
-    let key = out.find((candidate) => candidate.name === name)
-    if (key === undefined) {
-      key = {
-        name, columns: [], owner: String(rowValue(row, 'REF_OWNER') ?? ''),
-        table: String(rowValue(row, 'REF_TABLE') ?? ''), referenced: [],
-      }
-      out.push(key)
-    }
-    const column = textOf(rowValue(row, 'COLUMN_NAME'))
-    const referenced = textOf(rowValue(row, 'REF_COLUMN'))
-    if (column !== undefined) key.columns.push(column)
-    if (referenced !== undefined) key.referenced.push(referenced)
+export function foldForeignKeys(rows: readonly OracleRow[]): ForeignKeyInfo[] {
+  const keys: ForeignKeyInfo[] = []
+  for (const [name, parts] of groupRows(rows, (row) => String(rowValue(row, 'CONSTRAINT_NAME')))) {
+    keys.push({
+      name, columns: parts.flatMap((row) => textOf(rowValue(row, 'COLUMN_NAME')) ?? []),
+      references: {
+        namespace: [String(rowValue(parts[0] ?? {}, 'REF_OWNER') ?? '')], table: String(rowValue(parts[0] ?? {}, 'REF_TABLE') ?? ''),
+        columns: parts.flatMap((row) => textOf(rowValue(row, 'REF_COLUMN')) ?? []),
+      },
+    })
   }
-  return out.map((key) => ({
-    name: key.name, columns: key.columns,
-    references: { namespace: [key.owner], table: key.table, columns: key.referenced },
-  }))
+  return keys
 }
 
 async function objectType(ctx: OracleQueryContext, owner: string, name: string, signal?: AbortSignal): Promise<string | undefined> {
@@ -172,7 +158,7 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
       } catch (error) {
         if (!isUnknownIdentifierError(error)) throw error
         const rows = await ctx.query('SELECT username AS name FROM all_users ORDER BY username', [], signal)
-        names = rows.map((row) => String(rowValue(row, 'NAME') ?? '')).filter((name) => name !== '' && !OB_MAINTAINED_SET.has(name.toUpperCase()))
+        names = rows.map((row) => String(rowValue(row, 'NAME') ?? '')).filter((name) => name !== '' && !KNOWN_MAINTAINED_SET.has(name.toUpperCase()))
       }
       if (!names.includes(ctx.defaultSchema)) names.push(ctx.defaultSchema)
       names.sort((a, b) => a.localeCompare(b))
@@ -254,7 +240,8 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
       return {
         ref: normalizedRef(ref, owner, kind), kind, columns,
         indexes: foldIndexes(indexRows, primaryKey), foreignKeys: foldForeignKeys(fkRows),
-        rowIdentity: primaryKey.length > 0 ? { kind: 'primary-key', columns: primaryKey } : { kind: 'none', columns: [] },
+        // Only the constraint-derived primary key locates rows; a unique index is never suggested without one.
+        rowIdentity: deriveRowIdentity(primaryKey.length > 0 ? [{ name: 'PRIMARY', kind: 'primary', columns: primaryKey }] : [], columns, { uniqueKeyFallback: false }).rowIdentity,
         ...(comment === undefined ? {} : { comment }),
       }
     },
@@ -270,11 +257,10 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
         if (ddl !== undefined) return ddl
         throw fault('unsupported', 'DC-DDL-EMPTY', `The server returned no DDL for "${owner}.${ref.name}".`)
       } catch (error) {
-        // OceanBase builds without DBMS_METADATA answer PLS-00201; an Oracle privilege error is not hidden.
-        if (!ctx.profile.oceanbase || !(type === 'TABLE' || type === 'VIEW' || type === 'MATERIALIZED VIEW')
-          || !isUnknownIdentifierError(error)) throw error
+        // A server without DBMS_METADATA answers PLS-00201; a privilege error is never hidden by the fallback.
+        if (!ctx.profile.ddlFallback || !(type === 'TABLE' || type === 'VIEW' || type === 'MATERIALIZED VIEW') || !isUnknownIdentifierError(error)) throw error
         const keyword = type === 'VIEW' ? 'VIEW' : 'TABLE'
-        const shown = await ctx.query(`SHOW CREATE ${keyword} ${quoteName(owner)}.${quoteName(ref.name)}`, [], signal, 1)
+        const shown = await ctx.query(`SHOW CREATE ${keyword} ${quoteWith(owner, '"')}.${quoteWith(ref.name, '"')}`, [], signal, 1)
         const row = shown[0] ?? {}
         const values = Object.values(row).map((value) => (value === null || value === undefined ? '' : String(value)))
         const ddl = values.sort((a, b) => b.length - a.length)[0]
@@ -332,7 +318,7 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
         const owner = ownerOf(namespace, ctx)
         filter = 'AND o.owner = :2 '
         binds = [pattern, owner, cap]
-      } else if (!ctx.profile.oceanbase) {
+      } else if (ctx.profile.maintainedSchemas === 'server') {
         filter = 'AND o.owner IN (SELECT username FROM all_users WHERE oracle_maintained = \'N\' OR username = :2) '
         binds = [pattern, ctx.defaultSchema, cap]
       } else {
@@ -357,10 +343,6 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
     },
   }
   return catalog
-}
-
-function quoteName(name: string): string {
-  return `"${name.replaceAll('"', '""')}"`
 }
 
 let planSequence = 0
@@ -388,11 +370,9 @@ export function normalizeOraclePlan(text: string): PlanTree | undefined {
   const rowsAt = header.findIndex((cell) => cell === 'Rows')
   const costAt = header.findIndex((cell) => cell.startsWith('Cost'))
   if (idAt < 0 || operationAt < 0) return undefined
-  const nodes: PlanNode[] = []
-  const tables: PlanTable[] = []
-  const seen = new Set<string>()
+  const plan = planNormalizer()
   for (const line of lines) {
-    if (nodes.length >= 60) break
+    if (plan.isFull()) break
     const trimmed = line.trim()
     if (!trimmed.startsWith('|')) continue
     const cells = trimmed.split('|').map((cell) => cell.trimEnd())
@@ -411,27 +391,24 @@ export function normalizeOraclePlan(text: string): PlanTree | undefined {
     const index = isIndex ? name : undefined
     const estimatedRows = rowsAt >= 0 ? planNumber(cells[rowsAt]) : undefined
     const cost = costAt >= 0 ? planNumber(cells[costAt]) : undefined
-    nodes.push({
+    plan.addNode({
       depth, operation,
       ...(table === undefined ? {} : { table }), ...(index === undefined ? {} : { index }),
       ...(estimatedRows === undefined ? {} : { estimatedRows }), ...(cost === undefined ? {} : { cost }),
     })
-    if (table !== undefined && !seen.has(table) && tables.length < 30) {
-      seen.add(table)
-      tables.push({ name: table, ...(estimatedRows === undefined ? {} : { estimatedRows }), ...(index === undefined ? {} : { index }) })
-    }
+    if (table !== undefined) plan.addTable({ name: table, ...(estimatedRows === undefined ? {} : { estimatedRows }), ...(index === undefined ? {} : { index }) })
   }
-  return nodes.length === 0 ? undefined : { nodes, tables }
+  return plan.tree()
 }
 
 export function createPlannerFacet(ctx: OracleQueryContext): PlannerFacet {
   return {
     async explain(sql: string, options: { analyze: boolean; signal: AbortSignal }): Promise<PlanOutcome> {
       if (options.analyze) {
-        throw fault('unsupported', 'DC-PLANNER-ANALYZE', 'Actual-plan analysis is not implemented by the Oracle DriverPack.')
+        throw unsupportedFeature('planner.analyze', 'Actual-plan analysis is not implemented by the Oracle DriverPack.')
       }
       if (!ctx.profile.plannerEstimated) {
-        throw fault('unsupported', 'DC-PLANNER-ESTIMATED', 'Estimated execution plans are not available for OceanBase Oracle mode.')
+        throw unsupportedFeature('planner.estimated', `Estimated execution plans are not verified for ${ctx.profile.label}.`)
       }
       if (sql.trim() === '') throw fault('protocol', 'DC-EMPTY-SQL', 'Cannot explain an empty statement.')
       planSequence += 1

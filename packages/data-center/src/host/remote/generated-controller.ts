@@ -5,6 +5,15 @@ import { Remote } from '@deepseek-ai/dsh-typert-protocol'
 import type { Config } from '../config.ts'
 import { DatabaseRemoteBase } from './base.ts'
 import type { ApiFunctions } from '../../shared/api.ts'
+import type { OwnerRef } from '../../shared/types.ts'
+
+/**
+ * The handler table openRemoteRoutes must return: the authenticated caller first, then exactly the
+ * wire parameters of ApiFunctions in order. A reordered or mistyped handler fails to compile.
+ */
+export type RemoteHandlers = {
+  [K in keyof ApiFunctions]: (caller: OwnerRef, ...args: Parameters<ApiFunctions[K]>) => ReturnType<ApiFunctions[K]>
+}
 
 export class DatabaseController extends DatabaseRemoteBase {
   static inject = ['storageDomain']

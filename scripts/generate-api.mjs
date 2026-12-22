@@ -15,11 +15,6 @@ const header = [
   '',
 ]
 
-const valueType = {
-  string: 'string', number: 'number', boolean: 'boolean',
-}
-function inputType() { return 'unknown' }
-
 const controllerLines = [
   ...header,
   "import type { Context } from '@deepseek-ai/cordis'",
@@ -27,6 +22,15 @@ const controllerLines = [
   "import type { Config } from '../config.ts'",
   "import { DatabaseRemoteBase } from './base.ts'",
   "import type { ApiFunctions } from '../../shared/api.ts'",
+  "import type { OwnerRef } from '../../shared/types.ts'",
+  '',
+  '/**',
+  ' * The handler table openRemoteRoutes must return: the authenticated caller first, then exactly the',
+  ' * wire parameters of ApiFunctions in order. A reordered or mistyped handler fails to compile.',
+  ' */',
+  'export type RemoteHandlers = {',
+  '  [K in keyof ApiFunctions]: (caller: OwnerRef, ...args: Parameters<ApiFunctions[K]>) => ReturnType<ApiFunctions[K]>',
+  '}',
   '',
   'export class DatabaseController extends DatabaseRemoteBase {',
   '  static inject = [\'storageDomain\']',
@@ -59,6 +63,13 @@ const descriptorData = routes.map((route) => ({
 const clientLines = [
   ...header,
   "import type { ApiFunctions, RemoteResult, StreamHandle } from '../shared/api.ts'",
+  "import { ERROR_CODES, type ErrorCode } from '../shared/error-codes.ts'",
+  '',
+  'export { ERROR_CODES }',
+  '/** True for a code this Client knows; an unknown code from a newer Host is still shown, never hidden. */',
+  'export function isKnownErrorCode(code: unknown): code is ErrorCode {',
+  "  return typeof code === 'string' && (ERROR_CODES as readonly string[]).includes(code)",
+  '}',
   '',
   'export interface RemoteLike {',
   '  $mount(contribution: unknown): Promise<() => Promise<void>>',
@@ -71,7 +82,7 @@ const clientLines = [
   '}',
   '',
   'export class DatabaseClientError extends Error {',
-  '  readonly code: string',
+  '  readonly code: ErrorCode | (string & {})',
   '  readonly details: unknown',
   '  constructor(code: string, message: string, details?: unknown) {',
   '    super(message)',

@@ -1,36 +1,26 @@
-/** Lexical helpers for MySQL SQL: leading keyword scanning, bounded reads, transaction effects. */
+/**
+ * Lexical helpers for MySQL SQL: leading keyword scanning, bounded reads, transaction effects.
+ * The scanner itself comes from the SDK and is driven by the manifest's comment facts.
+ */
+import {
+  leadingKeyword as scanLeadingKeyword, leadingStatement as scanLeadingStatement, transactionEffect, type TransactionEffect, type TransactionRules,
+} from '@dsh-data-center/driver-sdk/runtime'
+import { mysqlAuthoring } from './manifest.ts'
 
 export const PAGE_ALIAS = 'dc_page'
 export const PAGEABLE_KEYWORDS: ReadonlySet<string> = new Set(['SELECT', 'VALUES', 'TABLE'])
 
-function skipTrivia(sql: string, from: number): number {
-  let i = from
-  while (i < sql.length) {
-    const ch = sql[i]!
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v' || ch === '\uFEFF') { i += 1; continue }
-    if (ch === '#' || (ch === '-' && sql[i + 1] === '-')) {
-      while (i < sql.length && sql[i] !== '\n' && sql[i] !== '\r') i += 1
-      continue
-    }
-    if (ch === '/' && sql[i + 1] === '*') {
-      const end = sql.indexOf('*/', i + 2)
-      return end < 0 ? sql.length : skipTrivia(sql, end + 2)
-    }
-    break
-  }
-  return i
-}
+/** MySQL comment syntax for the shared scanner: `--` (no space required) and `#` line comments, nested slash-star blocks. */
+export const MYSQL_TRIVIA = Object.freeze({ lineComments: mysqlAuthoring.lineComments, blockComments: mysqlAuthoring.blockComments })
 
 /** First SQL keyword, ignoring leading whitespace and comments. Returns undefined for (, literals, etc. */
 export function leadingKeyword(sql: string): string | undefined {
-  const start = skipTrivia(sql, 0)
-  const match = /^[A-Za-z_][A-Za-z0-9_$]*/.exec(sql.slice(start))
-  return match?.[0].toUpperCase()
+  return scanLeadingKeyword(sql, MYSQL_TRIVIA)
 }
 
 /** SQL text after leading trivia (comments/whitespace), preserving the original case. */
 export function leadingStatement(sql: string): string {
-  return sql.slice(skipTrivia(sql, 0))
+  return scanLeadingStatement(sql, MYSQL_TRIVIA)
 }
 
 export function isPaginateCandidate(sql: string): boolean {
@@ -60,6 +50,10 @@ const IMPLICIT_COMMIT_KEYWORDS: ReadonlySet<string> = new Set([
   'ANALYZE', 'OPTIMIZE', 'REPAIR', 'CHECK', 'FLUSH', 'LOCK', 'UNLOCK',
 ])
 
+function isTemporaryTableDdl(keyword: string, statement: string): boolean {
+  return (keyword === 'CREATE' || keyword === 'DROP') && /^(?:CREATE|DROP)\s+TEMPORARY\s+TABLE\b/i.test(statement)
+}
+
 /**
  * MySQL statements that implicitly end an active transaction. Temporary-table DDL is the one
  * common exception in the CREATE/DROP family. This only feeds the manual fallback used when
@@ -67,35 +61,29 @@ const IMPLICIT_COMMIT_KEYWORDS: ReadonlySet<string> = new Set([
  */
 export function causesImplicitCommit(sql: string): boolean {
   const keyword = leadingKeyword(sql)
-  if (keyword === undefined || !IMPLICIT_COMMIT_KEYWORDS.has(keyword)) return false
-  if (keyword === 'CREATE' || keyword === 'DROP') {
-    if (/^(?:CREATE|DROP)\s+TEMPORARY\s+TABLE\b/i.test(leadingStatement(sql))) return false
-  }
-  return true
+  return keyword !== undefined && IMPLICIT_COMMIT_KEYWORDS.has(keyword) && !isTemporaryTableDdl(keyword, leadingStatement(sql))
+}
+
+const TRANSACTION_RULES: TransactionRules = {
+  keyword: leadingKeyword,
+  statement: leadingStatement,
+  implicitCommit: (keyword, statement) => IMPLICIT_COMMIT_KEYWORDS.has(keyword) && !isTemporaryTableDdl(keyword, statement),
+  extra: (keyword, statement) => {
+    if (keyword === 'XA' || keyword === 'USE' || keyword === 'SAVEPOINT' || keyword === 'RELEASE') return 'unchanged'
+    // START without TRANSACTION (START SLAVE / REPLICA, START GROUP_REPLICATION) is maintenance, not transaction
+    // control, but the server ends an explicit transaction for it; mirror that instead of guessing.
+    // START TRANSACTION itself falls through to the shared rule.
+    if (keyword === 'START') return /^START\s+TRANSACTION\b/i.test(statement) ? undefined : 'end'
+    return undefined
+  },
 }
 
 /**
- * Manual transaction flag after a successful statement. Server truth (when available) wins in
- * `inTransaction()`; this only mirrors the obvious state transitions.
+ * Transaction effect of a statement for the manual fallback used when the server cannot be asked.
+ * Server truth (when available) wins in `inTransaction()`; this only mirrors the obvious transitions.
  */
-export function nextManualTransaction(sql: string, current: boolean): boolean {
-  const keyword = leadingKeyword(sql)
-  if (keyword === undefined) return current
-  const statement = leadingStatement(sql)
-  if (keyword === 'BEGIN') return true
-  if (keyword === 'START') return /^START\s+TRANSACTION\b/i.test(statement) ? true : false
-  if (keyword === 'COMMIT') return /\bAND\s+CHAIN\b/i.test(statement) ? true : false
-  if (keyword === 'ROLLBACK') {
-    if (/^ROLLBACK\s+(?:WORK\s+)?TO\b/i.test(statement)) return current
-    return /\bAND\s+CHAIN\b/i.test(statement) ? true : false
-  }
-  if (keyword === 'SET') {
-    if (/\bautocommit\s*=\s*(?:1|ON|TRUE)\b/i.test(statement)) return false
-    return current
-  }
-  if (keyword === 'SAVEPOINT' || keyword === 'RELEASE' || keyword === 'XA' || keyword === 'USE') return current
-  if (causesImplicitCommit(sql)) return false
-  return current
+export function mysqlTransactionEffect(sql: string): TransactionEffect {
+  return transactionEffect(sql, TRANSACTION_RULES)
 }
 
 export function isTruthyFlag(value: unknown): boolean {

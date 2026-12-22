@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { classifySql, policyDecision, splitSql } from '../packages/data-center/src/host/application/query-rules.ts'
+import { classifySql, lexicalSkeleton, policyDecision, splitSql } from '../packages/data-center/src/host/application/query-rules.ts'
 
 // Build the profile without reaching into private manifest storage: read it from the contribution.
 const authoring = (await (async () => { const { createFakeDriver } = await import('./helpers/fake-driver.ts'); return createFakeDriver().contribution.manifest.products[0]!.authoring })())
@@ -27,6 +27,54 @@ test('policy is data-driven and never allows an unknown/ungranted category silen
   assert.equal(policyDecision(splitSql('DELETE FROM t', authoring), base).noWhere, true)
   assert.equal(policyDecision(splitSql('DROP TABLE t', authoring), base).allowed, false)
   assert.equal(policyDecision(splitSql('MYSTERY x', authoring), base).allowed, false)
+})
+
+test('risk regexes read the keyword skeleton: executing EXPLAIN spellings, comments and literals', () => {
+  // Every spelling PostgreSQL accepts executes the statement and must never reach db_read as a read.
+  assert.equal(classifySql(authoring, 'EXPLAIN ANALYSE DELETE FROM t').risk, 'write')
+  assert.equal(classifySql(authoring, 'explain (analyse, buffers) select 1').risk, 'write')
+  assert.equal(classifySql(authoring, 'EXPLAIN /*c*/ ANALYZE SELECT 1').risk, 'write')
+  assert.equal(classifySql(authoring, 'EXPLAIN ANALYZE SELECT 1').risk, 'write')
+  assert.equal(classifySql(authoring, 'EXPLAIN SELECT 1').risk, 'read')
+  assert.equal(classifySql(authoring, "EXPLAIN SELECT 'ANALYZE' AS x").risk, 'read', 'a literal is not a keyword')
+  // A comment is whitespace to the server: ANAL/*x*/YZE is two identifiers, not the ANALYZE modifier.
+  assert.equal(classifySql(authoring, 'EXPLAIN ANAL/*x*/YZE SELECT 1').risk, 'read')
+  assert.equal(classifySql(authoring, 'EXPLAIN ANAL/*x*/YZE SELECT 1').category, 'explain')
+})
+
+test('locking reads and missing WHERE are judged outside literals and comments', () => {
+  assert.equal(classifySql(authoring, 'SELECT 1 FOR /* lock */ UPDATE').risk, 'write')
+  assert.equal(classifySql(authoring, 'SELECT 1 -- FOR UPDATE\n').risk, 'read')
+  assert.equal(classifySql(authoring, "SELECT 'FOR UPDATE' AS x").risk, 'read')
+  assert.equal(classifySql(authoring, 'SELECT 1 FOR SHARE').risk, 'write')
+  const dollar = { ...authoring, supportsDollarQuote: true }
+  assert.equal(classifySql(dollar, 'SELECT $$ FOR UPDATE $$').risk, 'read')
+  assert.equal(classifySql(dollar, 'SELECT $tag$ ANALYZE $tag$ FOR UPDATE').risk, 'write')
+
+  assert.equal(classifySql(authoring, "UPDATE t SET note = 'where'").noWhere, true, 'a literal is not a WHERE clause')
+  assert.equal(classifySql(authoring, 'UPDATE t SET a = 1 -- where\n').noWhere, true)
+  assert.equal(classifySql(authoring, 'UPDATE t SET a = 1 WHERE id = 2').noWhere, false)
+  assert.equal(classifySql(authoring, "DELETE FROM t WHERE note = 'no where here'").noWhere, false)
+  const policy = {
+    allowInsert: true, allowUpdate: true, allowDelete: true, allowCreate: true, allowAlter: true, allowDrop: true,
+    allowGrant: false, allowCall: true, allowMaintain: false, allowOther: false, confirmBeforeRun: false, confirmNoWhere: true,
+  }
+  assert.equal(policyDecision(splitSql("UPDATE t SET note = 'where'", authoring), policy).needsConfirmation, true)
+  assert.equal(policyDecision(splitSql('UPDATE t SET a = 1 WHERE id = 2', authoring), policy).needsConfirmation, false)
+})
+
+test('lexicalSkeleton preserves length and newlines while blanking comments and literal bodies', () => {
+  const sql = "SELECT 'ab' /* x\ny */ AS \"c d\", $$e$$"
+  const skeleton = lexicalSkeleton({ ...authoring, supportsDollarQuote: true }, sql)
+  assert.equal(skeleton.length, sql.length)
+  assert.equal(skeleton.includes('\n'), true)
+  assert.equal(skeleton.startsWith("SELECT '  ' "), true)
+  assert.equal(/\bAS\b/.test(skeleton), true)
+  for (const literal of ['ab', 'x', 'y', 'c d', 'e']) assert.equal(skeleton.includes(literal), false, `skeleton must not contain ${literal}`)
+  // Backslash escaping is a profile fact: with the standard profile a backslash does not continue the
+  // literal, so `'a\'` closes and `b' AS x` opens an unterminated one.
+  assert.equal(lexicalSkeleton(authoring, "SELECT 'a\\'b' AS x"), "SELECT '  'b'     ")
+  assert.equal(lexicalSkeleton({ ...authoring, stringEscape: 'backslash' }, "SELECT 'a\\'b' AS x"), "SELECT '    ' AS x")
 })
 
 test('read-only connections reject writes and locking reads before opening a session', async () => {

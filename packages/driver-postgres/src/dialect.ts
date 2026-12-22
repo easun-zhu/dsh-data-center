@@ -1,9 +1,11 @@
 /** PostgreSQL identifiers, placeholders, offset pagination and preview-only literal rendering. */
 import type { CellValue, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
-import type { DialectRuntime } from '@dsh-data-center/driver-sdk/runtime'
+import { leadingKeyword as scanLeadingKeyword, quoteIdentifier as quoteWith, type DialectRuntime, type SqlTriviaSyntax } from '@dsh-data-center/driver-sdk/runtime'
+import { bytesFromBase64Cell } from '@dsh-data-center/driver-sdk/cells'
+import { postgresProduct } from './manifest.ts'
 
 export function quoteIdentifier(name: string): string {
-  return `"${String(name).replaceAll('"', '""')}"`
+  return quoteWith(name, '"')
 }
 
 export function qualifyObject(ref: ObjectRef): string {
@@ -15,6 +17,8 @@ export function placeholder(index: number): string {
   return `$${index}`
 }
 
+const POSTGRES_TRIVIA: SqlTriviaSyntax = Object.freeze({ lineComments: postgresProduct.authoring.lineComments, blockComments: postgresProduct.authoring.blockComments })
+
 function nonNegativeInteger(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0
   return Math.min(Math.trunc(value), Number.MAX_SAFE_INTEGER - 1)
@@ -22,30 +26,7 @@ function nonNegativeInteger(value: number): number {
 
 /** First keyword after whitespace, comments and leading parentheses, upper-cased. */
 export function firstKeyword(sql: string): string | undefined {
-  let i = 0
-  const n = sql.length
-  while (i < n) {
-    const ch = sql[i]!
-    if (/\s/.test(ch) || ch === '(') { i += 1; continue }
-    if (ch === '-' && sql[i + 1] === '-') {
-      i += 2
-      while (i < n && sql[i] !== '\n' && sql[i] !== '\r') i += 1
-      continue
-    }
-    if (ch === '/' && sql[i + 1] === '*') {
-      i += 2
-      let depth = 1
-      while (i < n && depth > 0) {
-        if (sql[i] === '/' && sql[i + 1] === '*') { depth += 1; i += 2 }
-        else if (sql[i] === '*' && sql[i + 1] === '/') { depth -= 1; i += 2 }
-        else i += 1
-      }
-      continue
-    }
-    break
-  }
-  const match = /^[A-Za-z_][A-Za-z0-9_$]*/.exec(sql.slice(i))
-  return match?.[0].toUpperCase()
+  return scanLeadingKeyword(sql, POSTGRES_TRIVIA, { skipParentheses: true })
 }
 
 /** Only leading SELECT / VALUES / TABLE (without parameters) are safe to wrap and paginate. */
@@ -67,7 +48,7 @@ export function paginateRead(sql: string, limit: number, offset: number): string
 
 function quoteString(text: string): string { return `'${text.replaceAll("'", "''")}'` }
 
-function bytesHex(base64: string): string { return Buffer.from(base64, 'base64').toString('hex') }
+function bytesHex(cell: Extract<CellValue, { kind: 'bytes' }>): string { return Buffer.from(bytesFromBase64Cell(cell)).toString('hex') }
 
 /** Canonical array cells -> PostgreSQL array literal input text (`{...}`), escaping every element. */
 export function pgArrayLiteralFromCells(values: readonly CellValue[]): string {
@@ -80,7 +61,7 @@ export function pgArrayLiteralFromCells(values: readonly CellValue[]): string {
       case 'number': text = String(cell.value); break
       case 'int64': case 'decimal': case 'text': case 'temporal': text = cell.value; break
       case 'json': text = JSON.stringify(cell.value); break
-      case 'bytes': text = `\\x${bytesHex(cell.base64)}`; break
+      case 'bytes': text = `\\x${bytesHex(cell)}`; break
       case 'opaque': throw new TypeError(`Cannot render an opaque value as a PostgreSQL array element (${cell.typeName}).`)
     }
     return `"${text.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
@@ -102,7 +83,7 @@ export function literal(value: CellValue, column?: { readonly logicalType?: stri
       return String(value.value)
     case 'int64': case 'decimal': return value.value
     case 'text': return quoteString(value.value)
-    case 'bytes': return `decode('${bytesHex(value.base64)}', 'hex')`
+    case 'bytes': return `decode('${bytesHex(value)}', 'hex')`
     case 'temporal': return quoteString(value.value)
     case 'json': return quoteString(JSON.stringify(value.value))
     case 'array': return quoteString(pgArrayLiteralFromCells(value.value))

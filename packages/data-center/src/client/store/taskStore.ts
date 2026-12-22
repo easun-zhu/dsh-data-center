@@ -1,0 +1,128 @@
+/**
+ * Background tasks (export streams) and their artifacts. The tasks overlay polls the Host every
+ * second while it is open; polls are sequence-guarded and a `cancelTask` invalidates the in-flight
+ * poll so its stale list cannot undo the "stopping" state the cancel just confirmed. Destructive
+ * actions ask through the shared confirm dialog; downloads go through the injected `saveFile`.
+ */
+import type { ExportTaskRequest, TaskArtifact, TaskView } from '../../shared/types.ts'
+import { toUiError, type UiError } from '../api.ts'
+import { artifactIdOf, taskIdOf } from '../ids.ts'
+import { base64ToBytes } from '@dsh-data-center/driver-sdk/cells'
+import type { DatabaseApi } from '../generated-api.ts'
+import { createStateStore, retainArray, Sequence, type StateStore } from './store.ts'
+import type { UiStore } from './uiStore.ts'
+
+export interface TaskState {
+  readonly tasks: readonly TaskView[]
+  readonly error: UiError | undefined
+  readonly loading: boolean
+}
+
+export interface TaskStoreDependencies {
+  readonly api: Pick<DatabaseApi, 'startExport' | 'listTasks' | 'cancelTask' | 'deleteArtifact' | 'downloadArtifact'>
+  readonly ui: Pick<UiStore, 'confirm' | 'notify' | 'setOverlay'>
+  /** The target of the SQL tab that starts an export; undefined when the tab is gone. */
+  readonly exportTarget: (tabId: string) => { readonly target: ExportTaskRequest['target']; readonly sql: string } | undefined
+  readonly onError: (tabId: string, error: UiError) => void
+  /** Persists a downloaded artifact (browser: Blob + anchor); injected so the store stays DOM-free. */
+  readonly saveFile: (bytes: Uint8Array, mime: string, filename: string) => void
+}
+
+export interface TaskStore {
+  readonly store: StateStore<TaskState>
+  reload(): Promise<void>
+  /** 1 s poll while the tasks overlay is open; starting twice is a no-op. */
+  startPolling(): void
+  stopPolling(): void
+  polling(): boolean
+  cancelTask(taskId: string): Promise<void>
+  deleteArtifact(artifact: TaskArtifact): Promise<void>
+  downloadArtifact(artifact: TaskArtifact): Promise<void>
+  startExport(tabId: string, format: ExportTaskRequest['format'], sqlOverride?: string): Promise<void>
+}
+
+const POLL_MS = 1000
+
+export function createTaskStore(deps: TaskStoreDependencies): TaskStore {
+  const state = createStateStore<TaskState>({ tasks: [], error: undefined, loading: false })
+  const sequence = new Sequence()
+  let timer: ReturnType<typeof setInterval> | undefined
+
+  const reload = async (): Promise<void> => {
+    const token = sequence.begin('list')
+    state.update((current) => (current.loading ? current : { ...current, loading: true }))
+    try {
+      const items = (await deps.api.listTasks()).tasks
+      if (!sequence.isCurrent('list', token)) return
+      state.update((current) => ({ ...current, tasks: retainArray(current.tasks, items), error: undefined, loading: false }))
+    } catch (cause) {
+      if (!sequence.isCurrent('list', token)) return
+      state.update((current) => ({ ...current, error: toUiError(cause), loading: false }))
+    }
+  }
+  const patchTask = (taskId: string, patch: (task: TaskView) => TaskView): void => {
+    state.update((current) => ({ ...current, tasks: current.tasks.map((task) => task.id === taskId ? patch(task) : task) }))
+  }
+
+  return {
+    store: state,
+    reload,
+    startPolling: () => {
+      if (timer !== undefined) return
+      void reload()
+      timer = setInterval(() => { void reload() }, POLL_MS)
+    },
+    stopPolling: () => {
+      if (timer === undefined) return
+      clearInterval(timer)
+      timer = undefined
+      sequence.invalidate('list')
+    },
+    polling: () => timer !== undefined,
+    cancelTask: async (taskId) => {
+      try {
+        await deps.api.cancelTask({ taskId: taskIdOf(taskId) })
+        // The cancel result is newer than any poll in flight: drop that poll instead of letting it undo "stopping".
+        sequence.invalidate('list')
+        patchTask(taskId, (task) => ({ ...task, state: 'stopping' }))
+      } catch (cause) { state.update((current) => ({ ...current, error: toUiError(cause) })) }
+    },
+    deleteArtifact: async (artifact) => {
+      const accepted = await deps.ui.confirm({ title: '删除任务产物', confirmLabel: '删除', cancelLabel: '取消', danger: true, lines: [`删除产物文件「${artifact.filename}」？`, '删除后不能再下载；导出任务本身的记录仍然保留。'] })
+      if (!accepted) return
+      try {
+        await deps.api.deleteArtifact({ artifactId: artifactIdOf(artifact.id) })
+        state.update((current) => ({ ...current, tasks: current.tasks.map((task) => ({ ...task, artifacts: task.artifacts.filter((candidate) => candidate.id !== artifact.id) })) }))
+      } catch (cause) { state.update((current) => ({ ...current, error: toUiError(cause) })) }
+    },
+    downloadArtifact: async (artifact) => {
+      try {
+        const controller = new AbortController()
+        const parts: Uint8Array[] = []
+        let total = 0
+        for await (const chunk of deps.api.downloadArtifact({ artifactId: artifact.id }, controller.signal)) {
+          const bytes = base64ToBytes(chunk.base64)
+          parts.push(bytes)
+          total += bytes.length
+        }
+        if (total !== artifact.bytes) throw new Error(`下载字节数 ${total} 与产物登记 ${artifact.bytes} 不一致。`)
+        const merged = new Uint8Array(total)
+        let offset = 0
+        for (const part of parts) { merged.set(part, offset); offset += part.length }
+        deps.saveFile(merged, artifact.mime, artifact.filename)
+      } catch (cause) { state.update((current) => ({ ...current, error: toUiError(cause) })) }
+    },
+    startExport: async (tabId, format, sqlOverride) => {
+      const source = deps.exportTarget(tabId)
+      if (source === undefined) { deps.onError(tabId, { code: 'client/no-target', message: '请先给这个 SQL 标签绑定连接目标。' }); return }
+      const sql = sqlOverride ?? source.sql
+      if (sql.trim() === '') { deps.onError(tabId, { code: 'client/validation', message: '没有可导出的 SQL。' }); return }
+      try {
+        const task = await deps.api.startExport({ target: source.target, sql, format })
+        state.update((current) => ({ ...current, tasks: [task, ...current.tasks.filter((candidate) => candidate.id !== task.id)], error: undefined }))
+        deps.ui.setOverlay('tasks')
+        deps.ui.notify(`已创建导出任务 ${task.id}`)
+      } catch (cause) { deps.onError(tabId, toUiError(cause)) }
+    },
+  }
+}

@@ -1,9 +1,10 @@
 /** Host-side SQLite DriverSession: one child-process runner, true cancel, cursor and facets. */
 import type {
-  CatalogFacet, ContinuationFacet, ContinueRequest, DialectRuntime, DriverSession, EditFacet, ExecuteRequest, ProbeResult,
+  ContinuationFacet, ContinueRequest, DialectRuntime, DriverSession, EditFacet, ExecuteRequest, ProbeResult,
   RowsChunk, StatementOutcome, TransactionFacet, ValueCodec,
 } from '@dsh-data-center/driver-sdk/runtime'
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
+import { deriveFeatureStates, isDriverError } from '@dsh-data-center/driver-sdk/runtime'
 import type {
   EncodedParam, RunnerColumn, RunnerExecuteReply, RunnerFetchReply, RunnerInTransactionReply, RunnerOkReply,
   RunnerQueryReply, RunnerRequest, RunnerTransactionReply,
@@ -12,12 +13,12 @@ import type { RunnerClient } from './runner-client.ts'
 import { RunnerClientError } from './runner-client.ts'
 import { resultColumnMetadata } from './values.ts'
 import {
-  SqliteDriverError, cancellationError, disconnectedError, invalidatedSessionError, noCursorError, protocolError,
+  DriverFault, cancellationError, disconnectedError, invalidatedSessionError, noCursorError, protocolError,
   sessionClosedError, timeoutError,
 } from './errors.ts'
 import { createCatalogFacet, type CatalogQuery, type SqliteCatalogFacet } from './catalog.ts'
 import { createEditFacet } from './edit.ts'
-import { probeFeatureStates } from './manifest.ts'
+import { productManifest } from './manifest.ts'
 
 export interface SqliteSessionOptions {
   readonly client: RunnerClient
@@ -93,7 +94,7 @@ export class SqliteSession implements DriverSession {
   #handleUnexpectedExit(error: Error): void {
     if (this.#state !== 'open') return
     this.#state = 'broken'
-    this.#invalidError = error instanceof SqliteDriverError ? error : disconnectedError(error.message)
+    this.#invalidError = isDriverError(error) ? error as DriverFault : disconnectedError(error.message)
     this.#clearActiveCursor()
   }
 
@@ -301,7 +302,8 @@ export class SqliteSession implements DriverSession {
       readOnlyEnforcement: this.#access === 'read-only' ? 'server' : 'policy-only',
       stringEscapes: 'standard',
     }
-    return { serverVersion, facts, features: probeFeatureStates() }
+    // Every declared feature is implemented; the table comes from the manifest so the two cannot drift.
+    return { serverVersion, facts, features: deriveFeatureStates(productManifest) }
   }
 
   async cancel(reason: 'user' | 'timeout' | 'target-invalidated' | 'shutdown' | 'client-disconnected'): Promise<void> {
@@ -318,7 +320,7 @@ export class SqliteSession implements DriverSession {
       if (this.#invalidatePromise !== undefined) {
         await this.#invalidatePromise.catch(() => undefined)
         this.#state = 'closed'
-        this.#invalidError ??= invalidatedSessionError(prior === 'cancelled' ? 'cancelled' : 'cancelled')
+        this.#invalidError ??= invalidatedSessionError('cancelled')
         return
       }
       if (prior === 'broken') {

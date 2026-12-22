@@ -57,6 +57,7 @@ export const mysqlAuthoring: SqlAuthoringProfile = {
   supportsDollarQuote: false,
   statementCategories: { ...statementCategories },
   keywords: keywords.filter((word, index) => !word.includes(' ') && keywords.indexOf(word) === index),
+  literals: { booleanLiteral: 'integers', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text' },
 }
 
 export function declaredFeatures(): Readonly<Record<string, DeclaredFeature>> {
@@ -79,10 +80,10 @@ export function declaredFeatures(): Readonly<Record<string, DeclaredFeature>> {
 
 function connectionFields(): FieldSpec[] {
   return [
-    { key: 'host', label: '主机', kind: 'text', required: true, default: 'localhost', placeholder: 'localhost' },
-    { key: 'port', label: '端口', kind: 'integer', default: 3306, min: 1, max: 65535 },
-    { key: 'user', label: '用户', kind: 'text', required: true },
-    { key: 'database', label: '数据库', kind: 'text', required: false, help: '可留空；连接后仍可在 SQL 中限定库名。' },
+    { key: 'host', label: '主机', kind: 'text', role: 'host', required: true, default: 'localhost', placeholder: 'localhost' },
+    { key: 'port', label: '端口', kind: 'integer', role: 'port', default: 3306, min: 1, max: 65535 },
+    { key: 'user', label: '用户', kind: 'text', role: 'user', required: true },
+    { key: 'database', label: '数据库', kind: 'text', role: 'database', required: false, help: '可留空；连接后仍可在 SQL 中限定库名。' },
     {
       key: 'tls', label: 'TLS', kind: 'enum', default: 'prefer',
       options: [

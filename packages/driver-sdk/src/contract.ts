@@ -1,29 +1,347 @@
 /**
- * Driver contract helpers. These are deliberately pure: drivers and core tests can share the same
- * checks without importing a concrete database library or the DSH runtime.
+ * Driver contract-test kit (design §12.1). These are deliberately pure: DriverPack tests and core tests
+ * share the same checks without importing a concrete database library or the DSH runtime.
+ *
+ * `runContractSuite(contribution, harness)` walks every product manifest and checks the three-way
+ * capability agreement the workbench relies on: what the manifest declares, what the probe reports and
+ * what the session actually exposes. Every value the suite receives on the way is validated with the zod
+ * schema exported next to its wire type.
  */
-import type { CellValue, DriverError, StatementOutcome } from './wire.ts'
+import type { z } from 'zod'
+import type { CellValue, DriverError, EditBuildRequest, FeatureState, ObjectRef, ProductManifest, StatementOutcome } from './wire.ts'
+import {
+  cellValueSchema, driverErrorSchema, editPlanSchema, namespaceInfoSchema, objectDescriptionSchema, objectInfoSchema, planOutcomeSchema,
+  probeResultSchema, routineInfoSchema, routineSourceSchema, rowsChunkSchema, scan, serverSessionSchema, statementOutcomeSchema,
+} from './wire.ts'
+import type { DriverContribution, DriverSession } from './runtime.ts'
+import { asDriverError, defaultRetryable, isDriverError, validateManifest } from './runtime.ts'
+
+export { defaultRetryable, isDriverError }
 
 export function assertNever(value: never, message = 'Unexpected value'): never { throw new Error(`${message}: ${String(value)}`) }
 
 export function describeError(error: DriverError): string {
-  return `${error.kind}${error.driverCode === undefined ? '' : ` (${error.driverCode})`}: ${error.message}`
+  const feature = error.featureId === undefined ? '' : ` [${error.featureId}]`
+  return `${error.kind}${feature}${error.driverCode === undefined ? '' : ` (${error.driverCode})`}: ${error.message}`
 }
 
-export function isCanonicalCell(value: unknown): value is CellValue {
-  return typeof value === 'object' && value !== null && 'kind' in value && typeof (value as { kind?: unknown }).kind === 'string'
+/* -------------------------------------------------------------------------- */
+/* Value checks                                                               */
+/* -------------------------------------------------------------------------- */
+
+/** Schema problems of one wire value, prefixed with `label`; empty when it is canonical. */
+export function checkShape<T>(schema: z.ZodType<T>, value: unknown, label: string): string[] {
+  const scanned = scan(schema, value)
+  return scanned.ok ? [] : [`${label}: ${scanned.error}`]
 }
 
 /** Hard checks every driver result must satisfy. Returns problems, never mutates the outcome. */
 export function checkOutcome(outcome: StatementOutcome): string[] {
-  const problems: string[] = []
+  const problems = checkShape(statementOutcomeSchema, outcome, 'outcome')
+  if (problems.length > 0) return problems
   const width = outcome.columns.length
-  if (!Number.isInteger(width) || width < 0) problems.push('columns must be an array')
-  for (let index = 0; index < outcome.rows.length; index += 1) {
-    if (outcome.rows[index]?.length !== width) problems.push(`row ${index} has ${outcome.rows[index]?.length ?? 0} cells; expected ${width}`)
-    for (const cell of outcome.rows[index] ?? []) if (!isCanonicalCell(cell)) problems.push(`row ${index} contains a non-canonical cell`)
+  for (const [index, row] of outcome.rows.entries()) {
+    if (row.length !== width) problems.push(`row ${index} has ${row.length} cells; expected ${width}`)
+    for (const [cellIndex, cell] of row.entries()) problems.push(...checkShape(cellValueSchema, cell, `row ${index} cell ${cellIndex}`))
   }
-  if (outcome.hasMore && outcome.columns.length === 0) problems.push('hasMore requires columns')
+  if (outcome.hasMore && width === 0) problems.push('hasMore requires columns')
   if (outcome.continuation && !outcome.hasMore) problems.push('continuation is true without hasMore')
   return problems
+}
+
+export function checkRowsChunk(chunk: unknown, label = 'rows chunk'): string[] {
+  const problems = checkShape(rowsChunkSchema, chunk, label)
+  if (problems.length > 0) return problems
+  const { rows, hasMore } = chunk as { rows: readonly CellValue[][]; hasMore: boolean }
+  if (hasMore && rows.length === 0) problems.push(`${label}: hasMore is true without rows`)
+  return problems
+}
+
+export function checkObjectDescription(description: unknown, label = 'object description'): string[] {
+  return checkShape(objectDescriptionSchema, description, label)
+}
+
+export function checkPlanOutcome(plan: unknown, label = 'plan outcome'): string[] {
+  return checkShape(planOutcomeSchema, plan, label)
+}
+
+export function checkProbeResult(probe: unknown, label = 'probe'): string[] {
+  return checkShape(probeResultSchema, probe, label)
+}
+
+/** A driver failure must be a `DriverError`: known kind, string message, boolean retry flag, optional codes and featureId. */
+export function checkDriverError(error: unknown, label = 'error'): string[] {
+  const plain = asDriverError(error)
+  if (plain === undefined) return [`${label}: not a DriverError (${describeFailure(error)})`]
+  return checkShape(driverErrorSchema, plain, label)
+}
+
+/* -------------------------------------------------------------------------- */
+/* Contract suite                                                             */
+/* -------------------------------------------------------------------------- */
+
+export interface ContractSamples {
+  readonly execute?: { readonly sql: string; readonly params?: readonly CellValue[]; readonly maxRows?: number; readonly continuable?: boolean }
+  readonly namespace?: readonly string[]
+  readonly describe?: ObjectRef
+  readonly ddl?: ObjectRef
+  readonly routineSource?: ObjectRef
+  readonly search?: { readonly text: string; readonly namespace?: readonly string[]; readonly limit?: number }
+  readonly explain?: string
+  readonly edit?: EditBuildRequest
+}
+
+export interface ContractHarness {
+  /** A connected, usable session for one product of the contribution. */
+  readonly connect: (product: ProductManifest) => Promise<DriverSession>
+  /** Defaults to `session.close()`; a failing close never fails the suite. */
+  readonly close?: (session: DriverSession) => Promise<void>
+  /** Feature ids the installed core registers; defaults to the ids the manifests declare. */
+  readonly knownFeatureIds?: Iterable<string>
+  /** Product ids to cover; defaults to every product. */
+  readonly products?: readonly string[]
+  /** Inputs the harness can serve. A feature without the sample it needs is checked for presence only. */
+  readonly samples?: ContractSamples
+  readonly signal?: AbortSignal
+}
+
+export interface FeatureContract {
+  readonly id: string
+  readonly declared: boolean
+  readonly available: boolean
+  readonly probeState: FeatureState['state'] | 'missing'
+  readonly facet: 'present' | 'absent'
+  /** True when the suite called the feature path and validated the result. */
+  readonly exercised: boolean
+}
+
+export interface ProductContract {
+  readonly productId: string
+  readonly serverVersion: string
+  readonly features: readonly FeatureContract[]
+}
+
+/** Thrown once at the end of a failing run with every problem, so a test reports the whole picture. */
+export class ContractViolationError extends Error {
+  readonly problems: readonly string[]
+  constructor(problems: readonly string[]) {
+    super(`driver contract: ${problems.length} problem(s)\n  - ${problems.join('\n  - ')}`)
+    this.name = 'ContractViolationError'
+    this.problems = problems
+  }
+}
+
+type FeatureCall = (session: DriverSession, samples: ContractSamples, signal: AbortSignal) => Promise<unknown>
+type FeatureValidate = (value: unknown, label: string) => string[]
+
+export interface FeaturePath {
+  /** Session member the feature lives on: a method (`execute`, `cancel`, `catalog.ddl`) or a facet object. */
+  readonly path: string
+  readonly kind: 'method' | 'facet'
+  /** The call that must work (available) or refuse with `unsupported` + `featureId` (unavailable). */
+  readonly call: FeatureCall
+  /** `always`: called for an available feature without further input; `sample`: only with a harness sample; `never`: presence only. */
+  readonly exercise: 'always' | 'sample' | 'never'
+  readonly validate: FeatureValidate
+}
+
+/** Raised by a feature call that needs a sample the harness did not provide. */
+class SampleRequired extends Error {
+  constructor() { super('the harness provided no sample for this feature') }
+}
+
+const booleanResult: FeatureValidate = (value, label) => (typeof value === 'boolean' ? [] : [`${label}: expected a boolean, got ${typeof value}`])
+const stringResult: FeatureValidate = (value, label) => (typeof value === 'string' ? [] : [`${label}: expected a string, got ${typeof value}`])
+const arrayResult = (schema: z.ZodType<unknown>): FeatureValidate => (value, label) => {
+  if (!Array.isArray(value)) return [`${label}: expected an array, got ${typeof value}`]
+  return value.flatMap((entry: unknown, index: number) => checkShape(schema, entry, `${label}[${index}]`))
+}
+const sampleOr = <T>(sample: T | undefined, fallback: T): T => sample ?? fallback
+
+export const FEATURE_PATHS: Readonly<Record<string, FeaturePath>> = Object.freeze({
+  'query.execute': {
+    path: 'execute', kind: 'method', exercise: 'sample', validate: (value, label) => checkOutcome(value as StatementOutcome).map((problem) => `${label}: ${problem}`),
+    call: async (session, samples, signal) => {
+      const sample = samples.execute ?? { sql: 'SELECT 1' }
+      return await session.execute({
+        sql: sample.sql, ...(sample.params === undefined ? {} : { params: sample.params }),
+        maxRows: sampleOr(sample.maxRows, 10), fetchSize: 10, offset: 0, continuable: sample.continuable === true, signal,
+      })
+    },
+  },
+  'query.cancel': { path: 'cancel', kind: 'method', exercise: 'never', validate: booleanResult, call: async (session) => { await session.cancel('user'); return true } },
+  'result.continue': {
+    path: 'continuation', kind: 'facet', exercise: 'never', validate: checkRowsChunk,
+    call: async (session, _samples, signal) => await session.continuation!.fetch({ maxRows: 1, fetchSize: 1, signal }),
+  },
+  'transaction.managed': {
+    path: 'transaction', kind: 'facet', exercise: 'always', validate: booleanResult,
+    call: async (session, _samples, signal) => {
+      await session.transaction!.begin(signal)
+      try { return await session.transaction!.inTransaction() } finally { await session.transaction!.rollback(signal) }
+    },
+  },
+  'catalog.browse': {
+    path: 'catalog', kind: 'facet', exercise: 'always',
+    validate: (value, label) => {
+      const { namespaces: spaces, objects } = value as { namespaces: unknown; objects: unknown }
+      return [...arrayResult(namespaceInfoSchema)(spaces, `${label}.namespaces`), ...arrayResult(objectInfoSchema)(objects, `${label}.objects`)]
+    },
+    call: async (session, samples, signal) => ({
+      namespaces: await session.catalog!.namespaces(signal),
+      objects: await session.catalog!.objects(sampleOr(samples.namespace, []), signal),
+    }),
+  },
+  'catalog.ddl': {
+    path: 'catalog.ddl', kind: 'method', exercise: 'sample', validate: stringResult,
+    call: async (session, samples, signal) => {
+      const ref = samples.ddl ?? samples.describe
+      if (ref === undefined) throw new SampleRequired()
+      return await session.catalog!.ddl!(ref, signal)
+    },
+  },
+  'catalog.routines': {
+    path: 'catalog.routines', kind: 'method', exercise: 'always',
+    validate: (value, label) => {
+      const { routines, source } = value as { routines: unknown; source: unknown }
+      return [
+        ...arrayResult(routineInfoSchema)(routines, `${label}.routines`),
+        ...(source === undefined ? [] : checkShape(routineSourceSchema, source, `${label}.routineSource`)),
+      ]
+    },
+    call: async (session, samples, signal) => {
+      const routines = await session.catalog!.routines!(sampleOr(samples.namespace, []), signal)
+      const ref = samples.routineSource
+      const source = ref === undefined || session.catalog!.routineSource === undefined ? undefined : await session.catalog!.routineSource!(ref, signal)
+      return { routines, source }
+    },
+  },
+  'catalog.search': {
+    path: 'catalog.search', kind: 'method', exercise: 'always', validate: arrayResult(objectInfoSchema),
+    call: async (session, samples, signal) => await session.catalog!.search!(samples.search?.text ?? '', samples.search?.namespace, sampleOr(samples.search?.limit, 5), signal),
+  },
+  'planner.estimated': {
+    path: 'planner', kind: 'facet', exercise: 'always', validate: checkPlanOutcome,
+    call: async (session, samples, signal) => await session.planner!.explain(samples.explain ?? 'SELECT 1', { analyze: false, signal }),
+  },
+  'planner.analyze': {
+    path: 'planner', kind: 'facet', exercise: 'never', validate: checkPlanOutcome,
+    call: async (session, samples, signal) => await session.planner!.explain(samples.explain ?? 'SELECT 1', { analyze: true, signal }),
+  },
+  'session.list': {
+    path: 'sessions', kind: 'facet', exercise: 'always', validate: arrayResult(serverSessionSchema),
+    call: async (session, _samples, signal) => await session.sessions!.list(signal),
+  },
+  'session.kill': {
+    path: 'sessions', kind: 'facet', exercise: 'never', validate: booleanResult,
+    call: async (session, _samples, signal) => { await session.sessions!.kill(0, signal); return true },
+  },
+  'data.edit': {
+    path: 'edit', kind: 'facet', exercise: 'sample', validate: (value, label) => checkShape(editPlanSchema, value, label),
+    call: async (session, samples) => {
+      if (samples.edit === undefined) throw new SampleRequired()
+      return await session.edit!.build(samples.edit)
+    },
+  },
+})
+
+/** The session member a feature path points at, or undefined when the driver does not provide it. */
+export function featureMember(session: DriverSession, featurePath: FeaturePath): unknown {
+  const member = featurePath.path.split('.').reduce<unknown>((current, part) => (typeof current === 'object' && current !== null ? (current as Record<string, unknown>)[part] : undefined), session)
+  if (featurePath.kind === 'method') return typeof member === 'function' ? member : undefined
+  return typeof member === 'object' && member !== null ? member : undefined
+}
+
+export function describeFailure(error: unknown): string {
+  if (isDriverError(error)) return describeError(error)
+  return error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+}
+
+async function runContractForProduct(product: ProductManifest, harness: ContractHarness, problems: string[]): Promise<ProductContract> {
+  const prefix = `[${product.id}]`
+  const report = (problem: string): void => { problems.push(`${prefix} ${problem}`) }
+  const signal = harness.signal ?? new AbortController().signal
+  const session = await harness.connect(product)
+  const features: FeatureContract[] = []
+  try {
+    const probe = await session.probe(signal)
+    for (const problem of checkProbeResult(probe, 'probe')) report(problem)
+    if (!isProbeShape(probe)) throw new Error(`probe returned ${describeFailure(probe)}`)
+    const declaredIds = new Set(Object.keys(product.features))
+    for (const id of Object.keys(probe.features)) if (!declaredIds.has(id)) report(`probe reports feature "${id}" that the manifest does not declare`)
+    const samples = harness.samples ?? {}
+
+    for (const [id, declared] of Object.entries(product.features)) {
+      const featurePath = FEATURE_PATHS[id]
+      if (featurePath === undefined) { report(`feature "${id}" has no contract path`); continue }
+      const facetPresent = featureMember(session, featurePath) !== undefined
+      const state = probe.features[id]
+      const probeState: FeatureContract['probeState'] = state === undefined ? 'missing' : state.state
+      let exercised = false
+      const finish = (...issues: string[]): void => {
+        features.push({ id, declared: true, available: declared.available, probeState, facet: facetPresent ? 'present' : 'absent', exercised })
+        for (const issue of issues) report(issue)
+      }
+      if (state === undefined) { finish(`probe did not report declared feature "${id}"`); continue }
+      if (!declared.available) {
+        if (state.state !== 'unavailable') { finish(`feature "${id}" is declared unavailable but the probe reports ${state.state}`); continue }
+        if (!facetPresent) { finish(); continue }
+        try {
+          await featurePath.call(session, samples, signal)
+          finish(`feature "${id}" is declared unavailable but its path (${featurePath.path}) did not refuse`)
+        } catch (error) {
+          if (isDriverError(error) && error.kind === 'unsupported' && error.featureId === id) finish()
+          else finish(`feature "${id}" refused with ${describeFailure(error)}; expected DriverError { kind: 'unsupported', featureId: '${id}' }`)
+        }
+        continue
+      }
+      if (!facetPresent) { finish(`feature "${id}" is declared available but the session has no ${featurePath.path}`); continue }
+      if (state.state === 'unknown') { finish(`probe reports "unknown" for declared feature "${id}"`); continue }
+      if (state.state === 'unavailable') {
+        finish(...(state.reason === undefined ? [`probe reports an unavailable feature "${id}" without a reason`] : []))
+        continue
+      }
+      if (featurePath.exercise !== 'always' && featurePath.exercise !== 'sample') { finish(); continue }
+      try {
+        const value = await featurePath.call(session, samples, signal)
+        exercised = true
+        finish(...featurePath.validate(value, `feature "${id}"`))
+      } catch (error) {
+        if (error instanceof SampleRequired) { finish(); continue }
+        finish(`feature "${id}" failed while being exercised: ${describeFailure(error)}`)
+      }
+    }
+    return { productId: product.id, serverVersion: String(probe.serverVersion ?? ''), features }
+  } finally {
+    await (harness.close ?? ((owned: DriverSession) => owned.close()))(session).catch(() => undefined)
+  }
+}
+
+function isProbeShape(probe: unknown): probe is { features: Record<string, FeatureState>; serverVersion: string } {
+  return typeof probe === 'object' && probe !== null && typeof (probe as { features?: unknown }).features === 'object'
+}
+
+/**
+ * Runs the contract checks for every product of `contribution` against the sessions `harness.connect`
+ * returns. Throws one `ContractViolationError` listing every problem; resolves to the per-product feature
+ * table when the DriverPack honours its manifest.
+ */
+export async function runContractSuite(contribution: DriverContribution, harness: ContractHarness): Promise<readonly ProductContract[]> {
+  const problems: string[] = []
+  const manifest = contribution?.manifest
+  if (manifest === undefined) throw new ContractViolationError(['contribution has no manifest'])
+  const knownFeatureIds = new Set(harness.knownFeatureIds ?? manifest.products.flatMap((product) => Object.keys(product.features)))
+  for (const issue of validateManifest(manifest, knownFeatureIds)) problems.push(`manifest ${issue.path}: ${issue.message}`)
+  if (typeof contribution.load !== 'function') problems.push('contribution.load is not a function')
+  if (problems.length > 0) throw new ContractViolationError(problems)
+  const selected = harness.products === undefined ? manifest.products : manifest.products.filter((product) => harness.products!.includes(product.id))
+  if (selected.length === 0) throw new ContractViolationError(['no product selected'])
+  const results: ProductContract[] = []
+  for (const product of selected) {
+    try { results.push(await runContractForProduct(product, harness, problems)) } catch (error) {
+      problems.push(`[${product.id}] harness failed: ${describeFailure(error)}`)
+    }
+  }
+  if (problems.length > 0) throw new ContractViolationError(problems)
+  return results
 }

@@ -41,18 +41,19 @@ export class QueryService {
   readonly #history: HistoryRepository
   readonly #config: () => RuntimeConfig
   readonly #logger: { warn?(message: string): void }
-  catalog?: CatalogService
+  readonly #catalog: CatalogService
 
   constructor(deps: {
     resolver: ConnectionResolver; capabilities: CapabilityService; supervisor: ExecutionSupervisor; store: ResultStore;
     sources: ResultSourceManager; transactions: TransactionManager; records: ConnectionRepository;
-    policy: PolicyRepository; workspace: WorkspaceRepository; history: HistoryRepository;
+    policy: PolicyRepository; workspace: WorkspaceRepository; history: HistoryRepository; catalog: CatalogService;
     config: () => RuntimeConfig; logger?: { warn?(message: string): void }
   }) {
     this.#resolver = deps.resolver; this.#capabilities = deps.capabilities; this.#supervisor = deps.supervisor
     this.#store = deps.store; this.#sources = deps.sources; this.#transactions = deps.transactions
     this.#records = deps.records; this.#policy = deps.policy; this.#workspace = deps.workspace
     this.#history = deps.history; this.#config = deps.config; this.#logger = deps.logger ?? {}
+    this.#catalog = deps.catalog
   }
 
   async getCapabilities(target: TargetRequest, bindingRole?: 'primary' | 'comparison'): Promise<EffectiveCapabilities> {
@@ -66,7 +67,7 @@ export class QueryService {
     return {
       scope: definition.scope, generationId: generationIdFor(definition), connectionName: definition.connectionName,
       ...(definition.environment === undefined ? {} : { environment: definition.environment }),
-      capabilities, catalogEpoch: this.catalog?.epochFor(definition.connectionId) ?? 0,
+      capabilities, catalogEpoch: this.#catalog.epochFor(definition.connectionId),
     }
   }
 

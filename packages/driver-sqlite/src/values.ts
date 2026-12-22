@@ -1,6 +1,7 @@
 /** Native SQLite value ↔ canonical CellValue bridge and declared-type metadata helpers. */
-import type { CellValue, ColumnMetadata, JsonValue, LogicalType } from '@dsh-data-center/driver-sdk/wire'
+import type { CellValue, ColumnMetadata, LogicalType } from '@dsh-data-center/driver-sdk/wire'
 import type { ValueCodec } from '@dsh-data-center/driver-sdk/runtime'
+import { bytesFromBase64Cell, bytesToBase64, cellToPlainJson } from '@dsh-data-center/driver-sdk/cells'
 import { protocolError, unsupportedError } from './errors.ts'
 
 export function logicalTypeForNativeType(nativeType: string): LogicalType {
@@ -36,21 +37,6 @@ export function resultColumnMetadata(
     generated: false,
     identity: false,
   }
-}
-
-const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
-
-export function bytesToBase64(bytes: Uint8Array): string {
-  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64')
-}
-
-export function bytesFromBase64Cell(base64: string, length?: number): Uint8Array {
-  if (typeof base64 !== 'string' || !BASE64.test(base64)) throw protocolError('Invalid base64 bytes cell.')
-  const decoded = Buffer.from(base64, 'base64')
-  if (length !== undefined && length !== decoded.byteLength) throw protocolError('Bytes cell length does not match its base64 payload.')
-  const copy = new Uint8Array(decoded.byteLength)
-  copy.set(decoded)
-  return copy
 }
 
 function opaque(raw: unknown, nativeType: string): CellValue {
@@ -99,26 +85,12 @@ export const sqliteValueCodec: ValueCodec = {
         if (!/^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value.value)) throw protocolError('Invalid decimal cell.')
         return value.value
       case 'text': return value.value
-      case 'bytes': return bytesFromBase64Cell(value.base64, value.length)
+      case 'bytes': return bytesFromBase64Cell(value)
       case 'temporal': return value.value
       case 'json': return JSON.stringify(value.value)
-      case 'array': return JSON.stringify(value.value.map(cellToJson))
+      case 'array': return JSON.stringify(value.value.map(cellToPlainJson))
       case 'opaque': throw unsupportedError('An opaque value cannot be bound as a SQLite parameter.', 'DC_OPAQUE_PARAMETER')
       default: throw protocolError(`Unsupported CellValue kind "${String((value as { kind?: unknown }).kind)}".`)
     }
   },
-}
-
-export function cellToJson(cell: CellValue): JsonValue {
-  switch (cell.kind) {
-    case 'null': return null
-    case 'bool': return cell.value
-    case 'number': return cell.value
-    case 'int64': case 'decimal': case 'text': case 'temporal': return cell.value
-    case 'bytes': return cell.base64
-    case 'json': return cell.value
-    case 'array': return cell.value.map(cellToJson)
-    case 'opaque': return cell.display
-    default: return null
-  }
 }

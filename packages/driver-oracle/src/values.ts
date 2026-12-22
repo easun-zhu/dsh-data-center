@@ -1,4 +1,4 @@
-import { bytesCell } from '@dsh-data-center/driver-sdk/cells'
+import { bytesCell, bytesFromBase64Cell } from '@dsh-data-center/driver-sdk/cells'
 import type { CellValue, ColumnMetadata, JsonValue, LogicalType } from '@dsh-data-center/driver-sdk/wire'
 import type { ValueCodec } from '@dsh-data-center/driver-sdk/runtime'
 import type { OraMetaData } from './oracledb-types.ts'
@@ -231,7 +231,7 @@ export const oracleValueCodec: ValueCodec = {
       case 'int64': return value.value
       case 'decimal': return value.value
       case 'text': return value.value
-      case 'bytes': return Buffer.from(value.base64, 'base64')
+      case 'bytes': return Buffer.from(bytesFromBase64Cell(value))
       case 'temporal': return value.value
       case 'json': return JSON.stringify(value.value)
       case 'array': throw fault('unsupported', 'DC-BIND-ARRAY', 'Array binds are not supported by the Oracle driver.')

@@ -1,7 +1,9 @@
 /**
  * Runtime kernel: one composition root for repositories, DriverCatalog, ConnectionManager,
  * ExecutionSupervisor, ResultStore/ResultSourceManager, TransactionManager, TaskCenter and the
- * application services. It is the only owner of invalidation and shutdown ordering.
+ * application services. It owns exactly three things: construction order, invalidation ordering and
+ * shutdown ordering. Business rules (which DDL drops a catalog cache, which connection a credential
+ * belongs to, what an audit entry looks like) live in the service that owns them.
  */
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,7 +15,7 @@ import { BindingRepository, ConnectionRepository, HistoryRepository, PolicyRepos
 import { DshCredentialStoreAdapter, credentialRecordKey, type CredentialStorePort } from './storage/credentials.ts'
 import { ConnectionManager, type RuntimeLogger } from './runtime/connection-manager.ts'
 import { ConnectionSessions } from './runtime/connection-sessions.ts'
-import { DomainError } from './errors.ts'
+import { DeadlineScheduler } from './runtime/deadline.ts'
 import { CapabilityService } from './application/capabilities.ts'
 import { ConnectionResolver, ConnectionService } from './application/connections.ts'
 import { QueryService } from './application/query.ts'
@@ -32,8 +34,9 @@ import { ExecutionSupervisor } from './runtime/execution-supervisor.ts'
 import { TaskCenter } from './runtime/task-center.ts'
 import type { RunSnapshot } from '../shared/types.ts'
 import { FileAuditSink } from './application/audit.ts'
+import { DomainError, errorMessage } from './errors.ts'
 
-function loggerOf(ctx: Context): RuntimeLogger & { info?(message: string): void } {
+function loggerOf(ctx: Context): RuntimeLogger {
   const logger = (ctx as unknown as { logger?: Record<string, (message: string) => void> }).logger
   return {
     info: (message) => logger?.info?.(message),
@@ -49,6 +52,11 @@ export function artifactRoot(ctx: Context): string {
     if (typeof home === 'function') return join((home as (...parts: string[]) => string)('storages', 'dsh_data_center_tasks', 'artifacts'))
   } catch { /* fall through to the isolated temp directory */ }
   return join(tmpdir(), 'dsh-data-center-artifacts')
+}
+
+/** Everything a shutdown step may report; the kernel logs each one instead of swallowing it. */
+function reportSettled(logger: RuntimeLogger, step: string, results: PromiseSettledResult<unknown>[]): void {
+  for (const result of results) if (result.status === 'rejected') logger.warn?.(`db.shutdown.${step}-failed: ${errorMessage(result.reason)}`)
 }
 
 export class RuntimeKernel {
@@ -81,17 +89,21 @@ export class RuntimeKernel {
   readonly tasks: TaskService
   readonly audit: FileAuditSink
   readonly config: () => RuntimeConfig
+  readonly #logger: RuntimeLogger
+  readonly #scheduler: DeadlineScheduler
   readonly #stores: DataCenterStores
   readonly #unsubscribe: (() => void)[]
-  #sweeper?: ReturnType<typeof setInterval>
+  #sweeper?: ReturnType<DeadlineScheduler['setInterval']>
+  #sweeping = false
   #shutdown?: Promise<void>
   #invalidations = new Map<string, Promise<void>>()
-  #closed = false
 
   private constructor(ctx: Context, config: Config, catalog: DriverCatalog, stores: DataCenterStores, credentials: CredentialStorePort) {
     const runtimeConfig = (): RuntimeConfig => runtimeOf(config)
     const logger = loggerOf(ctx)
     this.config = runtimeConfig
+    this.#logger = logger
+    this.#scheduler = new DeadlineScheduler()
     this.catalog = catalog
     this.#stores = stores
     this.credentials = credentials
@@ -101,32 +113,28 @@ export class RuntimeKernel {
     this.workspaceRepo = new WorkspaceRepository(stores)
     this.historyRepo = new HistoryRepository(stores)
     this.tasksRepo = new TaskRepository(stores)
-    this.connections = new ConnectionManager(runtimeConfig, logger)
+    this.connections = new ConnectionManager(runtimeConfig, this.#scheduler, logger)
     this.capabilities = new CapabilityService(this.connections, runtimeConfig)
     this.resolver = new ConnectionResolver(this.records, credentials, catalog)
     this.connectionSessions = new ConnectionSessions(this.resolver, this.connections, runtimeConfig, logger)
     this.connectionService = new ConnectionService(this.records, credentials, catalog, this.resolver, this.connections, this.capabilities, runtimeConfig, logger)
-    let sources: ResultSourceManager | undefined
-    this.resultStore = new ResultStore(runtimeConfig, (ids) => { void sources?.invalidateResults(ids, 'expired') }, Date.now)
-    // Bind the expiry callback to the actual result→lease relationship after construction.
-    this.sources = new ResultSourceManager(this.connections, this.resultStore, runtimeConfig, logger, Date.now)
-    sources = this.sources
-    this.transactionsManager = new TransactionManager(this.connections, runtimeConfig, logger, Date.now)
-    this.supervisor = new ExecutionSupervisor(this.connections, this.resultStore, this.sources, this.transactionsManager, runtimeConfig, logger, Date.now)
+    this.resultStore = new ResultStore(runtimeConfig)
+    this.sources = new ResultSourceManager(this.connections, this.resultStore, runtimeConfig, this.#scheduler, logger)
+    this.transactionsManager = new TransactionManager(this.connections, runtimeConfig, this.#scheduler, logger)
+    this.supervisor = new ExecutionSupervisor(this.connections, this.resultStore, this.sources, this.transactionsManager, runtimeConfig, this.#scheduler, logger)
+    this.taskCenter = new TaskCenter(this.tasksRepo, this.supervisor, runtimeConfig, this.#scheduler, artifactRoot(ctx), logger)
     this.catalogService = new CatalogService(this.resolver, this.capabilities, this.connections, this.connectionSessions, runtimeConfig)
     this.query = new QueryService({
       resolver: this.resolver, capabilities: this.capabilities, supervisor: this.supervisor, store: this.resultStore,
       sources: this.sources, transactions: this.transactionsManager, records: this.records, policy: this.policyRepo,
-      workspace: this.workspaceRepo, history: this.historyRepo, config: runtimeConfig, logger,
+      workspace: this.workspaceRepo, history: this.historyRepo, config: runtimeConfig, logger, catalog: this.catalogService,
     })
-    this.query.catalog = this.catalogService
     this.transactions = new TransactionService(this.resolver, this.capabilities, this.transactionsManager)
     this.explain = new ExplainService(this.resolver, this.capabilities, this.connections, runtimeConfig)
-    this.edit = new EditService({ resolver: this.resolver, capabilities: this.capabilities, connections: this.connections, transactions: this.transactionsManager, supervisor: this.supervisor, workspace: this.workspaceRepo, config: runtimeConfig })
+    this.edit = new EditService({ resolver: this.resolver, capabilities: this.capabilities, connections: this.connections, transactions: this.transactionsManager, supervisor: this.supervisor, workspace: this.workspaceRepo, config: runtimeConfig, logger })
     this.preferences = new PreferencesService(this.workspaceRepo, this.historyRepo, runtimeConfig)
     this.policy = new PolicyService(this.policyRepo)
     this.bindings = new BindingService(this.bindingsRepo, this.records)
-    this.taskCenter = new TaskCenter(this.tasksRepo, this.connections, runtimeConfig, artifactRoot(ctx), logger, Date.now)
     this.tasks = new TaskService(this.resolver, this.capabilities, this.taskCenter)
     this.audit = new FileAuditSink(join(artifactRoot(ctx), '..', 'audit.jsonl'))
     this.#unsubscribe = []
@@ -134,20 +142,17 @@ export class RuntimeKernel {
     this.supervisor.onTerminal = async (snapshot) => {
       await this.query.recordTerminal(snapshot)
       await this.#auditRun(snapshot)
-      await this.afterRunTerminal(snapshot)
+      this.catalogService.onRunTerminal(snapshot)
     }
-    this.taskCenter.onTerminal = async (task) => {
-      await this.audit.append({
-        at: Date.now(), actor: task.owner, action: `task.${task.kind}`, scope: task.scope, outcome: task.state === 'succeeded' ? 'ok' : task.state === 'cancelled' ? 'cancelled' : 'failed',
-        durationMs: task.finishedAt === undefined ? undefined : task.finishedAt - task.createdAt, rows: task.counters.rows, bytes: task.counters.bytes,
-        ...(task.error?.code === undefined ? {} : { errorKind: task.error.code }),
-      }).catch((error) => logger.warn?.(`db.audit.task-write-failed: ${String(error)}`))
-    }
+    this.taskCenter.onTerminal = (task) => this.audit.append({
+      at: Date.now(), actor: task.owner, action: `task.${task.kind}`, scope: task.scope, outcome: task.state === 'succeeded' ? 'ok' : task.state === 'cancelled' ? 'cancelled' : 'failed',
+      durationMs: task.finishedAt === undefined ? undefined : task.finishedAt - task.createdAt, rows: task.counters.rows, bytes: task.counters.bytes,
+      ...(task.error?.code === undefined ? {} : { errorKind: task.error.code }),
+    })
     this.#unsubscribe.push(catalog.onEvict((driverId) => this.invalidateDriver(driverId)))
     this.#unsubscribe.push(credentials.onRecordUpdated((key) => { this.#credentialChanged(key, false) }))
     this.#unsubscribe.push(credentials.onReferenceUpdated((ref) => { this.#credentialChanged(ref, true) }))
-    this.#sweeper = setInterval(() => { void this.sweep().catch((error) => logger.warn?.(`db.sweep-failed: ${String(error)}`)) }, 1_000)
-    ;(this.#sweeper as unknown as { unref?: () => void }).unref?.()
+    this.#sweeper = this.#scheduler.setInterval(() => { void this.sweep().catch((error) => { logger.warn?.(`db.sweep-failed: ${errorMessage(error)}`) }) }, 1_000)
   }
 
   static async open(ctx: Context, config: Config, catalog: DriverCatalog): Promise<RuntimeKernel> {
@@ -160,56 +165,46 @@ export class RuntimeKernel {
       await kernel.taskCenter.restore()
       return kernel
     } catch (error) {
-      await stores.close().catch(() => undefined)
+      await stores.close().catch((closeError) => { loggerOf(ctx).warn?.(`db.open.rollback-failed: ${errorMessage(closeError)}`) })
       throw error
     }
   }
 
   #credentialChanged(subject: string, reference: boolean): void {
     void this.audit.append({ at: Date.now(), actor: { kind: 'system', id: 'credentials' }, action: reference ? 'credential.reference-changed' : 'credential.record-changed', outcome: 'observed' })
-      .catch(() => undefined)
-    for (const record of this.records.list()) {
-      let hit = false
-      for (const [slot, binding] of Object.entries(record.secretBindings)) {
-        if (!reference && binding.kind === 'record' && credentialRecordKey(record.id, slot) === subject) hit = true
-        if (reference && binding.kind === 'env' && binding.ref === subject) hit = true
-      }
-      if (hit) void this.invalidateConnection(record.id, 'target-invalidated')
+      .catch((error) => { this.#logger.warn?.(`db.audit.write-failed: ${errorMessage(error)}`) })
+    for (const connectionId of this.connectionService.connectionsForCredential(subject, reference)) {
+      void this.invalidateConnection(connectionId, 'target-invalidated')
     }
   }
 
+  /** Invalidation and explicit disconnect share one settle path; only the connection-level drain differs. */
+  async #settleConnection(connectionId: string, reason: 'user' | 'target-invalidated' | 'shutdown', drain: boolean): Promise<void> {
+    this.capabilities.invalidateConnection(connectionId)
+    this.catalogService.invalidateConnection(connectionId)
+    this.edit.invalidateConnection(connectionId)
+    const pin = this.connectionSessions.invalidateConnection(connectionId, reason)
+    const runCancel = this.supervisor.cancelRunsForConnection(connectionId, reason)
+    const taskCancel = this.taskCenter.cancelForConnection(connectionId)
+    const tx = this.transactionsManager.invalidateConnection(connectionId)
+    const src = this.sources.invalidateConnection(connectionId)
+    const conn = drain ? this.connections.beginInvalidateConnection(connectionId, reason) : Promise.resolve()
+    const results = await Promise.allSettled([pin, runCancel, taskCancel, tx, src, conn])
+    reportSettled(this.#logger, `settle:${reason}`, results)
+  }
+
   async invalidateConnection(connectionId: string, reason: 'target-invalidated' | 'connection-changed' | 'shutdown' = 'target-invalidated'): Promise<void> {
+    // Serialized per connection so a save arriving during a drain cannot observe a half-settled state.
     const previous = this.#invalidations.get(connectionId) ?? Promise.resolve()
-    const next = previous.catch(() => undefined).then(() => this.#doInvalidateConnection(connectionId, reason))
+    const next = previous.catch(() => undefined).then(() => this.#settleConnection(connectionId, reason === 'shutdown' ? 'shutdown' : 'target-invalidated', true))
     this.#invalidations.set(connectionId, next)
     try { await next } finally { if (this.#invalidations.get(connectionId) === next) this.#invalidations.delete(connectionId) }
   }
 
-  async #doInvalidateConnection(connectionId: string, reason: 'target-invalidated' | 'connection-changed' | 'shutdown'): Promise<void> {
-    this.capabilities.invalidateConnection(connectionId)
-    this.catalogService.invalidateConnection(connectionId)
-    this.edit.invalidateConnection(connectionId)
-    const pin = this.connectionSessions.invalidateConnection(connectionId, reason === 'shutdown' ? 'shutdown' : 'target-invalidated')
-    const runCancel = this.supervisor.cancelRunsForConnection(connectionId, reason === 'shutdown' ? 'shutdown' : 'target-invalidated')
-    const taskCancel = this.taskCenter.cancelForConnection(connectionId)
-    const tx = this.transactionsManager.invalidateConnection(connectionId)
-    const src = this.sources.invalidateConnection(connectionId)
-    const conn = this.connections.beginInvalidateConnection(connectionId, 'target-invalidated')
-    await Promise.allSettled([pin, runCancel, taskCancel, tx, src, conn])
-  }
-
-  /** Explicit disconnect: close the warm session and settle every operation-owned lease, but keep the saved record and runtime available for a fresh on-demand connect. */
+  /** Explicit disconnect: close the warm session and settle every operation-owned lease; the saved record and its generation stay. */
   async disconnectConnection(connectionId: string): Promise<void> {
     if (this.records.get(connectionId) === undefined) throw new DomainError('database/connection-not-found', `Connection "${connectionId}" was not found.`, { connectionId })
-    this.capabilities.invalidateConnection(connectionId)
-    this.catalogService.invalidateConnection(connectionId)
-    this.edit.invalidateConnection(connectionId)
-    const pin = this.connectionSessions.disconnect(connectionId)
-    const runCancel = this.supervisor.cancelRunsForConnection(connectionId, 'user')
-    const taskCancel = this.taskCenter.cancelForConnection(connectionId)
-    const tx = this.transactionsManager.invalidateConnection(connectionId)
-    const src = this.sources.invalidateConnection(connectionId)
-    await Promise.allSettled([pin, runCancel, taskCancel, tx, src])
+    await this.#settleConnection(connectionId, 'user', false)
   }
 
   async invalidateDriver(driverId: string): Promise<void> {
@@ -217,15 +212,9 @@ export class RuntimeKernel {
     this.catalogService.invalidateDriver(driverId)
     this.edit.invalidateAll()
     const connectionIds = new Set(this.records.list().filter((record) => record.driverId === driverId).map((record) => record.id))
-    await Promise.all([...connectionIds].map((id) => this.invalidateConnection(id, 'target-invalidated')))
+    const results = await Promise.allSettled([...connectionIds].map((id) => this.invalidateConnection(id, 'target-invalidated')))
+    reportSettled(this.#logger, 'evict-driver', results)
     await this.connections.evictDriver(driverId)
-  }
-
-  async afterRunTerminal(snapshot: RunSnapshot): Promise<void> {
-    if (snapshot.state !== 'completed' || snapshot.transactionId !== undefined) return
-    if (snapshot.statements.some((statement) => statement.category === 'create' || statement.category === 'alter' || statement.category === 'drop')) {
-      this.catalogService.invalidateConnection(snapshot.target.connectionId)
-    }
   }
 
   async #auditRun(snapshot: RunSnapshot): Promise<void> {
@@ -240,16 +229,25 @@ export class RuntimeKernel {
         durationMs: Math.max(0, (snapshot.finishedAt ?? Date.now()) - snapshot.createdAt), rows, bytes,
         ...(snapshot.terminal?.error?.code === undefined ? {} : { errorKind: snapshot.terminal.error.code }),
       })
-    } catch { /* logger unavailable here; audit failure is surfaced at shutdown.flush */ }
+    } catch (error) { this.#logger.warn?.(`db.audit.write-failed: ${errorMessage(error)}`) }
   }
 
+  /**
+   * One sweep per second drives every TTL. Re-entrant calls are skipped: a sweep that outlives its
+   * interval (a driver slow to close) never stacks up behind itself.
+   */
   async sweep(now = Date.now()): Promise<void> {
-    await this.connectionSessions.sweep(now)
-    this.resultStore.sweep(now)
-    await this.sources.sweep(now)
-    await this.transactionsManager.sweep(now)
-    await this.supervisor.sweep(now)
-    await this.taskCenter.sweep(now)
+    if (this.#sweeping) return
+    this.#sweeping = true
+    try {
+      await this.connectionSessions.sweep(now)
+      const expired = this.resultStore.sweep(now)
+      if (expired.length > 0) await this.sources.invalidateResults(expired, 'expired')
+      await this.sources.sweep(now)
+      await this.transactionsManager.sweep(now)
+      await this.supervisor.sweep(now)
+      await this.taskCenter.sweep(now)
+    } finally { this.#sweeping = false }
   }
 
   shutdown(): Promise<void> {
@@ -259,16 +257,21 @@ export class RuntimeKernel {
   }
 
   async #doShutdown(): Promise<void> {
-    if (this.#sweeper !== undefined) clearInterval(this.#sweeper)
-    this.#closed = true
-    await Promise.allSettled([this.supervisor.shutdown(), this.taskCenter.shutdown()])
-    await this.sources.shutdown().catch(() => undefined)
-    await this.transactionsManager.shutdown().catch(() => undefined)
-    await this.connectionSessions.shutdown().catch(() => undefined)
-    await this.connections.shutdown().catch(() => undefined)
-    await this.preferences.flush().catch(() => undefined)
-    for (const unsubscribe of this.#unsubscribe.splice(0)) { try { await Promise.resolve(unsubscribe()) } catch { /* best effort during shutdown */ } }
-    await this.audit.flush().catch(() => undefined)
-    await this.#stores.close()
+    this.#sweeper?.clear()
+    this.#sweeper = undefined
+    // Stop new work first, then close what it owned, outermost owner first.
+    const stops = await Promise.allSettled([this.supervisor.shutdown(), this.taskCenter.shutdown()])
+    reportSettled(this.#logger, 'stop', stops)
+    const closes = await Promise.allSettled([this.sources.shutdown(), this.transactionsManager.shutdown(), this.connectionSessions.shutdown()])
+    reportSettled(this.#logger, 'close', closes)
+    const drained = await Promise.allSettled([this.connections.shutdown()])
+    reportSettled(this.#logger, 'drain', drained)
+    const flushed = await Promise.allSettled([this.preferences.flush(), this.audit.flush()])
+    reportSettled(this.#logger, 'flush', flushed)
+    for (const unsubscribe of this.#unsubscribe.splice(0)) {
+      try { await Promise.resolve(unsubscribe()) } catch (error) { this.#logger.warn?.(`db.shutdown.unsubscribe-failed: ${errorMessage(error)}`) }
+    }
+    try { await this.#stores.close() } catch (error) { this.#logger.warn?.(`db.shutdown.storage-close-failed: ${errorMessage(error)}`) }
+    this.#scheduler.dispose()
   }
 }

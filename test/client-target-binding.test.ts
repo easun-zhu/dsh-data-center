@@ -1,0 +1,44 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { executeDisabledReason, targetBinding, targetProblem, targetProblemText } from '../packages/data-center/src/client/workbench/target-binding.ts'
+import type { ConnectionView } from '../packages/data-center/src/shared/types.ts'
+
+const connection = (id: string, revision: number): ConnectionView => ({
+  id: id as ConnectionView['id'], name: id, driverId: 'drv', productId: 'prod', options: {}, secretStatus: [], readOnly: false, color: 'neutral',
+  revision, createdAt: 0, updatedAt: 0, driverInstalled: true,
+})
+const connections = [connection('a', 3), connection('b', 1)]
+const tab = { id: 'tab-1', title: 'SQL 1', text: 'SELECT 1', createdAt: 0 }
+
+test('target binding is bound only when the connection exists at the expected revision; missing and changed are reported, never replaced', () => {
+  assert.deepEqual(targetBinding(undefined, connections), { kind: 'unbound' })
+  assert.deepEqual(targetBinding({ connectionId: 'a', expectedRevision: 3 }, connections), { kind: 'bound', connection: connections[0] })
+  // No expectedRevision (legacy target): usable as long as the connection exists.
+  assert.equal(targetBinding({ connectionId: 'a' }, connections).kind, 'bound')
+  const changed = targetBinding({ connectionId: 'a', expectedRevision: 2 }, connections)
+  assert.equal(changed.kind, 'changed')
+  assert.deepEqual(targetProblem(changed), 'changed')
+  assert.match(targetProblemText(changed)!, /rev 3/)
+  const missing = targetBinding({ connectionId: 'deleted', expectedRevision: 1 }, connections)
+  assert.equal(missing.kind, 'missing')
+  assert.equal(targetProblemText(missing), '目标已失效，请重绑')
+  assert.equal(targetProblem(targetBinding(undefined, connections)), undefined)
+})
+
+test('execute gate explains every disabled state and never falls back to another connection', () => {
+  const bound = targetBinding({ connectionId: 'a', expectedRevision: 3 }, connections)
+  const stale = targetBinding({ connectionId: 'a', expectedRevision: 2 }, connections)
+  const missing = targetBinding({ connectionId: 'zzz', expectedRevision: 1 }, connections)
+  const ready = { running: false, queryBlocked: false }
+  assert.equal(executeDisabledReason(tab, bound, ready), undefined)
+  assert.match(executeDisabledReason(tab, stale, ready)!, /目标已变更.*请先把这个标签显式重绑/)
+  assert.match(executeDisabledReason(tab, missing, ready)!, /目标已失效/)
+  // A dead target wins over every other reason (running, capability).
+  assert.match(executeDisabledReason(tab, missing, { running: true, queryBlocked: true })!, /目标已失效/)
+  assert.match(executeDisabledReason(undefined, bound, ready)!, /绑定连接目标/)
+  assert.match(executeDisabledReason(tab, targetBinding(undefined, connections), ready)!, /绑定连接目标/)
+  assert.match(executeDisabledReason(tab, bound, { running: true, queryBlocked: false })!, /运行中的查询/)
+  assert.equal(executeDisabledReason(tab, bound, { running: false, queryBlocked: true, queryReason: '服务器版本不支持' }), '服务器版本不支持')
+  assert.equal(executeDisabledReason(tab, bound, ready, { supported: false, reason: '权限不足' }), '权限不足')
+  assert.equal(executeDisabledReason(tab, bound, ready, { supported: false }), '当前目标不支持此操作。')
+})

@@ -1,9 +1,11 @@
 /** ProductRuntime: connection validation, pg.Client dialing and the stateless dialect/codec. */
 import { Client } from 'pg'
 import type { ConnectRequest, ConnectionDraft, ConnectionIssue, DriverSession, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
-import type { DriverError, JsonObject } from '@dsh-data-center/driver-sdk/wire'
+import type { JsonObject } from '@dsh-data-center/driver-sdk/wire'
+import type { DriverFault } from '@dsh-data-center/driver-sdk/runtime'
+import { raceAbort } from '@dsh-data-center/driver-sdk/runtime'
 import { closeClientQuietly, destroyClientStream } from './async-util.ts'
-import type { PostgresClientConfig, PostgresClientFactory, PostgresClientLike, PostgresQueryResult } from './client.ts'
+import { CANCEL_TIMEOUT_MS, type PostgresClientConfig, type PostgresClientFactory, type PostgresClientLike, type PostgresQueryResult } from './client.ts'
 import { postgresQueryTypes, postgresValueCodec } from './codec.ts'
 import { postgresDialect } from './dialect.ts'
 import { cancelledError, classifyError, makeDriverError } from './errors.ts'
@@ -76,36 +78,7 @@ function clientConfig(
   }
 }
 
-type RaceOutcome<T> =
-  | { readonly kind: 'ok'; readonly value: T }
-  | { readonly kind: 'aborted' }
-  | { readonly kind: 'timeout' }
-  | { readonly kind: 'error'; readonly error: unknown }
-
-function raceDeadline<T>(work: Promise<T>, signal: AbortSignal, timeoutMs: number): Promise<RaceOutcome<T>> {
-  return new Promise<RaceOutcome<T>>((resolve) => {
-    let done = false
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const finish = (outcome: RaceOutcome<T>): void => {
-      if (done) return
-      done = true
-      if (timer !== undefined) clearTimeout(timer)
-      signal.removeEventListener('abort', onAbort)
-      resolve(outcome)
-    }
-    const onAbort = (): void => { finish({ kind: 'aborted' }) }
-    if (signal.aborted) {
-      work.catch(() => undefined)
-      finish({ kind: 'aborted' })
-      return
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-    timer = setTimeout(() => { finish({ kind: 'timeout' }) }, Math.max(1, timeoutMs))
-    work.then((value) => { finish({ kind: 'ok', value }) }, (error: unknown) => { finish({ kind: 'error', error }) })
-  })
-}
-
-function connectTimeoutError(connectMs: number): DriverError {
+function connectTimeoutError(connectMs: number): DriverFault {
   return makeDriverError('timeout', `Connecting to PostgreSQL timed out after ${connectMs} ms.`, { driverCode: 'DC_CONNECT_TIMEOUT', retryable: true })
 }
 
@@ -113,20 +86,20 @@ async function setupQuery(
   client: PostgresClientLike, text: string, values: readonly unknown[], signal: AbortSignal, deadline: number,
 ): Promise<PostgresQueryResult> {
   const remaining = Math.max(1, deadline - Date.now())
-  const outcome = await raceDeadline(client.query({
+  return await raceAbort(client.query({
     text, values: [...values], rowMode: 'array', queryMode: 'extended', types: postgresQueryTypes,
-  }), signal, remaining)
-  if (outcome.kind === 'ok') return outcome.value
-  if (outcome.kind === 'aborted') throw cancelledError()
-  if (outcome.kind === 'timeout') throw makeDriverError('timeout', 'Connecting to PostgreSQL timed out while initializing the session.', { driverCode: 'DC_CONNECT_TIMEOUT', retryable: true })
-  throw outcome.error
+  }), signal, {
+    abortedError: () => cancelledError(),
+    timeoutMs: remaining,
+    timeoutError: () => makeDriverError('timeout', 'Connecting to PostgreSQL timed out while initializing the session.', { driverCode: 'DC_CONNECT_TIMEOUT', retryable: true }),
+  })
 }
 
 const defaultCreateClient: PostgresClientFactory = (config) => new Client({ ...config }) as unknown as PostgresClientLike
 
 export function createPostgresProductRuntime(deps: PostgresRuntimeDeps = {}): ProductRuntime {
   const createClient = deps.createClient ?? defaultCreateClient
-  const cancelTimeoutMs = deps.cancelTimeoutMs ?? 2000
+  const cancelTimeoutMs = deps.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS
 
   const validateConnection = async (input: ConnectionDraft): Promise<ConnectionIssue[]> => {
     const issues: ConnectionIssue[] = []
@@ -149,13 +122,13 @@ export function createPostgresProductRuntime(deps: PostgresRuntimeDeps = {}): Pr
     const deadline = Date.now() + connectMs
     try {
       const connecting = Promise.resolve().then(() => client.connect())
-      const outcome = await raceDeadline(connecting, request.signal, connectMs)
-      if (outcome.kind !== 'ok') {
-        connecting.then(() => { void closeClientQuietly(client, 100) }, () => undefined)
-        if (outcome.kind === 'aborted') throw cancelledError()
-        if (outcome.kind === 'timeout') throw connectTimeoutError(connectMs)
-        throw outcome.error
-      }
+      await raceAbort(connecting, request.signal, {
+        abortedError: () => cancelledError(),
+        timeoutMs: connectMs,
+        timeoutError: () => connectTimeoutError(connectMs),
+        // A client that finishes connecting after the caller stopped waiting must not stay open.
+        onLate: () => { void closeClientQuietly(client, 100) },
+      })
       const pidResult = await setupQuery(client, 'SELECT pg_backend_pid()', [], request.signal, deadline)
       const pid = Number(pidResult.rows[0]?.[0])
       if (!Number.isInteger(pid) || pid <= 0) throw makeDriverError('protocol', 'PostgreSQL did not return a backend PID.', { driverCode: 'DC_NO_BACKEND_PID', retryable: false })

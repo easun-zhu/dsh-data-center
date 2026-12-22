@@ -1,6 +1,13 @@
 /* @generated from packages/data-center/src/shared/api.ts by scripts/generate-api.mjs — do not edit. */
 
 import type { ApiFunctions, RemoteResult, StreamHandle } from '../shared/api.ts'
+import { ERROR_CODES, type ErrorCode } from '../shared/error-codes.ts'
+
+export { ERROR_CODES }
+/** True for a code this Client knows; an unknown code from a newer Host is still shown, never hidden. */
+export function isKnownErrorCode(code: unknown): code is ErrorCode {
+  return typeof code === 'string' && (ERROR_CODES as readonly string[]).includes(code)
+}
 
 export interface RemoteLike {
   $mount(contribution: unknown): Promise<() => Promise<void>>
@@ -13,7 +20,7 @@ export type DatabaseApi = {
 }
 
 export class DatabaseClientError extends Error {
-  readonly code: string
+  readonly code: ErrorCode | (string & {})
   readonly details: unknown
   constructor(code: string, message: string, details?: unknown) {
     super(message)

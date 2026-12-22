@@ -2,8 +2,9 @@
 import type { CatalogFacet, DialectRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import type {
   ColumnMetadata, DriverError, ForeignKeyInfo, IndexInfo, NamespaceInfo, ObjectDescription, ObjectInfo, ObjectKind, ObjectRef,
-  RoutineInfo, RoutineSource, RowIdentity, UniqueKeyCandidate,
+  RoutineInfo, RoutineSource,
 } from '@dsh-data-center/driver-sdk/wire'
+import { deriveRowIdentity, groupRows } from '@dsh-data-center/driver-sdk/runtime'
 import type { QueryRunner } from './client.ts'
 import { logicalTypeForUdtName } from './codec.ts'
 import { makeDriverError } from './errors.ts'
@@ -123,14 +124,12 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
       name: group.name, kind: group.primary ? 'primary' : group.unique ? 'unique' : 'nonUnique',
       columns: [...group.columns], ...(group.partial ? { partial: true } : {}), ...(group.method === '' ? {} : { method: group.method }),
     }))
-    let rowIdentity: RowIdentity = { columns: [], kind: 'none' }
-    const rowIdentityCandidates: UniqueKeyCandidate[] = groups
-      .filter((group) => group.unique && !group.primary && group.valid && !group.partial && !group.expressional && group.allNotNull && group.columns.length > 0)
-      .map((group) => ({ index: group.name, columns: [...group.columns] }))
-    const primary = groups.find((group) => group.primary && group.valid && group.columns.length > 0)
-    if (primary !== undefined) {
-      rowIdentity = { columns: [...primary.columns], kind: 'primary-key' }
-    } else if (rowIdentityCandidates[0] !== undefined) rowIdentity = { columns: [...rowIdentityCandidates[0].columns], kind: 'unique-key' }
+    // Only valid, non-expressional indexes are locator material; the listing above keeps the others visible.
+    const locators = groups.filter((group) => group.valid && !group.expressional).map((group) => ({
+      name: group.name, kind: group.primary ? 'primary' as const : group.unique ? 'unique' as const : 'nonUnique' as const, columns: group.columns,
+      ...(group.partial ? { partial: true } : {}),
+    }))
+    const { rowIdentity, rowIdentityCandidates } = deriveRowIdentity(locators, columns)
 
     const fkRows = (await run.query(
       'SELECT con.conname, src.attname, tn.nspname, tgt.relname, tatt.attname, k.ord '
@@ -142,29 +141,12 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
       [head.oid], signal,
     )).rows
     const foreignKeys: ForeignKeyInfo[] = []
-    const fkByName = new Map<string, { name: string; columns: string[]; namespace: string[]; table: string; refColumns: string[] }>()
-    for (const row of fkRows) {
-      const name = String(row[0] ?? '')
-      let entry = fkByName.get(name)
-      if (entry === undefined) {
-        entry = { name, columns: [], namespace: [String(row[2] ?? '')], table: String(row[3] ?? ''), refColumns: [] }
-        fkByName.set(name, entry)
-        foreignKeys.push({
-          name, columns: [], references: { namespace: [], table: '', columns: [] },
-        } as ForeignKeyInfo)
-      }
-      const column = text(row[1]); const referenced = text(row[4])
-      if (column !== undefined) entry.columns.push(column)
-      if (referenced !== undefined) entry.refColumns.push(referenced)
-    }
-    for (const entry of fkByName.values()) {
-      const index = foreignKeys.findIndex((candidate) => candidate.name === entry.name)
-      if (index >= 0) {
-        foreignKeys[index] = {
-          name: entry.name, columns: entry.columns,
-          references: { namespace: entry.namespace, table: entry.table, columns: entry.refColumns },
-        }
-      }
+    for (const [name, parts] of groupRows(fkRows, (row) => String(row[0] ?? ''))) {
+      foreignKeys.push({
+        name,
+        columns: parts.flatMap((row) => text(row[1]) ?? []),
+        references: { namespace: [String(parts[0]?.[2] ?? '')], table: String(parts[0]?.[3] ?? ''), columns: parts.flatMap((row) => text(row[4]) ?? []) },
+      })
     }
 
     const namespace = [head.schema]

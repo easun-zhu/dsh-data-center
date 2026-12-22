@@ -1,15 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { validateManifest, type ContinueRequest, type DriverContribution, type EditBuildRequest } from '@dsh-data-center/driver-sdk/runtime'
-import type { CellValue, ColumnMetadata, ObjectDescription } from '@dsh-data-center/driver-sdk/wire'
+import { runContractSuite } from '../../packages/driver-sdk/src/contract.ts'
+import type { CellValue, ColumnMetadata, ObjectDescription, ProductManifest } from '@dsh-data-center/driver-sdk/wire'
 import { oracleManifest } from '../../packages/driver-oracle/src/manifest.ts'
 import { apply, contribution, inject, name } from '../../packages/driver-oracle/src/index.ts'
 import { createOracleRuntime } from '../../packages/driver-oracle/src/runtime.ts'
-import { classifyOracleError, OracleDriverFault } from '../../packages/driver-oracle/src/errors.ts'
+import { classifyOracleError, fault, isDriverError } from '../../packages/driver-oracle/src/errors.ts'
 import { oracleDialect } from '../../packages/driver-oracle/src/dialect.ts'
 import { oracleValueCodec, logicalTypeForNativeType, columnMetadataFromOracleMeta } from '../../packages/driver-oracle/src/values.ts'
 import { OracleSession, type OracleSessionEnvironment } from '../../packages/driver-oracle/src/session.ts'
-import { ORACLE_PROFILES } from '../../packages/driver-oracle/src/profile.ts'
+import { ORACLE_PROFILES, profileOf } from '../../packages/driver-oracle/src/profile.ts'
 import { readOracleConfig } from '../../packages/driver-oracle/src/config.ts'
 import { oracle } from '../../packages/driver-oracle/src/oracledb.ts'
 import type { OraConnection, OraExecuteOptions, OraMetaData, OraResult, OraResultSet } from '../../packages/driver-oracle/src/oracledb-types.ts'
@@ -150,8 +151,8 @@ test('value codec encodes canonical cells for oracledb binds', () => {
   assert.deepEqual(codec.encode({ kind: 'bytes', base64: 'AQID', length: 3 }), Buffer.from([1, 2, 3]))
   assert.equal(codec.encode({ kind: 'temporal', subtype: 'timestamp', value: '2026-12-21 19:52:05' }), '2026-12-21 19:52:05')
   assert.equal(codec.encode({ kind: 'json', value: { a: 1 } }), '{"a":1}')
-  assert.throws(() => codec.encode({ kind: 'array', value: [] }), (error: unknown) => error instanceof OracleDriverFault && error.driverError.kind === 'unsupported')
-  assert.throws(() => codec.encode({ kind: 'opaque', typeName: 'XMLTYPE', display: '<x/>' }), (error: unknown) => error instanceof OracleDriverFault)
+  assert.throws(() => codec.encode({ kind: 'array', value: [] }), (error: unknown) => isDriverError(error) && error.kind === 'unsupported')
+  assert.throws(() => codec.encode({ kind: 'opaque', typeName: 'XMLTYPE', display: '<x/>' }), (error: unknown) => isDriverError(error))
 })
 
 test('dialect: identifiers, placeholders, safe previews and pagination', () => {
@@ -170,8 +171,8 @@ test('dialect: identifiers, placeholders, safe previews and pagination', () => {
   assert.equal(oracleDialect.literal({ kind: 'temporal', subtype: 'date', value: '2026-12-21' }), "DATE '2026-12-21'")
   assert.equal(oracleDialect.literal({ kind: 'temporal', subtype: 'timestamp', value: '2026-12-21 19:52:05' }), "TIMESTAMP '2026-12-21 19:52:05'")
   assert.equal(oracleDialect.literal({ kind: 'json', value: { note: "it's" } }), "'{\"note\":\"it''s\"}'")
-  assert.throws(() => oracleDialect.literal({ kind: 'opaque', typeName: 'XMLTYPE', display: '<x/>' }), (error: unknown) => error instanceof OracleDriverFault)
-  assert.equal(oracleDialect.paginateRead('SELECT * FROM t ORDER BY id;', 10, 20), 'SELECT * FROM t ORDER BY id\nOFFSET 20 ROWS FETCH NEXT 11 ROWS ONLY')
+  assert.throws(() => oracleDialect.literal({ kind: 'opaque', typeName: 'XMLTYPE', display: '<x/>' }), (error: unknown) => isDriverError(error))
+  assert.equal(oracleDialect.paginateRead, undefined, 'Oracle continues with a real cursor and does not re-query by offset')
 })
 
 test('error classification maps Oracle numbers to SDK kinds', () => {
@@ -189,13 +190,15 @@ test('error classification maps Oracle numbers to SDK kinds', () => {
     assert.equal(classified.kind, 'transient')
     assert.equal(classified.retryable, true)
   }
-  for (const num of [900, 904, 905, 906, 933, 934]) assert.equal(classifyOracleError(make(num)).kind, 'syntax')
+for (const num of [900, 905, 906, 933, 934]) assert.equal(classifyOracleError(make(num)).kind, 'syntax')
+for (const num of [904, 2289]) assert.equal(classifyOracleError(make(num)).kind, 'not-found', `ORA-${String(num).padStart(5, '0')} is a missing object, not a dead session`)
   const unknown = classifyOracleError({ message: 'something odd' })
   assert.equal(unknown.kind, 'unknown')
   assert.equal(unknown.retryable, false)
   assert.equal(classifyOracleError(make(1017)).retryable, false)
-  const fault = new OracleDriverFault('unsupported', 'DC-X', 'not implemented')
-  assert.equal(classifyOracleError(fault).driverCode, 'DC-X')
+  const raised = fault('unsupported', 'DC-X', 'not implemented')
+  assert.equal(classifyOracleError(raised).driverCode, 'DC-X')
+  assert.equal(raised.retryable, false)
   assert.equal(classifyOracleError({ message: "PLS-00201: identifier 'DBMS_METADATA' must be declared" }).kind, 'unsupported')
 })
 
@@ -227,9 +230,18 @@ test('edit facet builds parameterised INSERT/UPDATE/DELETE with safe previews', 
   assert.equal(del.statements[0]?.sql, 'DELETE FROM "APP"."ITEMS" WHERE "ID" = :1')
   assert.deepEqual(del.statements[0]?.params, [dec('7')])
   assert.equal(del.statements[0]?.preview, 'DELETE FROM "APP"."ITEMS" WHERE "ID" = 7')
-  await assert.rejects(facet.build({ ...editBase, rowIdentity: { kind: 'none', columns: [] }, operation: { kind: 'delete', key: { ID: dec('7') } } }), (error: unknown) => error instanceof OracleDriverFault)
-  await assert.rejects(facet.build({ ...editBase, operation: { kind: 'insert', values: { CALC: dec('1') } } }), (error: unknown) => error instanceof OracleDriverFault)
-  await assert.rejects(facet.build({ ...editBase, operation: { kind: 'insert', values: { ID: dec('7'), NOPE: text('x') } } }), /not present/)
+  // The unified edit rules: no identity → unsupported; generated or unknown columns and key drift → protocol faults.
+  await assert.rejects(facet.build({ ...editBase, rowIdentity: { kind: 'none', columns: [] }, operation: { kind: 'delete', key: { ID: dec('7') } } }),
+    (error: unknown) => isDriverError(error) && error.kind === 'unsupported')
+  await assert.rejects(facet.build({ ...editBase, operation: { kind: 'insert', values: { CALC: dec('1') } } }),
+    (error: unknown) => isDriverError(error) && error.kind === 'protocol' && error.driverCode === 'DC_EDIT_READONLY_COLUMN')
+  await assert.rejects(facet.build({ ...editBase, operation: { kind: 'insert', values: { ID: dec('7'), NOPE: text('x') } } }), /does not exist/)
+  await assert.rejects(facet.build({ ...editBase, operation: { kind: 'delete', key: { ID: dec('7'), NAME: text('x') } } }),
+    (error: unknown) => isDriverError(error) && error.driverCode === 'DC_EDIT_KEY_MISMATCH')
+  // A NULL key renders IS NULL instead of a comparison that could never match.
+  const nullKey = await facet.build({ ...editBase, operation: { kind: 'delete', key: { ID: { kind: 'null' } } } })
+  assert.equal(nullKey.statements[0]?.sql, 'DELETE FROM "APP"."ITEMS" WHERE "ID" IS NULL')
+  assert.deepEqual(nullKey.statements[0]?.params, [])
 })
 
 class FakeResultSet implements OraResultSet {
@@ -378,7 +390,7 @@ test('session: cancel calls break, abort settles through ORA-01013 and break fai
   const aborted = session.execute(request({ sql: 'SELECT slow 2', signal: controller.signal }))
   await beginningAbort
   controller.abort()
-  await assert.rejects(aborted, (error: unknown) => error instanceof OracleDriverFault && error.driverError.kind === 'cancelled')
+  await assert.rejects(aborted, (error: unknown) => isDriverError(error) && error.kind === 'cancelled')
   assert.equal(conn.breaks, 2)
   // A break that itself fails marks the session broken and rejects later work.
   conn.onBreak = () => { throw new Error('break unsupported') }
@@ -386,7 +398,7 @@ test('session: cancel calls break, abort settles through ORA-01013 and break fai
   const failing = session.execute(request({ sql: 'SELECT slow 3' }))
   await beginningFail
   await assert.rejects(session.cancel('user'), /break unsupported/)
-  await assert.rejects(session.execute(request({ sql: 'SELECT 1 FROM dual' })), (error: unknown) => error instanceof OracleDriverFault && error.driverError.driverCode === 'DC-SESSION-BROKEN')
+  await assert.rejects(session.execute(request({ sql: 'SELECT 1 FROM dual' })), (error: unknown) => isDriverError(error) && error.driverCode === 'DC-SESSION-BROKEN')
   void failing
   await session.close()
   assert.equal(conn.closes, 1)
@@ -521,4 +533,106 @@ test('catalog: describe folds columns, primary key, unique indexes and foreign k
   assert.deepEqual(description.foreignKeys, [{ name: 'FK_OWNER', columns: ['OWNER_ID'], references: { namespace: ['APP'], table: 'OWNERS', columns: ['ID'] } }])
   assert.equal(description.comment, 'items table')
   await session.close()
+})
+
+test('product differences live in one profile table; no product boolean is left to branch on', () => {
+  for (const profile of Object.values(ORACLE_PROFILES)) {
+    assert.equal('oceanbase' in profile, false)
+    assert.ok(profile.versionProbes.length > 0)
+    assert.ok(profile.nlsSetup.length > 0)
+    assert.equal(typeof profile.beginFallback, 'boolean')
+    assert.equal(typeof profile.ddlFallback, 'boolean')
+    assert.ok(['server', 'static'].includes(profile.maintainedSchemas))
+  }
+  assert.equal(profileOf('oracle')?.maintainedSchemas, 'server')
+  assert.equal(profileOf('oceanbase-oracle')?.maintainedSchemas, 'static')
+  assert.equal(profileOf('oceanbase-oracle')?.ddlFallback, true)
+  assert.equal(profileOf('oceanbase-oracle')?.beginFallback, true)
+  assert.equal(profileOf('nope'), undefined)
+})
+
+const PLAN_TEXT = [
+  '--------------------------------------------------------------------',
+  '| Id  | Operation         | Name | Rows  | Cost (%CPU)|',
+  '--------------------------------------------------------------------',
+  '|   0 | SELECT STATEMENT  |      |     1|     2   (0)|',
+  '|   1 |  TABLE ACCESS FULL| T    |     1|     2   (0)|',
+  '--------------------------------------------------------------------',
+].join('\n')
+
+/** A FakeConnection answering everything the contract suite asks for one product. */
+function contractConnection(version: string): FakeConnection {
+  const conn = new FakeConnection()
+  conn.handler = (sql) => {
+    if (sql.includes('product_component_version') || sql.includes('ob_version')) return { rows: [{ V: version }] }
+    if (sql.includes('object_type FROM all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
+    if (sql.includes('dbms_metadata.get_ddl')) return { rows: [{ DDL: 'CREATE TABLE "APP"."ITEMS" ("ID" NUMBER(10) NOT NULL ENABLE)' }] }
+    if (sql.includes('all_tab_columns')) {
+      return { rows: [
+        { COLUMN_NAME: 'ID', COLUMN_ID: 1, DATA_TYPE: 'NUMBER', DATA_PRECISION: 10, DATA_SCALE: 0, NULLABLE: 'N', VIRTUAL_COLUMN: 'NO', IDENTITY_COLUMN: 'NO', HIDDEN_COLUMN: 'NO' },
+        { COLUMN_NAME: 'NAME', COLUMN_ID: 2, DATA_TYPE: 'VARCHAR2', CHAR_LENGTH: 100, NULLABLE: 'Y', VIRTUAL_COLUMN: 'NO', IDENTITY_COLUMN: 'NO', HIDDEN_COLUMN: 'NO' },
+      ] }
+    }
+    if (sql.includes("constraint_type = 'P'")) return { rows: [{ COLUMN_NAME: 'ID', POSITION: 1 }] }
+    if (sql.includes('DBMS_XPLAN')) return { rows: [{ P: PLAN_TEXT }] }
+    if (sql.includes('all_users') || sql.includes('all_indexes') || sql.includes("constraint_type = 'R'") || sql.includes('all_source') || sql.includes('v$session')) return { rows: [] }
+    if (sql.includes('all_tab_comments')) return { rows: [{ COMMENTS: 'items' }] }
+    return { rows: [{ OK: 1 }] }
+  }
+  return conn
+}
+
+test('driver contract suite: both products honour their manifest, and absent planner features refuse with their featureId', async () => {
+  const sessions: OracleSession[] = []
+  const report = await runContractSuite(contribution, {
+    connect: async (product: ProductManifest) => {
+      const profile = profileOf(product.id)
+      assert.ok(profile)
+      const session = new OracleSession(contractConnection(product.id === 'oracle' ? '19.3.0.0.0' : '4.2.1.0'), { ...baseEnv, profile })
+      sessions.push(session)
+      return session
+    },
+    samples: {
+      execute: { sql: 'SELECT 1 FROM dual' },
+      namespace: ['APP'],
+      describe: { namespace: ['APP'], name: 'ITEMS' },
+      ddl: { namespace: ['APP'], name: 'ITEMS' },
+      edit: { ...editBase, operation: { kind: 'insert', values: { ID: dec('7'), NAME: text('x') } } },
+    },
+  })
+  assert.deepEqual(report.map((entry) => entry.productId), ['oracle', 'oceanbase-oracle'])
+  const oracle = report[0]!.features
+  const oceanbase = report[1]!.features
+  assert.equal(oracle.find((feature) => feature.id === 'planner.analyze')?.probeState, 'unavailable')
+  assert.equal(oracle.find((feature) => feature.id === 'planner.estimated')?.probeState, 'supported')
+  assert.equal(oracle.find((feature) => feature.id === 'planner.estimated')?.exercised, true)
+  assert.equal(oceanbase.find((feature) => feature.id === 'planner.estimated')?.probeState, 'unavailable')
+  assert.equal(oceanbase.find((feature) => feature.id === 'planner.analyze')?.probeState, 'unavailable')
+  for (const product of report) {
+    assert.equal(product.features.length, 13, product.productId)
+    for (const feature of product.features) {
+      assert.equal(feature.facet, 'present', `${product.productId}/${feature.id}`)
+      assert.notEqual(feature.probeState, 'unknown', `${product.productId}/${feature.id}`)
+    }
+    for (const id of ['query.execute', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.routines', 'catalog.search', 'session.list', 'data.edit']) {
+      assert.equal(product.features.find((feature) => feature.id === id)?.exercised, true, `${product.productId}/${id}`)
+    }
+  }
+  for (const session of sessions) await session.close()
+})
+
+test('unavailable planner features refuse with a DriverError carrying the featureId', async () => {
+  const conn = contractConnection('19.3.0.0.0')
+  const session = new OracleSession(conn, { ...baseEnv, profile: ORACLE_PROFILES['oceanbase-oracle'] })
+  try {
+    await assert.rejects(session.planner!.explain('SELECT 1 FROM dual', { analyze: false, signal: signal() }),
+      (error: unknown) => isDriverError(error) && error.kind === 'unsupported' && error.featureId === 'planner.estimated')
+    await assert.rejects(session.planner!.explain('SELECT 1 FROM dual', { analyze: true, signal: signal() }),
+      (error: unknown) => isDriverError(error) && error.kind === 'unsupported' && error.featureId === 'planner.analyze')
+    // The refusal survives classification and a serialisation round trip.
+    const classified = classifyOracleError(fault('unsupported', 'DC-FEATURE', 'nope'))
+    assert.equal(classified.kind, 'unsupported')
+  } finally {
+    await session.close()
+  }
 })

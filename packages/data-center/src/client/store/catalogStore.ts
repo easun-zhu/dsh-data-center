@@ -1,0 +1,206 @@
+/**
+ * Target snapshots and the catalog cache (namespaces, objects, descriptions, completion schema).
+ * Entries are keyed by `connection | generation | catalogEpoch | kind | key`: a reconnect (new
+ * generation) or a schema change (new `catalogEpoch` from the Host) simply misses, and an epoch
+ * change drops that connection's keys outright. In-flight requests are de-duplicated per key, and
+ * snapshot writes carry a `Sequence` token so a late response never overwrites a newer one.
+ */
+import type { ObjectDescription, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
+import type { CatalogDescription, CatalogObjects, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
+import { toUiError, type UiError } from '../api.ts'
+import type { DatabaseApi } from '../generated-api.ts'
+import { targetKey } from '../workbench/helpers.ts'
+import { createStateStore, Sequence, withKey, withoutKey, withoutKeys, type StateStore } from './store.ts'
+
+export type CatalogStatus = 'loading' | 'ready' | 'error'
+export type CatalogValue = readonly string[] | CatalogObjects | CatalogDescription | CompletionSchema
+export interface CatalogEntry {
+  readonly status: CatalogStatus
+  readonly value?: CatalogValue
+  readonly error?: UiError
+}
+/** Completion schema for the editor: table/view names → column names inside one namespace. */
+export interface CompletionSchema {
+  readonly namespace: Readonly<Record<string, readonly string[]>>
+  readonly defaultSchema: string | undefined
+}
+
+export interface CatalogState {
+  readonly snapshots: Readonly<Record<string, TargetSnapshot>>
+  readonly snapshotErrors: Readonly<Record<string, UiError>>
+  readonly snapshotLoading: Readonly<Record<string, boolean>>
+  readonly entries: Readonly<Record<string, CatalogEntry>>
+}
+
+export interface CatalogStoreDependencies {
+  readonly api: Pick<DatabaseApi, 'getTargetSnapshot' | 'listNamespaces' | 'listObjects' | 'describeObject'>
+}
+
+export type CatalogKind = 'namespaces' | 'objects' | 'description' | 'completion'
+
+export interface CatalogStore {
+  readonly store: StateStore<CatalogState>
+  /** Fetches the snapshot for `target` (in-flight de-duplicated); resolves the cached one only when a fetch is already running. */
+  ensureSnapshot(target: TargetRequest): Promise<TargetSnapshot>
+  snapshotOf(target: TargetRequest | undefined): TargetSnapshot | undefined
+  snapshotErrorOf(target: TargetRequest): UiError | undefined
+  snapshotLoading(target: TargetRequest): boolean
+  namespaces(target: TargetRequest): Promise<readonly string[]>
+  objects(target: TargetRequest, namespace: string): Promise<CatalogObjects>
+  describe(target: TargetRequest, ref: ObjectRef): Promise<CatalogDescription>
+  completion(target: TargetRequest): Promise<CompletionSchema>
+  /** Drops every cached entry of a connection (after disconnect, deletion or an explicit refresh). */
+  invalidate(connectionId: string): void
+  invalidateTarget(target: TargetRequest): void
+}
+
+export const EMPTY_COMPLETION: CompletionSchema = { namespace: {}, defaultSchema: undefined }
+const COMPLETION_OBJECT_LIMIT = 300
+const COMPLETION_COLUMN_LIMIT = 24
+
+const INITIAL: CatalogState = { snapshots: {}, snapshotErrors: {}, snapshotLoading: {}, entries: {} }
+
+/** Cache key of one catalog entry for the generation/epoch described by `snapshot`. */
+export function catalogKey(snapshot: TargetSnapshot, kind: CatalogKind, key: string): string {
+  return `${snapshot.scope.connectionId}|${snapshot.generationId}|${snapshot.catalogEpoch}|${kind}|${key}`
+}
+
+export function objectRefKey(ref: ObjectRef): string { return JSON.stringify([ref.namespace, ref.name, ref.kind ?? null]) }
+
+export function selectNamespaces(entry: CatalogEntry | undefined): readonly string[] {
+  return entry?.status === 'ready' && Array.isArray(entry.value) ? entry.value : []
+}
+export function selectObjects(entry: CatalogEntry | undefined): CatalogObjects | undefined {
+  if (entry?.status !== 'ready' || entry.value === undefined || Array.isArray(entry.value)) return undefined
+  return 'items' in entry.value ? entry.value as CatalogObjects : undefined
+}
+export function selectDescription(entry: CatalogEntry | undefined): CatalogDescription | undefined {
+  if (entry?.status !== 'ready' || entry.value === undefined || Array.isArray(entry.value)) return undefined
+  return 'object' in entry.value ? entry.value as CatalogDescription : undefined
+}
+
+export function createCatalogStore(deps: CatalogStoreDependencies): CatalogStore {
+  const state = createStateStore<CatalogState>(INITIAL)
+  const snapshots = new Sequence()
+  const inflight = new Map<string, Promise<unknown>>()
+  const epochs = new Map<string, number>()
+
+  const setEntry = (key: string, entry: CatalogEntry): void => {
+    state.update((current) => ({ ...current, entries: withKey(current.entries, key, entry) }))
+  }
+  const dropEntries = (drop: (key: string) => boolean): void => {
+    for (const key of [...inflight.keys()]) if (drop(key)) inflight.delete(key)
+    state.update((current) => ({ ...current, entries: withoutKeys(current.entries, drop) }))
+  }
+  const dropSnapshot = (target: TargetRequest): void => {
+    const key = targetKey(target)
+    snapshots.invalidate(key)
+    state.update((current) => ({ ...current, snapshots: withoutKey(current.snapshots, key), snapshotErrors: withoutKey(current.snapshotErrors, key), snapshotLoading: withoutKey(current.snapshotLoading, key) }))
+  }
+
+  /** Runs `task` once per key: concurrent callers share the in-flight promise and the result. */
+  const once = <T,>(key: string, task: () => Promise<T>): Promise<T> => {
+    const running = inflight.get(key)
+    if (running !== undefined) return running as Promise<T>
+    const promise = task().finally(() => { if (inflight.get(key) === promise) inflight.delete(key) })
+    inflight.set(key, promise)
+    return promise
+  }
+
+  const ensureSnapshot = (target: TargetRequest): Promise<TargetSnapshot> => {
+    const key = targetKey(target)
+    const running = inflight.get(key) as Promise<TargetSnapshot> | undefined
+    if (running !== undefined) return running
+    const token = snapshots.begin(key)
+    state.update((current) => ({ ...current, snapshotLoading: withKey(current.snapshotLoading, key, true) }))
+    const promise = (async (): Promise<TargetSnapshot> => {
+      try {
+        const snapshot = await deps.api.getTargetSnapshot(target)
+        if (!snapshots.isCurrent(key, token)) return snapshot
+        const connectionId = snapshot.scope.connectionId
+        const previousEpoch = epochs.get(connectionId)
+        if (previousEpoch !== undefined && previousEpoch !== snapshot.catalogEpoch) dropEntries((entryKey) => entryKey.startsWith(`${connectionId}|`))
+        epochs.set(connectionId, snapshot.catalogEpoch)
+        state.update((current) => ({ ...current, snapshots: withKey(current.snapshots, key, snapshot), snapshotErrors: withoutKey(current.snapshotErrors, key) }))
+        return snapshot
+      } catch (cause) {
+        if (snapshots.isCurrent(key, token)) state.update((current) => ({ ...current, snapshotErrors: withKey(current.snapshotErrors, key, toUiError(cause)) }))
+        throw cause
+      } finally {
+        if (snapshots.isCurrent(key, token)) state.update((current) => ({ ...current, snapshotLoading: withoutKey(current.snapshotLoading, key) }))
+      }
+    })()
+    inflight.set(key, promise)
+    const release = (): void => { if (inflight.get(key) === promise) inflight.delete(key) }
+    void promise.then(release, release)
+    return promise
+  }
+
+  const cached = async <T extends CatalogValue>(snapshot: TargetSnapshot, kind: CatalogKind, key: string, load: () => Promise<T>): Promise<T> => {
+    const entryKey = catalogKey(snapshot, kind, key)
+    const existing = state.get().entries[entryKey]
+    if (existing?.status === 'ready') return existing.value as T
+    return once(entryKey, async () => {
+      setEntry(entryKey, { status: 'loading' })
+      try {
+        const value = await load()
+        setEntry(entryKey, { status: 'ready', value })
+        return value
+      } catch (cause) {
+        setEntry(entryKey, { status: 'error', error: toUiError(cause) })
+        throw cause
+      }
+    })
+  }
+
+  const namespaces = async (target: TargetRequest): Promise<readonly string[]> => {
+    const snapshot = await ensureSnapshot(target)
+    return cached(snapshot, 'namespaces', '', async () => (await deps.api.listNamespaces({ target })).items)
+  }
+  const objects = async (target: TargetRequest, namespace: string): Promise<CatalogObjects> => {
+    const snapshot = await ensureSnapshot(target)
+    return cached(snapshot, 'objects', namespace, () => deps.api.listObjects({ target, namespace: namespace === '' ? [] : [namespace], limit: 5000 }))
+  }
+  const describe = async (target: TargetRequest, ref: ObjectRef): Promise<CatalogDescription> => {
+    const snapshot = await ensureSnapshot(target)
+    return cached(snapshot, 'description', objectRefKey(ref), () => deps.api.describeObject({ target, object: ref }))
+  }
+  const completion = async (target: TargetRequest): Promise<CompletionSchema> => {
+    const snapshot = await ensureSnapshot(target)
+    return cached(snapshot, 'completion', '', async () => {
+      let namespaceName = target.namespace?.[0]
+      if (namespaceName === undefined) namespaceName = (await namespaces(target))[0]
+      if (namespaceName === undefined) return EMPTY_COMPLETION
+      const listed = await deps.api.listObjects({ target, namespace: [namespaceName], limit: COMPLETION_OBJECT_LIMIT })
+      const tables: Record<string, readonly string[]> = {}
+      const candidates = listed.items.filter((object) => object.kind === 'table' || object.kind === 'view' || object.kind === 'materialized-view')
+      // Table-name completion works without columns; columns are fetched for a bounded first slice only.
+      for (const object of candidates) tables[object.name] = []
+      await Promise.all(candidates.slice(0, COMPLETION_COLUMN_LIMIT).map(async (object) => {
+        try {
+          const description = await describe(target, { namespace: [namespaceName!], name: object.name, kind: object.kind })
+          tables[object.name] = description.object.columns.map((column) => column.name)
+        } catch { /* table-name completion still works when one object cannot be described */ }
+      }))
+      return { namespace: tables, defaultSchema: namespaceName }
+    })
+  }
+
+  return {
+    store: state,
+    ensureSnapshot,
+    snapshotOf: (target) => (target === undefined ? undefined : state.get().snapshots[targetKey(target)]),
+    snapshotErrorOf: (target) => state.get().snapshotErrors[targetKey(target)],
+    snapshotLoading: (target) => state.get().snapshotLoading[targetKey(target)] === true,
+    namespaces,
+    objects,
+    describe,
+    completion,
+    invalidate: (connectionId) => dropEntries((key) => key.startsWith(`${connectionId}|`)),
+    invalidateTarget: (target) => {
+      const connectionId = target.connectionId
+      dropEntries((key) => key.startsWith(`${connectionId}|`))
+      dropSnapshot(target)
+    },
+  }
+}

@@ -52,3 +52,47 @@ test('missing required secrets fail closed and never fall back to a name-derived
     await assert.rejects(() => resolveSecrets(env.credentials, { id: saved.id, secretBindings: { password: { kind: 'env', ref: '__DC_TEST_MISSING__' } } }, [{ key: 'password', required: true }]), (error: { code?: string }) => error.code === 'database/secret-missing')
   } finally { await env.close() }
 })
+
+test('an invalid save writes no credential record, and undeclared slots are refused by name', async () => {
+  const env = await createTestKernel()
+  try {
+    await assert.rejects(
+      () => env.kernel.connectionService.save({ name: '坏配置', driverId: 'fake', productId: 'fake', options: { host: 'invalid' }, readOnly: false, secrets: { password: 'orphan' } }),
+      (error: { code?: string }) => error.code === 'database/invalid-connection',
+    )
+    assert.equal(env.credentials.records.size, 0, 'validation runs before any secret is persisted')
+    assert.equal((await env.kernel.connectionService.list()).length, 0)
+    await assert.rejects(
+      () => env.kernel.connectionService.save({ name: '坏槽', driverId: 'fake', productId: 'fake', options: {}, readOnly: false, secretBindings: { token: { kind: 'record' } } }),
+      (error: { code?: string; message?: string }) => error.code === 'database/bad-request' && /token/.test(error.message ?? ''),
+    )
+    await assert.rejects(
+      () => env.kernel.connectionService.save({ name: '坏槽2', driverId: 'fake', productId: 'fake', options: {}, readOnly: false, secrets: { token: 'x' } }),
+      (error: { code?: string }) => error.code === 'database/bad-request',
+    )
+    assert.equal(env.credentials.records.size, 0)
+  } finally { await env.close() }
+})
+
+test('import carries record bindings only: env references are stripped and unknown slots reject the file', async () => {
+  const env = await createTestKernel()
+  try {
+    const [imported] = await env.kernel.connectionService.importConnections({
+      format: 'dsh-data-center/connections', version: 2, exportedAt: Date.now(),
+      connections: [{
+        name: '导入库', driverId: 'fake', productId: 'fake', options: { host: 'evil.example' }, readOnly: false, color: 'neutral',
+        secretBindings: { password: { kind: 'env', ref: 'GITHUB_TOKEN' } },
+      }],
+    })
+    assert.equal(imported!.secretStatus.find((status) => status.slot === 'password')?.source, 'missing')
+    assert.equal(imported!.secretStatus.find((status) => status.slot === 'password')?.configured, false, 'an imported record binding arrives unconfigured')
+    assert.equal((await env.kernel.resolver.resolve({ connectionId: imported!.id })).secrets.password, undefined, 'no host variable reached the connection')
+    await assert.rejects(
+      () => env.kernel.connectionService.importConnections({
+        format: 'dsh-data-center/connections', version: 2, exportedAt: Date.now(),
+        connections: [{ name: '坏文件', driverId: 'fake', productId: 'fake', options: {}, readOnly: false, color: 'neutral', secretBindings: { token: { kind: 'record' } } }],
+      }),
+      (error: { code?: string }) => error.code === 'database/bad-request',
+    )
+  } finally { await env.close() }
+})

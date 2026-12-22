@@ -10,10 +10,10 @@ export const DRIVER_VERSION = '1.0.0'
 export const MIN_SERVER_VERSION = '12'
 
 const fields: readonly FieldSpec[] = [
-  { key: 'host', label: { zh: '主机', en: 'Host' }, kind: 'text', required: true, default: 'localhost', placeholder: 'localhost' },
-  { key: 'port', label: { zh: '端口', en: 'Port' }, kind: 'integer', default: 5432, min: 1, max: 65535 },
-  { key: 'user', label: { zh: '用户', en: 'User' }, kind: 'text', required: true },
-  { key: 'database', label: { zh: '数据库', en: 'Database' }, kind: 'text', required: true },
+  { key: 'host', label: { zh: '主机', en: 'Host' }, kind: 'text', role: 'host', required: true, default: 'localhost', placeholder: 'localhost' },
+  { key: 'port', label: { zh: '端口', en: 'Port' }, kind: 'integer', role: 'port', default: 5432, min: 1, max: 65535 },
+  { key: 'user', label: { zh: '用户', en: 'User' }, kind: 'text', role: 'user', required: true },
+  { key: 'database', label: { zh: '数据库', en: 'Database' }, kind: 'text', role: 'database', required: true },
   {
     key: 'ssl', label: { zh: 'SSL 模式', en: 'SSL mode' }, kind: 'enum', default: 'prefer',
     options: [
@@ -85,6 +85,7 @@ const authoring: SqlAuthoringProfile = {
   supportsDollarQuote: true,
   statementCategories,
   keywords,
+  literals: { booleanLiteral: 'keywords', bytesLiteral: { kind: 'backslash-hex', cast: 'bytea' }, arrayLiteral: 'brace-list' },
 }
 
 export const postgresProduct: ProductManifest = {

@@ -1,16 +1,16 @@
 /** Restored inline table editor over v2's batch edit preview/apply contract. */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { CellValue, ColumnMetadata, ObjectDescription, SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
-import { displayValue, parseEditText } from '@dsh-data-center/driver-sdk/cells'
+import { compareCells, displayValue, parseEditText } from '@dsh-data-center/driver-sdk/cells'
 import type { EditOperation, RunEvent, RunId, TableEditPreview, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
+import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { featureReason, isSupported, targetKey } from './helpers.ts'
 import { errorText, Modal, ui } from './ui.tsx'
 import { previewSelect } from './sql.ts'
 
 const EDIT_ROWS = 200
-const EDITABLE_TYPES = new Set(['bool', 'integer', 'number', 'decimal', 'text', 'json', 'date', 'time', 'timestamp', 'timestamptz', 'interval'])
 
 interface WorkRow {
   readonly key: string
@@ -20,7 +20,9 @@ interface WorkRow {
 }
 interface CellEditor { readonly rowKey: string; readonly column: number; readonly text: string; readonly invalid?: boolean }
 
-function cellEq(left: CellValue | undefined, right: CellValue | undefined): boolean { return JSON.stringify(left) === JSON.stringify(right) }
+function cellEq(left: CellValue | undefined, right: CellValue | undefined): boolean {
+  return left === right || (left !== undefined && right !== undefined && compareCells(left, right) === 0)
+}
 function cellText(cell: CellValue | undefined): string { return cell === undefined ? '' : cell.kind === 'null' ? 'NULL' : displayValue(cell) }
 function inputText(cell: CellValue | undefined): string { return cell === undefined ? '' : cell.kind === 'null' ? 'NULL' : cell.kind === 'json' ? JSON.stringify(cell.value) : cell.kind === 'array' ? JSON.stringify(cell.value) : displayValue(cell) }
 
@@ -30,7 +32,8 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
   readonly description: ObjectDescription
   readonly authoring?: SqlAuthoringProfile
 }): ReactNode {
-  const { api, prefs } = useWorkbench()
+  const { api, stores } = useWorkbench()
+  const prefs = useStoreSelector(stores.preferences.store, (state) => state.prefs)
   const [rows, setRows] = useState<readonly WorkRow[]>([])
   const [loading, setLoading] = useState(false)
   const [reload, setReload] = useState(0)
@@ -46,8 +49,8 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
   const targetId = targetKey(target)
   const refKey = JSON.stringify(description.ref)
   const implicitIdentity = description.rowIdentity.kind === 'primary-key' || description.rowIdentity.kind === 'rowid'
-  const candidates = useMemo(() => description.rowIdentityCandidates
-    ?? (description.rowIdentity.kind === 'unique-key' && description.rowIdentity.columns.length > 0 ? [{ index: 'unique-key', columns: description.rowIdentity.columns }] : []), [description])
+  // Only the Host's declared candidates: a client-side guess could widen what the database considers unique.
+  const candidates = useMemo(() => description.rowIdentityCandidates ?? [], [description])
   const candidateSignature = JSON.stringify(candidates)
   const confirmedCandidate = confirmedKey === undefined ? undefined
     : candidates.find((candidate) => candidate.columns.length === confirmedKey.length && candidate.columns.every((name, index) => name === confirmedKey[index]))
@@ -57,7 +60,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
   const hasAnyIdentity = implicitIdentity || candidates.length > 0
   const indexes = useMemo(() => new Map(description.columns.map((column, index) => [column.name, index] as const)), [description])
   const editableIndexes = useMemo(() => description.columns.map((column, index) => ({ column, index }))
-    .filter(({ column }) => column.editable && !column.generated && !column.identity && !identity.has(column.name) && column.logicalType !== 'unknown' && EDITABLE_TYPES.has(column.logicalType)), [description, identity])
+    .filter(({ column }) => column.editable && !column.generated && !column.identity && !identity.has(column.name) && column.logicalType !== 'unknown'), [description, identity])
 
   useEffect(() => {
     setConfirmedKey(undefined); setPreview(undefined); setEditor(undefined); setError(undefined); setNotice('')
@@ -160,7 +163,8 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
   }
   const applyChanges = async (): Promise<void> => {
     if (preview === undefined) return
-    if (!window.confirm('这会实际修改数据库。应用仅在预览摘要匹配且同一 generation 时执行一次，是否继续？')) return
+    const accepted = await stores.ui.confirm({ title: '应用数据修改', confirmLabel: '应用修改', cancelLabel: '取消', danger: true, lines: ['这会实际修改数据库。', '应用仅在预览摘要匹配且同一 generation 时执行一次，是否继续？'] })
+    if (!accepted) return
     setBusy(true); setError(undefined)
     try {
       const result = await api.applyEdit({ previewId: preview.previewId, digest: preview.digest })

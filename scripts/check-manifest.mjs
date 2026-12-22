@@ -1,10 +1,12 @@
 /** Manifest, generated bundle contract and package-size budgets for the v2 monorepo. */
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { discoverDriverDirs } from './packages.mjs'
 
 const problems = []
-const packages = ['packages/data-center', 'packages/driver-sdk', 'packages/driver-mysql', 'packages/driver-postgres', 'packages/driver-sqlite', 'packages/driver-oracle']
+const packages = ['packages/data-center', 'packages/driver-sdk', ...discoverDriverDirs().map((dir) => `packages/${dir}`)]
 const core = JSON.parse(readFileSync('packages/data-center/package.json', 'utf8'))
+const kib = (n) => n * 1024
 
 for (const dir of packages) {
   const pkgPath = join(dir, 'package.json')
@@ -23,19 +25,20 @@ for (const dir of packages) {
   }
 }
 
-for (const driver of ['mysql', 'postgres', 'sqlite', 'oracle']) {
-  const patch = `packages/driver-${driver}/cordis.patch.yml`
+for (const dir of discoverDriverDirs()) {
+  const pkg = JSON.parse(readFileSync(`packages/${dir}/package.json`, 'utf8'))
+  const patch = `packages/${dir}/cordis.patch.yml`
   if (existsSync(patch) && !readFileSync(patch, 'utf8').includes('dc-driver-')) problems.push(`${patch}: expected a dc-driver-* row`)
-  if (!existsSync(`packages/driver-${driver}/lib/driver.js`)) problems.push(`driver-${driver}: lib/driver.js was not built`)
+  if (!existsSync(`packages/${dir}/lib/driver.js`)) problems.push(`${dir}: lib/driver.js was not built`)
+  for (const output of Object.keys(pkg.dshDataCenter?.entries ?? {})) {
+    if (!existsSync(`packages/${dir}/lib/${output}.js`)) problems.push(`${dir}: declared entry ${output} was not built`)
+  }
 }
 
 for (const locale of ['zh', 'en']) {
   const file = `packages/data-center/locale/${locale}.json`
   if (!existsSync(file)) problems.push(`missing locale ${locale}`)
-  else {
-    const text = readFileSync(file, 'utf8')
-    if (!text.includes('meta')) problems.push(`${file}: missing meta metadata`)
-  }
+  else if (!readFileSync(file, 'utf8').includes('meta')) problems.push(`${file}: missing meta metadata`)
 }
 if (!existsSync('packages/data-center/docs/DETAIL.md')) problems.push('missing packages/data-center/docs/DETAIL.md')
 
@@ -45,20 +48,25 @@ else {
   const text = readFileSync(clientFile, 'utf8')
   if (!text.startsWith('window.__ModuleLoader__.load({ id: "dsh-data-center", factory: (require) => {')) problems.push('core Client loader banner mismatch')
   if (!text.trimEnd().endsWith('return module.exports; } });')) problems.push('core Client loader footer mismatch')
-  if (/require\("(?:mysql2|pg|oracledb|@deepseek-ai\/dsh-(?:typert|storage|tools))/.test(text)) problems.push('core Client references Host-only packages')
+  if (/require\("(?:node:|mysql2|pg|oracledb|@deepseek-ai\/dsh-(?:typert|storage|tools|credentials|storage-domain))/.test(text)) problems.push('core Client references Host-only or Node packages')
 }
 for (const file of ['packages/data-center/lib/index.js', 'packages/data-center/lib/tools.js']) if (!existsSync(file)) problems.push(`missing core Host bundle ${file}`)
 
+// Core budgets live here; each DriverPack declares its own under package.json "dshDataCenter".budgetBytes.
 const budgets = [
-  ['packages/data-center/lib/client.js', 900 * 1024, 850 * 1024],
-  ['packages/data-center/lib/index.js', 3_200 * 1024, 3_000 * 1024],
-  ['packages/data-center/lib/tools.js', 160 * 1024, 128 * 1024],
-  ['packages/driver-mysql/lib/driver.js', 4 * 1024 * 1024, 3_500 * 1024],
-  ['packages/driver-postgres/lib/driver.js', 2 * 1024 * 1024, 1_600 * 1024],
-  ['packages/driver-sqlite/lib/driver.js', 512 * 1024, 384 * 1024],
-  ['packages/driver-sqlite/lib/sqlite-runner.js', 128 * 1024, 96 * 1024],
-  ['packages/driver-oracle/lib/driver.js', 8 * 1024 * 1024, 7 * 1024 * 1024],
+  ['packages/data-center/lib/client.js', kib(900), kib(850)],
+  ['packages/data-center/lib/index.js', kib(3_200), kib(3_000)],
+  ['packages/data-center/lib/tools.js', kib(160), kib(128)],
 ]
+for (const dir of discoverDriverDirs()) {
+  const pkg = JSON.parse(readFileSync(`packages/${dir}/package.json`, 'utf8'))
+  const declared = pkg.dshDataCenter?.budgetBytes
+  if (declared === undefined || Object.keys(declared).length === 0) { problems.push(`${dir}: declare per-bundle budgets under dshDataCenter.budgetBytes`); continue }
+  for (const [output, { hard, warn }] of Object.entries(declared)) {
+    if (!Number.isInteger(hard) || !Number.isInteger(warn) || warn > hard) { problems.push(`${dir}: dshDataCenter.budgetBytes.${output} needs integer warn ≤ hard`); continue }
+    budgets.push([`packages/${dir}/lib/${output}.js`, hard, warn])
+  }
+}
 for (const [file, hard, warn] of budgets) {
   if (!existsSync(file)) continue
   const size = statSync(file).size

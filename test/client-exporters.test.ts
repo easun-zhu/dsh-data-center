@@ -39,7 +39,7 @@ test('restored XLSX is a zipped OOXML workbook with inline strings, numeric cell
 test('local export menu formats and INSERT dialect wiring produce downloadable files', () => {
   const csv = exportRows('csv', columns, rows)
   assert.equal('text' in csv && csv.text.startsWith('\uFEFFid,name,ok,nil\r\n42,"a<&>""b""",true,\r\n'), true)
-  const insert = exportRows('insert', columns, rows, { table: 'main.users', dialect: { identifierQuote: '"', stringEscape: 'standard', driverId: 'sqlite' } })
+  const insert = exportRows('insert', columns, rows, { table: 'main.users', dialect: { identifierQuote: '"', stringEscape: 'standard', literals: { booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text' } } })
   assert.equal('text' in insert && insert.text, 'INSERT INTO "main"."users" ("id", "name", "ok", "nil") VALUES\n  (42, \'a<&>"b"\', TRUE, NULL);\n')
   const xlsx = exportRows('xlsx', columns, rows)
   assert.equal('bytes' in xlsx && xlsx.filename.endsWith('.xlsx'), true)

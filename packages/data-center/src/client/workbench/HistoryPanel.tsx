@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { HistoryRecord } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
+import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { formatDuration } from './helpers.ts'
 import { ConfirmDialog, copyText, errorText, ui } from './ui.tsx'
@@ -13,7 +14,11 @@ function timeOf(at: number): string {
 function firstLineOf(sql: string): string { return sql.split('\n').find((line) => line.trim() !== '')?.trim().slice(0, 180) ?? '' }
 
 export function HistoryPanel({ onClose }: { readonly onClose: () => void }): ReactNode {
-  const { connections, loadHistory, clearHistory, historyTick, openSqlInTab, rerunSql, prefs } = useWorkbench()
+  const { api, stores } = useWorkbench()
+  const { connections, editor, runs, preferences } = stores
+  const connectionList = useStoreSelector(connections.store, (state) => state.connections)
+  const historyTick = useStoreSelector(runs.store, (state) => state.historyTick)
+  const prefs = useStoreSelector(preferences.store, (state) => state.prefs)
   const [connectionId, setConnectionId] = useState('')
   const [entries, setEntries] = useState<readonly HistoryRecord[]>([])
   const [nextBefore, setNextBefore] = useState<string>()
@@ -26,7 +31,7 @@ export function HistoryPanel({ onClose }: { readonly onClose: () => void }): Rea
   const load = async (before: string | undefined, append: boolean): Promise<void> => {
     setLoading(true); setError(undefined)
     try {
-      const page = await loadHistory({ limit: 100, ...(connectionId === '' ? {} : { connectionId }), ...(before === undefined ? {} : { before }) })
+      const page = await api.listHistory({ limit: 100, ...(connectionId === '' ? {} : { connectionId }), ...(before === undefined ? {} : { before }) })
       setEntries((current) => append ? [...current, ...page.items] : page.items)
       setNextBefore(page.nextBefore)
     } catch (cause) { setError(toUiError(cause)) } finally { setLoading(false) }
@@ -37,7 +42,7 @@ export function HistoryPanel({ onClose }: { readonly onClose: () => void }): Rea
   const copy = async (entry: HistoryRecord): Promise<void> => { if (await copyText(entry.sql)) { setCopied(entry.id); setTimeout(() => setCopied((current) => current === entry.id ? '' : current), 1500) } }
   const confirmClear = async (): Promise<void> => {
     setConfirming(false)
-    try { await clearHistory(); setEntries([]); setNextBefore(undefined) } catch (cause) { setError(toUiError(cause)) }
+    try { await preferences.clearHistory(); setEntries([]); setNextBefore(undefined) } catch (cause) { setError(toUiError(cause)) }
   }
   const outcomeClass = (entry: HistoryRecord): string => entry.outcome === 'failed' ? 'dc-error' : entry.outcome === 'cancelled' ? 'dc-muted' : 'dc-ok'
   const outcomeLabel = (entry: HistoryRecord): string => entry.outcome === 'completed' ? '完成' : entry.outcome === 'cancelled' ? '已取消' : '失败'
@@ -48,12 +53,12 @@ export function HistoryPanel({ onClose }: { readonly onClose: () => void }): Rea
         <span className="dc-muted">只记录你手动运行的 SQL；AI 运行在会话日志里</span>
         <span style={{ flex: 1 }} />
         <select className="dc-input" style={{ width: 'auto', padding: '0 6px' }} value={connectionId} aria-label="按连接过滤" data-dc-history-filter="" onChange={(event) => setConnectionId(event.target.value)}>
-          <option value="">全部连接</option>{connections.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+          <option value="">全部连接</option>{connectionList.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select>
         <button type="button" className="dc-btn dc-btn-danger" disabled={entries.length === 0} onClick={() => setConfirming(true)} data-dc-history-clear="">清空历史</button>
         {onClose !== undefined && <button type="button" className="dc-btn dc-btn-ghost" onClick={onClose} aria-label="关闭历史">×</button>}
       </div>
-      {!prefs.preferences.historyEnabled && <div className="dc-muted" style={{ padding: '4px 10px', flex: 'none' }} data-dc-history-disabled="">执行历史已关闭（设置里可重新开启）；下面是关闭前留下的记录。</div>}
+      {prefs !== undefined && !prefs.preferences.historyEnabled && <div className="dc-muted" style={{ padding: '4px 10px', flex: 'none' }} data-dc-history-disabled="">执行历史已关闭（设置里可重新开启）；下面是关闭前留下的记录。</div>}
       {error !== undefined && <div className="dc-error" style={{ padding: '4px 10px', flex: 'none' }} role="alert" data-dc-history-error="">{errorText(error)}</div>}
       <div style={ui.scroll}>
         {!loading && entries.length === 0 && <div className="dc-muted" style={{ padding: 10 }}>还没有历史记录</div>}
@@ -66,8 +71,8 @@ export function HistoryPanel({ onClose }: { readonly onClose: () => void }): Rea
               <span className="dc-muted">{entry.connectionName} · </span><span className="dc-mono">{firstLineOf(entry.sql)}</span>{entry.truncated === true && <span className="dc-muted">（SQL 已截断）</span>}
             </span>
             <span style={{ display: 'flex', gap: 2, whiteSpace: 'nowrap' }}>
-              <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => { openSqlInTab(entry.sql, undefined, entry.connectionId); onClose() }} data-dc-history-open="">放到新标签</button>
-              <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => { rerunSql(entry.connectionId, entry.sql); onClose() }} data-dc-history-rerun="">重新运行</button>
+              <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => { editor.openSqlInTab(entry.sql, undefined, entry.connectionId); onClose() }} data-dc-history-open="">放到新标签</button>
+              <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => { runs.rerun(entry.connectionId, entry.sql); onClose() }} data-dc-history-rerun="">重新运行</button>
               <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => void copy(entry)} data-dc-history-copy="">{copied === entry.id ? '已复制' : '复制'}</button>
             </span>
           </div>

@@ -3,8 +3,10 @@
  * per-feature request/response records. Every type here has a zod schema in
  * `schemas.ts`; `api.ts` is the single RPC source of truth.
  */
+import type { ErrorCode } from './error-codes.ts'
 import type {
   CellValue, ColumnMetadata, ConnectionId, DriverManifest, EditOperation, EffectiveCapabilities, JsonObject, JsonValue,
+  DriverErrorKind,
   ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, RoutineInfo, RoutineSource, RunId, ResultId,
   ServerSession, StatementCategory, TaskId, TransactionId, ArtifactId, ColumnMetadata as Column,
 } from '@dsh-data-center/driver-sdk/wire'
@@ -188,9 +190,9 @@ export type RunState = 'queued' | 'running' | 'stopping' | 'completed' | 'failed
 
 export type RunFailureKind = 'database' | 'permission-denied' | 'cancelled' | 'timeout' | 'busy' | 'stale' | 'policy'
 export interface RunFailure {
-  readonly code: string
+  readonly code: ErrorCode
   readonly message: string
-  readonly kind?: string
+  readonly kind?: DriverErrorKind
   readonly driverCode?: string
   readonly sqlState?: string
   readonly retryable?: boolean
@@ -517,7 +519,8 @@ export interface TaskRequest { readonly taskId: TaskId }
 export interface TaskList { readonly tasks: readonly TaskView[] }
 export interface TaskArtifactList { readonly items: readonly TaskArtifact[] }
 export interface TaskArtifactDeleteRequest { readonly artifactId: ArtifactId }
-export interface DownloadArtifactRequest { readonly artifactId: ArtifactId; readonly offset?: number }
+/** `requester` is set by the Host from the authenticated caller, never sent by the client. */
+export interface DownloadArtifactRequest { readonly artifactId: ArtifactId; readonly offset?: number; readonly requester?: OwnerRef }
 export interface ArtifactChunk {
   readonly artifact: TaskArtifact
   readonly offset: number

@@ -1,0 +1,117 @@
+/**
+ * Built-in result view contributions: result tables, execution plans and the run's statement
+ * messages. The result pane only knows the registry (it lists items, resolves a tab id back to its
+ * contribution and delegates close/render); each contribution decides what it can show for the
+ * active run and how to draw it.
+ */
+import { useState, type ReactNode } from 'react'
+import { formatDuration } from './helpers.ts'
+import { PlanTreeTable } from './PlanTreeTable.tsx'
+import { ResultGrid } from './ResultGrid.tsx'
+import { type ResultViewContribution, type ResultViewContext, type ResultViewItem } from './resultViewRegistry.ts'
+import type { PlanView } from './view-model.ts'
+
+function truncatedWarn(info: { readonly truncated: readonly string[] }): ReactNode {
+  return info.truncated.length > 0 ? <span className="dc-warn" title="结果达到预算上限"> ⚠</span> : null
+}
+
+const resultTable: ResultViewContribution = {
+  kind: 'result',
+  order: 10,
+  items: (ctx) => ctx.results.map((item, index): ResultViewItem => ({
+    kind: 'result', key: item.info.resultId, dataKind: item.info.columns.length === 0 ? 'messages' : 'data',
+    label: <span data-dc-result-kind={item.info.columns.length === 0 ? 'messages' : 'data'}>{item.info.columns.length === 0 ? '消息' : `结果 ${index + 1}`}{truncatedWarn(item.info)}</span>,
+    closeLabel: `关闭结果 ${index + 1}`,
+    title: ctx.statements.find((statement) => statement.index === item.info.statementIndex)?.sql,
+  })),
+  render: (item, ctx) => {
+    const view = ctx.results.find((candidate) => candidate.info.resultId === item.key)
+    if (view === undefined) return null
+    return (
+      <ResultGrid key={view.info.resultId} result={view.info} rows={view.rows} error={view.error} busy={ctx.running} fetching={ctx.fetching[item.key] === true} tabKey={ctx.tabId}
+        onFetchMore={() => ctx.actions.fetchMore(item.key)} onFetchAll={() => ctx.actions.fetchAll(item.key)} onRelease={() => ctx.actions.release(item.key)} />
+    )
+  },
+  // Closing a result tab releases its Host cursor/buffer, not merely hides the tab.
+  close: (item, ctx) => ctx.actions.release(item.key),
+}
+
+function PlanViewPanel({ plan }: { readonly plan: PlanView }): ReactNode {
+  const [showRaw, setShowRaw] = useState(false)
+  return (
+    <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: 10 }} data-dc-plan-view="">
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' }}>
+        <strong>{plan.analyze ? '实际执行计划' : '估计执行计划'}</strong><span className="dc-muted">生成于 {new Date(plan.at).toLocaleTimeString()}</span>
+        {plan.tree !== undefined && <button type="button" className="dc-btn" onClick={() => setShowRaw((value) => !value)} data-dc-plan-toggle-raw="">{showRaw ? '查看计划树' : '查看原始计划'}</button>}
+      </div>
+      {plan.summary !== undefined && <pre className="dc-ddl">{plan.summary}</pre>}
+      {plan.tree !== undefined && !showRaw
+        ? <PlanTreeTable tree={plan.tree} analyze={plan.analyze} />
+        : <pre className="dc-ddl" style={{ flex: 1 }} data-dc-plan-text="">{plan.text}</pre>}
+      {plan.tree === undefined && <div className="dc-muted" style={{ marginTop: 6 }} data-dc-plan-fallback="">此驱动返回了文本计划，未提供可归一化的算子节点；已显示服务器原文。</div>}
+      {plan.raw !== undefined && <details style={{ marginTop: 8 }} data-dc-plan-raw=""><summary className="dc-muted">原始执行计划数据</summary><pre className="dc-ddl">{JSON.stringify(plan.raw, null, 2)}</pre></details>}
+    </div>
+  )
+}
+
+const planView: ResultViewContribution = {
+  kind: 'plan',
+  order: 20,
+  items: (ctx) => (ctx.plan === undefined ? [] : [{
+    kind: 'plan' as const, key: String(ctx.plan.at), dataKind: 'plan',
+    label: <span data-dc-result-kind="plan" className="dc-tab-plan">执行计划 · {ctx.plan.analyze ? '实际' : '估计'}</span>, closeLabel: '关闭执行计划',
+  }]),
+  render: (_item, ctx) => (ctx.plan === undefined ? null : <PlanViewPanel key={ctx.plan.at} plan={ctx.plan} />),
+}
+
+const STATE_LABEL: Readonly<Record<string, string>> = { completed: '完成', cancelled: '已取消', failed: '失败' }
+const STATEMENT_LABEL: Readonly<Record<string, string>> = { completed: '完成', failed: '失败', skipped: '已跳过', running: '执行中', pending: '等待中' }
+
+function leaseLabel(lease: string): string {
+  return lease === 'released' ? '已释放' : lease === 'rolled-back' ? '已回滚' : lease === 'held-for-result-feed' ? '保留给结果续取' : '已销毁'
+}
+
+function MessagesPanel({ ctx }: { readonly ctx: ResultViewContext }): ReactNode {
+  const { run, terminal, statements, results } = ctx
+  return (
+    <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: 10 }} data-dc-messages="">
+      <div className="dc-muted" style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginBottom: 6 }} data-dc-messages-summary="">
+        <span>运行状态：{run === undefined ? '—' : STATE_LABEL[run.state] ?? run.state}</span>
+        {terminal !== undefined && <span>租约处置：{leaseLabel(terminal.leaseDisposition)}</span>}
+        <span>语句 {statements.length} 条 · 合计 {formatDuration(statements.reduce((sum, statement) => sum + (statement.durationMs ?? 0), 0))}</span>
+      </div>
+      <table className="dc-table"><thead><tr><th className="dc-th">#</th><th className="dc-th">状态</th><th className="dc-th">语句</th><th className="dc-th">影响行数</th><th className="dc-th">行数</th><th className="dc-th">耗时</th><th className="dc-th">错误</th></tr></thead><tbody>
+        {statements.map((statement) => {
+          const resultInfo = results.find((item) => item.info.statementIndex === statement.index)?.info
+          const error = statement.error
+          return <tr key={statement.index}>
+            <td className="dc-td">{statement.index + 1}</td><td className={statement.status === 'failed' ? 'dc-error dc-td' : 'dc-td'}>{STATEMENT_LABEL[statement.status] ?? statement.status}</td>
+            <td className="dc-td dc-mono" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', minWidth: 220 }}><code>{statement.sql}</code></td>
+            <td className="dc-td">{statement.affectedRows ?? '—'}</td>
+            <td className="dc-td">{statement.rowCount !== undefined ? `${statement.rowCount}${resultInfo?.truncated.length ? `（已截断：${resultInfo.truncated.join(' / ')}）` : ''}` : '—'}</td>
+            <td className="dc-td dc-muted">{formatDuration(statement.durationMs)}</td>
+            <td className="dc-td dc-error" style={{ whiteSpace: 'pre-wrap' }}>{error === undefined ? '' : `[${error.code}] ${error.message}${error.driverCode === undefined ? '' : ` (${error.driverCode})`}${error.sqlState === undefined ? '' : ` [${error.sqlState}]`}`}</td>
+          </tr>
+        })}
+      </tbody></table>
+      {statements.length === 0 && <div className="dc-muted">这条运行没有返回结果集。</div>}
+    </div>
+  )
+}
+
+/** Shown when a run produced no result sets but has statements (DDL / DML without RETURNING). */
+const messages: ResultViewContribution = {
+  kind: 'messages',
+  order: 30,
+  items: (ctx) => (ctx.results.length === 0 && ctx.statements.some((statement) => statement.resultId === undefined)
+    ? [{ kind: 'messages' as const, key: '', dataKind: 'messages', label: <span data-dc-result-kind="messages">消息</span>, closeLabel: '关闭消息' }]
+    : []),
+  render: (_item, ctx) => <MessagesPanel ctx={ctx} />,
+}
+
+export const builtinResultViews: readonly ResultViewContribution[] = [resultTable, planView, messages]
+
+export function registerBuiltinResultViews(registry: { register(contribution: ResultViewContribution): () => void }): () => void {
+  const disposers = builtinResultViews.map((contribution) => registry.register(contribution))
+  return () => { for (const dispose of disposers) dispose() }
+}
