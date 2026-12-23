@@ -1,6 +1,6 @@
 # dsh-data-center vNext 优化改造实施计划
 
-> 状态：实施中
+> 状态：A–H 已完成（本机自动门禁、Chromium E2E 与 MySQL 8.4 / PostgreSQL 17 / Oracle 23ai 扩展真库矩阵通过；PostgreSQL 14 与 OceanBase 两种模式待对应环境复核）
 >
 > 基线：`refactor/v2-architecture @ 68984a3`
 >
@@ -73,7 +73,7 @@ generation 与目标身份的退休、排队取消、fence、drain barrier 已�
 
 验收：核心不依赖具体驱动；第三方只安装发布 tarball 即可实现并注册驱动；新增功能不修改巨型 service/store/union。
 
-### 步骤 F：产物与客户端彻底迁移（进行中）
+### 步骤 F：产物与客户端彻底迁移（已完成）
 
 - [x] `ArtifactStore` 独立于任务执行，负责 tmp/final、原子配额预留、TTL、启动恢复、引用计数删除和下载句柄生命周期；TaskCenter 只保留任务视图与所有权校验，Kernel 注入独立 `ArtifactStore`。
 - [x] Client 通过 `FileSink` 边收边写；没有流式落盘能力时在开始前拒绝大产物（> 64 MiB），不再把全部 chunk 合并进内存；流式环境经 File System Access API 直接写文件。
@@ -105,6 +105,8 @@ generation 与目标身份的退休、排队取消、fence、drain barrier 已�
 | E Driver SDK v2 与 FeatureModule | 已完成 | API v2（manifest/视图/四驱动/夹具）；`DriverSession.facets` 显式 facet map；SQL 词法/切分引擎迁至 SDK `./sql`（Core 只留分类与策略）；SDK 产出 JS + `.d.ts` + map，exports types 指向 `lib/`，移除源码 type 入口与 data-center paths；SDK 包元数据与信任模型 README（DriverPack 是可信进程内代码，非沙箱）；`test/sdk-package.test.ts` 完成 tarball 空目录安装/注册/类型检查/最小调用；`shared/schemas.ts` 拆为 `shared/schemas/{base,query,result,transaction,catalog,planner,edit,sessions,tasks,workspace,durable}.ts` + barrel，各切片 schema 挂到 `FeatureModule.schema`；Host `features/` 按切片拆出 query/result/transaction/catalog/planner/sessions/edit 模块并由组合根注入 `FeatureRegistry`（`requiredIds` 取代目录硬编码），每个切片声明所拥有的 RPC 路由；sessions 从 `CatalogService` 独立为 `SessionAdminService`；新增 `shared/features.ts` 为 feature id 唯一目录，Host 门禁与 Client 视图全部引用 `FEATURE_SLICES` 常量，`assertSupported`/`isSupported` 参数收窄为 `CoreFeatureId`；新增 R15 门禁禁止裸 feature id 字面量；删除 `resultViewRegistry` 模块级单例改为 Workbench 实例注入；`test/feature-modules.test.ts` 校验共享目录、切片定义、切片 schema、SDK 契约路径与 RPC 路由所有权一致及注册表注入隔离 | 305 测试中 299 通过、6 真库跳过；verify 全通过；tarball 测试通过（含严格 tsc 与契约套件）；client bundle 895,865 B（超预警线、低于 900 KiB 硬线） |
 | F 产物与客户端彻底迁移 | 已完成 | F1 独立 `ArtifactStore`：tmp→final 原子发布、写入前同步字节预留（committed + reserved 不超总配额）、abort 释放预留并删除 tmp、启动恢复清理 `*.tmp`/无主文件并剔除缺失/过期/损坏产物、TTL 过期清理、下载句柄引用计数（删除立即拒绝新下载、最后一个句柄关闭后 unlink）；TaskCenter 改为经 ArtifactStore 写入/下载/删除/恢复，Kernel 注入 `artifacts`。F2 Client `FileSink`：流式 sink 逐 chunk 落盘（File System Access API）；无流式能力且产物超过 64 MiB 时在下载 RPC 开始前拒绝；字节数不一致或异常时 abort sink；Workbench 默认注入浏览器 FileSink 工厂。F3 Commands 层：`client/commands/` 提供 connections（save/test/remove/export/import，含 reload/select/notify 跨 store 协调）、table-edit（loadRows 运行+取消+结果释放、previewBatch、apply）、catalog（DDL/例程/搜索/服务器会话）、bindings、history；由 `createWorkbenchStores` 组合注入 `WorkbenchContext.commands`；ManifestForm / ConnectionSidebar / TableDataEditor / ConnectionDetail / AiPanel / HistoryPanel / TasksPanel / ObjectSearchBox 不再直连生成 API（TaskStore 新增 `getTask`）；新增 R16 门禁。F4 Host revision watch：`api.watchControl(afterSeq, signal)` 流与 `controlInvalidationEventSchema`；`TerminalProcessor.watch` 基于 EventJournal 支持续传与 `events-resync-required + minSeq`；修复 StateUnitOfWork 提交后未唤醒 DurableOutbox/TerminalProcessor 的链路（UoW.subscribe → 立即 drain）；Client `createControlWatch` 单循环负责游标/resync/重连，`workbenchStores` 按 connection/credential/catalog/task 事件合并刷新连接/会话/目录/任务；删除会话 10 s 轮询与任务 1 s 轮询。F5 客户端拆包：`client/chunk-loader.ts`+`useChunk` 相对主脚本 URL 注入 `lib/client-chunks/{workbench,editor,i18n-en,exporters}.js`（复用 `require`、去重缓存、保留 query 串、失败可重试）；shell 首次打开工作台加载 workbench 块，首个 SQL 标签加载 editor/CodeMirror 块，`apply` 前加载英文词典块，首次本地导出加载 exporters/fflate 块；`check-manifest` 对主入口与每个块分别校验加载器契约与硬预算 | 328 测试中 322 通过、6 真库跳过；verify 全通过；`test/control-watch.test.ts` 覆盖 Host 事件流与中止结束、淘汰后 minSeq 恢复、Client 断流重连与 resync 续传；`test/client-chunks.test.ts` 覆盖相对 URL/query 透传、缓存与并发去重、脚本注入 require、构建产物工厂注册；F5 预算：shell 92,426 B（hard 128 KiB）/ workbench 287,123 B（hard 340 KiB）/ editor 468,811 B（hard 512 KiB）/ i18n-en 76,208 B（hard 96 KiB）/ exporters 20,622 B（hard 32 KiB） |
 | G 数据能力、工程门禁与交付 | 已完成（真库矩阵待环境） | 已完成 G1 终态发布可等待可恢复、G2 运行时驱动输出边界与虚拟时间故障矩阵、G3 Application → Runtime 端口化与 R17/R18/R19 架构门禁、G4 结构化 traceId 全链透传、G5 SQLite planner（真实 SQLite 引擎验证）、G6 死代码与过时文档清理（`noUnusedLocals` 门禁）、G7 Oracle / OceanBase-Oracle 统一估计计划路径（OB-Oracle 按 Oracle 模式启用，待真库复核）、G8 PostgreSQL 服务端游标续取（`pg-cursor` 命名 portal，替换 `LIMIT/OFFSET` 重查）、G9 浏览器 E2E（真实无头 Chromium + 生产构建产物 + 最小 DSH ModuleLoader/Cordis/Remote 壳）、G10 内存/并发/配额长测（修复 WorkScheduler 空队列组、ConnectionSessions epoch、TaskCenter 终态任务三处无界增长）；剩余且仅剩外部环境项：六类真库矩阵复核（OceanBase 两种模式真租户、PostgreSQL 真库游标、Oracle 真库，需设置 `DC_*_URL`）。明细见文末「步骤 G 分批进展」 | 361 测试中 355 通过、6 真库跳过；verify 全通过；`test:e2e:browser` 1/1 通过；G1 `terminal-publication` 4/4、G2 `runtime-fault-matrix` 13/13、G3 `check-architecture` R17/R18/R19 通过、G4 `trace-propagation` 4/4、G5 `drivers/sqlite` 12/12、G6 `tsc --noUnusedLocals` 通过、G7 `drivers/oracle` 23/23、G8 `postgres-session` 15/15 + `postgres-driver` 16/16、G9 `test:e2e:browser` 1/1、G10 `runtime-longrun` 6/6 |
+
+> **历史批次说明**：上表 F/G 行保留各提交当时的测试数与体积。F5/G9 明细中的自制 `client-chunks` / `currentScript` URL 推导已经被 G11 完整删除并由 DSH 原生包内 chunk（`lib/client.{workbench,editor,i18n-en,exporters}.js` + scoped `require.async`）取代；现行实现与验证以 G11 和步骤 H 为准，不再存在旧加载路径。
 
 ### 步骤 G 分批进展（明细）
 
@@ -207,3 +209,14 @@ generation 与目标身份的退休、排队取消、fence、drain barrier 已�
 - 验证：全量校验与真实无头 Chromium E2E 通过；重新 stage 后在 DSH Desktop 中打开数据库工作台，确认 Workbench、CodeMirror 与懒加载块均正常。
 
 **步骤 G 收尾状态**：G1–G11 全部完成；仅剩需要外部数据库环境的六类真库矩阵复核（`DC_MYSQL_URL` / `DC_PG14_URL` / `DC_PG17_URL` / `DC_ORACLE_URL` / `DC_OB_URL` / `DC_OB_ORACLE_URL`），未设置的变量在测试中显式 skip。其中 OceanBase-Oracle 计划路径按 Oracle 模式启用，待有租户环境后复核。
+
+**步骤 H 审核整改收口（已完成代码与自动验证）**
+
+- 凭据原子切换：`ConnectionRecord.credentialKeys` 保存 Host-only 当前 key；control 域新增持久化 `credentialIntents`。保存先登记 intent，再写新 key，连接记录提交时同一次 UoW 写切换引用并移除 intent，旧 key 由提交后的 outbox GC。记录提交失败不再删除或覆盖旧连接仍引用的凭据；启动与周期 sweep 清理崩溃遗留 key。
+- 任务终态单写：`TaskCenter` 创建前先持久化 queued 快照，写失败不留幽灵任务；终态先写完整 `TaskView` 到持久 outbox，`TerminalProcessor` handler 再重试落盘 tasks 域并写审计，消除“产物已发布但终态记录丢失”。
+- Outbox 自愈：handler 失败、ack 失败或失败元数据写入失败都不会让 lane 停摆；统一按调度器退避重试，handler 具有硬 deadline，后者超时后重试幂等交付。
+- 审批最终门禁：`AgentExecutionGuard` 在 Query/Explain 进入运行时前再次核对当前 session binding role、policy revision 与完整 credential/options/namespace generation；consume 到 start 之间的漂移返回 `approval-stale`。
+- 运行时环境贯通：catalog、session admin、edit、explain、capability、connection、binding、query、agent manifest 均使用注入 clock/random/scheduler；新增 R20 门禁禁止 Host 应用/运行时直接使用 `AbortSignal.timeout`、`Date.now` 或原生 `setTimeout/setInterval`（`DeadlineScheduler` 与仓储隔离构造默认值白名单除外）。
+- 有界资源：编辑预览不再持有明文 `ResolvedConnection`，保留字段仅为最小目标坐标，并接入周期 sweep 与数量上限；删除连接清除 catalog epoch；transaction journal owner 随事件淘汰递减；zombie 句柄保留上限 64，诊断仍报告累计数；续取 chunk 校验行宽，违规按 `protocol` 销毁会话；`RuntimeKernel.open` 半初始化失败走完整 shutdown 回滚。
+- 真库矩阵从浅层 connect/SELECT 扩展为每个目标验证三批续取与同会话复用、对象/结构、probe 可用的 plan/routines/search/sessions，以及事务 commit/rollback。2026-12-23 在本机 Docker 上 MySQL 8.4.13、PostgreSQL 17、Oracle Free 23ai 扩展矩阵通过；PostgreSQL 14、OceanBase MySQL、OceanBase Oracle 因对应环境未设置保持显式 skip。
+- 本批验证：`npm run verify` 371 测试中 365 通过 / 6 真库 skip，build、strict typecheck、R1–R20 架构门禁、manifest/分项预算全部通过；专项覆盖凭据提交失败与崩溃恢复、任务初次/终态写失败、outbox fail 元数据写失败、handler 悬挂、consume 后目标漂移、虚拟时钟应用 deadline、journal eviction 等失败模式。
