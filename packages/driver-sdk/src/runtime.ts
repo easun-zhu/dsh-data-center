@@ -125,18 +125,29 @@ export interface EditFacet {
   build(request: EditBuildRequest): Promise<EditPlan>
 }
 
-export interface DriverSession {
-  probe(signal: AbortSignal): Promise<ProbeResult>
-  execute(request: ExecuteRequest): Promise<StatementOutcome>
-  /** Truly stops the executing statement; idempotent. Unconfirmed cancellation invalidates the session. */
-  cancel(reason: 'user' | 'timeout' | 'target-invalidated' | 'shutdown' | 'client-disconnected'): Promise<void>
-  close(): Promise<void>
+/**
+ * Explicit feature facet map of one session. A driver fills exactly the facets it implements;
+ * an absent key means that facet is not offered. Core maps every feature id (including the
+ * sub-features of a facet, such as `catalog.ddl`) to one entry here, so a feature can never be
+ * reached through an ad-hoc property on the session object.
+ */
+export interface DriverSessionFacets {
   readonly continuation?: ContinuationFacet
   readonly transaction?: TransactionFacet
   readonly catalog?: CatalogFacet
   readonly planner?: PlannerFacet
   readonly sessions?: SessionAdminFacet
   readonly edit?: EditFacet
+}
+
+export interface DriverSession {
+  probe(signal: AbortSignal): Promise<ProbeResult>
+  execute(request: ExecuteRequest): Promise<StatementOutcome>
+  /** Truly stops the executing statement; idempotent. Unconfirmed cancellation invalidates the session. */
+  cancel(reason: 'user' | 'timeout' | 'target-invalidated' | 'shutdown' | 'client-disconnected'): Promise<void>
+  close(): Promise<void>
+  /** The only surface feature facets are read from. */
+  readonly facets: DriverSessionFacets
 }
 
 export interface ProductRuntime {
@@ -160,7 +171,7 @@ export function validateManifest(manifest: DriverManifest, knownFeatureIds: Read
     for (const issue of parsed.error.issues) issues.push({ path: issue.path.join('.') || '<root>', message: issue.message })
     return issues
   }
-  if (manifest.apiVersion !== 1) issues.push({ path: 'apiVersion', message: `Unsupported driver API version ${String(manifest.apiVersion)}.` })
+  if (manifest.apiVersion !== 2) issues.push({ path: 'apiVersion', message: `Unsupported driver API version ${String(manifest.apiVersion)}; this SDK implements apiVersion 2.` })
   if (!/^[a-z][a-z0-9-]*$/.test(manifest.id)) issues.push({ path: 'id', message: 'Driver id must be a lower-case hyphenated identifier.' })
   if (manifest.products.length === 0) issues.push({ path: 'products', message: 'A DriverPack must declare at least one product.' })
   const productIds = new Set<string>()
@@ -194,6 +205,13 @@ export function validateManifest(manifest: DriverManifest, knownFeatureIds: Read
 export interface FeatureDefinition {
   readonly id: string
   readonly description?: string
+  /** Every product of an installed DriverPack must declare this feature available. */
+  readonly required?: boolean
+  /**
+   * The session facet that implements the feature (`session.facets[facet]`); absent for the two
+   * base session methods (`query.execute`, `query.cancel`). Contract checks and docs derive from it.
+   */
+  readonly facet?: keyof DriverSessionFacets
   readonly validateLimits?: (limits: JsonValue | undefined) => string | undefined
 }
 
@@ -208,6 +226,8 @@ export class FeatureRegistry {
   get(id: string): FeatureDefinition | undefined { return this.#definitions.get(id) }
   ids(): ReadonlySet<string> { return new Set(this.#definitions.keys()) }
   list(): readonly FeatureDefinition[] { return Object.freeze([...this.#definitions.values()]) }
+  /** Feature ids every product must declare available, in registration order. */
+  requiredIds(): readonly string[] { return this.list().filter((definition) => definition.required === true).map((definition) => definition.id) }
   validateDeclaration(product: ProductManifest): string[] {
     const problems: string[] = []
     for (const [key, declared] of Object.entries(product.features)) {

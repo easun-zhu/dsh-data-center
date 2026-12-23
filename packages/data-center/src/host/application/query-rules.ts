@@ -1,11 +1,12 @@
 /**
- * Pure SQL rules shared by manual execution, Agent tools and prepared approval: splitting
- * (shared/sql-boundaries), lexical classification, read-only gates and AI policy. No product ids
- * appear here; all lexical facts come from the product's SqlAuthoringProfile.
+ * Pure SQL policy shared by manual execution, Agent tools and prepared approval: lexical
+ * classification, read-only gates and AI policy. Splitting and lexical scanning come from the
+ * Driver SDK's product-neutral scanner; every lexical fact comes from the product's
+ * SqlAuthoringProfile. Permission decisions stay here; product vocabulary never appears.
  */
 import type { SqlAuthoringProfile, StatementCategory } from '@dsh-data-center/driver-sdk/wire'
 import type { AiPolicySettings, RiskLevel } from '../../shared/types.ts'
-import { SqlBoundaryError, scanComment, scanQQuote, scanLexicalRun, splitSqlBoundaries } from '../../shared/sql-boundaries.ts'
+import { SqlBoundaryError, scanComment, scanQQuote, scanLexicalRun, splitSqlBoundaries } from '@dsh-data-center/driver-sdk/sql'
 import { DomainError } from '../errors.ts'
 
 export interface SqlSlice {
@@ -274,7 +275,7 @@ export function classifySql(profile: SqlAuthoringProfile, sql: string): SqlClass
 /**
  * Splits on top-level statement separators while respecting strings, quoted identifiers, comments,
  * dollar quotes, Oracle q-quotes and parentheses; blocks and routine bodies are one piece (see
- * shared/sql-boundaries). Text whose boundaries cannot be known is rejected, never split at a guess.
+ * the SDK's SQL scanner). Text whose boundaries cannot be known is rejected, never split at a guess.
  */
 export function splitSql(sql: string, profile: SqlAuthoringProfile): SqlSlice[] {
   let ranges

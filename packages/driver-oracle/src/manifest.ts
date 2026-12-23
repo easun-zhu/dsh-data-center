@@ -108,7 +108,7 @@ function product(id: OracleProductId, label: ProductManifest['label'], descripti
 }
 
 export const oracleManifest: DriverManifest = {
-  apiVersion: 1,
+  apiVersion: 2,
   id: 'oracledb' as DriverManifest['id'],
   version: '1.0.0',
   label: zh('Oracle Thin / OceanBase Oracle'),

@@ -15,7 +15,12 @@ for (const dir of packages) {
   if (typeof pkg.name !== 'string' || typeof pkg.version !== 'string') problems.push(`${dir}: package name/version missing`)
   for (const [key, target] of Object.entries(pkg.exports ?? {})) {
     if (key === './package.json' || String(target).includes('*')) continue
-    if (typeof target === 'string' && !existsSync(join(dir, target))) problems.push(`${dir}: export ${key} → missing ${target}`)
+    const targets = typeof target === 'string' ? { default: target } : target
+    for (const [condition, value] of Object.entries(targets)) {
+      if (typeof value !== 'string') continue
+      if (!existsSync(join(dir, value))) problems.push(`${dir}: export ${key}.${condition} → missing ${value}`)
+      if (/^\.\/src\//.test(value)) problems.push(`${dir}: export ${key}.${condition} points at repository source ${value}; publish built files only`)
+    }
   }
   for (const item of pkg.files ?? []) if (!existsSync(join(dir, item))) problems.push(`${dir}: files entry missing: ${item}`)
   if (dir !== 'packages/driver-sdk') {

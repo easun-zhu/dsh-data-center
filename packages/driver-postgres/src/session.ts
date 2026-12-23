@@ -1,6 +1,6 @@
 /** The single-connection PostgreSQL session: execute, offset continuation, cancel, transactions, probe. */
 import type {
-  CatalogFacet, ContinuationFacet, ContinueRequest, DriverSession, EditFacet, ExecuteRequest, PlannerFacet, ProbeResult,
+  CatalogFacet, ContinuationFacet, ContinueRequest, DriverSession, DriverSessionFacets, EditFacet, ExecuteRequest, PlannerFacet, ProbeResult,
   RowsChunk, SessionAdminFacet, StatementOutcome, TransactionFacet,
 } from '@dsh-data-center/driver-sdk/runtime'
 import { deriveFeatureStates, isDriverError, raceAbort, sameStatement, transactionEffect } from '@dsh-data-center/driver-sdk/runtime'
@@ -66,6 +66,7 @@ export class PostgresSession implements DriverSession {
   readonly planner: PlannerFacet
   readonly sessions: SessionAdminFacet
   readonly edit: EditFacet
+  readonly facets: DriverSessionFacets
   readonly #client: PostgresClientLike
   readonly #pid: number
   readonly #access: 'read-only' | 'read-write'
@@ -125,6 +126,10 @@ export class PostgresSession implements DriverSession {
     this.planner = createPlannerFacet(runner)
     this.sessions = createSessionAdminFacet(runner, this.#pid)
     this.edit = postgresEditFacet
+    this.facets = {
+      continuation: this.continuation, transaction: this.transaction, catalog: this.catalog,
+      planner: this.planner, sessions: this.sessions, edit: this.edit,
+    }
     this.#client.on('error', (error: unknown) => { this.#fatalError = error })
   }
 

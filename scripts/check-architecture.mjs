@@ -161,7 +161,7 @@ for (const dir of drivers) {
     for (const match of text.matchAll(/(?:from\s*|import\s*\(\s*|require\s*\(\s*)['"]([^'"]+)['"]/g)) {
       const spec = match[1]
       if (spec.startsWith('node:')) continue
-      if (spec === '@dsh-data-center/driver-sdk' || /^@dsh-data-center\/driver-sdk\/(wire|cells|runtime|contract)$/.test(spec)) continue
+      if (spec === '@dsh-data-center/driver-sdk' || /^@dsh-data-center\/driver-sdk\/(wire|cells|runtime|contract|sql)$/.test(spec)) continue
       if (spec.startsWith('.') && !/\.\.\/\.\.\//.test(spec)) continue
       if (/data-center|packages\/driver-/.test(spec) || /^@dsh-data-center\/driver-(?!sdk)/.test(spec)) problems.push(`${show(file)}: DriverPack imports core or another DriverPack (${spec})`)
       else if (/^@deepseek-ai\/dsh-(?:storage|tools|typert|client|credentials|storage-domain)/.test(spec)) problems.push(`${show(file)}: DriverPack imports a DSH Host/Client implementation (${spec})`)

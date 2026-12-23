@@ -1,7 +1,8 @@
 /**
- * Statement boundaries — the one splitter shared by the Host (which gates and executes) and the
- * Client (which highlights "current statement"). Pure and product-neutral: every lexical fact comes
- * from the product's SqlAuthoringProfile. No zod, no Host runtime, no DomainError.
+ * SQL lexical facts and statement boundaries — the product-neutral scanner shipped by the Driver
+ * SDK and driven entirely by the DriverPack's `SqlAuthoringProfile`. Both the Host (which gates and
+ * executes) and the Client (which highlights "current statement") consume this one implementation;
+ * permission and policy decisions live in Core. Pure text in, ranges out: no zod, no runtime.
  *
  * Rules:
  * - `;` outside strings, quoted identifiers, comments, dollar quotes, Oracle q-quotes and parentheses
@@ -12,7 +13,7 @@
  * - Text the splitter cannot read with certainty (an unterminated comment or literal, a full-width
  *   `；`) throws `SqlBoundaryError`; callers never fall back to splitting on `;`.
  */
-import type { SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
+import type { SqlAuthoringProfile } from './wire.ts'
 
 export interface SqlStatementRange {
   readonly sql: string

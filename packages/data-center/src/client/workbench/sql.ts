@@ -3,7 +3,7 @@
  * SqlAuthoringProfile (never a product name); the Host still re-splits and gates every submitted text.
  */
 import type { SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
-import { SqlBoundaryError, splitSqlBoundaries } from '../../shared/sql-boundaries.ts'
+import { SqlBoundaryError, splitSqlBoundaries } from '@dsh-data-center/driver-sdk/sql'
 
 export interface StatementRange {
   readonly start: number
@@ -85,7 +85,7 @@ export function lexTokens(sql: string, profile: SqlAuthoringProfile): Token[] {
 }
 
 /**
- * The Host splitter, shared verbatim (shared/sql-boundaries), so "current statement" selects exactly
+ * The Host splitter, shared verbatim through the Driver SDK's SQL scanner, so "current statement" selects exactly
  * what the Host will execute — blocks and routine bodies included. While the user is still typing an
  * unfinished literal the splitter refuses the text; the highlight then falls back to a plain `;` split
  * of the lexer's view, and the Host rejects the text when it is run.

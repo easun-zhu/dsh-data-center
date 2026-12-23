@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { driverId, productId } from '@dsh-data-center/driver-sdk/wire'
 import { DriverCatalog } from '../packages/data-center/src/host/catalog.ts'
-import { createFeatureRegistry } from '../packages/data-center/src/host/features.ts'
+import { createFeatureRegistry } from '../packages/data-center/src/host/features/index.ts'
 import { createFakeDriver } from './helpers/fake-driver.ts'
 
 /**

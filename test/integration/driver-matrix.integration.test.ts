@@ -73,14 +73,14 @@ for (const target of TARGETS) {
       assert.equal(outcome.rows.length, 1)
       assert.equal(firstCellText(outcome), '1')
       assert.equal(outcome.columns.length, 1)
-      if (session.catalog !== undefined) {
-        const namespaces = await session.catalog.namespaces(new AbortController().signal)
+      if (session.facets.catalog !== undefined) {
+        const namespaces = await session.facets.catalog.namespaces(new AbortController().signal)
         assert.ok(Array.isArray(namespaces))
         // The object query includes the optional comment / rowsEstimate metadata: exercise it against
         // the real server so a bad catalog SQL fails here instead of only in the driver's mock.
         const pick = namespaces.find((namespace) => namespace.isDefault === true) ?? namespaces[0]
         if (pick !== undefined) {
-          const objects = await session.catalog.objects([pick.name], new AbortController().signal)
+          const objects = await session.facets.catalog.objects([pick.name], new AbortController().signal)
           assert.ok(Array.isArray(objects))
           for (const object of objects) {
             assert.equal(typeof object.name, 'string')
@@ -89,9 +89,9 @@ for (const target of TARGETS) {
           }
         }
       }
-      if (session.transaction !== undefined) {
-        await session.transaction.begin(new AbortController().signal)
-        await session.transaction.rollback(new AbortController().signal)
+      if (session.facets.transaction !== undefined) {
+        await session.facets.transaction.begin(new AbortController().signal)
+        await session.facets.transaction.rollback(new AbortController().signal)
       }
     } finally {
       await session.close().catch(() => undefined)

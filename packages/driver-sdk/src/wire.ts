@@ -1,5 +1,5 @@
 /**
- * Serialisable public contracts of dsh-data-center's Driver SDK (apiVersion 1).
+ * Serialisable public contracts of dsh-data-center's Driver SDK (apiVersion 2).
  *
  * Nothing here imports a Host or Client implementation. Core, drivers and the browser compile the
  * same definitions; every persisted and transported shape is validated by the zod schema exported
@@ -525,7 +525,7 @@ export interface ProductManifest {
   readonly defaultOptions?: JsonObject
 }
 export interface DriverManifest {
-  readonly apiVersion: 1
+  readonly apiVersion: 2
   readonly id: DriverId
   readonly version: string
   readonly label: LocalizedText
@@ -537,7 +537,7 @@ export const productManifestSchema = z.object({
   authoring: sqlAuthoringProfileSchema, features: z.record(z.string(), declaredFeatureSchema), defaultOptions: jsonObjectSchema.optional(),
 }) as unknown as z.ZodType<ProductManifest>
 export const driverManifestSchema = z.object({
-  apiVersion: z.literal(1), id: z.string().min(1), version: z.string().min(1),
+  apiVersion: z.literal(2), id: z.string().min(1), version: z.string().min(1),
   label: localizedTextSchema, products: z.array(productManifestSchema),
 }) as unknown as z.ZodType<DriverManifest>
 

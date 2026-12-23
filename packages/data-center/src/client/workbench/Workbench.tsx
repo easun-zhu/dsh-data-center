@@ -21,6 +21,8 @@ import { ErrorBoundary } from './ErrorBoundary.tsx'
 import { fallbackContextMenu, type OpenContextMenu, type UseContextMenuLike } from './context-menu.ts'
 import { ConfirmDialog } from './ui.tsx'
 import { useConnectionMenu, useWorkbenchRuntime } from './workbench-hooks.ts'
+import { createResultViewRegistry, type ResultViewRegistry } from './resultViewRegistry.ts'
+import { registerBuiltinResultViews } from './result-views.tsx'
 
 export interface WorkbenchProps {
   readonly api: DatabaseApi
@@ -52,12 +54,19 @@ export function Workbench(props: WorkbenchProps): ReactNode {
   const confirm = useStoreSelector(stores.ui.store, (state) => state.confirm)
   const configError = useStoreSelector(stores.preferences.store, (state) => state.configError)
   const contextMenu = useContextMenu?.() ?? fallbackContextMenu(openContextMenu)
+  // The result-view registry belongs to this workbench instance: contributions are registered
+  // once here and die with the component, never in a module-level singleton shared across mounts.
+  const resultViews = useMemo<ResultViewRegistry>(() => {
+    const registry = createResultViewRegistry()
+    registerBuiltinResultViews(registry)
+    return registry
+  }, [])
   const ai = useMemo(() => createAiIntegration({
     editor: stores.editor, connections: stores.connections, preferences: stores.preferences, ui: stores.ui,
     ...(renderSlot === undefined ? {} : { renderSlot }), ...(SessionProvider === undefined ? {} : { SessionProvider }),
     ...(sessionServices === undefined ? {} : { sessionServices }), ...(report === undefined ? {} : { report }),
   }), [stores, renderSlot, SessionProvider, sessionServices, report])
-  const context = useMemo<WorkbenchContextValue>(() => ({ api, stores, contextMenu, ai }), [api, stores, contextMenu, ai])
+  const context = useMemo<WorkbenchContextValue>(() => ({ api, stores, contextMenu, ai, resultViews }), [api, stores, contextMenu, ai, resultViews])
   useConnectionMenu(stores)
   useWorkbenchRuntime(stores)
 

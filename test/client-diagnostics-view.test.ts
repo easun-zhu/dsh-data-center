@@ -20,7 +20,7 @@ const view: DiagnosticsView = {
   },
   config: { limits: {}, ranges: {}, source: 'config' },
   drivers: {
-    apiVersion: 1,
+    apiVersion: 2,
     packs: [
       { id: 'postgres', version: '1.2.3', label: { zh: 'PostgreSQL 驱动', en: 'PostgreSQL driver' }, products: [product('pg', { zh: 'PostgreSQL', en: 'PostgreSQL' }), product('pg-legacy', {})] },
       { id: 'mysql', version: '8.0.0', label: {}, products: [] },
@@ -68,7 +68,7 @@ test('driver rows list id, version, the zh label (falling back to the id) and th
     { id: 'postgres', version: '1.2.3', label: 'PostgreSQL 驱动', products: 'PostgreSQL、pg-legacy' },
     { id: 'mysql', version: '8.0.0', label: 'mysql', products: '' },
   ])
-  assert.deepEqual(diagnosticsRows({ ...view, drivers: { apiVersion: 1, packs: [] } }).drivers, [])
+  assert.deepEqual(diagnosticsRows({ ...view, drivers: { apiVersion: 2, packs: [] } }).drivers, [])
 })
 
 function deferred<T>() {

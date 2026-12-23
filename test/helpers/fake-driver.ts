@@ -6,7 +6,7 @@
 import { buildSimpleEdit, type EditDialectHooks } from '@dsh-data-center/driver-sdk/runtime'
 import type {
   CatalogFacet, ConnectionDraft, ConnectRequest, ContinueRequest, DialectRuntime, DriverContribution, DriverError,
-  DriverManifest, DriverSession, EditBuildRequest, EditPlan, ExecuteRequest, PlanOutcome, ProbeResult, ProductRuntime,
+  DriverManifest, DriverSession, DriverSessionFacets, EditBuildRequest, EditPlan, ExecuteRequest, PlanOutcome, ProbeResult, ProductRuntime,
   RowsChunk, ServerSession, SessionAdminFacet, StatementOutcome, TransactionFacet, ValueCodec,
 } from '@dsh-data-center/driver-sdk/runtime'
 import type { CellValue, ColumnMetadata, ObjectDescription, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
@@ -56,7 +56,7 @@ export interface FakeDriverState {
 export function createFakeDriver(productId = 'fake', behavior: FakeBehavior = {}): FakeDriverState {
   const runtime = new FakeRuntime(productId, behavior)
   const manifest: DriverManifest = {
-    apiVersion: 1, id: 'fake' as never, version: '1.0.0', label: { zh: '测试驱动', en: 'Fake driver' },
+    apiVersion: 2, id: 'fake' as never, version: '1.0.0', label: { zh: '测试驱动', en: 'Fake driver' },
     products: [{
       id: productId as never, label: { zh: '测试产品', en: 'Fake product' }, namespaces: [{ key: 'database', label: '数据库' }],
       fields: [
@@ -157,6 +157,7 @@ export class FakeSession implements DriverSession {
   readonly planner
   readonly edit
   readonly sessions: SessionAdminFacet
+  readonly facets: DriverSessionFacets
   readonly killed: (string | number)[]
 
   constructor(request: ConnectRequest, productId: string, behavior: FakeBehavior, killed: (string | number)[] = []) {
@@ -211,6 +212,10 @@ export class FakeSession implements DriverSession {
         { id: 42, user: 'other', host: 'db.local', namespace: 'app', command: 'Query', elapsedSeconds: 12, state: 'running', statement: 'SELECT * FROM items', self: false },
       ])],
       kill: async (id) => { if (behavior.killSessionError !== undefined) throw behavior.killSessionError; this.killed.push(id) },
+    }
+    this.facets = {
+      continuation: this.continuation, transaction: this.transaction, catalog: this.catalog,
+      planner: this.planner, sessions: this.sessions, edit: this.edit,
     }
   }
   dialect() { return (this as unknown as { _dialect?: DialectRuntime })._dialect }

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { validateManifest, type ContinueRequest, type DriverContribution, type EditBuildRequest } from '@dsh-data-center/driver-sdk/runtime'
-import { runContractSuite } from '../../packages/driver-sdk/src/contract.ts'
+import { runContractSuite } from '@dsh-data-center/driver-sdk/contract'
 import { driverId, productId, type CellValue, type ColumnMetadata, type ObjectDescription, type ProductManifest } from '@dsh-data-center/driver-sdk/wire'
 import { oracleManifest } from '../../packages/driver-oracle/src/manifest.ts'
 import { apply, contribution, inject, name } from '../../packages/driver-oracle/src/index.ts'
@@ -20,7 +20,7 @@ const int64 = (value: string): CellValue => ({ kind: 'int64', value })
 const dec = (value: string): CellValue => ({ kind: 'decimal', value })
 
 test('manifest: first-party Oracle DriverPack with both products', () => {
-  assert.equal(oracleManifest.apiVersion, 1)
+  assert.equal(oracleManifest.apiVersion, 2)
   assert.equal(oracleManifest.id, 'oracledb')
   assert.equal(oracleManifest.version, '1.0.0')
   assert.deepEqual(oracleManifest.products.map((product) => product.id), ['oracle', 'oceanbase-oracle'])

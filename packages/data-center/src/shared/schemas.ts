@@ -62,7 +62,7 @@ export const connectionTestResultSchema = z.object({
 }) as unknown as z.ZodType<T.ConnectionTestResult>
 const localizedText = localizedTextSchema
 export const driverCatalogViewSchema = z.object({
-  apiVersion: z.literal(1),
+  apiVersion: z.literal(2),
   packs: z.array(z.object({ id: z.string(), version: z.string(), label: localizedText, products: z.array(z.object({
     manifest: z.object({
       id: z.string(), label: localizedText, description: localizedText.optional(), namespaces: z.array(z.object({ key: z.string(), label: localizedText })),

@@ -21,12 +21,7 @@ export interface SessionOperations {
 }
 
 export function sessionOperations(session: DriverSession): SessionOperations {
-  const continuation = session.continuation
-  const transaction = session.transaction
-  const catalog = session.catalog
-  const planner = session.planner
-  const sessions = session.sessions
-  const edit = session.edit
+  const { continuation, transaction, catalog, planner, sessions, edit } = session.facets
   return {
     probe: (signal) => session.probe(signal),
     ...(continuation === undefined ? {} : {

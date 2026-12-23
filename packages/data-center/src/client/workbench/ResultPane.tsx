@@ -13,8 +13,7 @@ import { useWorkbench } from './bridge.ts'
 import { useTargetSnapshot } from './catalog-hooks.ts'
 import { featureReason, isSupported, manifestFor, missingRequiredNamespace } from './helpers.ts'
 import { HistoryPanel } from './HistoryPanel.tsx'
-import { collectResultItems, parseResultViewId, resultViewId, resultViewRegistry, type ResultViewActions, type ResultViewContext } from './resultViewRegistry.ts'
-import { registerBuiltinResultViews } from './result-views.tsx'
+import { collectResultItems, parseResultViewId, resultViewId, type ResultViewActions, type ResultViewContext } from './resultViewRegistry.ts'
 import { executeDisabledReason, targetBinding } from './target-binding.ts'
 import { TasksPanel } from './TasksPanel.tsx'
 import { isRunLive } from './view-model.ts'
@@ -28,12 +27,11 @@ const NO_DISMISSED: ReadonlySet<string> = new Set()
 interface Choice { readonly runId: RunId | undefined; readonly key: string | undefined; readonly dismissed: ReadonlySet<string> }
 
 export function ResultPane(): ReactNode {
-  const { stores } = useWorkbench()
+  const { stores, resultViews } = useWorkbench()
   const { editor, runs, results, ui, preferences, tasks, connections, catalog } = stores
   const [insertTable, setInsertTable] = useState<string | undefined>(undefined)
   const [insertTableName, setInsertTableName] = useState('')
   const [rowsPerInsertText, setRowsPerInsertText] = useState(String(ROWS_PER_INSERT_DEFAULT))
-  useMemo(() => registerBuiltinResultViews(resultViewRegistry), [])
   const activeSqlTab = useStoreSelector(editor.store, selectActiveSqlTab)
   const tabId = activeSqlTab?.id ?? ''
   const runId = useStoreSelector(runs.store, (state) => (tabId === '' ? undefined : state.runs[tabId]?.runId))
@@ -81,22 +79,22 @@ export function ResultPane(): ReactNode {
     tabId, run: runView, plan, error, running, terminal, statements, results: runResults, fetching, sqlText: activeSqlTab?.text ?? '',
     targetUsable: exportReason === undefined, actions,
   }), [tabId, runView, plan, error, running, terminal, statements, runResults, fetching, activeSqlTab?.text, exportReason, actions])
-  const items = useMemo(() => collectResultItems(resultViewRegistry, ctx), [ctx])
+  const items = useMemo(() => collectResultItems(resultViews, ctx), [resultViews, ctx])
   const visibleTabs = useMemo<readonly TabItem[]>(() => items
     .filter((item) => !current.dismissed.has(resultViewId(item.kind, item.key)))
     .map((item) => ({ id: resultViewId(item.kind, item.key), label: item.label, closeLabel: item.closeLabel, title: item.title, extra: { 'data-dc-view-kind': item.dataKind } })), [items, current.dismissed])
   const visibleKey = current.key !== undefined && visibleTabs.some((tab) => tab.id === current.key) ? current.key : visibleTabs[0]?.id
   const activeItem = items.find((item) => resultViewId(item.kind, item.key) === visibleKey)
-  const activeContribution = visibleKey === undefined ? undefined : parseResultViewId(resultViewRegistry, visibleKey)
+  const activeContribution = visibleKey === undefined ? undefined : parseResultViewId(resultViews, visibleKey)
   const activeResult = activeContribution?.kind === 'result' ? runResults.find((item) => item.info.resultId === activeContribution.key) : undefined
 
   // Keep the result bar (history/tasks/export) reachable on a fresh or empty SQL tab, as the old page did.
   if (tabId === '') return null
   const share = shareOf(resultsShare)
   const onCloseTab = (id: string): void => {
-    const parsed = parseResultViewId(resultViewRegistry, id)
+    const parsed = parseResultViewId(resultViews, id)
     const item = parsed === undefined ? undefined : items.find((candidate) => candidate.kind === parsed.kind && candidate.key === parsed.key)
-    const contribution = parsed === undefined ? undefined : resultViewRegistry.get(parsed.kind)
+    const contribution = parsed === undefined ? undefined : resultViews.get(parsed.kind)
     if (item !== undefined && contribution?.close !== undefined) contribution.close(item, ctx)
     else setChoice({ ...current, dismissed: new Set([...current.dismissed, id]) })
     if (visibleKey === id) setChoice({ ...current, key: visibleTabs.find((tab) => tab.id !== id)?.id })
@@ -166,7 +164,7 @@ export function ResultPane(): ReactNode {
       {noResultView && !running && runResults.length === 0 && plan === undefined && error === undefined && <div className="dc-muted" style={{ padding: '6px 10px', flex: 'none' }}>{t('没有可显示的结果。')}</div>}
       {!noResultView && (
         <div {...panelProps(visibleKey)} style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }} data-dc-result-panel={visibleKey}>
-          {resultViewRegistry.get(activeContribution.kind)?.render(activeItem, ctx)}
+          {resultViews.get(activeContribution.kind)?.render(activeItem, ctx)}
         </div>
       )}
     </>

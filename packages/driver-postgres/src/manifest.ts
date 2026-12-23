@@ -103,7 +103,7 @@ export const postgresProduct: ProductManifest = {
 }
 
 export const manifest: DriverManifest = {
-  apiVersion: 1,
+  apiVersion: 2,
   id: driverId(DRIVER_ID),
   version: DRIVER_VERSION,
   label: { zh: 'PostgreSQL 驱动', en: 'PostgreSQL driver' },

@@ -1,13 +1,7 @@
 {
   "extends": "../../tsconfig.json",
   "compilerOptions": {
-    "baseUrl": ".",
-    "paths": {
-      "@dsh-data-center/driver-sdk/wire": ["../driver-sdk/src/wire.ts"],
-      "@dsh-data-center/driver-sdk/cells": ["../driver-sdk/src/cells.ts"],
-      "@dsh-data-center/driver-sdk/runtime": ["../driver-sdk/src/runtime.ts"],
-      "@dsh-data-center/driver-sdk/contract": ["../driver-sdk/src/contract.ts"]
-    }
+    "noEmit": true
   },
   "include": ["src"]
 }

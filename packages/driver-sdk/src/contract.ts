@@ -13,7 +13,7 @@ import {
   cellValueSchema, driverErrorSchema, editPlanSchema, namespaceInfoSchema, objectDescriptionSchema, objectInfoSchema, planOutcomeSchema,
   probeResultSchema, routineInfoSchema, routineSourceSchema, rowsChunkSchema, scan, serverSessionSchema, statementOutcomeSchema,
 } from './wire.ts'
-import type { DriverContribution, DriverSession } from './runtime.ts'
+import type { DriverContribution, DriverSession, DriverSessionFacets } from './runtime.ts'
 import { asDriverError, defaultRetryable, isDriverError, validateManifest } from './runtime.ts'
 
 export { defaultRetryable, isDriverError }
@@ -134,15 +134,27 @@ export class ContractViolationError extends Error {
 type FeatureCall = (session: DriverSession, samples: ContractSamples, signal: AbortSignal) => Promise<unknown>
 type FeatureValidate = (value: unknown, label: string) => string[]
 
+/**
+ * Where a feature lives on a session: a base method (`execute`, `cancel`), a facet object under
+ * `session.facets`, or one member method of that facet (for example `facets.catalog.ddl`).
+ */
+export type FeatureSurface =
+  | { readonly kind: 'session'; readonly member: 'execute' | 'cancel' }
+  | { readonly kind: 'facet'; readonly facet: keyof DriverSessionFacets; readonly member?: string }
+
 export interface FeaturePath {
-  /** Session member the feature lives on: a method (`execute`, `cancel`, `catalog.ddl`) or a facet object. */
-  readonly path: string
-  readonly kind: 'method' | 'facet'
+  readonly surface: FeatureSurface
   /** The call that must work (available) or refuse with `unsupported` + `featureId` (unavailable). */
   readonly call: FeatureCall
   /** `always`: called for an available feature without further input; `sample`: only with a harness sample; `never`: presence only. */
   readonly exercise: 'always' | 'sample' | 'never'
   readonly validate: FeatureValidate
+}
+
+/** Human-readable location of a feature surface, used in contract problem reports. */
+export function describeFeatureSurface(surface: FeatureSurface): string {
+  if (surface.kind === 'session') return surface.member
+  return surface.member === undefined ? `facets.${surface.facet}` : `facets.${surface.facet}.${surface.member}`
 }
 
 /** Raised by a feature call that needs a sample the harness did not provide. */
@@ -160,7 +172,7 @@ const sampleOr = <T>(sample: T | undefined, fallback: T): T => sample ?? fallbac
 
 export const FEATURE_PATHS: Readonly<Record<string, FeaturePath>> = Object.freeze({
   'query.execute': {
-    path: 'execute', kind: 'method', exercise: 'sample', validate: (value, label) => checkOutcome(value as StatementOutcome).map((problem) => `${label}: ${problem}`),
+    surface: { kind: 'session', member: 'execute' }, exercise: 'sample', validate: (value, label) => checkOutcome(value as StatementOutcome).map((problem) => `${label}: ${problem}`),
     call: async (session, samples, signal) => {
       const sample = samples.execute ?? { sql: 'SELECT 1' }
       return await session.execute({
@@ -169,39 +181,39 @@ export const FEATURE_PATHS: Readonly<Record<string, FeaturePath>> = Object.freez
       })
     },
   },
-  'query.cancel': { path: 'cancel', kind: 'method', exercise: 'never', validate: booleanResult, call: async (session) => { await session.cancel('user'); return true } },
+  'query.cancel': { surface: { kind: 'session', member: 'cancel' }, exercise: 'never', validate: booleanResult, call: async (session) => { await session.cancel('user'); return true } },
   'result.continue': {
-    path: 'continuation', kind: 'facet', exercise: 'never', validate: checkRowsChunk,
-    call: async (session, _samples, signal) => await session.continuation!.fetch({ maxRows: 1, fetchSize: 1, signal }),
+    surface: { kind: 'facet', facet: 'continuation' }, exercise: 'never', validate: checkRowsChunk,
+    call: async (session, _samples, signal) => await session.facets.continuation!.fetch({ maxRows: 1, fetchSize: 1, signal }),
   },
   'transaction.managed': {
-    path: 'transaction', kind: 'facet', exercise: 'always', validate: booleanResult,
+    surface: { kind: 'facet', facet: 'transaction' }, exercise: 'always', validate: booleanResult,
     call: async (session, _samples, signal) => {
-      await session.transaction!.begin(signal)
-      try { return await session.transaction!.inTransaction() } finally { await session.transaction!.rollback(signal) }
+      await session.facets.transaction!.begin(signal)
+      try { return await session.facets.transaction!.inTransaction() } finally { await session.facets.transaction!.rollback(signal) }
     },
   },
   'catalog.browse': {
-    path: 'catalog', kind: 'facet', exercise: 'always',
+    surface: { kind: 'facet', facet: 'catalog' }, exercise: 'always',
     validate: (value, label) => {
       const { namespaces: spaces, objects } = value as { namespaces: unknown; objects: unknown }
       return [...arrayResult(namespaceInfoSchema)(spaces, `${label}.namespaces`), ...arrayResult(objectInfoSchema)(objects, `${label}.objects`)]
     },
     call: async (session, samples, signal) => ({
-      namespaces: await session.catalog!.namespaces(signal),
-      objects: await session.catalog!.objects(sampleOr(samples.namespace, []), signal),
+      namespaces: await session.facets.catalog!.namespaces(signal),
+      objects: await session.facets.catalog!.objects(sampleOr(samples.namespace, []), signal),
     }),
   },
   'catalog.ddl': {
-    path: 'catalog.ddl', kind: 'method', exercise: 'sample', validate: stringResult,
+    surface: { kind: 'facet', facet: 'catalog', member: 'ddl' }, exercise: 'sample', validate: stringResult,
     call: async (session, samples, signal) => {
       const ref = samples.ddl ?? samples.describe
       if (ref === undefined) throw new SampleRequired()
-      return await session.catalog!.ddl!(ref, signal)
+      return await session.facets.catalog!.ddl!(ref, signal)
     },
   },
   'catalog.routines': {
-    path: 'catalog.routines', kind: 'method', exercise: 'always',
+    surface: { kind: 'facet', facet: 'catalog', member: 'routines' }, exercise: 'always',
     validate: (value, label) => {
       const { routines, source } = value as { routines: unknown; source: unknown }
       return [
@@ -210,46 +222,53 @@ export const FEATURE_PATHS: Readonly<Record<string, FeaturePath>> = Object.freez
       ]
     },
     call: async (session, samples, signal) => {
-      const routines = await session.catalog!.routines!(sampleOr(samples.namespace, []), signal)
+      const routines = await session.facets.catalog!.routines!(sampleOr(samples.namespace, []), signal)
       const ref = samples.routineSource
-      const source = ref === undefined || session.catalog!.routineSource === undefined ? undefined : await session.catalog!.routineSource!(ref, signal)
+      const source = ref === undefined || session.facets.catalog!.routineSource === undefined ? undefined : await session.facets.catalog!.routineSource!(ref, signal)
       return { routines, source }
     },
   },
   'catalog.search': {
-    path: 'catalog.search', kind: 'method', exercise: 'always', validate: arrayResult(objectInfoSchema),
-    call: async (session, samples, signal) => await session.catalog!.search!(samples.search?.text ?? '', samples.search?.namespace, sampleOr(samples.search?.limit, 5), signal),
+    surface: { kind: 'facet', facet: 'catalog', member: 'search' }, exercise: 'always', validate: arrayResult(objectInfoSchema),
+    call: async (session, samples, signal) => await session.facets.catalog!.search!(samples.search?.text ?? '', samples.search?.namespace, sampleOr(samples.search?.limit, 5), signal),
   },
   'planner.estimated': {
-    path: 'planner', kind: 'facet', exercise: 'always', validate: checkPlanOutcome,
-    call: async (session, samples, signal) => await session.planner!.explain(samples.explain ?? 'SELECT 1', { analyze: false, signal }),
+    surface: { kind: 'facet', facet: 'planner' }, exercise: 'always', validate: checkPlanOutcome,
+    call: async (session, samples, signal) => await session.facets.planner!.explain(samples.explain ?? 'SELECT 1', { analyze: false, signal }),
   },
   'planner.analyze': {
-    path: 'planner', kind: 'facet', exercise: 'never', validate: checkPlanOutcome,
-    call: async (session, samples, signal) => await session.planner!.explain(samples.explain ?? 'SELECT 1', { analyze: true, signal }),
+    surface: { kind: 'facet', facet: 'planner' }, exercise: 'never', validate: checkPlanOutcome,
+    call: async (session, samples, signal) => await session.facets.planner!.explain(samples.explain ?? 'SELECT 1', { analyze: true, signal }),
   },
   'session.list': {
-    path: 'sessions', kind: 'facet', exercise: 'always', validate: arrayResult(serverSessionSchema),
-    call: async (session, _samples, signal) => await session.sessions!.list(signal),
+    surface: { kind: 'facet', facet: 'sessions' }, exercise: 'always', validate: arrayResult(serverSessionSchema),
+    call: async (session, _samples, signal) => await session.facets.sessions!.list(signal),
   },
   'session.kill': {
-    path: 'sessions', kind: 'facet', exercise: 'never', validate: booleanResult,
-    call: async (session, _samples, signal) => { await session.sessions!.kill(0, signal); return true },
+    surface: { kind: 'facet', facet: 'sessions' }, exercise: 'never', validate: booleanResult,
+    call: async (session, _samples, signal) => { await session.facets.sessions!.kill(0, signal); return true },
   },
   'data.edit': {
-    path: 'edit', kind: 'facet', exercise: 'sample', validate: (value, label) => checkShape(editPlanSchema, value, label),
+    surface: { kind: 'facet', facet: 'edit' }, exercise: 'sample', validate: (value, label) => checkShape(editPlanSchema, value, label),
     call: async (session, samples) => {
       if (samples.edit === undefined) throw new SampleRequired()
-      return await session.edit!.build(samples.edit)
+      return await session.facets.edit!.build(samples.edit)
     },
   },
 })
 
 /** The session member a feature path points at, or undefined when the driver does not provide it. */
 export function featureMember(session: DriverSession, featurePath: FeaturePath): unknown {
-  const member = featurePath.path.split('.').reduce<unknown>((current, part) => (typeof current === 'object' && current !== null ? (current as Record<string, unknown>)[part] : undefined), session)
-  if (featurePath.kind === 'method') return typeof member === 'function' ? member : undefined
-  return typeof member === 'object' && member !== null ? member : undefined
+  const surface = featurePath.surface
+  if (surface.kind === 'session') {
+    const member = (session as unknown as Record<string, unknown>)[surface.member]
+    return typeof member === 'function' ? member : undefined
+  }
+  const facet = session.facets[surface.facet]
+  if (facet === undefined) return undefined
+  if (surface.member === undefined) return facet
+  const member = (facet as unknown as Record<string, unknown>)[surface.member]
+  return typeof member === 'function' ? member : undefined
 }
 
 export function describeFailure(error: unknown): string {
@@ -288,14 +307,14 @@ async function runContractForProduct(product: ProductManifest, harness: Contract
         if (!facetPresent) { finish(); continue }
         try {
           await featurePath.call(session, samples, signal)
-          finish(`feature "${id}" is declared unavailable but its path (${featurePath.path}) did not refuse`)
+          finish(`feature "${id}" is declared unavailable but its path (${describeFeatureSurface(featurePath.surface)}) did not refuse`)
         } catch (error) {
           if (isDriverError(error) && error.kind === 'unsupported' && error.featureId === id) finish()
           else finish(`feature "${id}" refused with ${describeFailure(error)}; expected DriverError { kind: 'unsupported', featureId: '${id}' }`)
         }
         continue
       }
-      if (!facetPresent) { finish(`feature "${id}" is declared available but the session has no ${featurePath.path}`); continue }
+      if (!facetPresent) { finish(`feature "${id}" is declared available but the session has no ${describeFeatureSurface(featurePath.surface)}`); continue }
       if (state.state === 'unknown') { finish(`probe reports "unknown" for declared feature "${id}"`); continue }
       if (state.state === 'unavailable') {
         finish(...(state.reason === undefined ? [`probe reports an unavailable feature "${id}" without a reason`] : []))

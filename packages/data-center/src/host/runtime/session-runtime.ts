@@ -397,8 +397,8 @@ export class SessionRuntime implements SessionRuntimePort {
     const timeoutMs = Math.max(1, this.#config().query.cancelGraceMs)
     await this.use(lease, async (session) => { await session.continuation?.close() }, { timeoutMs })
   }
-  hasContinuation(lease: Lease): boolean { return this.#state(lease).session.continuation !== undefined }
-  hasTransaction(lease: Lease): boolean { return this.#state(lease).session.transaction !== undefined }
+  hasContinuation(lease: Lease): boolean { return this.#state(lease).session.facets.continuation !== undefined }
+  hasTransaction(lease: Lease): boolean { return this.#state(lease).session.facets.transaction !== undefined }
   dialectOf(lease: Lease) { return this.#state(lease).generation.runtime.dialect }
   valueCodecOf(lease: Lease) { return this.#state(lease).generation.runtime.valueCodec }
   /**

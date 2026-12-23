@@ -78,8 +78,6 @@ export function createResultViewRegistry(): ResultViewRegistry {
   }
 }
 
-export const resultViewRegistry: ResultViewRegistry = createResultViewRegistry()
-
 export function resultViewId(kind: string, key: string | number): string {
   return `${kind}:${key}`
 }

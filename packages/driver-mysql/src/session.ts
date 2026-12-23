@@ -7,7 +7,7 @@ import type {
   RoutineInfo, RoutineSource, RowIdentity, ServerSession, StatementOutcome, UniqueKeyCandidate,
 } from '@dsh-data-center/driver-sdk/wire'
 import type {
-  CatalogFacet, ContinuationFacet, EditFacet, ExecuteRequest, PlannerFacet, SessionAdminFacet,
+  CatalogFacet, ContinuationFacet, DriverSessionFacets, EditFacet, ExecuteRequest, PlannerFacet, SessionAdminFacet,
   TransactionFacet,
 } from '@dsh-data-center/driver-sdk/runtime'
 import { closeWithGrace, compareVersions, deriveFeatureStates, deriveRowIdentity, groupRows, raceAbort, sameStatement } from '@dsh-data-center/driver-sdk/runtime'
@@ -216,6 +216,7 @@ export class MysqlSession {
   readonly planner: PlannerFacet
   readonly sessions: SessionAdminFacet
   readonly edit: EditFacet
+  readonly facets: DriverSessionFacets
 
   constructor(conn: MysqlConnection, config: MysqlConnectConfig, profile: MysqlProductProfile, connectionOptions: ConnectionOptions, deps: MysqlSessionDeps = {}) {
     this.#conn = conn
@@ -268,6 +269,10 @@ export class MysqlSession {
     }
     this.edit = {
       build: async (request) => buildEdit(request),
+    }
+    this.facets = {
+      continuation: this.continuation, transaction: this.transaction, catalog: this.catalog,
+      planner: this.planner, sessions: this.sessions, edit: this.edit,
     }
   }
 

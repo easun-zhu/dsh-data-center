@@ -28,7 +28,7 @@ test('@connection source filters connections, drills namespaces, and binds the p
     listNamespaces: async () => ({ items: ['main', 'analytics'] }),
     listObjects: async () => ({ items: [] }),
     describeObject: async () => { throw new Error('unused') },
-    listDrivers: async () => ({ apiVersion: 1, packs: [] }),
+    listDrivers: async () => ({ apiVersion: 2, packs: [] }),
     bindSession: async (input: SessionBindingInput) => {
       inputs.push(input)
       const record: SessionBindingRecord = { schemaVersion: 1, sessionId: input.sessionId, connectionId: input.connectionId, namespace: input.namespace ?? [], role: input.role ?? (bindings.some((b) => b.role === 'primary') ? 'comparison' : 'primary'), boundAt: 1 }

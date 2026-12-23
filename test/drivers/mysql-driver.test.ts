@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { validateManifest } from '../../packages/driver-sdk/src/runtime.ts'
-import type { CellValue, ColumnMetadata } from '../../packages/driver-sdk/src/wire.ts'
+import { validateManifest } from '@dsh-data-center/driver-sdk/runtime'
+import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
 import { columnsFromFields, decodeRows, isGeneratedExtra, logicalTypeForDataType, valueCodec } from '../../packages/driver-mysql/src/codec.ts'
 import { connectionOptionsFor, resolveConnectConfig } from '../../packages/driver-mysql/src/config.ts'
 import { buildEdit, dialectRuntime, literal, quoteIdentifier } from '../../packages/driver-mysql/src/dialect.ts'
@@ -14,9 +14,9 @@ import { MysqlSession, stringEscapesFromSqlMode } from '../../packages/driver-my
 import {
   causesImplicitCommit, isPaginateCandidate, leadingKeyword, mysqlTransactionEffect, paginateRead,
 } from '../../packages/driver-mysql/src/sql.ts'
-import { checkOutcome, runContractSuite } from '../../packages/driver-sdk/src/contract.ts'
-import type { ProductManifest } from '../../packages/driver-sdk/src/wire.ts'
-import type { DriverSession } from '../../packages/driver-sdk/src/runtime.ts'
+import { checkOutcome, runContractSuite } from '@dsh-data-center/driver-sdk/contract'
+import type { ProductManifest } from '@dsh-data-center/driver-sdk/wire'
+import type { DriverSession } from '@dsh-data-center/driver-sdk/runtime'
 
 const FEATURE_IDS = [
   'query.execute', 'query.cancel', 'result.continue', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.routines',
@@ -36,8 +36,8 @@ const JSON_COLUMN: ColumnMetadata = {
 function text(value: string): CellValue { return { kind: 'text', value } }
 function int(value: string): CellValue { return { kind: 'int64', value } }
 
-test('mysql manifest: one apiVersion-1 pack with two products and all declared features known', () => {
-  assert.equal(manifest.apiVersion, 1)
+test('mysql manifest: one apiVersion-2 pack with two products and all declared features known', () => {
+  assert.equal(manifest.apiVersion, 2)
   assert.equal(manifest.id, MYSQL_DRIVER_ID)
   assert.equal(manifest.version, MYSQL_DRIVER_VERSION)
   assert.deepEqual(manifest.products.map((product) => product.id), ['mysql', 'oceanbase-mysql'])

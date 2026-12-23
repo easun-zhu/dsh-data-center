@@ -244,7 +244,7 @@ test('a resync whose minSeq does not advance the cursor is not retried in a loop
 test('a MySQL target with no database is refused before startRun instead of reaching the driver ER_NO_DB_ERROR', async () => {
   let started = 0
   const mysqlDrivers = {
-    apiVersion: 1,
+    apiVersion: 2,
     packs: [{
       id: 'drv', version: '1',
       products: [{ manifest: { id: 'prod', label: 'prod', namespaces: [{ key: 'database', label: '数据库', required: true }], fields: [], secretSlots: [], authoring: {}, features: {} } }],

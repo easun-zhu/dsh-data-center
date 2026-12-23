@@ -135,7 +135,7 @@ export const productManifest: ProductManifest = {
 }
 
 export const manifest: DriverManifest = {
-  apiVersion: 1,
+  apiVersion: 2,
   id: DRIVER_ID as DriverId,
   version: DRIVER_VERSION,
   label: driverLabel,

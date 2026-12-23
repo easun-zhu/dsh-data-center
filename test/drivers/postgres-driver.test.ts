@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { unsupportedFeature, validateManifest } from '../../packages/driver-sdk/src/runtime.ts'
-import type { CellValue, ColumnMetadata, DriverError, EditBuildRequest, LogicalType } from '../../packages/driver-sdk/src/wire.ts'
+import { unsupportedFeature, validateManifest } from '@dsh-data-center/driver-sdk/runtime'
+import type { CellValue, ColumnMetadata, DriverError, EditBuildRequest, LogicalType } from '@dsh-data-center/driver-sdk/wire'
 import type { PostgresQueryResult, QueryRunner } from '../../packages/driver-postgres/src/client.ts'
 import { createSessionAdminFacet } from '../../packages/driver-postgres/src/admin.ts'
 import { createCatalogFacet } from '../../packages/driver-postgres/src/catalog.ts'
@@ -34,8 +34,8 @@ function result(rows: unknown[][], fields: { name: string; dataTypeID: number }[
   return { rows, fields, rowCount: rows.length, command: 'SELECT' }
 }
 
-test('postgres manifest: apiVersion 1, product fields, Chinese labels and known features', () => {
-  assert.equal(manifest.apiVersion, 1)
+test('postgres manifest: apiVersion 2, product fields, Chinese labels and known features', () => {
+  assert.equal(manifest.apiVersion, 2)
   assert.equal(manifest.id, DRIVER_ID)
   assert.equal(manifest.version, DRIVER_VERSION)
   assert.equal(manifest.products.length, 1)

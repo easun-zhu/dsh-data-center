@@ -1,5 +1,5 @@
 import type {
-  CatalogFacet, ContinueRequest, ContinuationFacet, DriverSession, EditFacet, ExecuteRequest,
+  CatalogFacet, ContinueRequest, ContinuationFacet, DriverSession, DriverSessionFacets, EditFacet, ExecuteRequest,
   PlannerFacet, ProbeResult, RowsChunk, SessionAdminFacet, StatementOutcome, TransactionFacet,
 } from '@dsh-data-center/driver-sdk/runtime'
 import { deriveFeatureStates, leadingKeyword, leadingStatement, transactionEffect } from '@dsh-data-center/driver-sdk/runtime'
@@ -56,6 +56,7 @@ export class OracleSession implements DriverSession {
   readonly planner: PlannerFacet
   readonly sessions: SessionAdminFacet
   readonly edit: EditFacet
+  readonly facets: DriverSessionFacets
 
   readonly #conn: OraConnection
   readonly #env: OracleSessionEnvironment
@@ -88,6 +89,10 @@ export class OracleSession implements DriverSession {
       commit: (signal) => this.#endTransaction('commit', signal),
       rollback: (signal) => this.#endTransaction('rollback', signal),
       inTransaction: async () => this.#txActive,
+    }
+    this.facets = {
+      continuation: this.continuation, transaction: this.transaction, catalog: this.catalog,
+      planner: this.planner, sessions: this.sessions, edit: this.edit,
     }
   }
 

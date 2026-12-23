@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { DriverCatalog } from './catalog.ts'
-import { createFeatureRegistry } from './features.ts'
+import { createFeatureRegistry, FEATURE_MODULES } from './features/index.ts'
 import { Config } from './config.ts'
 import { DatabaseController } from './remote/generated-controller.ts'
 
@@ -8,7 +8,7 @@ export { Config }
 export const name = 'dsh-data-center'
 
 export function apply(ctx: Context, config: Config): void {
-  const features = createFeatureRegistry()
+  const features = createFeatureRegistry(FEATURE_MODULES)
   const catalog = new DriverCatalog(features)
   ctx.effect(() => () => catalog.shutdown(), 'database: DriverCatalog shutdown')
   ;(ctx as unknown as { provide(name: string, value: unknown): void }).provide('dataCenterDrivers', catalog)

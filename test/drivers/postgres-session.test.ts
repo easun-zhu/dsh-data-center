@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { ConnectRequest, ContinueRequest, DriverError, ExecuteRequest } from '../../packages/driver-sdk/src/runtime.ts'
-import { driverId, productId } from '../../packages/driver-sdk/src/wire.ts'
-import { runContractSuite } from '../../packages/driver-sdk/src/contract.ts'
-import type { EditBuildRequest, ProductManifest } from '../../packages/driver-sdk/src/wire.ts'
+import type { ConnectRequest, ContinueRequest, DriverError, ExecuteRequest } from '@dsh-data-center/driver-sdk/runtime'
+import { driverId, productId } from '@dsh-data-center/driver-sdk/wire'
+import { runContractSuite } from '@dsh-data-center/driver-sdk/contract'
+import type { EditBuildRequest, ProductManifest } from '@dsh-data-center/driver-sdk/wire'
 import type { PostgresClientConfig, PostgresClientLike, PostgresQueryConfig, PostgresQueryResult } from '../../packages/driver-postgres/src/client.ts'
 import { createPostgresProductRuntime, parsePostgresOptions, sslOption } from '../../packages/driver-postgres/src/runtime.ts'
 import { PostgresSession } from '../../packages/driver-postgres/src/session.ts'
@@ -358,7 +358,7 @@ test('postgres runtime connect: pg.Client config, PID query, read-only server se
   ])
   assert.equal(clients[0]!.queries[0]!.rowMode, 'array')
   assert.equal(clients[0]!.queries[0]!.queryMode, 'extended')
-  assert.ok(session.catalog !== undefined && session.planner !== undefined && session.sessions !== undefined && session.edit !== undefined)
+  assert.ok(session.facets.catalog !== undefined && session.facets.planner !== undefined && session.facets.sessions !== undefined && session.facets.edit !== undefined)
   await session.close()
   await session.close()
   assert.equal(clients[0]!.endCalls, 1)

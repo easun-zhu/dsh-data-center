@@ -13,7 +13,7 @@ import type { DatabaseApi } from '../generated-api.ts'
 import { createStateStore, createEmitter, retainRecord, Sequence, withKey, withoutKey, type Emitter, type StateStore } from './store.ts'
 import type { UiStore } from './uiStore.ts'
 
-export const EMPTY_DRIVERS: DriverCatalogView = { apiVersion: 1, packs: [] }
+export const EMPTY_DRIVERS: DriverCatalogView = { apiVersion: 2, packs: [] }
 
 export interface ConnectionsState {
   readonly drivers: DriverCatalogView

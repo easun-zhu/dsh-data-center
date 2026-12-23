@@ -121,7 +121,7 @@ function productManifest(id: 'mysql' | 'oceanbase-mysql'): ProductManifest {
 }
 
 export const manifest: DriverManifest = {
-  apiVersion: 1,
+  apiVersion: 2,
   id: driverId(MYSQL_DRIVER_ID),
   version: MYSQL_DRIVER_VERSION,
   label: 'MySQL / OceanBase（MySQL 模式）',

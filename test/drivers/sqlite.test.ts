@@ -10,9 +10,9 @@ import {
 import { createSqliteRuntime } from '../../packages/driver-sqlite/src/runtime.ts'
 import { sqliteDialect } from '../../packages/driver-sqlite/src/dialect.ts'
 import { sqliteValueCodec } from '../../packages/driver-sqlite/src/values.ts'
-import { checkOutcome, runContractSuite } from '../../packages/driver-sdk/src/contract.ts'
-import { validateManifest, type ConnectRequest, type DriverSession, type ExecuteRequest, type ProductRuntime } from '../../packages/driver-sdk/src/runtime.ts'
-import { driverId, driverManifestSchema, productId } from '../../packages/driver-sdk/src/wire.ts'
+import { checkOutcome, runContractSuite } from '@dsh-data-center/driver-sdk/contract'
+import { validateManifest, type ConnectRequest, type DriverSession, type ExecuteRequest, type ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
+import { driverId, driverManifestSchema, productId } from '@dsh-data-center/driver-sdk/wire'
 import type { SqliteSession } from '../../packages/driver-sqlite/src/session.ts'
 import { resolveRunnerScript } from '../../packages/driver-sqlite/src/runner-client.ts'
 
@@ -47,7 +47,7 @@ function exec(sql: string, overrides: Partial<ExecuteRequest> = {}): ExecuteRequ
 test('manifest, contribution, plugin registration and connection validation', async () => {
   assert.equal(driverManifestSchema.safeParse(manifest).success, true)
   assert.deepEqual(validateManifest(manifest, new Set(Object.keys(featureDeclarations))), [])
-  assert.equal(manifest.apiVersion, 1)
+  assert.equal(manifest.apiVersion, 2)
   assert.equal(manifest.id, 'sqlite')
   assert.equal(manifest.version, '1.0.0')
   assert.ok(manifest.label && typeof manifest.label === 'object' && manifest.label.zh.length > 0)
@@ -635,8 +635,8 @@ test('probe reflects access mode, read-only is enforced by SQLite, and :memory: 
       assert.equal(declared.available, true)
       if (declared.limits !== undefined) assert.deepEqual((state as { limits?: unknown }).limits, declared.limits)
     }
-    assert.equal((rw as DriverSession).planner, undefined)
-    assert.equal((rw as DriverSession).sessions, undefined)
+    assert.equal((rw as DriverSession).facets.planner, undefined)
+    assert.equal((rw as DriverSession).facets.sessions, undefined)
     assert.equal(rw.catalog.routines, undefined)
     assert.equal(rw.catalog.routineSource, undefined)
 
@@ -705,8 +705,8 @@ test('driver contract suite: manifest, probe and facets agree on a real file dat
       assert.equal(report[0]!.features.find((feature) => feature.id === id)?.exercised, true, `${id} should be exercised`)
     }
     // Declared-absent facets stay absent; the suite never invents them.
-    assert.equal((sessions[0] as DriverSession).planner, undefined)
-    assert.equal((sessions[0] as DriverSession).sessions, undefined)
+    assert.equal((sessions[0] as DriverSession).facets.planner, undefined)
+    assert.equal((sessions[0] as DriverSession).facets.sessions, undefined)
   } finally {
     for (const session of sessions) await session.close().catch(() => undefined)
     rmSync(dir, { recursive: true, force: true })

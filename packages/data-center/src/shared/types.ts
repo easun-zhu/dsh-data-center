@@ -116,7 +116,7 @@ export interface DriverPackView {
 }
 export interface DriverCatalogView {
   readonly packs: readonly DriverPackView[]
-  readonly apiVersion: 1
+  readonly apiVersion: 2
 }
 
 export interface ConnectionsExport {

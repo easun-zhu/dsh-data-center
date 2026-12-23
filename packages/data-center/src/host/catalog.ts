@@ -50,8 +50,8 @@ export class DriverCatalog implements DriverRegistrar {
   async register(contribution: DriverContribution): Promise<() => Promise<void>> {
     if (this.#closed) throw new DomainError('database/shutdown', 'The DriverCatalog is shutting down.')
     const manifest = contribution?.manifest
-    if (manifest?.apiVersion !== 1) {
-      throw new DomainError('database/driver-api-incompatible', `Driver "${manifest?.id ?? '<unknown>'}" uses unsupported API version ${String(manifest?.apiVersion)}; this core accepts apiVersion 1.`, { driverId: manifest?.id, apiVersion: manifest?.apiVersion })
+    if (manifest?.apiVersion !== 2) {
+      throw new DomainError('database/driver-api-incompatible', `Driver "${manifest?.id ?? '<unknown>'}" uses unsupported API version ${String(manifest?.apiVersion)}; this core accepts apiVersion 2.`, { driverId: manifest?.id, apiVersion: manifest?.apiVersion })
     }
     if (typeof contribution.load !== 'function') throw new DomainError('database/driver-manifest-invalid', 'DriverContribution.load must be a function.')
     if (this.#entries.has(manifest.id)) throw new DomainError('database/already-exists', `Driver "${manifest.id}" is already registered.`, { driverId: manifest.id })
@@ -59,7 +59,7 @@ export class DriverCatalog implements DriverRegistrar {
     for (const product of manifest.products) {
       for (const problem of this.#features.validateDeclaration(product)) issues.push({ path: `products.${product.id}.features`, message: problem })
     }
-    for (const required of ['query.execute', 'query.cancel']) {
+    for (const required of this.#features.requiredIds()) {
       for (const product of manifest.products) if (product.features[required]?.available !== true) issues.push({ path: `products.${product.id}.features.${required}`, message: `Required feature "${required}" must be declared available.` })
     }
     if (issues.length > 0) {
@@ -80,7 +80,7 @@ export class DriverCatalog implements DriverRegistrar {
       })
     }
     packs.sort((a, b) => a.id.localeCompare(b.id))
-    return { apiVersion: 1, packs }
+    return { apiVersion: 2, packs }
   }
 
   hasProduct(driverId: string, productId: string): boolean {

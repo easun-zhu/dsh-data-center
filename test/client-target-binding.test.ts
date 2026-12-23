@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { executeDisabledReason, targetBinding, targetProblem, targetProblemText } from '../packages/data-center/src/client/workbench/target-binding.ts'
 import { missingRequiredNamespace } from '../packages/data-center/src/client/workbench/helpers.ts'
-import type { ProductManifest } from '../packages/driver-sdk/src/wire.ts'
+import type { ProductManifest } from '@dsh-data-center/driver-sdk/wire'
 import type { ConnectionView } from '../packages/data-center/src/shared/types.ts'
 
 const connection = (id: string, revision: number): ConnectionView => ({
