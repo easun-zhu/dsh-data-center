@@ -13,6 +13,7 @@ import { assertReadOnlyAllowed, policyDecision, splitSql } from './query-rules.t
 import type { OwnerRef } from '../../shared/types.ts'
 import type { CatalogService } from './catalog.ts'
 import type { QueryRuntimePort, QueryRuntimeStatement } from '../runtime/query-runtime-port.ts'
+import { FEATURE_SLICES } from '../../shared/features.ts'
 
 const MAX_ROWS_HARD = 1_000_000
 const MAX_FETCH_HARD = 5_000
@@ -65,7 +66,7 @@ export class QueryService {
   async startRun(request: QueryRunRequest, actor: OwnerRef, options: { readonly bindingRole?: 'primary' | 'comparison'; readonly approvalDigest?: string } = {}): Promise<RunStart> {
     const definition = await this.#resolver.resolve(request.target, options.bindingRole === undefined ? {} : { bindingRole: options.bindingRole })
     const capabilities = await this.#capabilities.get(definition)
-    this.#capabilities.assertSupported(capabilities, 'query.execute')
+    this.#capabilities.assertSupported(capabilities, FEATURE_SLICES.query.execute)
     const slices = splitSql(request.sql, definition.manifest.authoring)
     if (slices.length === 0) throw new DomainError('database/bad-request', 'There is no executable SQL statement.')
     if (definition.scope.access === 'read-only') assertReadOnlyAllowed(slices)

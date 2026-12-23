@@ -5,6 +5,7 @@ import type {
   PlanTree, ProductManifest, SecretSlotSpec,
 } from '@dsh-data-center/driver-sdk/wire'
 import type { ConnectionView, DriverCatalogView as CatalogView, SecretBinding, SecretStatus, TargetRequest, TransactionView } from '../../shared/types.ts'
+import type { CoreFeatureId } from '../../shared/features.ts'
 import { t } from '../i18n.ts'
 import { addressSummary } from './connection-address.ts'
 
@@ -85,7 +86,7 @@ export function connectionAddress(connection: Pick<ConnectionView, 'options' | '
   return addressSummary(connection.options, manifest, fallback)
 }
 
-export function isSupported(capabilities: EffectiveCapabilities | undefined, id: string): boolean {
+export function isSupported(capabilities: EffectiveCapabilities | undefined, id: CoreFeatureId): boolean {
   return capabilities?.features[id]?.state === 'supported'
 }
 

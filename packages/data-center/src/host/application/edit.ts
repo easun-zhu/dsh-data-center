@@ -13,6 +13,7 @@ import type { TransactionManager } from '../runtime/transactions.ts'
 import type { WorkspaceRepository } from '../storage/repositories.ts'
 import type { ConnectionResolver } from './connections.ts'
 import type { CapabilityService } from './capabilities.ts'
+import { FEATURE_SLICES } from '../../shared/features.ts'
 
 interface StoredPreview {
   readonly previewId: string
@@ -61,8 +62,8 @@ export class EditService {
     this.#sweep()
     const definition = await this.#resolver.resolve(target)
     const capabilities = await this.#capabilities.get(definition)
-    this.#capabilities.assertSupported(capabilities, 'data.edit')
-    this.#capabilities.assertSupported(capabilities, 'catalog.browse')
+    this.#capabilities.assertSupported(capabilities, FEATURE_SLICES.edit.run)
+    this.#capabilities.assertSupported(capabilities, FEATURE_SLICES.catalog.browse)
     if (definition.scope.access !== 'read-write') throw new DomainError('database/permission-denied', 'This connection is read-only; data editing is unavailable.')
     const statements: BuiltStatement[] = []
     const statementKinds: EditOperation['kind'][] = []
@@ -71,8 +72,8 @@ export class EditService {
       async (session) => {
         const catalog = session.catalog
         const edit = session.edit
-        if (catalog === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide catalog metadata.', { featureId: 'catalog.browse', reason: 'unsupported' })
-        if (edit === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide data editing.', { featureId: 'data.edit', reason: 'unsupported' })
+        if (catalog === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide catalog metadata.', { featureId: FEATURE_SLICES.catalog.browse, reason: 'unsupported' })
+        if (edit === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide data editing.', { featureId: FEATURE_SLICES.edit.run, reason: 'unsupported' })
         const described = await catalog.describe(object, AbortSignal.timeout(this.#config().query.statementTimeoutMs))
         const columns = described.columns
         const rowIdentity = confirmedRowIdentity(described, confirmedKey)
@@ -116,7 +117,7 @@ export class EditService {
     })
     if (this.#connections.generationId(current) !== preview.generationId) throw new DomainError('database/approval-stale', 'The target generation changed; preview the edit again.')
     const capabilities = await this.#capabilities.get(current)
-    this.#capabilities.assertSupported(capabilities, 'data.edit')
+    this.#capabilities.assertSupported(capabilities, FEATURE_SLICES.edit.run)
     // The key was valid at preview time. Schema changes can invalidate it without touching the
     // connection record, so re-describe immediately before the transaction and fence the preview if
     // the owner's chosen identity is no longer eligible.
@@ -124,7 +125,7 @@ export class EditService {
       current, 'browse', { kind: 'user', id: 'data-edit-verify' },
       async (session) => {
         const catalog = session.catalog
-        if (catalog === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide catalog metadata.', { featureId: 'catalog.browse', reason: 'unsupported' })
+        if (catalog === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide catalog metadata.', { featureId: FEATURE_SLICES.catalog.browse, reason: 'unsupported' })
         const described = await catalog.describe(preview.table, AbortSignal.timeout(this.#config().query.statementTimeoutMs))
         const fresh = confirmedRowIdentity(described, preview.confirmedKey)
         if (fresh.kind !== preview.rowIdentity.kind || fresh.columns.length !== preview.rowIdentity.columns.length || !fresh.columns.every((name, index) => name === preview.rowIdentity.columns[index])) {

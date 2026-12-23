@@ -24,6 +24,7 @@ import type { ResultStore } from './result-store.ts'
 import type { ResultSourceManager } from './result-sources.ts'
 import type { TransactionManager, TransactionPermit } from './transactions.ts'
 import type { WorkHandle, WorkScheduler } from './work-scheduler.ts'
+import { FEATURE_SLICES } from '../../shared/features.ts'
 
 const MB = 1024 * 1024
 const STREAM_FETCH = 500
@@ -225,8 +226,8 @@ export class ExecutionSupervisor {
     if (streaming && (plan.statements.length !== 1 || plan.transactionId !== undefined)) {
       return new DomainError('database/bad-request', 'A streaming run executes exactly one autocommit statement.')
     }
-    if (streaming && plan.definition.manifest.features['result.continue']?.available !== true) {
-      return new DomainError('database/unsupported', 'This product cannot stream a result; it needs the result.continue capability.', { featureId: 'result.continue', reason: 'unsupported' })
+    if (streaming && plan.definition.manifest.features[FEATURE_SLICES.result.continue]?.available !== true) {
+      return new DomainError('database/unsupported', 'This product cannot stream a result; it needs the result.continue capability.', { featureId: FEATURE_SLICES.result.continue, reason: 'unsupported' })
     }
     return undefined
   }
@@ -317,7 +318,7 @@ export class ExecutionSupervisor {
         run.statementTimer = this.#scheduler.setTimeout(() => { void this.#requestCancel(run, 'timeout') }, run.plan.options.statementTimeoutMs)
         const isLast = index === run.plan.statements.length - 1
         const streaming = run.plan.sink?.kind === 'stream'
-        const continuable = isLast && run.plan.transactionId === undefined && run.plan.definition.manifest.features['result.continue']?.available === true
+        const continuable = isLast && run.plan.transactionId === undefined && run.plan.definition.manifest.features[FEATURE_SLICES.result.continue]?.available === true
         let outcome
         try {
           outcome = await Promise.race([
@@ -360,7 +361,7 @@ export class ExecutionSupervisor {
           let handedOff = false
           const continuation = outcome.continuation && this.#sessionRuntime.hasContinuation(lease)
           if (hasMore) {
-            const feature = run.plan.definition.manifest.features['result.continue']
+            const feature = run.plan.definition.manifest.features[FEATURE_SLICES.result.continue]
             const limitMode = feature?.limits !== null && typeof feature?.limits === 'object' ? (feature.limits as { mode?: unknown }).mode : undefined
             const mode = limitMode === 'offset' ? 'offset' : 'cursor'
             if (continuable && continuation && feature?.available === true && this.#store.hasRowRoom(resultId)) {
@@ -467,11 +468,11 @@ export class ExecutionSupervisor {
     const hasContinuation = this.#sessionRuntime.hasContinuation(lease)
     try {
       while (more && hasMore && run.cancelReason === undefined) {
-        if (!hasContinuation) throw new DomainError('database/unsupported', 'The driver did not provide a continuation source for streaming.', { featureId: 'result.continue', reason: 'unsupported' })
+        if (!hasContinuation) throw new DomainError('database/unsupported', 'The driver did not provide a continuation source for streaming.', { featureId: FEATURE_SLICES.result.continue, reason: 'unsupported' })
         const chunk = await Promise.race([
           this.#sessionRuntime.use(lease, (session) => {
             const continuation = session.continuation
-            if (continuation === undefined) throw new DomainError('database/unsupported', 'The driver did not provide a continuation source for streaming.', { featureId: 'result.continue', reason: 'unsupported' })
+            if (continuation === undefined) throw new DomainError('database/unsupported', 'The driver did not provide a continuation source for streaming.', { featureId: FEATURE_SLICES.result.continue, reason: 'unsupported' })
             return continuation.fetch({ maxRows: STREAM_FETCH, fetchSize: STREAM_FETCH, signal: run.abort.signal })
           }),
           run.forceCancel.then(() => { throw new CancellationSignal() }),

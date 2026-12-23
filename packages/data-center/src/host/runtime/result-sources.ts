@@ -11,6 +11,7 @@ import type { Lease } from './lease-table.ts'
 import type { SessionRuntime } from './session-runtime.ts'
 import type { ResultStore } from './result-store.ts'
 import type { RuntimeEnvironment } from './environment.ts'
+import { FEATURE_SLICES } from '../../shared/features.ts'
 
 interface SourceEntry {
   readonly resultId: ResultId
@@ -82,7 +83,7 @@ export class ResultSourceManager {
       const startOffset = info.rowCount
       const chunk = await this.#sessionRuntime.use(source.lease, (session) => {
         const continuation = session.continuation
-        if (continuation === undefined) throw new DomainError('database/feature-unavailable', 'The driver did not provide a continuation source.', { featureId: 'result.continue', reason: 'unsupported' })
+        if (continuation === undefined) throw new DomainError('database/feature-unavailable', 'The driver did not provide a continuation source.', { featureId: FEATURE_SLICES.result.continue, reason: 'unsupported' })
         return continuation.fetch({ maxRows: limit, fetchSize: limit, signal: abort.signal })
       })
       this.#store.append(resultId, chunk.rows)

@@ -8,6 +8,7 @@ import type { TaskCenter } from '../runtime/task-center.ts'
 import type { CapabilityService } from './capabilities.ts'
 import type { ConnectionResolver } from './connections.ts'
 import { splitSql } from './query-rules.ts'
+import { FEATURE_SLICES } from '../../shared/features.ts'
 
 export class TaskService {
   readonly #resolver: ConnectionResolver
@@ -19,9 +20,9 @@ export class TaskService {
   async startExport(request: ExportTaskRequest, actor: OwnerRef = LOCAL_ACTOR): Promise<TaskView> {
     const definition = await this.#resolver.resolve(request.target)
     const capabilities = await this.#capabilities.get(definition)
-    this.#capabilities.assertSupported(capabilities, 'query.execute')
+    this.#capabilities.assertSupported(capabilities, FEATURE_SLICES.query.execute)
     // Exports stream through the supervisor's continuation path; refuse before a task record exists.
-    this.#capabilities.assertSupported(capabilities, 'result.continue')
+    this.#capabilities.assertSupported(capabilities, FEATURE_SLICES.result.continue)
     const slices = splitSql(request.sql, definition.manifest.authoring)
     if (slices.length !== 1) throw new DomainError('database/bad-request', 'An export accepts exactly one read statement.')
     if (slices[0]!.risk !== 'read') throw new DomainError('database/permission-denied', 'Only read statements can be exported.')

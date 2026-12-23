@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { CellValue, ColumnMetadata, ObjectDescription, SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
 import { compareCells, displayValue, parseEditText } from '@dsh-data-center/driver-sdk/cells'
 import type { EditOperation, RunEvent, RunId, TableEditPreview, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
+import { FEATURE_SLICES } from '../../shared/features.ts'
 import { toUiError, type UiError } from '../api.ts'
 import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
@@ -70,7 +71,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
   const [filter, setFilter] = useState('')
   const [activeCellKey, setActiveCellKey] = useState<string>()
   const nextInsert = useRef(0)
-  const supported = isSupported(snapshot.capabilities, 'data.edit')
+  const supported = isSupported(snapshot.capabilities, FEATURE_SLICES.edit.run)
   const targetId = targetKey(target)
   const refKey = JSON.stringify(description.ref)
   const implicitIdentity = description.rowIdentity.kind === 'primary-key' || description.rowIdentity.kind === 'rowid'
@@ -154,7 +155,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
     return () => { cancelled = true; if (!finished) { controller?.abort(); if (runId !== undefined) void api.cancelRun(runId).catch(() => undefined) } }
   }, [targetId, refKey, reload, supported, hasAnyIdentity, authoring])
 
-  if (!supported) return <div className="dc-muted" style={{ padding: 10 }}>{t('数据编辑不可用：{reason}', { reason: featureReason(snapshot.capabilities.features['data.edit']) ?? t('未声明 data.edit') })}</div>
+  if (!supported) return <div className="dc-muted" style={{ padding: 10 }}>{t('数据编辑不可用：{reason}', { reason: featureReason(snapshot.capabilities.features[FEATURE_SLICES.edit.run]) ?? t('未声明 data.edit') })}</div>
   if (authoring === undefined) return <div className="dc-muted" style={{ padding: 10 }}>{t('缺少 SQL 方言信息，无法读取表数据。')}</div>
   if (!hasAnyIdentity) return <div className="dc-muted" style={{ padding: 10 }} data-dc-edit-no-key="">{t('该对象没有主键、rowid 或非空唯一键，Host 已将其视为只读。表数据不会载入编辑网格。')}</div>
 

@@ -3,6 +3,7 @@ import { DomainError } from '../errors.ts'
 import type { ConnectionResolver } from './connections.ts'
 import type { CapabilityService } from './capabilities.ts'
 import type { TransactionManager } from '../runtime/transactions.ts'
+import { FEATURE_SLICES } from '../../shared/features.ts'
 
 export class TransactionService {
   readonly #resolver: ConnectionResolver
@@ -14,7 +15,7 @@ export class TransactionService {
   async begin(target: TargetRequest, owner: OwnerRef, options: { readonly bindingRole?: 'primary' | 'comparison' } = {}): Promise<TransactionView> {
     const definition = await this.#resolver.resolve(target, options.bindingRole === undefined ? {} : { bindingRole: options.bindingRole })
     const capabilities = await this.#capabilities.get(definition)
-    this.#capabilities.assertSupported(capabilities, 'transaction.managed')
+    this.#capabilities.assertSupported(capabilities, FEATURE_SLICES.transaction.managed)
     return this.#transactions.begin(definition, owner)
   }
   get(id: TransactionId, requester?: OwnerRef): TransactionView | undefined { return this.#transactions.get(id, requester) }

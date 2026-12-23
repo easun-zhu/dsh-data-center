@@ -13,6 +13,7 @@ import type { ResolvedConnection } from './runtime/lease-table.ts'
 import { policyDecision, splitSql, summarizeSql, type SqlSlice } from './application/query-rules.ts'
 import { presentationMetaFor, type CanonicalExplainResult, type CanonicalRunResult } from './tool-presentation.ts'
 import type { ToolConnectionMeta } from '../shared/tool-presentation.ts'
+import { FEATURE_SLICES } from '../shared/features.ts'
 
 const TOOL_NAMES = ['db_inspect', 'db_read', 'db_explain', 'db_execute'] as const
 export type ToolName = (typeof TOOL_NAMES)[number]
@@ -221,7 +222,7 @@ export class AgentToolSet {
     const definition = await kernel.resolver.resolve(target, { bindingRole: found.binding.role })
     const policy = await kernel.policy.get()
     const capabilities = await kernel.capabilities.get(definition)
-    kernel.capabilities.assertSupported(capabilities, 'query.execute')
+    kernel.capabilities.assertSupported(capabilities, FEATURE_SLICES.query.execute)
     const sql = stringArg(args, 'sql') ?? ''
     const analyze = boolArg(args, 'analyze')
     const maxRows = intArg(args, 'maxRows', TOOL_DEFAULT_ROWS, 1, TOOL_MAX_ROWS)

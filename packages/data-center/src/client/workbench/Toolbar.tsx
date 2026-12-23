@@ -7,6 +7,7 @@
 import { useMemo, type ReactNode } from 'react'
 import { toUiError } from '../api.ts'
 import { t } from '../i18n.ts'
+import { FEATURE_SLICES } from '../../shared/features.ts'
 import type { WorkbenchStores } from '../store/workbenchStores.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { selectActiveDetail, selectActiveSqlTab } from '../store/editorStore.ts'
@@ -71,16 +72,19 @@ export function Toolbar(): ReactNode {
   const capsule = targetProblemText(binding)
   const showRebind = sqlTab !== undefined && target !== undefined && workingConnection !== undefined && (capsule !== undefined || needsRebind || targetProblem)
   const canBindUntargeted = sqlTab !== undefined && target === undefined && workingConnection !== undefined
-  const queryBlocked = snapshot !== undefined && !isSupported(snapshot.capabilities, 'query.execute')
-  const gate = { running, queryBlocked, queryReason: queryBlocked ? featureReason(snapshot?.capabilities.features['query.execute']) : undefined, namespaceMissing }
+  const queryBlocked = snapshot !== undefined && !isSupported(snapshot.capabilities, FEATURE_SLICES.query.execute)
+  const gate = { running, queryBlocked, queryReason: queryBlocked ? featureReason(snapshot?.capabilities.features[FEATURE_SLICES.query.execute]) : undefined, namespaceMissing }
   const executeReason = executeDisabledReason(sqlTab, binding, gate)
-  const explainReason = (analyze: boolean): string | undefined => executeDisabledReason(sqlTab, binding, gate, snapshot === undefined
-    ? { supported: false, reason: t('等待能力探测…') }
-    : { supported: isSupported(snapshot.capabilities, analyze ? 'planner.analyze' : 'planner.estimated'), reason: featureReason(snapshot.capabilities.features[analyze ? 'planner.analyze' : 'planner.estimated']) })
+  const explainReason = (analyze: boolean): string | undefined => {
+    const planner = analyze ? FEATURE_SLICES.planner.analyze : FEATURE_SLICES.planner.estimated
+    return executeDisabledReason(sqlTab, binding, gate, snapshot === undefined
+      ? { supported: false, reason: t('等待能力探测…') }
+      : { supported: isSupported(snapshot.capabilities, planner), reason: featureReason(snapshot.capabilities.features[planner]) })
+  }
   const estimateReason = explainReason(false)
   const analyzeReason = explainReason(true)
   // Transaction tools wait for the probe only when it already answered "unsupported"; an unprobed target stays usable.
-  const txUnsupported = snapshot === undefined ? undefined : featureReason(snapshot.capabilities.features['transaction.managed'])
+  const txUnsupported = snapshot === undefined ? undefined : featureReason(snapshot.capabilities.features[FEATURE_SLICES.transaction.managed])
   const status = running ? t('执行中') : activeConnection === undefined ? t('未选择连接') : connectingNow ? t('正在连接…') : linkError !== null ? linkError : targetProblem ? t('目标已失效') : session === undefined ? t('未连接') : loading || snapshot === undefined ? t('正在读取能力…') : namespaceMissing ? t('选择库…') : t('就绪')
   const linkState = sessionError !== undefined ? 'error' : connectingNow ? 'connecting' : session !== undefined && snapshotError !== undefined ? 'error' : session !== undefined ? 'connected' : 'disconnected'
   const aiBound = aiSession !== undefined && aiSession !== ''

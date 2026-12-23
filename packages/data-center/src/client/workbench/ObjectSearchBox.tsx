@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ObjectInfo } from '@dsh-data-center/driver-sdk/wire'
 import { toUiError, type UiError } from '../api.ts'
+import { FEATURE_SLICES } from '../../shared/features.ts'
 import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
@@ -38,7 +39,7 @@ export function ObjectSearchBox({ query, connectionId }: { readonly query: strin
   const [info, setInfo] = useState<HitInfo>(IDLE)
   const optionRefs = useRef<Array<HTMLDivElement | null>>([])
   const objectQuery = query.trim()
-  const canSearch = objectQuery.length >= MIN_QUERY && target !== undefined && session !== undefined && snapshot !== undefined && isSupported(snapshot.capabilities, 'catalog.search')
+  const canSearch = objectQuery.length >= MIN_QUERY && target !== undefined && session !== undefined && snapshot !== undefined && isSupported(snapshot.capabilities, FEATURE_SLICES.catalog.search)
   const targetKeyText = target === undefined ? '' : targetKey(target)
   const generation = snapshot?.generationId
   const epoch = snapshot?.catalogEpoch

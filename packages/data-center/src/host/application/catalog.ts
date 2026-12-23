@@ -14,6 +14,7 @@ import type { CapabilityService } from './capabilities.ts'
 import type { ConnectionSessions } from '../runtime/connection-sessions.ts'
 import type { SessionOperations } from '../runtime/session-operations.ts'
 import type { SessionRuntimePort } from '../runtime/session-runtime-port.ts'
+import { FEATURE_SLICES, type CoreFeatureId } from '../../shared/features.ts'
 
 interface CacheEntry { readonly expiresAt: number; readonly connectionId: string; readonly value: unknown }
 
@@ -50,7 +51,7 @@ export class CatalogService {
     }
   }
 
-  async #withCatalog<T>(target: CatalogListRequest['target'], bindingRole: 'primary' | 'comparison' | undefined, feature: string, work: (catalog: NonNullable<SessionOperations['catalog']>, definition: Awaited<ReturnType<ConnectionResolver['resolve']>>) => Promise<T>): Promise<T> {
+  async #withCatalog<T>(target: CatalogListRequest['target'], bindingRole: 'primary' | 'comparison' | undefined, feature: CoreFeatureId, work: (catalog: NonNullable<SessionOperations['catalog']>, definition: Awaited<ReturnType<ConnectionResolver['resolve']>>) => Promise<T>): Promise<T> {
     const definition = await this.#resolver.resolve(target, bindingRole === undefined ? {} : { bindingRole })
     const capabilities = await this.#capabilities.get(definition)
     this.#capabilities.assertSupported(capabilities, feature)
@@ -78,7 +79,7 @@ export class CatalogService {
     const definition = await this.#resolver.resolve(request.target)
     const key = `${this.#connections.generationId(definition)}|namespaces`
     return this.#cached(key, definition.connectionId, async () => {
-      const items = await this.#withCatalog(request.target, undefined, 'catalog.browse', (facet) => facet.namespaces(this.#signal()))
+      const items = await this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.browse, (facet) => facet.namespaces(this.#signal()))
       return { items: items.map((item) => item.name) }
     })
   }
@@ -88,7 +89,7 @@ export class CatalogService {
     const namespace = request.namespace ?? definition.scope.namespace
     const key = `${this.#connections.generationId(definition)}|objects|${JSON.stringify(namespace)}`
     return this.#cached(key, definition.connectionId, async () => {
-      const items = await this.#withCatalog(request.target, undefined, 'catalog.browse', (facet) => facet.objects(namespace, this.#signal()))
+      const items = await this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.browse, (facet) => facet.objects(namespace, this.#signal()))
       const limit = Math.max(1, Math.min(request.limit ?? 5_000, 10_000))
       return { items: items.slice(0, limit), ...(items.length > limit ? { truncated: true } : {}) }
     })
@@ -97,17 +98,17 @@ export class CatalogService {
   async describeObject(request: CatalogDescribeRequest): Promise<CatalogDescription> {
     const definition = await this.#resolver.resolve(request.target)
     const ref = normalizeRef(request.object, definition.scope.namespace)
-    return this.#withCatalog(request.target, undefined, 'catalog.browse', async (facet, def) => {
+    return this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.browse, async (facet, def) => {
       const object = await facet.describe(ref, this.#signal())
-      return { object, ddlAvailable: def.manifest.features['catalog.ddl']?.available === true && typeof facet.ddl === 'function' }
+      return { object, ddlAvailable: def.manifest.features[FEATURE_SLICES.catalog.ddl]?.available === true && typeof facet.ddl === 'function' }
     })
   }
 
   async getDdl(request: CatalogDescribeRequest): Promise<CatalogDdl> {
     const definition = await this.#resolver.resolve(request.target)
     const ref = normalizeRef(request.object, definition.scope.namespace)
-    return this.#withCatalog(request.target, undefined, 'catalog.ddl', async (facet) => {
-      if (typeof facet.ddl !== 'function') throw new DomainError('database/feature-unavailable', 'The driver does not return DDL.', { featureId: 'catalog.ddl', reason: 'unsupported' })
+    return this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.ddl, async (facet) => {
+      if (typeof facet.ddl !== 'function') throw new DomainError('database/feature-unavailable', 'The driver does not return DDL.', { featureId: FEATURE_SLICES.catalog.ddl, reason: 'unsupported' })
       return { ddl: await facet.ddl(ref, this.#signal()) }
     })
   }
@@ -115,8 +116,8 @@ export class CatalogService {
   async listRoutines(request: CatalogListRequest): Promise<CatalogRoutines> {
     const definition = await this.#resolver.resolve(request.target)
     const namespace = definition.scope.namespace
-    return this.#withCatalog(request.target, undefined, 'catalog.routines', async (facet) => {
-      if (typeof facet.routines !== 'function') throw new DomainError('database/feature-unavailable', 'The driver does not list routines.', { featureId: 'catalog.routines', reason: 'unsupported' })
+    return this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.routines, async (facet) => {
+      if (typeof facet.routines !== 'function') throw new DomainError('database/feature-unavailable', 'The driver does not list routines.', { featureId: FEATURE_SLICES.catalog.routines, reason: 'unsupported' })
       return { items: await facet.routines(namespace, this.#signal()) }
     })
   }
@@ -124,8 +125,8 @@ export class CatalogService {
   async getRoutineSource(request: CatalogRoutineSourceRequest): Promise<RoutineSource> {
     const definition = await this.#resolver.resolve(request.target)
     const ref = normalizeRef(request.object, definition.scope.namespace)
-    return this.#withCatalog(request.target, undefined, 'catalog.routines', async (facet) => {
-      if (typeof facet.routineSource !== 'function') throw new DomainError('database/feature-unavailable', 'The driver does not provide routine source.', { featureId: 'catalog.routines', reason: 'unsupported' })
+    return this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.routines, async (facet) => {
+      if (typeof facet.routineSource !== 'function') throw new DomainError('database/feature-unavailable', 'The driver does not provide routine source.', { featureId: FEATURE_SLICES.catalog.routines, reason: 'unsupported' })
       return facet.routineSource(ref, this.#signal())
     })
   }
@@ -133,8 +134,8 @@ export class CatalogService {
   async searchObjects(request: CatalogSearchRequest): Promise<CatalogSearchHits> {
     const definition = await this.#resolver.resolve(request.target)
     const limit = Math.max(1, Math.min(request.limit ?? 50, 200))
-    return this.#withCatalog(request.target, undefined, 'catalog.search', async (facet) => {
-      if (typeof facet.search !== 'function') throw new DomainError('database/feature-unavailable', 'The driver does not support object search.', { featureId: 'catalog.search', reason: 'unsupported' })
+    return this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.search, async (facet) => {
+      if (typeof facet.search !== 'function') throw new DomainError('database/feature-unavailable', 'The driver does not support object search.', { featureId: FEATURE_SLICES.catalog.search, reason: 'unsupported' })
       const items = await facet.search(request.text.trim(), request.namespace ?? definition.scope.namespace, limit + 1, this.#signal())
       return { items: items.slice(0, limit), maybeMore: items.length > limit }
     })
@@ -144,10 +145,10 @@ export class CatalogService {
   async listServerSessions(request: CatalogListRequest): Promise<CatalogSessions> {
     const definition = await this.#resolver.resolve(request.target)
     const capabilities = await this.#capabilities.get(definition)
-    this.#capabilities.assertSupported(capabilities, 'session.list')
+    this.#capabilities.assertSupported(capabilities, FEATURE_SLICES.sessions.list)
     return this.#sessions.browse(definition, async (session) => {
       const facet = session.sessions
-      if (facet === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide session administration.', { featureId: 'session.list', reason: 'unsupported' })
+      if (facet === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide session administration.', { featureId: FEATURE_SLICES.sessions.list, reason: 'unsupported' })
       return { items: await facet.list(this.#signal()) }
     })
   }
@@ -156,14 +157,14 @@ export class CatalogService {
   async killServerSession(request: ServerSessionKillRequest): Promise<void> {
     const definition = await this.#resolver.resolve(request.target)
     const capabilities = await this.#capabilities.get(definition)
-    this.#capabilities.assertSupported(capabilities, 'session.kill')
+    this.#capabilities.assertSupported(capabilities, FEATURE_SLICES.sessions.kill)
     if (definition.scope.access === 'read-only') throw new DomainError('database/permission-denied', 'This connection is read-only; it cannot end server sessions.')
     // Killing a session is an administration write, so it never borrows the warm browse pin.
     await this.#connections.withSession(
       definition, 'browse', { kind: 'user', id: 'server-sessions' },
       async (session) => {
         const facet = session.sessions
-        if (facet === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide session administration.', { featureId: 'session.kill', reason: 'unsupported' })
+        if (facet === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide session administration.', { featureId: FEATURE_SLICES.sessions.kill, reason: 'unsupported' })
         const sessions = await facet.list(this.#signal())
         if (sessions.some((candidate) => String(candidate.id) === String(request.sessionId) && candidate.self === true)) {
           throw new DomainError('database/permission-denied', 'The current workbench session cannot end itself.')

@@ -6,6 +6,7 @@
 import { useEffect, useMemo, useRef } from 'react'
 import type { ObjectDescription, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
 import type { CatalogObjects, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
+import { FEATURE_SLICES, type CoreFeatureId } from '../../shared/features.ts'
 import type { UiError } from '../api.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { catalogKey, objectRefKey, selectDescription, selectNamespaces, selectObjects, type CatalogEntry, type CatalogKind, type CompletionSchema } from '../store/catalogStore.ts'
@@ -23,7 +24,7 @@ export interface CatalogSlice<T> {
 
 const EMPTY_SLICE: CatalogSlice<never> = { value: undefined, loading: false, error: undefined, supported: false }
 
-function sliceOf<T>(entry: CatalogEntry | undefined, snapshot: TargetSnapshot | undefined, feature: string, pick: (entry: CatalogEntry) => T | undefined): CatalogSlice<T> {
+function sliceOf<T>(entry: CatalogEntry | undefined, snapshot: TargetSnapshot | undefined, feature: CoreFeatureId, pick: (entry: CatalogEntry) => T | undefined): CatalogSlice<T> {
   return useMemo(() => (snapshot === undefined ? EMPTY_SLICE as CatalogSlice<T> : {
     value: entry === undefined ? undefined : pick(entry),
     loading: entry?.status === 'loading',
@@ -53,7 +54,7 @@ export function useTargetSnapshot(target: TargetRequest | undefined): TargetSnap
 }
 
 /** Loads `kind` for `target` once its snapshot is ready; the store dedups, so a re-run is a cache read. */
-function useCatalogEntry(target: TargetRequest | undefined, kind: CatalogKind, subKey: string, feature: string, load: (catalog: CatalogStore, target: TargetRequest) => Promise<unknown>, active = true): { readonly snapshot: TargetSnapshot | undefined; readonly entry: CatalogEntry | undefined } {
+function useCatalogEntry(target: TargetRequest | undefined, kind: CatalogKind, subKey: string, feature: CoreFeatureId, load: (catalog: CatalogStore, target: TargetRequest) => Promise<unknown>, active = true): { readonly snapshot: TargetSnapshot | undefined; readonly entry: CatalogEntry | undefined } {
   const { stores } = useWorkbench()
   const catalog = stores.catalog
   const snapshot = useTargetSnapshot(target)
@@ -81,19 +82,19 @@ const pickCompletion = (entry: CatalogEntry): CompletionSchema | undefined => {
 }
 
 export function useNamespaces(target: TargetRequest | undefined): CatalogSlice<readonly string[]> {
-  const { snapshot, entry } = useCatalogEntry(target, 'namespaces', '', 'catalog.browse', (catalog, current) => catalog.namespaces(current))
-  return sliceOf(entry, snapshot, 'catalog.browse', pickNamespaces)
+  const { snapshot, entry } = useCatalogEntry(target, 'namespaces', '', FEATURE_SLICES.catalog.browse, (catalog, current) => catalog.namespaces(current))
+  return sliceOf(entry, snapshot, FEATURE_SLICES.catalog.browse, pickNamespaces)
 }
 
 export function useObjects(target: TargetRequest | undefined, namespace: string): CatalogSlice<CatalogObjects> {
-  const { snapshot, entry } = useCatalogEntry(target, 'objects', namespace, 'catalog.browse', (catalog, current) => catalog.objects(current, namespace), namespace !== '')
-  return sliceOf(entry, snapshot, 'catalog.browse', pickObjects)
+  const { snapshot, entry } = useCatalogEntry(target, 'objects', namespace, FEATURE_SLICES.catalog.browse, (catalog, current) => catalog.objects(current, namespace), namespace !== '')
+  return sliceOf(entry, snapshot, FEATURE_SLICES.catalog.browse, pickObjects)
 }
 
 export function useDescription(target: TargetRequest | undefined, ref: ObjectRef | undefined): CatalogSlice<ObjectDescription> {
   const refKey = ref === undefined ? '' : objectRefKey(ref)
-  const { snapshot, entry } = useCatalogEntry(target, 'description', refKey, 'catalog.browse', (catalog, current) => catalog.describe(current, ref!), ref !== undefined)
-  return sliceOf(entry, snapshot, 'catalog.browse', pickDescription)
+  const { snapshot, entry } = useCatalogEntry(target, 'description', refKey, FEATURE_SLICES.catalog.browse, (catalog, current) => catalog.describe(current, ref!), ref !== undefined)
+  return sliceOf(entry, snapshot, FEATURE_SLICES.catalog.browse, pickDescription)
 }
 
 const COMPLETION_DEBOUNCE_MS = 250
@@ -109,9 +110,9 @@ export function useCompletion(target: TargetRequest | undefined): CatalogSlice<C
   const latest = useRef(target)
   latest.current = target
   useEffect(() => {
-    if (key === '' || snapshot === undefined || !isSupported(snapshot.capabilities, 'catalog.browse')) return
+    if (key === '' || snapshot === undefined || !isSupported(snapshot.capabilities, FEATURE_SLICES.catalog.browse)) return
     const timer = setTimeout(() => { void stores.catalog.completion(latest.current!).catch(() => undefined) }, COMPLETION_DEBOUNCE_MS)
     return () => clearTimeout(timer)
   }, [stores.catalog, key, entryKey, snapshot, missing])
-  return sliceOf(entry, snapshot, 'catalog.browse', pickCompletion)
+  return sliceOf(entry, snapshot, FEATURE_SLICES.catalog.browse, pickCompletion)
 }

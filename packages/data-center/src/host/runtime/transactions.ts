@@ -17,6 +17,7 @@ import { EventJournal } from './event-journal.ts'
 import type { TerminalSink } from '../terminal-processor.ts'
 import type { FenceReason, Lease, ResolvedConnection } from './lease-table.ts'
 import type { SessionRuntime } from './session-runtime.ts'
+import { FEATURE_SLICES } from '../../shared/features.ts'
 
 interface Waiter {
   readonly resolve: (permit: TransactionPermitImpl) => void
@@ -210,7 +211,7 @@ export class TransactionManager {
     try {
       if (!this.#sessionRuntime.hasTransaction(lease)) {
         await this.#sessionRuntime.release(lease, 'released')
-        throw new DomainError('database/feature-unavailable', 'This product does not support managed transactions.', { featureId: 'transaction.managed' })
+        throw new DomainError('database/feature-unavailable', 'This product does not support managed transactions.', { featureId: FEATURE_SLICES.transaction.managed })
       }
       const timeout = this.#config().query.statementTimeoutMs
       const abort = new AbortController()
@@ -218,7 +219,7 @@ export class TransactionManager {
       try {
         await this.#sessionRuntime.use(lease, async (session) => {
           const transaction = session.transaction
-          if (transaction === undefined) throw new DomainError('database/feature-unavailable', 'This product does not support managed transactions.', { featureId: 'transaction.managed' })
+          if (transaction === undefined) throw new DomainError('database/feature-unavailable', 'This product does not support managed transactions.', { featureId: FEATURE_SLICES.transaction.managed })
           await transaction.begin(abort.signal)
           if (!await transaction.inTransaction()) throw new DomainError('database/driver', 'The driver did not confirm BEGIN.', {})
         })
@@ -329,7 +330,7 @@ export class TransactionManager {
     try {
       await this.#sessionRuntime.use(entry.lease, async (session) => {
         const transaction = session.transaction
-        if (transaction === undefined) throw new DomainError('database/feature-unavailable', 'This product does not support managed transactions.', { featureId: 'transaction.managed' })
+        if (transaction === undefined) throw new DomainError('database/feature-unavailable', 'This product does not support managed transactions.', { featureId: FEATURE_SLICES.transaction.managed })
         if (action === 'commit') await transaction.commit(abort.signal)
         else await transaction.rollback(abort.signal)
         if (await transaction.inTransaction()) throw new Error(`The driver still reports a transaction after ${action === 'commit' ? 'COMMIT' : 'ROLLBACK'}.`)

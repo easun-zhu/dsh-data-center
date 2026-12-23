@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import type { ObjectInfo, RoutineInfo, RoutineSource, ServerSession } from '@dsh-data-center/driver-sdk/wire'
 import type { TargetRequest, TargetSnapshot } from '../../shared/types.ts'
+import { FEATURE_SLICES } from '../../shared/features.ts'
 import { toUiError, type UiError } from '../api.ts'
 import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
@@ -64,7 +65,7 @@ function ObjectDetailView({ tab, target, snapshot, namespace, object, initialSec
   const description = useDescription(target, ref)
   useEffect(() => { setSection(initialSection) }, [initialSection, object.name])
   const described = description.value
-  const ddlAvailable = described !== undefined && isSupported(snapshot.capabilities, 'catalog.ddl')
+  const ddlAvailable = described !== undefined && isSupported(snapshot.capabilities, FEATURE_SLICES.catalog.ddl)
   useEffect(() => {
     let cancelled = false
     setDdl(undefined); setDdlError(undefined)
@@ -145,7 +146,7 @@ function RoutinesView({ target, namespace, snapshot, reload }: { readonly target
   const [error, setError] = useState<UiError>()
   const [source, setSource] = useState<RoutineSource>()
   const [sourceError, setSourceError] = useState<UiError>()
-  const supported = isSupported(snapshot.capabilities, 'catalog.routines')
+  const supported = isSupported(snapshot.capabilities, FEATURE_SLICES.catalog.routines)
   const scoped = useMemo(() => ({ ...target, namespace: namespace === '' ? [] : [namespace] }), [target, namespace])
   useEffect(() => {
     if (!supported) return
@@ -159,7 +160,7 @@ function RoutinesView({ target, namespace, snapshot, reload }: { readonly target
     void api.getRoutineSource({ target: scoped, object: { namespace: routine.namespace.length === 0 ? (namespace === '' ? [] : [namespace]) : routine.namespace, name: routine.name, kind: routine.kind } })
       .then(setSource).catch((cause) => setSourceError(toUiError(cause)))
   }
-  if (!supported) return <div className="dc-muted" style={{ padding: 10 }}>{t('当前驱动未提供过程 / 函数目录：{reason}', { reason: featureReason(snapshot.capabilities.features['catalog.routines']) ?? t('未声明 catalog.routines') })}</div>
+  if (!supported) return <div className="dc-muted" style={{ padding: 10 }}>{t('当前驱动未提供过程 / 函数目录：{reason}', { reason: featureReason(snapshot.capabilities.features[FEATURE_SLICES.catalog.routines]) ?? t('未声明 catalog.routines') })}</div>
   if (source !== undefined) return <div style={{ padding: 10 }}><button type="button" className="dc-btn" onClick={() => setSource(undefined)}>← {t('返回过程列表')}</button><pre className="dc-ddl" style={{ marginTop: 8 }}>{source.source}</pre></div>
   return (
     <div>
@@ -242,7 +243,7 @@ export function ConnectionDetail({ tab }: { readonly tab: DetailTab }): ReactNod
     if (preferences.store.get().layout[detailNavLayoutKey(connectionId)] === raw) return
     preferences.setLayoutValue(detailNavLayoutKey(connectionId), raw)
   }, [connectionId, navRestoredFor, namespaceResolved, namespace, section, selectedObject, objectInitialSection, preferences])
-  const sessionsSupported = snapshot !== undefined && isSupported(snapshot.capabilities, 'session.list')
+  const sessionsSupported = snapshot !== undefined && isSupported(snapshot.capabilities, FEATURE_SLICES.sessions.list)
   useEffect(() => {
     if (section !== 'sessions' || !sessionsSupported || target === undefined) return
     let cancelled = false
@@ -269,15 +270,15 @@ export function ConnectionDetail({ tab }: { readonly tab: DetailTab }): ReactNod
   const pickNamespace = (name: string): void => { setPickedNamespace(name); setSelectedObject(undefined); setObjectInitialSection('columns'); setObjectFilter(''); setSection('tables') }
 
   if (connection === undefined || target === undefined) return <div className="dc-panel" style={{ padding: 16 }}><div className="dc-error">{t('该连接已被删除，无法浏览对象。')}</div></div>
-  const supported = snapshot !== undefined && isSupported(snapshot.capabilities, 'catalog.browse')
+  const supported = snapshot !== undefined && isSupported(snapshot.capabilities, FEATURE_SLICES.catalog.browse)
   const displayedObjects = filterObjects(objects.value?.items ?? [], objectFilter)
   const objectsTruncated = objects.value?.truncated === true
   const objectsError = namespaces.error ?? objects.error
   const objectsLoading = namespaces.loading || objects.loading
   const sectionTabs: readonly { readonly id: 'tables' | 'routines' | 'sessions'; readonly label: string }[] = [
     { id: 'tables', label: namespace === '' ? t('表') : `${t('表')} · ${namespace}` },
-    ...(snapshot !== undefined && isSupported(snapshot.capabilities, 'catalog.routines') ? [{ id: 'routines' as const, label: t('过程') }] : []),
-    ...(sessionsSupported && snapshot !== undefined && isSupported(snapshot.capabilities, 'session.kill') ? [{ id: 'sessions' as const, label: t('会话') }] : []),
+    ...(snapshot !== undefined && isSupported(snapshot.capabilities, FEATURE_SLICES.catalog.routines) ? [{ id: 'routines' as const, label: t('过程') }] : []),
+    ...(sessionsSupported && snapshot !== undefined && isSupported(snapshot.capabilities, FEATURE_SLICES.sessions.kill) ? [{ id: 'sessions' as const, label: t('会话') }] : []),
   ]
   const address = connectionAddress(connection, drivers)
   const namespaceLabel = manifest?.namespaces[0]?.label
@@ -299,7 +300,7 @@ export function ConnectionDetail({ tab }: { readonly tab: DetailTab }): ReactNod
       {shownError !== undefined && <div className="dc-error" role="alert" style={{ padding: '4px 10px' }} data-dc-connection-error="">{errorText(shownError)}</div>}
       {session === undefined && !connecting && <div className="dc-muted" style={{ padding: '6px 10px', flex: 'none' }} data-dc-connection-disconnected="">{t('当前未连接。空闲保留的浏览会话会自动释放；点「连接」或运行 SQL 时再按需建立新连接。')}</div>}
       {loadingSnapshot && snapshot === undefined && <div style={{ ...ui.scroll, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--dsw-alias-label-tertiary)' }}>{t('正在读取连接能力…')}</div>}
-      {snapshot !== undefined && !supported && <div className="dc-muted" style={{ padding: 12 }}>{t('当前驱动不提供对象目录：{reason}', { reason: featureReason(snapshot.capabilities.features['catalog.browse']) ?? t('未声明 catalog.browse') })}</div>}
+      {snapshot !== undefined && !supported && <div className="dc-muted" style={{ padding: 12 }}>{t('当前驱动不提供对象目录：{reason}', { reason: featureReason(snapshot.capabilities.features[FEATURE_SLICES.catalog.browse]) ?? t('未声明 catalog.browse') })}</div>}
       {snapshot !== undefined && supported && (
         <div style={{ display: 'flex', flex: 1, minHeight: 0 }}>
           <section style={{ width: 200, flex: 'none', borderRight: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', display: 'flex', flexDirection: 'column', minHeight: 0 }} data-dc-databases="">

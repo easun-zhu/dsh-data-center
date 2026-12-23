@@ -5,6 +5,7 @@
  */
 import { useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ExportTaskRequest, RunId } from '../../shared/types.ts'
+import { FEATURE_SLICES } from '../../shared/features.ts'
 import { toUiError } from '../api.ts'
 import { t } from '../i18n.ts'
 import { sameArray, useStoreSelector } from '../store/react.ts'
@@ -60,8 +61,8 @@ export function ResultPane(): ReactNode {
   const exportConnection = connectionList.find((candidate) => candidate.id === target?.connectionId)
   const exportManifest = exportConnection === undefined ? undefined : manifestFor(drivers, exportConnection.driverId, exportConnection.productId)
   const exportReason = executeDisabledReason(activeSqlTab, binding, { running: false, queryBlocked: false, namespaceMissing: missingRequiredNamespace(target, exportConnection, exportManifest) }, {
-    supported: isSupported(snapshot?.capabilities, 'query.execute') && isSupported(snapshot?.capabilities, 'result.continue'),
-    reason: featureReason(snapshot?.capabilities.features['query.execute']) ?? featureReason(snapshot?.capabilities.features['result.continue']),
+    supported: isSupported(snapshot?.capabilities, FEATURE_SLICES.query.execute) && isSupported(snapshot?.capabilities, FEATURE_SLICES.result.continue),
+    reason: featureReason(snapshot?.capabilities.features[FEATURE_SLICES.query.execute]) ?? featureReason(snapshot?.capabilities.features[FEATURE_SLICES.result.continue]),
   })
   const paneRef = useRef<HTMLDivElement>(null)
   const geometry = useRef({ pane: 0, column: 0 })

@@ -1,18 +1,24 @@
 /**
- * Feature slices are Host contributions checked against the SDK's contract paths. The registry is
- * built per composition root from an injected module list; there is no shared mutable registry.
+ * Feature slices are Host contributions checked against the shared feature catalog, the SDK's
+ * contract paths and the RPC route table. The registry is built per composition root from an
+ * injected module list; there is no shared mutable registry.
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { FEATURE_MODULES, createFeatureRegistry, type FeatureModule } from '../packages/data-center/src/host/features/index.ts'
+import { CORE_FEATURE_IDS, FEATURE_SLICES, type CoreFeatureId } from '../packages/data-center/src/shared/features.ts'
+import { ROUTES } from '../packages/data-center/src/shared/api.ts'
 import { FEATURE_PATHS } from '@dsh-data-center/driver-sdk/contract'
 import { DriverCatalog } from '../packages/data-center/src/host/catalog.ts'
 import { createFakeDriver } from './helpers/fake-driver.ts'
 
-test('feature modules: every Host feature has one definition, one contract path and the same facet', () => {
+test('feature catalog, Host slices and SDK contract paths agree', () => {
+  const slices = Object.keys(FEATURE_SLICES).sort()
+  assert.deepEqual(FEATURE_MODULES.map((module) => module.slice).sort(), slices, 'one Host module per shared feature slice')
   const seen = new Set<string>()
   for (const module of FEATURE_MODULES) {
-    assert.ok(module.features.length > 0, `${module.slice} declares no features`)
+    const declared = (FEATURE_SLICES as Record<string, Record<string, CoreFeatureId>>)[module.slice]!
+    assert.deepEqual(module.features.map((definition) => definition.id).sort(), Object.values(declared).sort(), `${module.slice} declarations match shared/features.ts`)
     for (const definition of module.features) {
       assert.equal(seen.has(definition.id), false, `duplicate feature ${definition.id}`)
       seen.add(definition.id)
@@ -26,9 +32,33 @@ test('feature modules: every Host feature has one definition, one contract path 
       }
     }
   }
-  // Every SDK contract path is owned by exactly one Host slice: neither side can drift ahead.
+  // Neither the shared catalog nor the SDK contract kit can drift away from the Host slices.
+  assert.deepEqual([...seen].sort(), [...CORE_FEATURE_IDS].sort())
   assert.deepEqual([...seen].sort(), Object.keys(FEATURE_PATHS).sort())
   assert.deepEqual([...createFeatureRegistry().requiredIds()].sort(), ['query.cancel', 'query.execute'])
+})
+
+test('every feature-sliced RPC route is owned by exactly one Host slice', () => {
+  const known = new Set<string>(ROUTES.map((route) => route.key))
+  const owner = new Map<string, string>()
+  for (const module of FEATURE_MODULES) {
+    assert.ok(module.routes.length > 0, `${module.slice} owns no RPC route`)
+    for (const key of module.routes) {
+      assert.equal(known.has(key), true, `${module.slice} lists unknown route ${key}`)
+      assert.equal(owner.has(key), false, `${key} is owned by both ${owner.get(key)} and ${module.slice}`)
+      owner.set(key, module.slice)
+    }
+  }
+  const expected = [
+    'startRun', 'watchRun', 'runStatus', 'cancelRun',
+    'resultPage', 'fetchMore', 'releaseResult', 'releaseRunResults',
+    'beginTransaction', 'commitTransaction', 'rollbackTransaction', 'listTransactions', 'watchTransactions',
+    'listNamespaces', 'listObjects', 'describeObject', 'getDdl', 'listRoutines', 'getRoutineSource', 'searchObjects',
+    'explain',
+    'listServerSessions', 'killServerSession',
+    'previewEdit', 'previewEditBatch', 'applyEdit',
+  ]
+  assert.deepEqual([...owner.keys()].sort(), expected.sort(), 'the feature-sliced RPC surface is exactly these routes')
 })
 
 test('feature registry is built per composition root from injected modules, never shared module state', async () => {
@@ -38,7 +68,7 @@ test('feature registry is built per composition root from injected modules, neve
   assert.equal(full.ids().has('data.edit'), true)
   assert.equal(onlyQuery.ids().has('data.edit'), false)
 
-  const custom: FeatureModule = { slice: 'custom', features: [{ id: 'custom.probe', description: 'A slice supplied by a composition root.' }] }
+  const custom: FeatureModule = { slice: 'custom', features: [{ id: 'custom.probe', description: 'A slice supplied by a composition root.' }], routes: [] }
   const extended = createFeatureRegistry([...FEATURE_MODULES, custom])
   assert.equal(extended.has('custom.probe'), true)
   assert.equal(full.has('custom.probe'), false, 'extending one registry never leaks into another')

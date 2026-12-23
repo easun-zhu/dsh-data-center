@@ -5,6 +5,7 @@ import type { SessionRuntimePort } from '../runtime/session-runtime-port.ts'
 import type { ConnectionResolver } from './connections.ts'
 import type { CapabilityService } from './capabilities.ts'
 import { classifySql, splitSql } from './query-rules.ts'
+import { FEATURE_SLICES } from '../../shared/features.ts'
 
 export class ExplainService {
   readonly #resolver: ConnectionResolver
@@ -23,7 +24,7 @@ export class ExplainService {
     const analyze = request.analyze === true
     const risk = classifySql(definition.manifest.authoring, slice.sql).risk
     if (analyze && risk !== 'read') throw new DomainError('database/policy-denied', 'EXPLAIN ANALYZE is only allowed for statements classified as read-only.', { risk })
-    const capability = analyze ? 'planner.analyze' : 'planner.estimated'
+    const capability = analyze ? FEATURE_SLICES.planner.analyze : FEATURE_SLICES.planner.estimated
     const capabilities = await this.#capabilities.get(definition)
     this.#capabilities.assertSupported(capabilities, capability)
     const outcome = await this.#connections.withSession(

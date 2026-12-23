@@ -7,6 +7,7 @@ import { DomainError } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
 import type { ResolvedConnection } from '../runtime/lease-table.ts'
 import type { SessionRuntimePort } from '../runtime/session-runtime-port.ts'
+import { FEATURE_SLICES, type CoreFeatureId } from '../../shared/features.ts'
 
 interface CacheEntry { readonly value: EffectiveCapabilities; readonly connectionId: string; readonly driverId: string }
 
@@ -72,7 +73,7 @@ export class CapabilityService {
         features[key] = declared.limits === undefined ? { state: 'supported' } : { state: 'supported', limits: declared.limits }
       }
     }
-    const query = features['query.execute']
+    const query = features[FEATURE_SLICES.query.execute]
     const versionSupported = !(query?.state === 'unavailable' && query.reason === 'version')
     return {
       driverId: definition.scope.driverId as DriverId, productId: definition.scope.productId as ProductId,
@@ -93,7 +94,7 @@ export class CapabilityService {
   }
   invalidateAll(): void { this.#epoch += 1; this.#cache.clear(); this.#inflight.clear() }
 
-  assertSupported(effective: EffectiveCapabilities, featureId: string, message?: string): void {
+  assertSupported(effective: EffectiveCapabilities, featureId: CoreFeatureId, message?: string): void {
     const state = effective.features[featureId]
     if (state?.state === 'supported') return
     const reason = state?.state === 'unavailable' ? state.reason : 'unknown'

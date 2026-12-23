@@ -18,6 +18,7 @@
  *   R12 raw DriverSession/facet types stay inside SessionRuntime's private adapter files
  *   R13 query use cases cross QueryRuntimePort instead of coordinating individual runtime managers
  *   R14 runtime/application terminal and change side effects use the durable outbox, never hooks
+ *   R15 feature ids come from the shared feature catalog, never from raw string literals
  */
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
@@ -122,6 +123,16 @@ for (const file of files(`${core}/host`)) {
   if (FIRE_AND_FORGET_HOOK.test(stripComments(read(file)))) {
     problems.push(`${show(file)}: terminal/change side effects must use the durable outbox and TerminalProcessor, not a callback hook`)
   }
+}
+
+// ---- R15: feature ids live in shared/features.ts; Host and Client reference FEATURE_SLICES ------
+// shared/features.ts is the catalog itself; shared/api.ts declares audit action names (a distinct
+// vocabulary that happens to share the `session.kill` spelling), so both are exempt.
+const RAW_FEATURE_ID = /['"](?:query\.execute|query\.cancel|result\.continue|transaction\.managed|catalog\.browse|catalog\.ddl|catalog\.routines|catalog\.search|planner\.estimated|planner\.analyze|session\.list|session\.kill|data\.edit)['"]/
+const FEATURE_ID_OWNERS = new Set([`${core}/shared/features.ts`, `${core}/shared/api.ts`])
+for (const file of files(core)) {
+  if (isGenerated(file) || FEATURE_ID_OWNERS.has(show(file))) continue
+  if (RAW_FEATURE_ID.test(stripComments(read(file)))) problems.push(`${show(file)}: raw feature id literal; reference FEATURE_SLICES from shared/features.ts instead`)
 }
 for (const file of files(`${core}/shared`)) {
   if (PRODUCT.test(stripComments(read(file)))) problems.push(`${show(file)}: shared contracts contain a product id; product facts belong in a DriverPack manifest`)

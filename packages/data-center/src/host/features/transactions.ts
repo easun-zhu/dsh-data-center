@@ -1,7 +1,9 @@
 import type { FeatureModule } from './types.ts'
+import { FEATURE_SLICES } from '../../shared/features.ts'
 
 /** Managed transactions on a pinned session through the `transaction` facet. */
 export const transactionModule: FeatureModule = {
   slice: 'transaction',
-  features: [{ id: 'transaction.managed', description: 'Managed transactions on a pinned session.', facet: 'transaction' }],
+  features: [{ id: FEATURE_SLICES.transaction.managed, description: 'Managed transactions on a pinned session.', facet: 'transaction' }],
+  routes: ['beginTransaction', 'commitTransaction', 'rollbackTransaction', 'listTransactions', 'watchTransactions'],
 }

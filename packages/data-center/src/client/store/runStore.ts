@@ -6,6 +6,7 @@
  * store and are tagged with the owning `runId`, so ghost pages from a previous run are dropped.
  */
 import type { ConnectionView, DriverCatalogView, EditorTabRecord, ExplainResult, RunEvent, RunState, StatementSummary, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
+import { FEATURE_SLICES, type CoreFeatureId } from '../../shared/features.ts'
 import { toUiError, type UiError } from '../api.ts'
 import type { DatabaseApi } from '../generated-api.ts'
 import { t } from '../i18n.ts'
@@ -180,7 +181,7 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
     return connection === undefined ? undefined : manifestFor(deps.drivers(), connection.driverId, connection.productId)?.authoring
   }
   /** The shared gate: dead target, running tab or missing capability → a disabled reason, never an "enabled, error on click" state. */
-  const gateReason = (tab: EditorTabRecord, feature: string, options: { readonly requireSnapshot: boolean }): string | undefined => {
+  const gateReason = (tab: EditorTabRecord, feature: CoreFeatureId, options: { readonly requireSnapshot: boolean }): string | undefined => {
     const snapshot = deps.snapshotOf(tab.targetRef)
 
     const connection = deps.connections().find((candidate) => candidate.id === tab.targetRef?.connectionId)
@@ -190,8 +191,8 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
       : { supported: isSupported(snapshot.capabilities, feature), reason: featureReason(snapshot.capabilities.features[feature]) }
     return executeDisabledReason(tab, targetBinding(tab.targetRef, deps.connections()), {
       running: isRunLive(state.get().runs[tab.id]),
-      queryBlocked: snapshot !== undefined && !isSupported(snapshot.capabilities, 'query.execute'),
-      queryReason: featureReason(snapshot?.capabilities.features['query.execute']),
+      queryBlocked: snapshot !== undefined && !isSupported(snapshot.capabilities, FEATURE_SLICES.query.execute),
+      queryReason: featureReason(snapshot?.capabilities.features[FEATURE_SLICES.query.execute]),
       namespaceMissing: missingRequiredNamespace(tab.targetRef, connection, manifest),
     }, capability)
   }
@@ -275,7 +276,7 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
       const tab = deps.editor.tabOf(tabId)
       if (tab === undefined || tab.targetRef === undefined) { if (tab !== undefined) setTabError(tabId, noTargetError()); return }
       // Like the old toolbar: a run is blocked only once the snapshot says the target cannot execute.
-      const reason = gateReason(tab, 'query.execute', { requireSnapshot: false })
+      const reason = gateReason(tab, FEATURE_SLICES.query.execute, { requireSnapshot: false })
       if (reason !== undefined) { refuse(tabId, reason); return }
       const sql = sqlOverride ?? sqlToRun(tab.text, deps.editor.selectionOf(tabId), profileOf(tab), scope)
       if (sql.trim() === '') return
@@ -318,7 +319,7 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
   const explain = async (tabId: string, analyze: boolean): Promise<void> => {
       const tab = deps.editor.tabOf(tabId)
       if (tab === undefined || tab.targetRef === undefined) { if (tab !== undefined) setTabError(tabId, noTargetError()); return }
-      const feature = analyze ? 'planner.analyze' : 'planner.estimated'
+      const feature = analyze ? FEATURE_SLICES.planner.analyze : FEATURE_SLICES.planner.estimated
       // Plans wait for the capability probe: an unprobed target is not an "enabled, error on click" target.
       const reason = gateReason(tab, feature, { requireSnapshot: true })
       if (reason !== undefined) { refuse(tabId, reason); return }
