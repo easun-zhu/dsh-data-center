@@ -1,0 +1,82 @@
+/* Additions for the restored workbench shell; colours and type roles stay on DSH tokens. */
+.dc-check { display: inline-flex; align-items: center; gap: 6px; }
+.dc-tab-label { display: inline-flex; align-items: center; gap: 2px; }
+.dc-statusbar > span { white-space: nowrap; flex: none; }
+.dc-statusbar > [data-dc-status-connection] { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+/* SQL textarea with a line-number gutter, sized like the old CodeMirror editor. */
+.dc-sql-wrap {
+  display: flex;
+  flex: 1;
+  min-height: 120px;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--dsw-alias-bg-base);
+}
+.dc-sql-wrap:focus-within { box-shadow: inset 0 0 0 1px var(--dsw-alias-state-business-primary); }
+.dc-sql-gutter {
+  flex: none;
+  min-width: 46px;
+  overflow: hidden;
+  padding: 10px 8px 10px 6px;
+  border-right: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-tertiary);
+  font-family: var(--ds-font-family-code);
+  font-size: var(--dsh-terminal-font-size, 13px);
+  line-height: 1.5;
+  text-align: right;
+  user-select: none;
+}
+.dc-sql-gutter > div { will-change: transform; }
+.dc-sql-textarea {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  resize: none;
+  border: 0;
+  outline: none;
+  padding: 10px 12px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  caret-color: var(--dsw-alias-brand-primary);
+  font-family: var(--ds-font-family-code);
+  font-size: var(--dsh-terminal-font-size, 13px);
+  line-height: 1.5;
+  tab-size: 2;
+  white-space: pre;
+  overflow: auto;
+}
+.dc-sql-textarea::placeholder { color: var(--dsw-alias-label-tertiary); }
+
+.dc-ddl {
+  margin: 0;
+  padding: 8px 10px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font-family: var(--ds-font-family-code);
+  font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
+  line-height: 1.5;
+}
+
+/* Keyboard focus for the hand-written textarea / grid without changing the dense layout. */
+.dc-input:focus, .dc-sql-wrap:focus-within { outline: none; }
+.dc-grid-table [role='gridcell']:focus-visible { outline: 1px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: -1px; }
+.dc-settings-table { width: 100%; border-collapse: collapse; }
+
+/* Small screens: the fixed-width AI pane and connection pane were already collapsible by the user. */
+@media (max-width: 720px) {
+  .dc-toolbar { padding-left: 6px; padding-right: 6px; }
+  .dc-header { padding-left: 6px; padding-right: 6px; }
+}
+
+/* Settings → 运行状态（诊断）: stacked compact tables; numbers right-aligned in tabular digits. */
+.dc-diag { display: flex; flex-direction: column; gap: 4px; }
+.dc-diag-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.dc-diag-caption { padding-top: 6px; }
+.dc-diag-num { text-align: right; font-variant-numeric: tabular-nums; }
+.dc-diag-wrap { white-space: normal; overflow-wrap: anywhere; }

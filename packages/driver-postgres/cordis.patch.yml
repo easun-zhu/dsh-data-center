@@ -1,0 +1,4 @@
+# dsh-data-center first-party PostgreSQL DriverPack.
+- insert:
+    - id: dc-driver-postgres
+      name: '@dsh-data-center/driver-postgres'

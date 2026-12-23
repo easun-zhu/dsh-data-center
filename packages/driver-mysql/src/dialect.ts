@@ -1,0 +1,70 @@
+/** MySQL quoting, literal rendering, bounded reads and the shared edit builder bound to this dialect. */
+import type { CellValue, ColumnMetadata, EditBuildRequest, EditPlan, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
+import { buildSimpleEdit, quoteIdentifier as quoteWith, type DialectRuntime, type EditDialectHooks } from '@dsh-data-center/driver-sdk/runtime'
+import { bytesFromBase64Cell, cellToPlainJson } from '@dsh-data-center/driver-sdk/cells'
+import { paginateRead } from './sql.ts'
+
+export function quoteIdentifier(name: string): string {
+  return quoteWith(name, '`')
+}
+
+export function qualify(ref: ObjectRef): string {
+  return [...ref.namespace.filter((part) => part !== ''), ref.name].map(quoteIdentifier).join('.')
+}
+
+export function placeholder(_index: number): string {
+  return '?'
+}
+
+function quoteString(value: string): string {
+  const escaped = value
+    .replaceAll('\\', '\\\\')
+    .replaceAll('\0', '\\0')
+    .replaceAll('\n', '\\n')
+    .replaceAll('\r', '\\r')
+    .replaceAll('\x1a', '\\Z')
+    .replaceAll("'", "''")
+  return `'${escaped}'`
+}
+
+export function literal(value: CellValue, column?: ColumnMetadata): string {
+  void column
+  switch (value.kind) {
+    case 'null': return 'NULL'
+    case 'bool': return value.value ? 'TRUE' : 'FALSE'
+    case 'number':
+      if (!Number.isFinite(value.value)) throw new RangeError('A non-finite number has no SQL literal.')
+      return String(value.value)
+    case 'int64':
+      if (!/^-?\d+$/.test(value.value)) throw new RangeError('Invalid int64 value.')
+      return value.value
+    case 'decimal':
+      if (!/^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value.value)) throw new RangeError('Invalid decimal value.')
+      return value.value
+    case 'text': return quoteString(value.value)
+    case 'bytes': return `X'${Buffer.from(bytesFromBase64Cell(value)).toString('hex').toUpperCase()}'`
+    case 'temporal': return quoteString(value.value)
+    case 'json': return quoteString(JSON.stringify(value.value))
+    case 'array': return quoteString(JSON.stringify(value.value.map(cellToPlainJson)))
+    case 'opaque': throw new Error(`An opaque value of type "${value.typeName}" cannot be rendered as a literal.`)
+  }
+}
+
+export const dialectRuntime: DialectRuntime = {
+  quoteIdentifier,
+  qualify,
+  placeholder,
+  paginateRead,
+  literal,
+}
+
+/** MySQL rejects `json_column = 'text'` (a string parameter is not implicitly cast to JSON). */
+function comparisonMarker(column: ColumnMetadata | undefined, bound: string): string {
+  return column?.logicalType === 'json' ? `CAST(${bound} AS JSON)` : bound
+}
+
+const editHooks: EditDialectHooks = {
+  quoteIdentifier, qualify, placeholder, literal, keyComparison: comparisonMarker,
+}
+
+export const buildEdit = (request: EditBuildRequest): EditPlan => buildSimpleEdit(request, editHooks)

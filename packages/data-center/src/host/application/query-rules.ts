@@ -1,0 +1,331 @@
+/**
+ * Pure SQL policy shared by manual execution, Agent tools and prepared approval: lexical
+ * classification, read-only gates and AI policy. Splitting and lexical scanning come from the
+ * Driver SDK's product-neutral scanner; every lexical fact comes from the product's
+ * SqlAuthoringProfile. Permission decisions stay here; product vocabulary never appears.
+ */
+import type { SqlAuthoringProfile, StatementCategory } from '@dsh-data-center/driver-sdk/wire'
+import type { AiPolicySettings, RiskLevel } from '../../shared/types.ts'
+import { SqlBoundaryError, scanComment, scanQQuote, scanLexicalRun, splitSqlBoundaries } from '@dsh-data-center/driver-sdk/sql'
+import { DomainError } from '../errors.ts'
+
+export interface SqlSlice {
+  readonly sql: string
+  readonly start: number
+  readonly end: number
+  readonly category: StatementCategory
+  /** Every statement category the policy gate must authorize; see {@link SqlClassification.categories}. */
+  readonly categories: readonly StatementCategory[]
+  readonly risk: RiskLevel
+  /** UPDATE/DELETE without a WHERE keyword outside literals and comments. */
+  readonly noWhere: boolean
+}
+
+function skipLeading(profile: SqlAuthoringProfile, text: string, from: number): number {
+  let i = from
+  while (i < text.length) {
+    const ch = text[i]!
+    if (/\s/.test(ch) || ch === '(') { i += 1; continue }
+    const scan = scanComment(profile, text, i)
+    if (scan !== undefined) { i = scan.end; continue }
+    break
+  }
+  return i
+}
+
+function firstKeyword(profile: SqlAuthoringProfile, sql: string): string | undefined {
+  const start = skipLeading(profile, sql, 0)
+  const match = /^[A-Za-z_][A-Za-z0-9_$]*/.exec(sql.slice(start))
+  return match?.[0].toUpperCase()
+}
+
+/**
+ * Keyword skeleton of one statement: comments and the bodies of string, quoted-identifier,
+ * dollar-quoted and q-quoted literals become spaces (delimiters of the first three stay); everything
+ * else is kept and the length is preserved.
+ * Risk regexes must run on this, never on the raw text, because the server lexer treats a comment as
+ * whitespace and never looks inside a literal: a FOR followed by a comment then UPDATE locks; an
+ * identifier split by a comment is two identifiers (not the ANALYZE modifier); `SELECT 'FOR UPDATE'`
+ * is a plain read and `SET note = 'where'` has no WHERE clause.
+ */
+export function lexicalSkeleton(profile: SqlAuthoringProfile, sql: string): string {
+  const chars: string[] = []
+  let i = 0
+  while (i < sql.length) {
+    const comment = scanComment(profile, sql, i)
+    const qQuote = comment === undefined ? scanQQuote(profile, sql, i) : undefined
+    const scan = comment ?? qQuote ?? scanLexicalRun(profile, sql, i)
+    if (scan === undefined) { chars.push(sql[i]!); i += 1; continue }
+    const stop = Math.min(scan.end, sql.length)
+    // Comments and q-quotes are blanked entirely; quoted runs keep their delimiters (an unterminated
+    // run only its opening one), so `'  ' AS x` still reads as a literal followed by a keyword.
+    const keepsFirst = comment === undefined && qQuote === undefined
+    const keepsLast = keepsFirst && scan.closed && stop - 1 > i && sql[stop - 1] === sql[i]
+    const from = keepsFirst ? i + 1 : i
+    const to = keepsLast ? stop - 1 : stop
+    for (let k = i; k < stop; k += 1) chars.push(k < from || k >= to ? sql[k]! : sql[k] === '\n' ? '\n' : ' ')
+    i = stop
+  }
+  return chars.join('')
+}
+
+export interface SqlClassification {
+  readonly category: StatementCategory
+  /**
+   * Every statement category the policy gate must authorize. For an ordinary statement this is
+   * `[category]`. For a `WITH` statement it lists each data-modifying statement category found in
+   * source order (e.g. `['delete', 'insert']` for a DELETE CTE attached to an INSERT, or `['update']`
+   * for `WITH ... UPDATE`). A read-only CTE has `['read']`.
+   */
+  readonly categories: readonly StatementCategory[]
+  readonly risk: RiskLevel
+  readonly noWhere: boolean
+}
+
+const DML_WORDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE'])
+/** Words that make a following DML word part of another clause, not a data-modifying statement. */
+interface SkeletonToken {
+  readonly kind: 'word' | 'open' | 'close' | 'semi' | 'comma'
+  readonly upper: string
+  readonly depth: number
+}
+
+function isSkeletonWordStart(ch: string): boolean {
+  return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_'
+}
+
+function isSkeletonWordChar(ch: string): boolean {
+  return isSkeletonWordStart(ch) || (ch >= '0' && ch <= '9') || ch === '$'
+}
+
+/**
+ * Structural tokens of the original SQL: words, parentheses and semicolons with their nesting depth.
+ * Lexical runs (comments, strings, quoted/dollar/q-quoted text) become a neutral placeholder word so a
+ * quoted identifier or a literal can neither be mistaken for a keyword nor hide a CTE's name/body.
+ */
+function structureTokens(profile: SqlAuthoringProfile, sql: string): SkeletonToken[] {
+  const tokens: SkeletonToken[] = []
+  let depth = 0
+  let i = 0
+  while (i < sql.length) {
+    const scan = scanLexicalRun(profile, sql, i)
+    if (scan !== undefined) {
+      tokens.push({ kind: 'word', upper: '\u0000', depth })
+      i = Math.max(scan.end, i + 1)
+      continue
+    }
+    const ch = sql[i]!
+    if (isSkeletonWordStart(ch)) {
+      let j = i + 1
+      while (j < sql.length && isSkeletonWordChar(sql[j]!)) j += 1
+      tokens.push({ kind: 'word', upper: sql.slice(i, j).toUpperCase(), depth })
+      i = j
+      continue
+    }
+    if (ch === '(') { tokens.push({ kind: 'open', upper: '(', depth }); depth += 1; i += 1; continue }
+    if (ch === ')') { depth = Math.max(0, depth - 1); tokens.push({ kind: 'close', upper: ')', depth }); i += 1; continue }
+    if (ch === ';') { tokens.push({ kind: 'semi', upper: ';', depth }); i += 1; continue }
+    if (ch === ',') { tokens.push({ kind: 'comma', upper: ',', depth }); i += 1; continue }
+    i += 1
+  }
+  return tokens
+}
+
+/** Index of the `)` closing the `(` at `open` (same depth), or -1. */
+function closeOf(tokens: readonly SkeletonToken[], open: number): number {
+  const depth = tokens[open]?.depth
+  for (let i = open + 1; i < tokens.length; i += 1) {
+    const token = tokens[i]!
+    if (token.kind === 'close' && token.depth === depth) return i
+  }
+  return -1
+}
+
+/**
+ * Data-modifying statements that are the head of a `WITH` CTE body or of the primary statement.
+ * Grammar, not keyword presence, decides a head: the CTE list is walked structurally (name, optional
+ * column list, `AS [NOT] MATERIALIZED (body)`, optional SEARCH/CYCLE), then the primary statement
+ * follows the last CTE. A column named `merge` or an upsert's `ON CONFLICT DO UPDATE` is therefore
+ * not a DML statement, while `... USING key DELETE FROM ...` still is.
+ */
+function withDmlHeads(tokens: readonly SkeletonToken[]): number[] {
+  const heads: number[] = []
+  const statement = (start: number, end: number): void => {
+    const first = tokens[start]
+    if (first === undefined || start >= end) return
+    if (first.kind === 'open') {
+      // A parenthesised body: its interior is another statement.
+      const close = closeOf(tokens, start)
+      if (close > start) statement(start + 1, Math.min(close, end))
+      return
+    }
+    if (first.kind !== 'word') return
+    if (first.upper !== 'WITH') {
+      if (DML_WORDS.has(first.upper)) heads.push(start)
+      return
+    }
+    const base = first.depth
+    let i = start + 1
+    if (tokens[i]?.kind === 'word' && tokens[i]!.depth === base && tokens[i]!.upper === 'RECURSIVE') i += 1
+    while (i < end) {
+      if (tokens[i]?.kind !== 'word' || tokens[i]!.depth !== base) break
+      i += 1
+      if (tokens[i]?.kind === 'open' && tokens[i]!.depth === base) {
+        const close = closeOf(tokens, i)
+        if (close < 0) break
+        i = close + 1
+      }
+      if (tokens[i]?.kind !== 'word' || tokens[i]!.upper !== 'AS' || tokens[i]!.depth !== base) break
+      i += 1
+      if (tokens[i]?.kind === 'word' && tokens[i]!.depth === base && tokens[i]!.upper === 'NOT' && tokens[i + 1]?.upper === 'MATERIALIZED') i += 2
+      else if (tokens[i]?.kind === 'word' && tokens[i]!.depth === base && tokens[i]!.upper === 'MATERIALIZED') i += 1
+      if (tokens[i]?.kind !== 'open' || tokens[i]!.depth !== base) break
+      const close = closeOf(tokens, i)
+      if (close < 0) break
+      statement(i + 1, close)
+      i = close + 1
+      // SEARCH / CYCLE clauses may sit between a CTE body and the next comma or the main statement.
+      while (i < end) {
+        const token = tokens[i]!
+        if (token.depth === base) {
+          if (token.kind === 'semi' || token.kind === 'close') break
+          if (token.kind === 'comma') break
+          if (token.kind === 'word' && (DML_WORDS.has(token.upper) || token.upper === 'SELECT' || token.upper === 'VALUES' || token.upper === 'TABLE')) break
+        }
+        i += 1
+      }
+      if (i >= end || tokens[i]!.kind === 'semi' || tokens[i]!.kind === 'close') break
+      if (tokens[i]!.depth === base && tokens[i]!.kind === 'comma') { i += 1; continue }
+      break
+    }
+    // The primary statement follows the CTE list at the WITH's own depth.
+    for (let j = i; j < end; j += 1) {
+      const token = tokens[j]!
+      if (token.depth !== base) continue
+      if (token.kind === 'semi' || token.kind === 'close' || token.kind === 'open') break
+      if (token.kind === 'word' && DML_WORDS.has(token.upper)) { heads.push(j); break }
+      if (token.kind === 'word' && (token.upper === 'SELECT' || token.upper === 'VALUES' || token.upper === 'TABLE')) break
+    }
+  }
+  statement(0, tokens.length)
+  return heads
+}
+
+/** Whether the DML clause headed at `headIndex` has its own WHERE at the clause's nesting level. */
+function clauseHasWhere(tokens: readonly SkeletonToken[], headIndex: number): boolean {
+  const head = tokens[headIndex]
+  if (head === undefined) return false
+  for (let i = headIndex + 1; i < tokens.length; i += 1) {
+    const token = tokens[i]!
+    if (token.depth < head.depth) break
+    if (token.depth !== head.depth) continue
+    if (token.kind === 'semi') break
+    if (token.kind === 'word' && token.upper === 'WHERE') return true
+  }
+  return false
+}
+
+function dmlCategory(profile: SqlAuthoringProfile, word: string): StatementCategory {
+  return word === 'MERGE' ? 'update' : (profile.statementCategories[word] ?? 'unknown')
+}
+
+export function classifySql(profile: SqlAuthoringProfile, sql: string): SqlClassification {
+  const keyword = firstKeyword(profile, sql)
+  let category: StatementCategory = keyword === undefined ? 'unknown' : (profile.statementCategories[keyword] ?? 'unknown')
+  let categories: readonly StatementCategory[] = [category]
+  const skeleton = lexicalSkeleton(profile, sql)
+  let noWhere = false
+  const tokens = keyword === 'WITH' || category === 'update' || category === 'delete' ? structureTokens(profile, sql) : undefined
+  if (keyword === 'WITH') {
+    // A CTE is whatever its bodies do: check every data-modifying statement, not only the first.
+    const heads = withDmlHeads(tokens!)
+    if (heads.length > 0) {
+      const found: StatementCategory[] = []
+      for (const headIndex of heads) {
+        const mapped = dmlCategory(profile, tokens![headIndex]!.upper)
+        if (!found.includes(mapped)) found.push(mapped)
+        if ((mapped === 'update' || mapped === 'delete') && !clauseHasWhere(tokens!, headIndex)) noWhere = true
+      }
+      category = found[0]!
+      categories = found
+    } else {
+      category = 'read'
+      categories = ['read']
+    }
+  } else if (category === 'update' || category === 'delete') {
+    // Judge WHERE on the DML's own clause: a WHERE in a subquery does not make an unfiltered UPDATE safe.
+    const headIndex = tokens!.findIndex((token) => token.kind === 'word' && token.upper === keyword)
+    noWhere = headIndex < 0 ? !/\bWHERE\b/i.test(skeleton) : !clauseHasWhere(tokens!, headIndex)
+  }
+  let risk: RiskLevel
+  switch (category) {
+    case 'read': risk = 'read'; break
+    case 'insert': case 'update': case 'delete': case 'create': case 'alter': risk = 'write'; break
+    case 'drop': case 'grant': risk = 'danger'; break
+    case 'call': case 'maintain': case 'transaction': risk = 'maintain'; break
+    // EXPLAIN ANALYZE / ANALYSE executes the statement; PostgreSQL accepts both spellings and no
+    // lexical classifier knows every executing modifier, so only a provably plain EXPLAIN is a read.
+    case 'explain': risk = /\bANALY[zs]E\b/i.test(skeleton) ? 'write' : 'read'; break
+    case 'unknown': default: risk = 'unknown'
+  }
+  if (category === 'read' && /\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b|\bFOR\s+SHARE\b|\bLOCK\s+IN\s+SHARE\s+MODE\b|\bINTO\s+(?:TEMP(?:ORARY)?\s+)?[A-Za-z_"`[]/i.test(skeleton)) risk = 'write'
+  return { category, categories, risk, noWhere }
+}
+
+/**
+ * Splits on top-level statement separators while respecting strings, quoted identifiers, comments,
+ * dollar quotes, Oracle q-quotes and parentheses; blocks and routine bodies are one piece (see
+ * the SDK's SQL scanner). Text whose boundaries cannot be known is rejected, never split at a guess.
+ */
+export function splitSql(sql: string, profile: SqlAuthoringProfile): SqlSlice[] {
+  let ranges
+  try { ranges = splitSqlBoundaries(sql, profile) } catch (error) {
+    if (error instanceof SqlBoundaryError) throw new DomainError('database/bad-request', error.message, { position: error.position })
+    throw error
+  }
+  return ranges.map((range) => ({ ...range, ...classifySql(profile, range.sql) }))
+}
+
+export function assertReadOnlyAllowed(slices: readonly SqlSlice[]): void {
+  const offending = slices.find((slice) => slice.risk !== 'read')
+  if (offending !== undefined) {
+    throw new DomainError('database/permission-denied', 'This connection is read-only; only read statements are allowed.', {
+      category: offending.category, risk: offending.risk,
+    })
+  }
+}
+
+export interface PolicyDecision {
+  readonly allowed: boolean
+  readonly deniedCategory?: StatementCategory
+  readonly needsConfirmation: boolean
+  readonly noWhere: boolean
+}
+
+const CATEGORY_POLICY: Readonly<Partial<Record<StatementCategory, keyof AiPolicySettings>>> = {
+  insert: 'allowInsert', update: 'allowUpdate', delete: 'allowDelete', create: 'allowCreate', alter: 'allowAlter',
+  drop: 'allowDrop', grant: 'allowGrant', call: 'allowCall', maintain: 'allowMaintain', transaction: 'allowOther', unknown: 'allowOther',
+}
+
+export function policyDecision(slices: readonly SqlSlice[], policy: AiPolicySettings): PolicyDecision {
+  let needsConfirmation = false
+  let noWhere = false
+  for (const slice of slices) {
+    if (slice.risk === 'read') continue
+    // WITH can contain several DML kinds; every one of them must be enabled by the policy.
+    const categories = slice.categories ?? [slice.category]
+    for (const category of categories) {
+      const key = CATEGORY_POLICY[category]
+      if (key === undefined || policy[key] !== true) return { allowed: false, deniedCategory: category, needsConfirmation: false, noWhere: false }
+    }
+    if (slice.noWhere) noWhere = true
+    if (noWhere && policy.confirmNoWhere) needsConfirmation = true
+    if (policy.confirmBeforeRun) needsConfirmation = true
+  }
+  return { allowed: true, needsConfirmation, noWhere }
+}
+
+export function summarizeSql(sql: string, max = 180): string {
+  const compact = sql.replace(/\s+/g, ' ').trim()
+  return compact.length <= max ? compact : `${compact.slice(0, max - 1)}…`
+}

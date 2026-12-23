@@ -1,0 +1,23 @@
+{
+  "name": "@dsh-data-center/driver-oracle",
+  "version": "1.0.0",
+  "description": "Oracle Thin and OceanBase Oracle DriverPack for dsh-data-center.",
+  "type": "module",
+  "main": "lib/driver.js",
+  "exports": {
+    ".": "./lib/driver.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": ["lib", "cordis.patch.yml", "locale", "icon.svg", "package.json"],
+  "engines": { "dsh": ">=0.3.0-rc.3", "node": ">=24.0.0" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "dshDataCenter": { "budgetBytes": { "driver": { "hard": 8388608, "warn": 7340032 } } },
+  "scripts": { "build": "node ../../scripts/build-driver.mjs oracle" },
+  "dependencies": {
+    "@dsh-data-center/driver-sdk": "1.0.0",
+    "oracledb": "^6.10.0"
+  },
+  "peerDependencies": { "zod": "^4" }
+}

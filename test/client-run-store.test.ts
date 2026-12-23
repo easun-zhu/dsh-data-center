@@ -1,0 +1,270 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import type { RunEvent, RunSnapshot, RunState, RunStatusView } from '../packages/data-center/src/shared/types.ts'
+import { DatabaseClientError } from '../packages/data-center/src/client/generated-api.ts'
+import { createResultStore } from '../packages/data-center/src/client/store/resultStore.ts'
+import { createRunStore } from '../packages/data-center/src/client/store/runStore.ts'
+import { EMPTY_DRIVERS } from '../packages/data-center/src/client/store/connectionsStore.ts'
+import type { EditorTabRecord } from '../packages/data-center/src/shared/types.ts'
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((res) => { resolve = res })
+  return { promise, resolve }
+}
+const settle = async (rounds = 8): Promise<void> => { for (let index = 0; index < rounds; index += 1) await new Promise((resolve) => setTimeout(resolve, 0)) }
+
+const tab: EditorTabRecord = { id: 'tab-1', title: 'SQL 1', text: 'SELECT 1', targetRef: { connectionId: 'a', expectedRevision: 2 }, createdAt: 0 }
+const connection = { id: 'a' as never, name: 'a', driverId: 'drv', productId: 'prod', options: {}, secretStatus: [], readOnly: false, color: 'neutral' as const, revision: 2, createdAt: 0, updatedAt: 0, driverInstalled: true }
+const resultInfo = { resultId: 'r1' as never, runId: 'run-1' as never, statementIndex: 0, columns: [], scope: { connectionId: 'a', connectionRevision: 2, driverId: 'drv', productId: 'prod', driverVersion: '1', namespace: [], access: 'read-write' as const }, generationId: 'g1', rowCount: 1, byteCount: 0, hasMore: false, sourceClosed: true, sourceState: 'closed' as const, truncated: [], createdAt: 0, expiresAt: 9, activeFetch: false }
+const terminal = (runId: string, resultIds: readonly string[]): RunEvent => ({ type: 'run/terminal', seq: 2, runId: runId as never, at: 0, traceId: 'tr_test_trace_0001', state: 'completed', leaseDisposition: 'released', resultIds: resultIds as never, statements: [] })
+const terminalAt = (seq: number, resultIds: readonly string[] = []): RunEvent => ({ type: 'run/terminal', seq, runId: 'run-1' as never, at: 0, traceId: 'tr_test_trace_0001', state: 'completed', leaseDisposition: 'released', resultIds: resultIds as never, statements: [] })
+
+function harness() {
+  const signals = new Map<string, AbortSignal>()
+  const pageGate = deferred<void>()
+  const started: string[] = []
+  let runCount = 0
+  const api = {
+    startRun: async () => { runCount += 1; const runId = `run-${runCount}`; started.push(runId); return { runId: runId as never, state: 'running' as const } },
+    watchRun: (runId: string, _after: number, signal: AbortSignal) => {
+      signals.set(runId, signal)
+      return (async function* () {
+        if (runId === 'run-1') {
+      yield { type: 'result/created', seq: 1, runId: 'run-1' as never, at: 0, traceId: 'tr_test_trace_0001', index: 0, resultId: 'r1' as never } satisfies RunEvent
+          yield terminal('run-1', ['r1'])
+          return
+        }
+        // Later runs stream nothing until they are aborted (a long-running query).
+        await new Promise<void>((resolve) => { if (signal.aborted) resolve(); else signal.addEventListener('abort', () => { resolve() }, { once: true }) })
+      })()
+    },
+    runStatus: async () => { throw new Error('unused') },
+    cancelRun: async () => { throw new Error('unused') },
+    explain: async () => { throw new Error('unused') },
+    resultPage: async () => { await pageGate.promise; return { result: resultInfo, rows: [[{ kind: 'null' }]], offset: 0 } },
+    fetchMore: async () => { throw new Error('unused') },
+    releaseResult: async () => undefined,
+    releaseRunResults: async () => undefined,
+  }
+  const results = createResultStore({ api: api as never, fetchSize: () => undefined })
+  const notices: string[] = []
+  const runs = createRunStore({
+    api: api as never,
+    editor: { tabOf: () => tab, selectionOf: () => ({ from: 0, to: 0 }), openSqlInTab: () => tab.id },
+    drivers: () => EMPTY_DRIVERS,
+    connections: () => [connection],
+    connect: async () => true,
+    snapshotOf: () => undefined,
+    results,
+    transactions: { ensureManualTransaction: async () => undefined },
+    runOptions: () => ({}),
+    ui: { notify: (message: string) => { notices.push(message) }, dismissNotice: () => undefined, setOverlay: () => undefined },
+  })
+  return { runs, results, api, signals, pageGate, started, notices }
+}
+
+test("an older stream's finally does not delete the newer run's controller: closing the tab still aborts the live stream", async () => {
+  const { runs, signals, pageGate, started } = harness()
+  await runs.execute(tab.id, 'all')
+  await settle()
+  assert.deepEqual(started, ['run-1'])
+  // Run 1 reached its terminal event but is still loading its result page (the gate is closed).
+  assert.equal(runs.runOf(tab.id)?.state, 'completed')
+  assert.equal(signals.get('run-1')?.aborted, false)
+  // The tab is no longer live, so a second run may start while the first stream is still finishing.
+  await runs.execute(tab.id, 'all')
+  await settle()
+  assert.deepEqual(started, ['run-1', 'run-2'])
+  assert.equal(runs.runOf(tab.id)?.runId, 'run-2')
+  // Now the first stream's page arrives and its finally runs; it must leave run 2's controller alone.
+  pageGate.resolve()
+  await settle()
+  assert.equal(signals.get('run-2')?.aborted, false)
+  runs.dropTab(tab.id)
+  assert.equal(signals.get('run-2')?.aborted, true)
+  assert.equal(runs.runOf(tab.id), undefined)
+})
+
+test('a page for a previous run is dropped: fetchMore carries the run token and releaseRun evicts the result', async () => {
+  const { results, api, pageGate } = harness()
+  pageGate.resolve()
+  await results.loadRun('run-9', ['r1'])
+  assert.equal(results.resultOf('r1')?.rows.length, 1)
+  results.releaseRun('run-9')
+  assert.equal(results.resultOf('r1'), undefined)
+  // A fetchMore for the released run neither calls the Host nor writes anything.
+  let fetches = 0
+  const counting = createResultStore({ api: { ...api, fetchMore: async () => { fetches += 1; return { result: { ...resultInfo, hasMore: false }, rows: [[{ kind: 'text', value: 'late' }]], offset: 1 } } } as never, fetchSize: () => undefined })
+  await counting.loadRun('run-9', ['r1'])
+  const gate = deferred<void>()
+  const slow = createResultStore({ api: { ...api, fetchMore: async () => { await gate.promise; return { result: { ...resultInfo, hasMore: false }, rows: [[{ kind: 'text', value: 'late' }]], offset: 1 } } } as never, fetchSize: () => undefined })
+  await slow.loadRun('run-9', ['r1'])
+  const inFlight = slow.fetchMore('run-9', 'r1')
+  assert.equal(slow.isFetching('r1'), true)
+  slow.releaseRun('run-9')
+  gate.resolve()
+  await inFlight
+  assert.equal(slow.resultOf('r1'), undefined)
+  assert.equal(slow.isFetching('r1'), false)
+  counting.releaseRun('run-9')
+  await counting.fetchMore('run-9', 'r1')
+  assert.equal(fetches, 0)
+})
+
+const snapshot = (state: RunState, resultIds: readonly string[] = []): RunSnapshot => ({
+  runId: 'run-1' as never, state, target: resultInfo.scope, generationId: 'g1', traceId: 'tr_test_trace_0001', createdAt: 0,
+  resultIds: resultIds as never, statements: [], owner: { kind: 'user', id: 'u' },
+})
+
+const statusView = (state: RunState, minSeq: number, resyncRequired: boolean): RunStatusView => ({
+  run: snapshot(state), events: [], minSeq, nextSeq: minSeq + 2, resyncRequired,
+})
+
+async function waitFor(predicate: () => boolean, label: string, ms = 2_000): Promise<void> {
+  const deadline = Date.now() + ms
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+function resyncHarness(parts: {
+  readonly watchRun: (afterSeq: number, signal: AbortSignal) => AsyncIterable<RunEvent>
+  readonly runStatus: (afterSeq: number) => Promise<RunStatusView>
+}) {
+  const watchCalls: number[] = []
+  const watchSignals: AbortSignal[] = []
+  const statusCalls: number[] = []
+  const api = {
+    startRun: async () => ({ runId: 'run-1' as never, state: 'running' as const }),
+    watchRun: (_runId: string, afterSeq: number, signal: AbortSignal) => {
+      watchCalls.push(afterSeq)
+      watchSignals.push(signal)
+      return parts.watchRun(afterSeq, signal)
+    },
+    runStatus: (_runId: string, afterSeq: number) => {
+      statusCalls.push(afterSeq)
+      return parts.runStatus(afterSeq)
+    },
+    cancelRun: async () => ({ accepted: true, state: 'running' as const }),
+    explain: async () => { throw new Error('unused') },
+    resultPage: async () => { throw new Error('unused') },
+    fetchMore: async () => { throw new Error('unused') },
+    releaseResult: async () => undefined,
+    releaseRunResults: async () => undefined,
+  }
+  const results = createResultStore({ api: api as never, fetchSize: () => undefined })
+  const runs = createRunStore({
+    api: api as never,
+    editor: { tabOf: () => tab, selectionOf: () => ({ from: 0, to: 0 }), openSqlInTab: () => tab.id },
+    drivers: () => EMPTY_DRIVERS,
+    connections: () => [connection],
+    connect: async () => true,
+    snapshotOf: () => undefined,
+    results,
+    transactions: { ensureManualTransaction: async () => undefined },
+    runOptions: () => ({}),
+    ui: { notify: () => undefined, dismissNotice: () => undefined, setOverlay: () => undefined },
+  })
+  return { runs, watchCalls, watchSignals, statusCalls }
+}
+
+test('run watch heals an initial afterSeq=0 resync from details.minSeq and keeps following to terminal', async () => {
+  const env = resyncHarness({
+    watchRun: (afterSeq) => (async function* (): AsyncGenerator<RunEvent> {
+      if (afterSeq === 0) throw new DatabaseClientError('database/events-resync-required', 'Some run events were evicted.', { minSeq: 5 })
+      if (afterSeq === 4) {
+      yield { type: 'statement/completed', seq: 5, runId: 'run-1' as never, at: 0, traceId: 'tr_test_trace_0001', index: 0, status: 'completed', rowCount: 1, hasMore: false, truncated: [] }
+        yield terminalAt(6)
+        return
+      }
+      throw new Error(`unexpected afterSeq ${afterSeq}`)
+    })(),
+    runStatus: async () => statusView('running', 5, true),
+  })
+  await env.runs.execute(tab.id, 'all')
+  await waitFor(() => env.watchCalls.length >= 2 && env.runs.runOf(tab.id)?.state === 'completed', 'the run to complete after the resync')
+  assert.deepEqual(env.watchCalls, [0, 4], 'the resynced watch resumes at minSeq - 1')
+  assert.ok(env.watchSignals[0] !== undefined && env.watchSignals[0] === env.watchSignals[1], 'the retry stays on the same cancellation signal')
+  assert.equal(env.runs.runOf(tab.id)?.terminal?.seq, 6)
+  assert.equal(env.runs.runOf(tab.id)?.terminal?.state, 'completed')
+  assert.equal(env.runs.store.get().errors[tab.id], undefined)
+})
+
+test('a terminal-less watch end that is resync-required resumes from status.minSeq - 1', async () => {
+  const env = resyncHarness({
+    watchRun: (afterSeq) => (async function* (): AsyncGenerator<RunEvent> {
+      if (afterSeq === 0) {
+      yield { type: 'run/started', seq: 1, runId: 'run-1' as never, at: 0, traceId: 'tr_test_trace_0001', generationId: 'g1' }
+        return
+      }
+      if (afterSeq === 4) {
+        yield terminalAt(6)
+        return
+      }
+      throw new Error(`unexpected afterSeq ${afterSeq}`)
+    })(),
+    runStatus: async (afterSeq) => afterSeq === 1 ? statusView('running', 5, true) : statusView('completed', 5, false),
+  })
+  await env.runs.execute(tab.id, 'all')
+  await waitFor(() => env.watchCalls.length >= 2 && env.runs.runOf(tab.id)?.state === 'completed', 'the run to complete after the status resync')
+  assert.deepEqual(env.watchCalls, [0, 4])
+  assert.equal(env.runs.runOf(tab.id)?.terminal?.seq, 6)
+  assert.equal(env.runs.store.get().errors[tab.id], undefined)
+})
+
+test('a resync without a usable minSeq stops instead of retrying the same cursor forever', async () => {
+  const env = resyncHarness({
+    watchRun: () => (async function* (): AsyncGenerator<RunEvent> {
+      throw new DatabaseClientError('database/events-resync-required', 'Some run events were evicted.')
+    })(),
+    runStatus: async () => statusView('running', 1, false),
+  })
+  await env.runs.execute(tab.id, 'all')
+  await waitFor(() => env.watchCalls.length >= 1, 'the first watch attempt')
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.deepEqual(env.watchCalls, [0], 'without minSeq the consumer stops after reconciling')
+  assert.equal(env.runs.runOf(tab.id)?.state, 'running')
+})
+
+test('a resync whose minSeq does not advance the cursor is not retried in a loop', async () => {
+  const env = resyncHarness({
+    watchRun: () => (async function* (): AsyncGenerator<RunEvent> {
+      throw new DatabaseClientError('database/events-resync-required', 'Some run events were evicted.', { minSeq: 5 })
+    })(),
+    runStatus: async () => statusView('running', 5, true),
+  })
+  await env.runs.execute(tab.id, 'all')
+  await waitFor(() => env.watchCalls.length >= 2, 'the resumed watch attempt')
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.deepEqual(env.watchCalls, [0, 4], 'a cursor that does not advance stops the retry loop')
+})
+
+test('a MySQL target with no database is refused before startRun instead of reaching the driver ER_NO_DB_ERROR', async () => {
+  let started = 0
+  const mysqlDrivers = {
+    apiVersion: 2,
+    packs: [{
+      id: 'drv', version: '1',
+      products: [{ manifest: { id: 'prod', label: 'prod', namespaces: [{ key: 'database', label: '数据库', required: true }], fields: [], secretSlots: [], authoring: {}, features: {} } }],
+    }],
+  }
+  const results = createResultStore({ api: {} as never, fetchSize: () => undefined })
+  const runs = createRunStore({
+    api: { startRun: async () => { started += 1; return { runId: 'run-1' as never, state: 'running' as const } } } as never,
+    editor: { tabOf: () => tab, selectionOf: () => ({ from: 0, to: 0 }), openSqlInTab: () => tab.id },
+    drivers: () => mysqlDrivers as never,
+    connections: () => [connection],
+    connect: async () => true,
+    snapshotOf: () => undefined,
+    results,
+    transactions: { ensureManualTransaction: async () => undefined } as never,
+    runOptions: () => ({}),
+    ui: { notify: () => undefined, dismissNotice: () => undefined, setOverlay: () => undefined },
+  })
+  await runs.execute(tab.id, 'all')
+  assert.equal(started, 0, 'the run never reaches the Host without a database')
+  assert.match(runs.store.get().errors[tab.id]?.message ?? '', /请先选择数据库/)
+  assert.equal(runs.runOf(tab.id), undefined)
+})

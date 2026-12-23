@@ -1,0 +1,23 @@
+{
+  "meta": {
+    "title": "Database workbench",
+    "description": "DriverPack-based connections, bounded SQL execution, typed results, transactions and table editing, catalog browsing, export tasks and artifacts, plus a single-approval-gate db_* tool set for the DBA preset.",
+    "detail": "docs/DETAIL.md"
+  },
+  "app": { "title": "Database workbench" },
+  "settings": { "title": "Database workbench settings" },
+  "ui": {
+    "slot.settings": "Database workbench",
+    "slot.sidebar": "Database",
+    "menu.sortAsc": "Sort ascending",
+    "menu.sortDesc": "Sort descending",
+    "menu.sortNone": "No sort",
+    "menu.filter": "Filter by this column…",
+    "menu.autofit": "Auto-fit column",
+    "menu.hide": "Hide this column",
+    "menu.columns": "Columns…",
+    "menu.viewValue": "View value…",
+    "menu.copy": "Copy as {format}",
+    "menu.copyInsert": "Copy as INSERT statement…"
+  }
+}

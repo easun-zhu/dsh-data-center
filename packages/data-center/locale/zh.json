@@ -1,0 +1,23 @@
+{
+  "meta": {
+    "title": "数据库工作台",
+    "description": "通过 DriverPack 管理数据库连接、执行有界 SQL、查看类型化结果、管理事务与表数据、浏览对象目录、导出任务与产物，并为 DBA 预设提供经过一次审批门的 db_* 工具。",
+    "detail": "docs/DETAIL.md"
+  },
+  "app": { "title": "数据库工作台" },
+  "settings": { "title": "数据库工作台设置" },
+  "ui": {
+    "slot.settings": "数据库工作台",
+    "slot.sidebar": "数据库",
+    "menu.sortAsc": "升序",
+    "menu.sortDesc": "降序",
+    "menu.sortNone": "不排序",
+    "menu.filter": "按此列过滤…",
+    "menu.autofit": "列宽自适应",
+    "menu.hide": "隐藏此列",
+    "menu.columns": "列…",
+    "menu.viewValue": "查看值…",
+    "menu.copy": "复制为 {format}",
+    "menu.copyInsert": "复制为 INSERT 语句…"
+  }
+}

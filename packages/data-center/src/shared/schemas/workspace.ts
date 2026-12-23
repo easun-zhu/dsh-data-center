@@ -1,0 +1,61 @@
+/** History, workspace preferences, AI policy and session-binding schemas (workspace/control aggregates). */
+import { z } from 'zod'
+import type * as T from '../types.ts'
+import { runtimeLimitsViewSchema, targetRequestSchema } from './base.ts'
+
+export const historyRecordSchema = z.object({
+  schemaVersion: z.literal(1), id: z.string(), at: z.number(), traceId: z.string().optional(), connectionId: z.string(), connectionName: z.string(),
+  sql: z.string().max(200_000), durationMs: z.number().nonnegative(), outcome: z.enum(['completed', 'failed', 'cancelled']),
+  errorKind: z.string().optional(), truncated: z.boolean().optional(),
+}) as unknown as z.ZodType<T.HistoryRecord>
+export const historyListRequestSchema = z.object({ connectionId: z.string().optional(), before: z.string().optional(), limit: z.number().int().positive().max(500).optional() }) as unknown as z.ZodType<T.HistoryListRequest>
+export const historyListSchema = z.object({ items: z.array(historyRecordSchema), nextBefore: z.string().optional() }) as unknown as z.ZodType<T.HistoryList>
+const formatPreferencesObjectSchema = z.object({ keywordCase: z.enum(['upper', 'lower', 'preserve']), indent: z.union([z.literal(2), z.literal(4), z.literal('tab')]) })
+const resultsPreferencesObjectSchema = z.object({ fetchSize: z.number().int().min(50).max(5000), maxRows: z.number().int().min(1000).max(1_000_000), maxMb: z.number().int().min(8).max(4096) })
+export const formatPreferencesSchema = formatPreferencesObjectSchema as unknown as z.ZodType<T.FormatPreferences>
+export const resultsPreferencesSchema = resultsPreferencesObjectSchema as unknown as z.ZodType<T.ResultsPreferences>
+export const editorTabRecordSchema = z.object({
+  id: z.string().min(1).max(64), title: z.string().max(200), text: z.string().max(1_000_000), targetRef: targetRequestSchema.optional(), createdAt: z.number(),
+}) as unknown as z.ZodType<T.EditorTabRecord>
+export const workspaceDocumentSchema = z.object({
+  schemaVersion: z.literal(1), tabs: z.array(editorTabRecordSchema).max(100), activeTabId: z.string().nullable(),
+  detailTabs: z.array(z.object({ id: z.string().min(1).max(64), connectionId: z.string().min(1), title: z.string().max(200) })).max(100).optional(),
+  activeDetailId: z.string().nullable().optional(),
+}) as unknown as z.ZodType<T.WorkspaceDocument>
+export const workspacePreferencesSchema = z.object({
+  schemaVersion: z.literal(1), format: formatPreferencesSchema, results: resultsPreferencesSchema, historyEnabled: z.boolean(),
+  language: z.enum(['zh', 'en']), layout: z.record(z.string(), z.string()),
+}) as unknown as z.ZodType<T.WorkspacePreferences>
+export const preferencesPatchSchema = z.object({
+  workspace: workspaceDocumentSchema.optional(), format: formatPreferencesObjectSchema.partial().optional(),
+  results: resultsPreferencesObjectSchema.partial().optional(), historyEnabled: z.boolean().optional(),
+  language: z.enum(['zh', 'en']).optional(), layout: z.record(z.string(), z.string()).optional(),
+}) as unknown as z.ZodType<T.PreferencesPatch>
+export const runtimeLimitsViewSchemaTyped = runtimeLimitsViewSchema as unknown as z.ZodType<T.RuntimeLimitsView>
+export const preferencesViewSchema = z.object({ workspace: workspaceDocumentSchema, preferences: workspacePreferencesSchema, runtime: runtimeLimitsViewSchema }) as unknown as z.ZodType<T.PreferencesView>
+
+/* policy */
+export const aiPolicySchema = z.object({
+  schemaVersion: z.literal(1), revision: z.number().int().nonnegative(), updatedAt: z.number(),
+  allowInsert: z.boolean(), allowUpdate: z.boolean(), allowDelete: z.boolean(), allowCreate: z.boolean(), allowAlter: z.boolean(),
+  allowDrop: z.boolean(), allowGrant: z.boolean(), allowCall: z.boolean(), allowMaintain: z.boolean(), allowOther: z.boolean(),
+  confirmBeforeRun: z.boolean(), confirmNoWhere: z.boolean(),
+}) as unknown as z.ZodType<T.AiPolicy>
+export const aiPolicyPatchSchema = z.object({
+  allowInsert: z.boolean().optional(), allowUpdate: z.boolean().optional(), allowDelete: z.boolean().optional(),
+  allowCreate: z.boolean().optional(), allowAlter: z.boolean().optional(), allowDrop: z.boolean().optional(),
+  allowGrant: z.boolean().optional(), allowCall: z.boolean().optional(), allowMaintain: z.boolean().optional(),
+  allowOther: z.boolean().optional(), confirmBeforeRun: z.boolean().optional(), confirmNoWhere: z.boolean().optional(),
+}) as unknown as z.ZodType<Partial<T.AiPolicySettings>>
+
+/* bindings */
+export const sessionBindingRecordSchema = z.object({
+  schemaVersion: z.literal(1), sessionId: z.string().min(1), connectionId: z.string().min(1), namespace: z.array(z.string()),
+  role: z.enum(['primary', 'comparison']), boundAt: z.number(),
+}) as unknown as z.ZodType<T.SessionBindingRecord>
+export const sessionBindingInputSchema = z.object({
+  sessionId: z.string().min(1), connectionId: z.string().min(1), namespace: z.array(z.string()).optional(), role: z.enum(['primary', 'comparison']).optional(),
+}) as unknown as z.ZodType<T.SessionBindingInput>
+export const sessionBindingListSchema = z.object({
+  sessionId: z.string().min(1),
+}) as unknown as z.ZodType<{ readonly sessionId: string }>

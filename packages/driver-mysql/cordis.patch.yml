@@ -1,0 +1,5 @@
+# First-party MySQL DriverPack: one contribution serving the `mysql` and
+# `oceanbase-mysql` products through the host's dataCenterDrivers registry.
+- insert:
+    - id: dc-driver-mysql
+      name: '@dsh-data-center/driver-mysql'

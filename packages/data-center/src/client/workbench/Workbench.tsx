@@ -1,0 +1,113 @@
+/**
+ * Workbench shell. It constructs the feature store bundle once, bootstraps it in one effect and
+ * composes the restored layout (connection pane · two-row toolbar · editor tabs · results · status
+ * bar · AI pane). Every piece of state lives in the stores; children read their own slices through
+ * `WorkbenchContext`, and the shell only subscribes to what it renders itself.
+ */
+import { useEffect, useMemo, useRef, type ReactNode } from 'react'
+import type { DatabaseApi } from '../generated-api.ts'
+import { t } from '../i18n.ts'
+import { useStoreSelector } from '../store/react.ts'
+import { createWorkbenchStores, type WorkbenchStores } from '../store/workbenchStores.ts'
+import { WorkbenchContext, type WorkbenchContextValue } from './bridge.ts'
+import { createAiIntegration } from './ai-integration.ts'
+import { ConnectionSidebar } from './ConnectionSidebar.tsx'
+import { Toolbar } from './Toolbar.tsx'
+import { EditorArea } from './EditorArea.tsx'
+import { ResultPane } from './ResultPane.tsx'
+import { StatusBar } from './StatusBar.tsx'
+import { RefAiPanel, type AiPanelBridge, type RenderConversationSlot, type SessionProviderLike } from './AiPanel.tsx'
+import { ErrorBoundary } from './ErrorBoundary.tsx'
+import { fallbackContextMenu, type OpenContextMenu, type UseContextMenuLike } from './context-menu.ts'
+import { ConfirmDialog } from './ui.tsx'
+import { useConnectionMenu, useWorkbenchRuntime } from './workbench-hooks.ts'
+import { createResultViewRegistry, type ResultViewRegistry } from './resultViewRegistry.ts'
+import { registerBuiltinResultViews } from './result-views.tsx'
+
+export interface WorkbenchProps {
+  readonly api: DatabaseApi
+  readonly report?: (message: string) => void
+  readonly renderSlot?: RenderConversationSlot
+  readonly SessionProvider?: SessionProviderLike
+  readonly sessionServices?: AiPanelBridge['sessionServices']
+  readonly useContextMenu?: UseContextMenuLike
+  readonly openContextMenu?: OpenContextMenu
+}
+
+export function Workbench(props: WorkbenchProps): ReactNode {
+  const { api, report, renderSlot, SessionProvider, sessionServices, useContextMenu, openContextMenu } = props
+  const storesRef = useRef<WorkbenchStores | undefined>(undefined)
+  const stores = storesRef.current ?? createWorkbenchStores({ api })
+  storesRef.current = stores
+
+  // One lifecycle effect: bootstrap (then poll Host sessions) and tear everything down on unmount.
+  useEffect(() => {
+    let disposed = false
+    void stores.connections.bootstrap().then(() => { if (!disposed) stores.start() })
+    return () => { disposed = true; stores.dispose() }
+  }, [stores])
+
+  const booting = useStoreSelector(stores.connections.store, (state) => state.booting)
+  const fatal = useStoreSelector(stores.connections.store, (state) => state.fatal)
+  const prefsReady = useStoreSelector(stores.preferences.store, (state) => state.prefs !== undefined && state.policy !== undefined)
+  const notice = useStoreSelector(stores.ui.store, (state) => state.notice)
+  const confirm = useStoreSelector(stores.ui.store, (state) => state.confirm)
+  const configError = useStoreSelector(stores.preferences.store, (state) => state.configError)
+  const contextMenu = useContextMenu?.() ?? fallbackContextMenu(openContextMenu)
+  // The result-view registry belongs to this workbench instance: contributions are registered
+  // once here and die with the component, never in a module-level singleton shared across mounts.
+  const resultViews = useMemo<ResultViewRegistry>(() => {
+    const registry = createResultViewRegistry()
+    registerBuiltinResultViews(registry)
+    return registry
+  }, [])
+  const ai = useMemo(() => createAiIntegration({
+    editor: stores.editor, connections: stores.connections, preferences: stores.preferences, ui: stores.ui,
+    ...(renderSlot === undefined ? {} : { renderSlot }), ...(SessionProvider === undefined ? {} : { SessionProvider }),
+    ...(sessionServices === undefined ? {} : { sessionServices }), ...(report === undefined ? {} : { report }),
+  }), [stores, renderSlot, SessionProvider, sessionServices, report])
+  const context = useMemo<WorkbenchContextValue>(() => ({ api, stores, contextMenu, ai, resultViews, commands: stores.commands }), [api, stores, contextMenu, ai, resultViews])
+  useConnectionMenu(stores)
+  useWorkbenchRuntime(stores)
+
+  if (booting) return <div className="dc-panel dc-muted" style={{ padding: 16, flex: 1 }} data-dc-loading="">{t('数据库工作台正在装载…')}</div>
+  if (fatal !== undefined || !prefsReady) {
+    return (
+      <div className="dc-panel" style={{ padding: 16, flex: 1, gap: 8 }} data-dc-fatal="">
+        <strong>{t('数据库工作台无法打开')}</strong>
+        <div className="dc-error">[{fatal?.code ?? 'client/error'}] {fatal?.message ?? t('缺少 bootstrap')}</div>
+        <div><button type="button" className="dc-btn" onClick={() => { void stores.connections.bootstrap().then(() => stores.start()) }}>{t('重试')}</button></div>
+      </div>
+    )
+  }
+  const panel = ai.panel
+  return (
+    <WorkbenchContext.Provider value={context}>
+      <div data-dc-page="" className="dc-panel" style={{ flex: 1, paddingTop: 'var(--dsh-frame-top-clearance, 0px)' }}>
+        <div className="dc-page-row" style={{ display: 'flex', flex: 1, minHeight: 0 }}>
+          <ConnectionSidebar />
+          <div className="dc-panel dc-workarea" data-dc-workarea="" style={{ flex: 1, minWidth: 0 }}>
+            <Toolbar />
+            {notice !== '' && (
+              <div className="dc-muted" role="status" style={{ display: 'flex', gap: 6, alignItems: 'center', padding: '3px 10px', flex: 'none', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' }} data-dc-notice="">
+                <span style={{ flex: 1 }}>{notice}</span>
+                <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => stores.ui.dismissNotice()} aria-label={t('关闭提示')}>×</button>
+              </div>
+            )}
+            {configError !== undefined && <div className="dc-error" role="alert" style={{ padding: '3px 10px', flex: 'none' }}>{configError}</div>}
+            <EditorArea />
+            <ResultPane />
+            <StatusBar />
+          </div>
+          {panel !== undefined && <ErrorBoundary report={report}><RefAiPanel bridge={panel} /></ErrorBoundary>}
+        </div>
+      </div>
+      {confirm !== undefined && (
+        <ConfirmDialog title={confirm.title} confirmLabel={confirm.confirmLabel} cancelLabel={confirm.cancelLabel ?? t('取消')} danger={confirm.danger}
+          onConfirm={() => stores.ui.settle(confirm.id, true)} onCancel={() => stores.ui.settle(confirm.id, false)}>
+          {confirm.lines.map((line, index) => <div key={index} className={index === 0 ? undefined : 'dc-muted'}>{line}</div>)}
+        </ConfirmDialog>
+      )}
+    </WorkbenchContext.Provider>
+  )
+}
