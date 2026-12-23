@@ -8,7 +8,7 @@ import { DomainError } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
 import type { ConnectionResolver } from './connections.ts'
 import type { CapabilityService } from './capabilities.ts'
-import type { ConnectionSessions } from '../runtime/connection-sessions.ts'
+import type { BrowseSessionPort } from '../runtime/browse-session-port.ts'
 import type { SessionRuntimePort } from '../runtime/session-runtime-port.ts'
 import { FEATURE_SLICES } from '../../shared/features.ts'
 
@@ -16,10 +16,10 @@ export class SessionAdminService {
   readonly #resolver: ConnectionResolver
   readonly #capabilities: CapabilityService
   readonly #connections: SessionRuntimePort
-  readonly #sessions: ConnectionSessions
+  readonly #sessions: BrowseSessionPort
   readonly #config: () => RuntimeConfig
 
-  constructor(resolver: ConnectionResolver, capabilities: CapabilityService, connections: SessionRuntimePort, sessions: ConnectionSessions, config: () => RuntimeConfig) {
+  constructor(resolver: ConnectionResolver, capabilities: CapabilityService, connections: SessionRuntimePort, sessions: BrowseSessionPort, config: () => RuntimeConfig) {
     this.#resolver = resolver; this.#capabilities = capabilities; this.#connections = connections; this.#sessions = sessions; this.#config = config
   }
 

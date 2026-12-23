@@ -3,12 +3,15 @@ import type {
   ResultSetInfo, RiskLevel, RunCancelResult, RunEvent, RunId, RunSnapshot, RunStart, RunStatusView,
   StatementCategory, TransactionId,
 } from '../../shared/types.ts'
+import type { CellValue } from '@dsh-data-center/driver-sdk/wire'
 import type { ResolvedConnection } from './lease-table.ts'
 
 export interface QueryRuntimeStatement {
   readonly sql: string
   readonly category: StatementCategory
   readonly risk: RiskLevel
+  /** Bound parameter values; only parameterised edit statements use them today. */
+  readonly params?: readonly CellValue[]
 }
 
 export interface QueryRuntimePlan {

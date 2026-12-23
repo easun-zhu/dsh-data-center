@@ -4,7 +4,7 @@ import type {
 } from '../../shared/types.ts'
 import { DomainError } from '../errors.ts'
 import { LOCAL_ACTOR } from '../ownership.ts'
-import type { TaskCenter } from '../runtime/task-center.ts'
+import type { TaskRuntimePort } from '../runtime/task-runtime-port.ts'
 import type { CapabilityService } from './capabilities.ts'
 import type { ConnectionResolver } from './connections.ts'
 import { splitSql } from './query-rules.ts'
@@ -13,8 +13,8 @@ import { FEATURE_SLICES } from '../../shared/features.ts'
 export class TaskService {
   readonly #resolver: ConnectionResolver
   readonly #capabilities: CapabilityService
-  readonly #tasks: TaskCenter
-  constructor(resolver: ConnectionResolver, capabilities: CapabilityService, tasks: TaskCenter) {
+  readonly #tasks: TaskRuntimePort
+  constructor(resolver: ConnectionResolver, capabilities: CapabilityService, tasks: TaskRuntimePort) {
     this.#resolver = resolver; this.#capabilities = capabilities; this.#tasks = tasks
   }
   async startExport(request: ExportTaskRequest, actor: OwnerRef = LOCAL_ACTOR): Promise<TaskView> {

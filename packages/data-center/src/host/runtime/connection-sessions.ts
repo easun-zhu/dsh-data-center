@@ -17,6 +17,7 @@ import type { Lease, ResolvedConnection } from './lease-table.ts'
 import type { RuntimeLogger } from './environment.ts'
 import type { SessionRuntime } from './session-runtime.ts'
 import type { SessionOperations } from './session-operations.ts'
+import type { BrowseSessionPort } from './browse-session-port.ts'
 
 interface PinState {
   readonly connectionId: string
@@ -35,7 +36,7 @@ interface ConnectingAttempt {
 
 type RetireReason = 'user' | 'timeout' | 'target-invalidated' | 'shutdown' | 'client-disconnected'
 
-export class ConnectionSessions {
+export class ConnectionSessions implements BrowseSessionPort {
   readonly #resolver: ConnectionResolver
   readonly #sessionRuntime: SessionRuntime
   readonly #config: () => RuntimeConfig

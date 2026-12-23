@@ -20,6 +20,9 @@
  *   R14 runtime/application terminal and change side effects use the durable outbox, never hooks
  *   R15 feature ids come from the shared feature catalog, never from raw string literals
  *   R16 workbench views dispatch commands/stores and never call the generated API client directly
+ *   R17 application services depend on runtime ports, never on concrete runtime managers
+ *   R18 raw facet maps and the SessionOperations factory stay inside the SessionRuntime adapter
+ *   R19 every feature slice contributes its Host module, schema, and (unless core-required) Client consumer
  */
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
@@ -282,6 +285,92 @@ for (const file of files(`${core}/host`).concat(drivers.flatMap((dir) => files(`
   for (const match of text.matchAll(SERVICE_CLASS)) {
     const member = braceBody(text, match.index).match(/^[ \t]*(?:static[ \t]+)?(?:get[ \t]+|set[ \t]+)?#[A-Za-z_]\w*/m)
     if (member) problems.push(`${show(file)}: ${match[1]} extends a cordis Service and declares "${member[0].trim()}"; cordis calls Service methods with a Proxy as this, so use TypeScript private instead`)
+  }
+}
+
+// ---- R17: application code depends on runtime ports, never runtime managers ----------------------
+// The composition root (kernel.ts) is the only place that may name and wire concrete managers.
+const RUNTIME_MANAGER = /\b(?:SessionRuntime|ConnectionSessions|ExecutionSupervisor|ResultStore|ResultSourceManager|TransactionManager|TaskCenter|WorkScheduler|GenerationReaper|ArtifactStore|LeaseTable)\b/
+// Ports plus the pure contract types an application service legitimately names.
+const APPLICATION_RUNTIME_MODULES = new Set([
+  'session-runtime-port.ts', 'query-runtime-port.ts', 'transaction-runtime-port.ts', 'task-runtime-port.ts',
+  'browse-session-port.ts', 'lease-table.ts', 'environment.ts', 'session-operations.ts',
+])
+const applicationFiles = files(`${core}/host/application`)
+if (existsSync(`${core}/host/agent-tools.ts`)) applicationFiles.push(`${core}/host/agent-tools.ts`)
+for (const file of applicationFiles) {
+  const text = stripComments(read(file))
+  const manager = RUNTIME_MANAGER.exec(text)
+  if (manager) problems.push(`${show(file)}: application code names runtime manager "${manager[0]}"; depend on a runtime port instead`)
+  for (const match of text.matchAll(/from\s+['"](?:\.\.?\/runtime\/)([^'"]+)['"]/g)) {
+    if (!APPLICATION_RUNTIME_MODULES.has(match[1])) {
+      problems.push(`${show(file)}: application imports runtime module "${match[1]}"; import one of the ports instead`)
+    }
+  }
+}
+
+// ---- R18: raw facets and the SessionOperations factory never leave the SessionRuntime adapter ----
+// R12 keeps raw DriverSession/facet types inside the runtime; this rule keeps the value-level bypass
+// shut too: outside the adapter's private files nothing may read `session.facets` or build the
+// controlled operations wrapper from a DriverSession of its own.
+const SESSION_ADAPTER = new Set([
+  `${core}/host/runtime/session-runtime.ts`,
+  `${core}/host/runtime/session-operations.ts`,
+  `${core}/host/runtime/driver-output.ts`,
+])
+for (const file of files(core)) {
+  if (isGenerated(file) || SESSION_ADAPTER.has(show(file))) continue
+  const text = stripComments(read(file))
+  if (/\.facets\b/.test(text)) problems.push(`${show(file)}: raw driver facet map access must stay inside SessionRuntime`)
+  if (/\bsessionOperations\s*\(/.test(text)) problems.push(`${show(file)}: SessionOperations must only be built by SessionRuntime.use`)
+}
+
+// ---- R19: every feature slice contributes its Host module, schema and Client consumer ------------
+const featuresText = stripComments(read(`${core}/shared/features.ts`))
+const slices = []
+for (const line of featuresText.split(/\r?\n/)) {
+  const match = /^ {2}([A-Za-z_$][\w$]*): \{ (.+) \},?$/.exec(line)
+  if (match === null) continue
+  slices.push({
+    name: match[1],
+    keys: [...match[2].matchAll(/([A-Za-z_$][\w$]*):\s*'([^']+)'/g)].map((key) => ({ key: key[1], id: key[2] })),
+  })
+}
+if (slices.length === 0) problems.push('shared/features.ts: could not read FEATURE_SLICES')
+const hostSliceFiles = files(`${core}/host/features`).filter((file) => !/\/(?:index|types|limits)\.ts$/.test(show(file)))
+const sliceModuleByFile = new Map()
+for (const file of hostSliceFiles) {
+  const declared = /slice:\s*'([^']+)'/.exec(stripComments(read(file)))
+  if (declared !== null) sliceModuleByFile.set(file, declared[1])
+}
+const featuresIndex = stripComments(read(`${core}/host/features/index.ts`))
+const clientText = files(`${core}/client`).filter((file) => !isGenerated(file)).map((file) => stripComments(read(file))).join('\n')
+for (const slice of slices) {
+  const moduleFile = [...sliceModuleByFile].find(([, name]) => name === slice.name)?.[0]
+  if (moduleFile === undefined) {
+    problems.push(`shared/features.ts: slice "${slice.name}" has no Host FeatureModule`)
+    continue
+  }
+  const moduleText = stripComments(read(moduleFile))
+  const base = moduleFile.split(/[\\/]/).pop()
+  if (!featuresIndex.includes(`'./${base}'`) || !new RegExp(`from\\s+['"]\\./${base.replace(/\./g, '\\.')}['"]`).test(featuresIndex)) {
+    problems.push(`host/features/index.ts: slice "${slice.name}" (${base}) is not imported and contributed to FEATURE_MODULES`)
+  }
+  const schemaImport = new RegExp(`from\\s+['"]\\.\\./\\.\\./shared/schemas/${slice.name}\\.ts['"]`)
+  if (!existsSync(`${core}/shared/schemas/${slice.name}.ts`) || !schemaImport.test(moduleText)) {
+    problems.push(`${show(moduleFile)}: slice "${slice.name}" must own shared/schemas/${slice.name}.ts and mount it as schema`)
+  }
+  for (const { key, id } of slice.keys) {
+    const reference = `FEATURE_SLICES.${slice.name}.${key}`
+    const line = moduleText.split(/\r?\n/).find((candidate) => candidate.includes(reference))
+    if (line === undefined) {
+      problems.push(`${show(moduleFile)}: feature "${id}" is missing its Host definition (${reference})`)
+      continue
+    }
+    const coreRequired = /required:\s*true/.test(line)
+    if (!coreRequired && !clientText.includes(reference)) {
+      problems.push(`${show(moduleFile)}: feature "${id}" has no Client gate/consumer (${reference}) and is not core-required`)
+    }
   }
 }
 

@@ -202,7 +202,7 @@ export class RuntimeKernel {
     })
     this.transactions = new TransactionService(this.resolver, this.capabilities, this.transactionsManager)
     this.explain = new ExplainService(this.resolver, this.capabilities, this.sessionRuntime, runtimeConfig)
-    this.edit = new EditService({ resolver: this.resolver, capabilities: this.capabilities, connections: this.sessionRuntime, transactions: this.transactionsManager, supervisor: this.supervisor, workspace: this.workspaceRepo, config: runtimeConfig, logger })
+    this.edit = new EditService({ resolver: this.resolver, capabilities: this.capabilities, connections: this.sessionRuntime, transactions: this.transactionsManager, runtime: this.queryRuntime, workspace: this.workspaceRepo, config: runtimeConfig, logger })
     this.preferences = new PreferencesService(this.workspaceRepo, this.historyRepo, runtimeConfig)
     this.policy = new PolicyService(this.policyRepo)
     this.bindings = new BindingService(this.bindingsRepo, this.records)

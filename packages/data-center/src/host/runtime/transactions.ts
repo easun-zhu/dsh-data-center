@@ -17,6 +17,7 @@ import { EventJournal } from './event-journal.ts'
 import type { TerminalSink } from '../terminal-processor.ts'
 import type { FenceReason, Lease, ResolvedConnection } from './lease-table.ts'
 import type { SessionRuntime } from './session-runtime.ts'
+import type { TransactionRuntimePort } from './transaction-runtime-port.ts'
 import { FEATURE_SLICES } from '../../shared/features.ts'
 
 interface Waiter {
@@ -72,7 +73,7 @@ function rejectWaiters(entry: TransactionEntry, error: DomainError): void {
   }
 }
 
-export class TransactionManager {
+export class TransactionManager implements TransactionRuntimePort {
   readonly #entries = new Map<TransactionId, TransactionEntry>()
   readonly #byOwner = new Map<string, TransactionId>()
   /** begin() calls in flight per owner; a concurrent request for another target is a conflict. */

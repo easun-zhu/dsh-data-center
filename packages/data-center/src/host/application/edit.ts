@@ -8,8 +8,8 @@ import { assertOwner, LOCAL_ACTOR } from '../ownership.ts'
 import type { RuntimeConfig } from '../config.ts'
 import type { ResolvedConnection } from '../runtime/lease-table.ts'
 import type { SessionRuntimePort } from '../runtime/session-runtime-port.ts'
-import type { ExecutionSupervisor } from '../runtime/execution-supervisor.ts'
-import type { TransactionManager } from '../runtime/transactions.ts'
+import type { QueryRuntimePort } from '../runtime/query-runtime-port.ts'
+import type { TransactionRuntimePort } from '../runtime/transaction-runtime-port.ts'
 import type { WorkspaceRepository } from '../storage/repositories.ts'
 import type { ConnectionResolver } from './connections.ts'
 import type { CapabilityService } from './capabilities.ts'
@@ -35,16 +35,16 @@ export class EditService {
   readonly #resolver: ConnectionResolver
   readonly #capabilities: CapabilityService
   readonly #connections: SessionRuntimePort
-  readonly #transactions: TransactionManager
-  readonly #supervisor: ExecutionSupervisor
+  readonly #transactions: TransactionRuntimePort
+  readonly #runtime: QueryRuntimePort
   readonly #workspace: WorkspaceRepository
   readonly #config: () => RuntimeConfig
   readonly #logger: { warn?(message: string): void }
   readonly #previews = new Map<string, StoredPreview>()
 
-  constructor(deps: { resolver: ConnectionResolver; capabilities: CapabilityService; connections: SessionRuntimePort; transactions: TransactionManager; supervisor: ExecutionSupervisor; workspace: WorkspaceRepository; config: () => RuntimeConfig; logger?: { warn?(message: string): void } }) {
+  constructor(deps: { resolver: ConnectionResolver; capabilities: CapabilityService; connections: SessionRuntimePort; transactions: TransactionRuntimePort; runtime: QueryRuntimePort; workspace: WorkspaceRepository; config: () => RuntimeConfig; logger?: { warn?(message: string): void } }) {
     this.#resolver = deps.resolver; this.#capabilities = deps.capabilities; this.#connections = deps.connections
-    this.#transactions = deps.transactions; this.#supervisor = deps.supervisor; this.#workspace = deps.workspace; this.#config = deps.config
+    this.#transactions = deps.transactions; this.#runtime = deps.runtime; this.#workspace = deps.workspace; this.#config = deps.config
     this.#logger = deps.logger ?? {}
   }
 
@@ -142,14 +142,14 @@ export class EditService {
       const statements = preview.built.statements.map((statement: BuiltStatement, index) => ({
         sql: statement.sql, params: statement.params, category: preview.statementKinds[index] ?? preview.operations[0]?.kind ?? 'update', risk: 'write' as const,
       }))
-      const started = await this.#supervisor.startRun({
+      const started = await this.#runtime.startRun({
         definition: current, owner, statements, transactionId: tx.id, approvalDigest: preview.digest,
         options: {
           maxRows: preferences.maxRows, fetchSize: preferences.fetchSize, maxBytes: Math.min(4_096, preferences.maxMb) * 1024 * 1024,
           statementTimeoutMs: cfg.query.statementTimeoutMs, runTimeoutMs: cfg.query.runTimeoutMs, cancelGraceMs: cfg.query.cancelGraceMs, cancelOnDetach: false,
         },
       })
-      const terminal = await this.#supervisor.waitForTerminal(started.runId)
+      const terminal = await this.#runtime.waitForTerminal(started.runId, owner)
       if (terminal.state !== 'completed') {
         const failure = terminal.terminal?.error
         throw new DomainError(failure?.code ?? 'database/tx-lost', failure?.message ?? 'The edit failed and was rolled back.')

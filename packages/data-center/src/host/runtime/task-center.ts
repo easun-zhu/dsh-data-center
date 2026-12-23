@@ -8,7 +8,7 @@
  */
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
 import type {
-  ArtifactChunk, DownloadArtifactRequest, ExportTaskRequest, OwnerRef, PersistedTaskRecord, RunFailure,
+  ArtifactChunk, DownloadArtifactRequest, OwnerRef, PersistedTaskRecord, RunFailure,
   RunId, TaskArtifact, TaskEvent, TaskId, TaskList, TaskState, TaskStatusView, TaskView,
 } from '../../shared/types.ts'
 import { DomainError, errorMessage } from '../errors.ts'
@@ -23,22 +23,10 @@ import type { ExecutionSupervisor } from './execution-supervisor.ts'
 import { createExportWriter } from './export-writer.ts'
 import type { WorkHandle, WorkScheduler } from './work-scheduler.ts'
 import type { ArtifactStore, ArtifactWrite } from './artifact-store.ts'
+import type { ExportPlan, TaskRuntimePort } from './task-runtime-port.ts'
 
 /** Export tasks have no run deadline of their own; per-statement timeouts and cancellation still apply. */
 const NO_RUN_DEADLINE = Number.MAX_SAFE_INTEGER
-
-export interface ExportPlan {
-  readonly definition: ResolvedConnection
-  readonly owner: OwnerRef
-  readonly sql: string
-  readonly format: ExportTaskRequest['format']
-  readonly filename?: string
-  readonly maxRows?: number
-  readonly title?: string
-  /** INSERT target as typed by the user; required for `insert`. */
-  readonly table?: string
-  readonly rowsPerInsert?: number
-}
 
 interface TaskEntry {
   view: TaskView
@@ -59,7 +47,7 @@ function taskFailure(error: unknown): RunFailure {
   return { code: 'database/internal', message: errorMessage(error) }
 }
 
-export class TaskCenter {
+export class TaskCenter implements TaskRuntimePort {
   readonly #repo: TaskRepository
   readonly #supervisor: ExecutionSupervisor
   readonly #config: () => RuntimeConfig

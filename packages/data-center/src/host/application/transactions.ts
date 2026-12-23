@@ -2,14 +2,14 @@ import type { OwnerRef, TargetRequest, TransactionEvent, TransactionId, Transact
 import { DomainError } from '../errors.ts'
 import type { ConnectionResolver } from './connections.ts'
 import type { CapabilityService } from './capabilities.ts'
-import type { TransactionManager } from '../runtime/transactions.ts'
+import type { TransactionRuntimePort } from '../runtime/transaction-runtime-port.ts'
 import { FEATURE_SLICES } from '../../shared/features.ts'
 
 export class TransactionService {
   readonly #resolver: ConnectionResolver
   readonly #capabilities: CapabilityService
-  readonly #transactions: TransactionManager
-  constructor(resolver: ConnectionResolver, capabilities: CapabilityService, transactions: TransactionManager) {
+  readonly #transactions: TransactionRuntimePort
+  constructor(resolver: ConnectionResolver, capabilities: CapabilityService, transactions: TransactionRuntimePort) {
     this.#resolver = resolver; this.#capabilities = capabilities; this.#transactions = transactions
   }
   async begin(target: TargetRequest, owner: OwnerRef, options: { readonly bindingRole?: 'primary' | 'comparison' } = {}): Promise<TransactionView> {
