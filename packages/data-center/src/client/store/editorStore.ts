@@ -77,6 +77,17 @@ export function selectActiveDetail(state: EditorState): DetailTab | undefined {
 export function selectActiveEditorId(state: EditorState): string | undefined {
   return selectActiveDetail(state)?.id ?? selectActiveSqlTab(state)?.id
 }
+/**
+ * The connection the active editor targets (detail tab first, then the SQL tab), or `''` when the
+ * active editor has no target or its connection no longer exists. The toolbar picker shows this
+ * connection: `activateTab` / `activateDetail` keep it in step on user switches, and restore /
+ * removal apply the same rule so a restored tab never runs against a target the picker hides.
+ */
+export function connectionOfActiveEditor(state: EditorState, connections: readonly ConnectionView[]): string {
+  const detail = selectActiveDetail(state)
+  const id = detail !== undefined ? detail.connectionId : selectActiveSqlTab(state)?.targetRef?.connectionId
+  return id !== undefined && connections.some((connection) => connection.id === id) ? id : ''
+}
 
 export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
   const state = createStateStore<EditorState>(INITIAL)
@@ -206,11 +217,18 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
       if (existing === undefined) deps.persist()
     },
     closeDetail: (id) => {
-      state.update((current) => ({
-        ...current,
-        detailTabs: current.detailTabs.filter((tab) => tab.id !== id),
-        activeDetailId: current.activeDetailId === id ? undefined : current.activeDetailId,
-      }))
+      const closing = state.get().detailTabs.find((tab) => tab.id === id)
+      const live = deps.connections()
+      state.update((current) => {
+        const next: EditorState = {
+          ...current,
+          detailTabs: current.detailTabs.filter((tab) => tab.id !== id),
+          activeDetailId: current.activeDetailId === id ? undefined : current.activeDetailId,
+        }
+        // The detail in front was what the picker showed: hand it back to the SQL tab now in front.
+        const reselect = current.activeDetailId === id && closing !== undefined && current.selectedConnectionId === closing.connectionId
+        return reselect ? { ...next, selectedConnectionId: connectionOfActiveEditor(next, live) } : next
+      })
       deps.persist()
     },
     restore: (workspace, connections) => {
@@ -218,7 +236,7 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
       const tabs = workspace.tabs
       const detailTabs = (workspace.detailTabs ?? []).filter((tab) => connections.some((connection) => connection.id === tab.connectionId))
       const activeDetailId = workspace.activeDetailId ?? undefined
-      state.set({
+      const next: EditorState = {
         tabs,
         activeTabId: tabs.some((tab) => tab.id === workspace.activeTabId) ? workspace.activeTabId : tabs[0]?.id ?? null,
         detailTabs,
@@ -226,23 +244,34 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
         detailFocus: undefined,
         selectedConnectionId: '',
         hydrated: true,
-      })
+      }
+      // A restored SQL tab keeps its explicit targetRef; the picker must show that connection
+      // instead of "选择连接…" while the tab can still execute against it.
+      state.set({ ...next, selectedConnectionId: connectionOfActiveEditor(next, connections) })
     },
     removeConnections: (removed) => {
+      const before = state.get()
       const gone = new Set<string>(removed.map((connection) => connection.id))
-      const doomed = state.get().tabs.filter((tab) => tab.targetRef !== undefined && gone.has(tab.targetRef.connectionId)).map((tab) => tab.id)
-      if (doomed.length === 0 && !state.get().detailTabs.some((tab) => gone.has(tab.connectionId))) return []
-      const kept = state.get().tabs.filter((tab) => !doomed.includes(tab.id))
-      const detailTabs = state.get().detailTabs.filter((tab) => !gone.has(tab.connectionId))
-      state.update((current) => ({
-        ...current,
-        tabs: kept,
-        activeTabId: current.activeTabId !== null && kept.some((tab) => tab.id === current.activeTabId) ? current.activeTabId : kept[kept.length - 1]?.id ?? null,
-        detailTabs,
-        activeDetailId: detailTabs.some((tab) => tab.id === current.activeDetailId) ? current.activeDetailId : undefined,
-        detailFocus: current.detailFocus !== undefined && gone.has(current.detailFocus.connectionId) ? undefined : current.detailFocus,
-        selectedConnectionId: gone.has(current.selectedConnectionId) ? '' : current.selectedConnectionId,
-      }))
+      const doomed = before.tabs.filter((tab) => tab.targetRef !== undefined && gone.has(tab.targetRef.connectionId)).map((tab) => tab.id)
+      const lostDetail = before.detailTabs.some((tab) => gone.has(tab.connectionId))
+      const lostPick = gone.has(before.selectedConnectionId)
+      if (doomed.length === 0 && !lostDetail && !lostPick) return []
+      const kept = before.tabs.filter((tab) => !doomed.includes(tab.id))
+      const detailTabs = before.detailTabs.filter((tab) => !gone.has(tab.connectionId))
+      const live = deps.connections()
+      state.update((current) => {
+        const next: EditorState = {
+          ...current,
+          tabs: kept,
+          activeTabId: current.activeTabId !== null && kept.some((tab) => tab.id === current.activeTabId) ? current.activeTabId : kept[kept.length - 1]?.id ?? null,
+          detailTabs,
+          activeDetailId: detailTabs.some((tab) => tab.id === current.activeDetailId) ? current.activeDetailId : undefined,
+          detailFocus: current.detailFocus !== undefined && gone.has(current.detailFocus.connectionId) ? undefined : current.detailFocus,
+          selectedConnectionId: gone.has(current.selectedConnectionId) ? '' : current.selectedConnectionId,
+        }
+        // The removed connection was the picked one: fall back to what the active editor targets.
+        return { ...next, selectedConnectionId: gone.has(current.selectedConnectionId) ? connectionOfActiveEditor(next, live) : current.selectedConnectionId }
+      })
       for (const id of doomed) onTabClosed.emit(id)
       deps.persist()
       return doomed

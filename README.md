@@ -89,7 +89,7 @@ npm run stage         # 输出可安装 folder：stage/dsh-data-center 及四个
 ### 连接与查询
 
 1. 打开数据工作台，在连接页新建连接。表单完全由已安装驱动的 `ProductManifest.fields/secretSlots` 渲染；端口默认值、认证方式与产品字段不在 Client 中写死。
-2. 新建 SQL 标签时它继承当前连接为**显式 `targetRef`**（`connectionId / namespace / expectedRevision`）。以后切换连接选择器不会改变它。连接被改名/改库/轮换凭据/卸载驱动后，标签保留文本并提示目标已变更，由用户显式重绑。**`namespace` 作用于执行连接**：MySQL 以该库打开连接、PostgreSQL 连接后 `SET search_path`、Oracle `ALTER SESSION SET CURRENT_SCHEMA`，所以未限定的表名在该标签的执行、对象浏览和 Agent 绑定里都解析到同一处（AI 输入框的 `@连接名/命名空间` 走同一机制）。
+2. 新建 SQL 标签时它继承当前连接为**显式 `targetRef`**（`connectionId / namespace / expectedRevision`）。以后切换连接选择器不会改变它。连接被改名/改库/轮换凭据/卸载驱动后，标签保留文本并提示目标已变更，由用户显式重绑。选择器始终显示**活动编辑器**（详情页优先，其次 SQL 标签）的目标连接：恢复工作区、删除所选连接或关闭详情页后都会同步，不会出现"选择器显示未选择、标签却能执行"的错位。**`namespace` 作用于执行连接**：MySQL 以该库打开连接、PostgreSQL 连接后 `SET search_path`、Oracle `ALTER SESSION SET CURRENT_SCHEMA`，所以未限定的表名在该标签的执行、对象浏览和 Agent 绑定里都解析到同一处（AI 输入框的 `@连接名/命名空间` 走同一机制）。
 3. 结果网格只消费规范 `ColumnMetadata` 与 `CellValue`；“继续获取”受 `result.continue` 能力与预算约束，过期/失效源显示关闭原因。
 4. 工具栏入口按 `EffectiveCapabilities` 显示/禁用；未知或不可用能力不能靠 UI 绕过，Host 仍会拒绝。
 5. `startRun` 接受 `stopOnError`（默认 `true`）：一条语句失败即停止，后续语句标 `skipped`；设为 `false` 则每条语句自己的失败（语法、约束等）被记录后继续执行剩余语句并逐条报告——取消、超时与会话级致命错误仍会终止整个 run。

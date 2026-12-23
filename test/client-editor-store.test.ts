@@ -1,0 +1,73 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { connectionOfActiveEditor, createEditorStore } from '../packages/data-center/src/client/store/editorStore.ts'
+import type { ConnectionView } from '../packages/data-center/src/shared/types.ts'
+
+const connection = (id: string): ConnectionView => ({
+  id: id as ConnectionView['id'], name: `连接 ${id}`, driverId: 'drv', productId: 'prod', options: {}, secretStatus: [], readOnly: false, color: 'neutral',
+  revision: 1, createdAt: 0, updatedAt: 0, driverInstalled: true,
+})
+const EMPTY_DRIVERS = { apiVersion: 2 as const, packs: [] }
+
+function harness(connections: readonly ConnectionView[]) {
+  const connected: string[] = []
+  const store = createEditorStore({
+    drivers: () => EMPTY_DRIVERS, connections: () => connections,
+    connect: (id) => { connected.push(id); return Promise.resolve(true) },
+    ui: { notify: () => undefined, dismissNotice: () => undefined, setOverlay: () => undefined },
+    persist: () => undefined,
+  })
+  return { store, connected }
+}
+
+test('restore: the toolbar picker shows the connection of the active editor instead of staying empty', () => {
+  const live = [connection('a'), connection('b')]
+  const { store } = harness(live)
+  store.restore({
+    schemaVersion: 1,
+    tabs: [
+      { id: 'tab-1', title: 'SELECT 1', text: 'SELECT 1', createdAt: 0 },
+      { id: 'tab-2', title: 'SELECT 2', text: 'SELECT 2', targetRef: { connectionId: 'b' as ConnectionView['id'], expectedRevision: 1, namespace: ['dc_s5'] }, createdAt: 0 },
+    ],
+    activeTabId: 'tab-2', detailTabs: [], activeDetailId: null,
+  }, live)
+  // The restored tab keeps its explicit target and can execute; the picker must name that connection.
+  assert.equal(store.store.get().selectedConnectionId, 'b')
+  assert.deepEqual(connectionOfActiveEditor(store.store.get(), live), 'b')
+  // A detail tab in front wins, like activateDetail does.
+  store.openDetail('a')
+  assert.equal(store.store.get().selectedConnectionId, 'a')
+  // No active detail again: the SQL tab in front owns the picker again.
+  store.closeDetail(store.store.get().activeDetailId!)
+  assert.equal(store.store.get().selectedConnectionId, 'b')
+})
+
+test('restore: an unbound or dead active tab leaves the picker empty', () => {
+  const live = [connection('a')]
+  const { store } = harness(live)
+  store.restore({
+    schemaVersion: 1,
+    tabs: [{ id: 'tab-1', title: 'SELECT 1', text: 'SELECT 1', targetRef: { connectionId: 'gone' as ConnectionView['id'], expectedRevision: 1 }, createdAt: 0 }],
+    activeTabId: 'tab-1', detailTabs: [], activeDetailId: null,
+  }, live)
+  assert.equal(store.store.get().selectedConnectionId, '', 'a dead target is reported by bindingOf, never guessed')
+  assert.equal(store.bindingOf('tab-1').kind, 'missing')
+})
+
+test('removeConnections: deleting the picked connection falls back to the active editor target', () => {
+  const live = [connection('a'), connection('b')]
+  const { store } = harness(live)
+  const tab = store.createTab(connection('b'))
+  assert.equal(store.store.get().selectedConnectionId, 'b')
+  store.selectConnection('a')
+  assert.equal(store.store.get().selectedConnectionId, 'a')
+  // `a` is deleted; the connections store already dropped it before notifying.
+  const removed = store.removeConnections([connection('a')])
+  assert.deepEqual(removed, [])
+  assert.equal(store.store.get().selectedConnectionId, 'b', 'the tab bound to b stays executable and the picker says so')
+  assert.equal(store.tabOf(tab)?.targetRef?.connectionId, 'b')
+  // Deleting the connection the active tab targets closes that tab and clears the picker.
+  const doomed = store.removeConnections([connection('b')])
+  assert.deepEqual(doomed, [tab])
+  assert.equal(store.store.get().selectedConnectionId, '')
+})
