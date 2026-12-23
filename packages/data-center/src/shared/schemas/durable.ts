@@ -44,9 +44,15 @@ export const sessionBindingSetRecordSchema = z.object({
   schemaVersion: z.literal(1), sessionId: z.string().min(1), revision: z.number().int().nonnegative(), updatedAt: z.number(),
   bindings: z.array(sessionBindingRecordSchema),
 }) as unknown as z.ZodType<T.SessionBindingSetRecord>
+export const credentialIntentRecordSchema = z.object({
+  schemaVersion: z.literal(1), id: z.string().min(1), connectionId: z.string().min(1),
+  keys: z.array(z.string().min(1)), createdAt: z.number(),
+}) as unknown as z.ZodType<T.CredentialIntentRecord>
 export const controlStateSchema = z.object({
   schemaVersion: z.literal(2), connections: z.record(z.string(), connectionRecordSchema), policy: aiPolicySchema,
-  bindings: z.record(z.string(), sessionBindingSetRecordSchema), outbox: z.array(controlOutboxRecordSchema),
+  bindings: z.record(z.string(), sessionBindingSetRecordSchema),
+  credentialIntents: z.array(credentialIntentRecordSchema).default([]),
+  outbox: z.array(controlOutboxRecordSchema),
   nextOutboxSeq: z.number().int().positive(),
 }) as unknown as z.ZodType<T.ControlStateRecord>
 const workspaceAggregateSchema = <V>(value: z.ZodType<V>) => z.object({

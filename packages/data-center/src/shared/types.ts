@@ -30,6 +30,12 @@ export interface ConnectionRecord {
   readonly productId: string
   readonly options: JsonObject
   readonly secretBindings: Readonly<Record<string, SecretBinding>>
+  /**
+   * Host-only credential record keys for `kind: 'record'` bindings. A key changes whenever the
+   * credential value is replaced, so publishing the connection record is the atomic switch between
+   * credential generations. Never returned in views or exports.
+   */
+  readonly credentialKeys?: Readonly<Record<string, string>>
   readonly readOnly: boolean
   readonly environment?: string
   readonly color: ConnectionColor
@@ -635,8 +641,18 @@ export interface ControlStateRecord {
   readonly connections: Readonly<Record<string, ConnectionRecord>>
   readonly policy: AiPolicy
   readonly bindings: Readonly<Record<string, SessionBindingSetRecord>>
+  /** Durable intent for credentials staged before their connection record commits. */
+  readonly credentialIntents: readonly CredentialIntentRecord[]
   readonly outbox: readonly ControlOutboxRecord[]
   readonly nextOutboxSeq: number
+}
+
+export interface CredentialIntentRecord {
+  readonly schemaVersion: 1
+  readonly id: string
+  readonly connectionId: string
+  readonly keys: readonly string[]
+  readonly createdAt: number
 }
 
 export interface WorkspaceAggregateRecord<T> {

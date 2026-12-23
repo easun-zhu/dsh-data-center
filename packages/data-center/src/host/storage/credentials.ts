@@ -29,6 +29,22 @@ export function credentialRecordKey(connectionId: string, slot: string): string 
   return `dsh-data-center/c${connection}-${slotPart || 'secret'}`
 }
 
+/** A fresh immutable record key; publishing the connection record switches to it atomically. */
+export function stagedCredentialRecordKey(connectionId: string, slot: string, token: string): string {
+  const connection = createHash('sha256').update(connectionId).digest('hex').slice(0, 20)
+  const slotPart = slot.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '')
+  const nonce = token.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 16)
+  return `dsh-data-center/c${connection}-${slotPart || 'secret'}-${nonce}`
+}
+
+/** Resolves the current key. Records created before staged keys still use the stable v2 key. */
+export function credentialKeyFor(
+  connection: { readonly id: string; readonly credentialKeys?: Readonly<Record<string, string>> },
+  slot: string,
+): string {
+  return connection.credentialKeys?.[slot] ?? credentialRecordKey(connection.id, slot)
+}
+
 function isRecordApi(service: unknown): service is {
   readRecord(key: string): Promise<StoredCredentialRecord | undefined>
   modifyRecord(key: string, mutate: (current: StoredCredentialRecord | undefined) => Promise<StoredCredentialRecord | undefined>): Promise<unknown>
@@ -118,7 +134,11 @@ export function secretFingerprint(values: Readonly<Record<string, string>>): str
  */
 export async function resolveSecrets(
   port: CredentialStorePort,
-  connection: { readonly id: string; readonly secretBindings: Readonly<Record<string, SecretBinding>> },
+  connection: {
+    readonly id: string
+    readonly secretBindings: Readonly<Record<string, SecretBinding>>
+    readonly credentialKeys?: Readonly<Record<string, string>>
+  },
   slots: readonly { readonly key: string; readonly required: boolean }[],
   options: { readonly allowMissing?: boolean } = {},
 ): Promise<ResolvedSecrets> {
@@ -127,7 +147,7 @@ export async function resolveSecrets(
     const binding = connection.secretBindings[slot.key]
     let value: string | undefined
     if (binding?.kind === 'record') {
-      const record = await port.readRecord(credentialRecordKey(connection.id, slot.key))
+      const record = await port.readRecord(credentialKeyFor(connection, slot.key))
       if (record?.kind === 'api-key' && typeof record.key === 'string' && record.key.length > 0) value = record.key
     } else if (binding?.kind === 'env') {
       value = await port.readReference(binding.ref)
@@ -146,7 +166,11 @@ export async function resolveSecrets(
 
 export async function secretStatuses(
   port: CredentialStorePort,
-  connection: { readonly id: string; readonly secretBindings: Readonly<Record<string, SecretBinding>> },
+  connection: {
+    readonly id: string
+    readonly secretBindings: Readonly<Record<string, SecretBinding>>
+    readonly credentialKeys?: Readonly<Record<string, string>>
+  },
   slots: readonly { readonly key: string; readonly required: boolean }[],
 ): Promise<SecretStatus[]> {
   const statuses: SecretStatus[] = []
@@ -154,7 +178,7 @@ export async function secretStatuses(
     const binding = connection.secretBindings[slot.key]
     try {
       if (binding?.kind === 'record') {
-        const record = await port.readRecord(credentialRecordKey(connection.id, slot.key))
+          const record = await port.readRecord(credentialKeyFor(connection, slot.key))
         const configured = record?.kind === 'api-key' && typeof record.key === 'string' && record.key.length > 0
         statuses.push({ slot: slot.key, configured, source: configured ? 'record' : 'missing', writable: true })
       } else if (binding?.kind === 'env') {
@@ -171,11 +195,9 @@ export async function secretStatuses(
   return statuses
 }
 
-export async function setSecretRecord(port: CredentialStorePort, connectionId: string, slot: string, value: string): Promise<void> {
+export async function setSecretRecord(port: CredentialStorePort, key: string, value: string): Promise<void> {
   if (value.length === 0) throw new DomainError('database/bad-request', 'A secret value cannot be empty.')
-  await port.modifyRecord(credentialRecordKey(connectionId, slot), async () => ({ kind: 'api-key', key: value }))
+  await port.modifyRecord(key, async () => ({ kind: 'api-key', key: value }))
 }
 
-export async function deleteSecretRecord(port: CredentialStorePort, connectionId: string, slot: string): Promise<void> {
-  await port.deleteRecord(credentialRecordKey(connectionId, slot))
-}
+export async function deleteSecretRecord(port: CredentialStorePort, key: string): Promise<void> { await port.deleteRecord(key) }

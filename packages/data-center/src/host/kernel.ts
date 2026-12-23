@@ -232,6 +232,7 @@ export class RuntimeKernel {
     try {
       const credentials = new DshCredentialStoreAdapter(ctx)
       const kernel = new RuntimeKernel(ctx, config, catalog, stores, credentials)
+      await kernel.connectionService.recoverCredentialIntents()
       await kernel.terminalProcessor.start()
       await kernel.taskCenter.restore()
       loggerOf(ctx).info?.(`db.kernel.open: domains=${DATA_CENTER_DOMAIN_NAMES.length} drivers=${catalog.list().packs.length}`)
@@ -310,6 +311,7 @@ export class RuntimeKernel {
     if (this.#sweeping) return
     this.#sweeping = true
     try {
+      await this.connectionService.recoverCredentialIntents()
       await this.connectionSessions.sweep(now)
       const expired = this.resultStore.sweep(now)
       if (expired.length > 0) await this.sources.invalidateResults(expired, 'expired')

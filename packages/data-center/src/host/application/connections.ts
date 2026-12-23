@@ -7,13 +7,14 @@ import type { ConnectionDraft, ProductRuntime } from '@dsh-data-center/driver-sd
 import { localized, type FieldSpec, type JsonObject, type ProductManifest } from '@dsh-data-center/driver-sdk/wire'
 import type {
   ConnectionExportItem, ConnectionImportSkip, ConnectionRecord, ConnectionSaveInput, ConnectionTestInput, ConnectionTestResult,
-  ConnectionView, ConnectionsExport, ConnectionsImportOptions, ConnectionsImportResult, DriverCatalogView,
+  ConnectionView, ConnectionsExport, ConnectionsImportOptions, ConnectionsImportResult, CredentialIntentRecord, DriverCatalogView,
   SecretBinding, TargetRequest, TargetScope,
 } from '../../shared/types.ts'
 import { DomainError, errorMessage } from '../errors.ts'
 import type { ConnectionRepository } from '../storage/repositories.ts'
 import {
-  deleteSecretRecord, resolveSecrets, secretFingerprint, secretStatuses, setSecretRecord, type CredentialStorePort,
+  credentialKeyFor, resolveSecrets, secretFingerprint, secretStatuses, setSecretRecord,
+  stagedCredentialRecordKey, type CredentialStorePort,
 } from '../storage/credentials.ts'
 import type { DriverCatalog } from '../catalog.ts'
 import type { ResolvedConnection } from '../runtime/lease-table.ts'
@@ -122,7 +123,7 @@ export class ConnectionResolver {
           if (secrets[slot.key] !== undefined) continue
           const binding = existing.secretBindings[slot.key]
           if (binding?.kind === 'record') {
-            const record = await this.#credentials.readRecord(credentialKey(input.id, slot.key))
+            const record = await this.#credentials.readRecord(credentialKeyFor(existing, slot.key))
             if (record?.kind === 'api-key' && typeof record.key === 'string') secrets[slot.key] = record.key
           } else if (binding?.kind === 'env') {
             const value = await this.#credentials.readReference(binding.ref)
@@ -163,9 +164,6 @@ export class ConnectionResolver {
   }
 }
 
-// Credential keys never derive from a name.
-import { credentialRecordKey as credentialKey } from '../storage/credentials.ts'
-
 export class ConnectionService {
   readonly #records: ConnectionRepository
   readonly #credentials: CredentialStorePort
@@ -175,6 +173,7 @@ export class ConnectionService {
   readonly #logger: RuntimeLogger
   readonly #terminals: TerminalBarrier
   readonly #connectionWrites = new Map<string, Promise<void>>()
+  readonly #activeCredentialIntents = new Set<string>()
 
   constructor(records: ConnectionRepository, credentials: CredentialStorePort, catalog: DriverCatalog, resolver: ConnectionResolver, capabilities: CapabilityService, terminals: TerminalBarrier, logger: RuntimeLogger = {}) {
     this.#records = records; this.#credentials = credentials; this.#catalog = catalog; this.#resolver = resolver
@@ -234,10 +233,13 @@ export class ConnectionService {
     let secretBindings: Record<string, SecretBinding> = input.secretBindings !== undefined
       ? { ...input.secretBindings }
       : endpointChanged || existing === undefined ? {} : { ...existing.secretBindings }
+    const nextCredentialKeys: Record<string, string> = {}
+    const staged: { readonly slot: string; readonly key: string; readonly value: string }[] = []
     const obsoleteCredentialKeys: string[] = []
+    const commitTime = Date.now()
     if (manifest !== undefined) {
       // 1. Validate everything before anything is written: declared slots, field values, product rules.
-      //    A failed save must never leave an orphaned credential record behind.
+      //    A failed validation must never touch either the current credential or the control state.
       const declared = new Set(manifest.secretSlots.map((slot) => slot.key))
       const requireDeclared = (label: string, slots: readonly string[]): void => {
         for (const slot of slots) if (!declared.has(slot)) throw new DomainError('database/bad-request', `Unknown secret slot "${slot}" in ${label}.`)
@@ -252,42 +254,30 @@ export class ConnectionService {
         const all = [...issues, ...runtimeIssues.map((issue) => `${issue.path}: ${issue.message}`)]
         if (all.length > 0) throw new DomainError('database/invalid-connection', `The connection fields are invalid: ${all.join('; ')}`, { issues: all })
       }
-      // 2. Decide what may survive before mutating credentials. A record credential belongs to the
-      // endpoint that received it: changing driver, product or options never silently carries it
-      // to a new server. An omitted binding table on such an edit therefore starts empty.
       const suppliedSecrets = Object.fromEntries(Object.entries(input.secrets ?? {}).filter(([, value]) => value.length > 0))
-      const staleRecordSlots = new Set<string>()
-      for (const [slot, binding] of Object.entries(existing?.secretBindings ?? {})) {
-        if (binding.kind !== 'record') continue
-        const preserved = !endpointChanged
-          && secretBindings[slot]?.kind === 'record'
-          && suppliedSecrets[slot] === undefined
-          && input.clearSecrets?.includes(slot) !== true
-        if (!preserved) staleRecordSlots.add(slot)
+      // 2. A record credential belongs to the endpoint that received it. Changing driver, product
+      //    or options never carries it to another server. Existing referenced keys stay untouched
+      //    until a replacement connection record has committed.
+      for (const slot of input.clearSecrets ?? []) {
+        delete secretBindings[slot]
       }
       for (const [slot, binding] of Object.entries(secretBindings)) {
         if (binding.kind !== 'record' || suppliedSecrets[slot] !== undefined) continue
-        const preserved = !endpointChanged && existing?.secretBindings[slot]?.kind === 'record'
-        if (!preserved) staleRecordSlots.add(slot)
+        if (!endpointChanged && existing?.secretBindings[slot]?.kind === 'record') {
+          nextCredentialKeys[slot] = credentialKeyFor(existing, slot)
+        }
       }
-      for (const slot of input.clearSecrets ?? []) {
-        staleRecordSlots.add(slot)
-        delete secretBindings[slot]
-      }
-      // Remove credentials that the new binding table no longer references before installing new
-      // values. Thus a `{ kind: record }` placeholder on a changed endpoint is genuinely missing
-      // until the owner supplies a new value; it can never resolve the previous endpoint's secret.
-      for (const slot of staleRecordSlots) await deleteSecretRecord(this.#credentials, id, slot)
-      for (const slot of staleRecordSlots) {
-        // A value supplied in this same save replaces the old record at the same key. Listing it
-        // as obsolete would make the post-commit GC delete the freshly installed credential.
-        if (suppliedSecrets[slot] === undefined) obsoleteCredentialKeys.push(credentialKey(id, slot))
-      }
-
-      // 3. Install new values after validation and cleanup.
       for (const [slot, value] of Object.entries(suppliedSecrets)) {
-        await setSecretRecord(this.#credentials, id, slot, value)
         secretBindings[slot] = { kind: 'record' }
+        const key = stagedCredentialRecordKey(id, slot, randomBytes(8).toString('hex'))
+        nextCredentialKeys[slot] = key
+        staged.push({ slot, key, value })
+      }
+      const liveKeys = new Set(Object.values(nextCredentialKeys))
+      for (const slot of Object.keys(existing?.secretBindings ?? {})) {
+        if (existing?.secretBindings[slot]?.kind !== 'record') continue
+        const oldKey = credentialKeyFor(existing, slot)
+        if (!liveKeys.has(oldKey) && !obsoleteCredentialKeys.includes(oldKey)) obsoleteCredentialKeys.push(oldKey)
       }
     } else {
       // Missing driver: only envelopes may be edited. Existing options are kept unless explicitly unchanged.
@@ -295,18 +285,72 @@ export class ConnectionService {
         throw new DomainError('database/driver-unavailable', 'The driver is not installed, so connection options cannot be changed.', { driverId: input.driverId })
       }
       if (input.secrets !== undefined || input.clearSecrets !== undefined) throw new DomainError('database/driver-unavailable', 'Secrets cannot be changed while the driver is missing.')
+      for (const [slot, binding] of Object.entries(secretBindings)) {
+        if (binding.kind === 'record' && existing?.secretBindings[slot]?.kind === 'record') {
+          nextCredentialKeys[slot] = credentialKeyFor(existing, slot)
+        }
+      }
     }
-    const now = Date.now()
+    const credentialKeys = Object.keys(nextCredentialKeys).length === 0 ? undefined : nextCredentialKeys
     const record: ConnectionRecord = {
       schemaVersion: 1, id, name, driverId: input.driverId, productId: input.productId, options, secretBindings,
+      ...(credentialKeys === undefined ? {} : { credentialKeys }),
       readOnly: input.readOnly, ...(input.environment === undefined || input.environment === '' ? {} : { environment: input.environment }),
       color: input.color ?? existing?.color ?? 'neutral', revision: existing === undefined ? 1 : existing.revision + 1,
-      createdAt: existing?.createdAt ?? now, updatedAt: now,
+      createdAt: existing?.createdAt ?? commitTime, updatedAt: commitTime,
     }
-    if (existing === undefined) await this.#records.create(record, obsoleteCredentialKeys)
-    else await this.#records.replace(existing.revision, record, obsoleteCredentialKeys)
+    const intent: CredentialIntentRecord | undefined = staged.length === 0 ? undefined : {
+      schemaVersion: 1, id: `ci_${randomBytes(12).toString('hex')}`, connectionId: id,
+      keys: staged.map((entry) => entry.key), createdAt: commitTime,
+    }
+    if (intent !== undefined) {
+      // 3. Record the intent before the external credential store is touched. If the process dies
+      //    at any later point, a new process can delete every key that never became referenced.
+      await this.#records.stageCredentialIntent(intent)
+      this.#activeCredentialIntents.add(intent.id)
+      try {
+        for (const entry of staged) await setSecretRecord(this.#credentials, entry.key, entry.value)
+      } catch (error) {
+        this.#activeCredentialIntents.delete(intent.id)
+        await this.#cleanupCredentialIntent(intent)
+        throw error
+      }
+    }
+    try {
+      // 4. Publishing this single aggregate record atomically switches all slots to their new keys
+      //    and removes the intent. Old keys are deleted only by the durable post-commit outbox.
+      if (existing === undefined) await this.#records.create(record, obsoleteCredentialKeys, intent?.id)
+      else await this.#records.replace(existing.revision, record, obsoleteCredentialKeys, intent?.id)
+    } catch (error) {
+      if (intent !== undefined) await this.#cleanupCredentialIntent(intent)
+      throw error
+    } finally {
+      if (intent !== undefined) this.#activeCredentialIntents.delete(intent.id)
+    }
     await this.#terminals.drain()
     return this.#view(record)
+  }
+
+  /** Best effort rollback of keys that never became referenced; a failed delete stays in the durable intent. */
+  async #cleanupCredentialIntent(intent: CredentialIntentRecord): Promise<void> {
+    let clean = true
+    for (const key of intent.keys) {
+      try { await this.#credentials.deleteRecord(key) } catch (error) {
+        clean = false
+        this.#logger.warn?.(`db.secret.rollback-delete-failed: ${errorMessage(error)}`)
+      }
+    }
+    if (!clean) return
+    try { await this.#records.clearCredentialIntent(intent.id) } catch (error) {
+      this.#logger.warn?.(`db.secret.intent-clear-failed: ${errorMessage(error)}`)
+    }
+  }
+
+  /** Startup/sweep recovery for credential writes interrupted before their connection record committed. */
+  async recoverCredentialIntents(): Promise<void> {
+    for (const intent of this.#records.credentialIntents()) {
+      if (!this.#activeCredentialIntents.has(intent.id)) await this.#cleanupCredentialIntent(intent)
+    }
   }
 
   async delete(id: string, expectedRevision?: number): Promise<void> {
@@ -323,9 +367,9 @@ export class ConnectionService {
         entity: 'connection', id, expectedRevision, currentRevision: record.revision,
       })
     }
-    const credentialKeys = Object.entries(record.secretBindings)
+    const credentialKeys = [...new Set(Object.entries(record.secretBindings)
       .filter(([, binding]) => binding.kind === 'record')
-      .map(([slot]) => credentialKey(id, slot))
+      .map(([slot]) => credentialKeyFor(record, slot)))]
     await this.#records.delete(id, expectedRevision ?? record.revision, credentialKeys)
     // Eager cleanup is fail-safe; the durable outbox repeats the same idempotent GC if the
     // process exits before this loop or a credential backend transiently fails.
@@ -427,7 +471,7 @@ export class ConnectionService {
     const ids: string[] = []
     for (const record of this.#records.list()) {
       for (const [slot, binding] of Object.entries(record.secretBindings)) {
-        if (!reference && binding.kind === 'record' && credentialKey(record.id, slot) === subject) { ids.push(record.id); break }
+        if (!reference && binding.kind === 'record' && credentialKeyFor(record, slot) === subject) { ids.push(record.id); break }
         if (reference && binding.kind === 'env' && binding.ref === subject) { ids.push(record.id); break }
       }
     }

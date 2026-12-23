@@ -3,7 +3,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto'
 import type {
-  AiPolicy, AiPolicySettings, ConnectionRecord, ControlOutboxEvent, ControlOutboxRecord, ControlStateRecord,
+  AiPolicy, AiPolicySettings, ConnectionRecord, ControlOutboxEvent, ControlOutboxRecord, ControlStateRecord, CredentialIntentRecord,
   HistoryRecord, PersistedTaskRecord, SessionBindingRecord, SessionBindingSetRecord, WorkspaceDocument,
   WorkspaceOutboxRecord, WorkspacePreferences, WorkspaceStateRecord,
 } from '../../shared/types.ts'
@@ -32,6 +32,7 @@ function initialControlState(): ControlStateRecord {
     connections: {},
     policy: { schemaVersion: 1, revision: 0, updatedAt: 0, ...DEFAULT_AI_POLICY },
     bindings: {},
+    credentialIntents: [],
     outbox: [],
     nextOutboxSeq: 1,
   }
@@ -63,6 +64,11 @@ function appendWorkspaceEvents(state: WorkspaceStateRecord, events: readonly Wor
     schemaVersion: 1, seq: seq++, at, attempts: 0, event,
   }))
   return { ...state, outbox: [...state.outbox, ...records], nextOutboxSeq: seq }
+}
+
+function withoutCredentialIntent(state: ControlStateRecord, intentId: string | undefined): ControlStateRecord {
+  if (intentId === undefined || !state.credentialIntents.some((intent) => intent.id === intentId)) return state
+  return { ...state, credentialIntents: state.credentialIntents.filter((intent) => intent.id !== intentId) }
 }
 
 export function createControlUnitOfWork(stores: DataCenterStores): StateUnitOfWork<ControlStateRecord> {
@@ -110,7 +116,19 @@ export class ConnectionRepository {
     return Object.values(this.#uow.read().connections).sort((a, b) => a.createdAt - b.createdAt)
   }
   get(id: string): ConnectionRecord | undefined { return this.#uow.read().connections[id] }
-  async create(record: ConnectionRecord, obsoleteCredentialKeys: readonly string[] = []): Promise<void> {
+  credentialIntents(): readonly CredentialIntentRecord[] { return this.#uow.read().credentialIntents }
+  async stageCredentialIntent(intent: CredentialIntentRecord): Promise<void> {
+    await this.#uow.transact((state) => {
+      if (state.credentialIntents.some((candidate) => candidate.id === intent.id)) {
+        throw new DomainError('database/internal', `Credential intent "${intent.id}" already exists.`)
+      }
+      return { state: { ...state, credentialIntents: [...state.credentialIntents, intent] }, result: undefined }
+    })
+  }
+  async clearCredentialIntent(intentId: string): Promise<void> {
+    await this.#uow.transact((state) => ({ state: withoutCredentialIntent(state, intentId), result: undefined }))
+  }
+  async create(record: ConnectionRecord, obsoleteCredentialKeys: readonly string[] = [], credentialIntentId?: string): Promise<void> {
     connectionRecordSchema.parse(record)
     if (record.revision !== 1) throw new DomainError('database/internal', 'A new connection must start at revision 1.')
     await this.#uow.transact((state) => {
@@ -118,13 +136,16 @@ export class ConnectionRepository {
         throw new DomainError('database/already-exists', `Connection "${record.id}" already exists.`, { connectionId: record.id })
       }
       const connections = { ...state.connections, [record.id]: record }
-      const next = appendControlEvents({ ...state, connections }, [{
+      const base = withoutCredentialIntent({ ...state, connections }, credentialIntentId)
+      const next = appendControlEvents(base, [{
         type: 'connection.saved', connectionId: record.id, revision: record.revision, obsoleteCredentialKeys,
       }], this.#now())
       return { state: next, result: undefined }
     })
   }
-  async replace(expectedRevision: number, record: ConnectionRecord, obsoleteCredentialKeys: readonly string[] = []): Promise<void> {
+  async replace(
+    expectedRevision: number, record: ConnectionRecord, obsoleteCredentialKeys: readonly string[] = [], credentialIntentId?: string,
+  ): Promise<void> {
     connectionRecordSchema.parse(record)
     await this.#uow.transact((state) => {
       const current = state.connections[record.id]
@@ -132,7 +153,8 @@ export class ConnectionRepository {
       if (current.revision !== expectedRevision) throw revisionConflict('connection', record.id, expectedRevision, current.revision)
       if (record.revision !== current.revision + 1) throw new DomainError('database/internal', 'A replaced connection must advance its revision by one.')
       const connections = { ...state.connections, [record.id]: record }
-      const next = appendControlEvents({ ...state, connections }, [{
+      const base = withoutCredentialIntent({ ...state, connections }, credentialIntentId)
+      const next = appendControlEvents(base, [{
         type: 'connection.saved', connectionId: record.id, revision: record.revision, obsoleteCredentialKeys,
       }], this.#now())
       return { state: next, result: undefined }

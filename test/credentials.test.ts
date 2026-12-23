@@ -2,12 +2,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { createTestKernel } from './helpers/kernel.ts'
-import { credentialRecordKey } from './helpers/credential-util.ts'
+import { activeCredentialKey, credentialRecordKey } from './helpers/credential-util.ts'
 import { createFakeDriver } from './helpers/fake-driver.ts'
 import type { JsonObject } from '@dsh-data-center/driver-sdk/wire'
-import { resolveSecrets } from '../packages/data-center/src/host/storage/credentials.ts'
+import {
+  resolveSecrets, setSecretRecord, stagedCredentialRecordKey,
+} from '../packages/data-center/src/host/storage/credentials.ts'
 
-test('record keys are derived from stable connection id and slot, never from the display name', () => {
+test('legacy stable record keys derive from connection id and slot, never from the display name', () => {
   const a = credentialRecordKey('c0a1', 'password')
   assert.equal(a, credentialRecordKey('c0a1', 'password'))
   assert.notEqual(a, credentialRecordKey('c0a2', 'password'))
@@ -22,12 +24,15 @@ test('two Chinese / similar connection names cannot share credentials', async ()
     const two = await env.kernel.connectionService.save({ name: 'Production_数据库', driverId: 'fake', productId: 'fake', options: {}, readOnly: false, secrets: { password: 'two' } })
     const oneDef = await env.kernel.resolver.resolve({ connectionId: one.id })
     const twoDef = await env.kernel.resolver.resolve({ connectionId: two.id })
+    const oneKey = activeCredentialKey(env, one.id, 'password')
+    const twoKey = activeCredentialKey(env, two.id, 'password')
     assert.equal(oneDef.secrets.password, 'one')
     assert.equal(twoDef.secrets.password, 'two')
     assert.notEqual(oneDef.secretFingerprint, twoDef.secretFingerprint)
+    assert.notEqual(oneKey, twoKey)
     await env.kernel.connectionService.delete(one.id)
-    assert.equal(await env.credentials.readRecord(credentialRecordKey(one.id, 'password')), undefined)
-    assert.equal((await env.credentials.readRecord(credentialRecordKey(two.id, 'password')))?.key, 'two')
+    assert.equal(await env.credentials.readRecord(oneKey), undefined)
+    assert.equal((await env.credentials.readRecord(twoKey))?.key, 'two')
   } finally { await env.close() }
 })
 
@@ -41,7 +46,8 @@ test('credential rotation changes the generation fingerprint and drains without 
     assert.notEqual(beforeDefinition.secretFingerprint, passwordDigest, 'the internal rotation fingerprint is keyed, never a raw password digest')
     assert.match(before.generationId, /^g_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/, 'the public generation id is random and carries no target digest')
     assert.equal(before.generationId.includes(passwordDigest.slice(0, 16)), false)
-    await env.credentials.modifyRecord(credentialRecordKey(saved.id, 'password'), async () => ({ kind: 'api-key', key: 'after' }))
+    const key = activeCredentialKey(env, saved.id, 'password')
+    await env.credentials.modifyRecord(key, async () => ({ kind: 'api-key', key: 'after' }))
     await new Promise((resolve) => setTimeout(resolve, 20))
     const after = await env.kernel.query.getTargetSnapshot({ connectionId: saved.id })
     assert.notEqual(before.generationId, after.generationId)
@@ -190,6 +196,7 @@ test('changing an overwrite endpoint removes the old record and env bindings ins
   try {
     process.env.DC_TEST_IMPORT_ENV = 'from-env'
     const saved = await seedMultiSlotConnection(env)
+    const oldPasswordKey = activeCredentialKey(env, saved.id, 'password')
     const changed = await env.kernel.connectionService.importConnections(
       multiSlotImport(['password'], { host: 'new.example' }), { overwrite: true },
     )
@@ -201,7 +208,7 @@ test('changing an overwrite endpoint removes the old record and env bindings ins
       (error: { code?: string }) => error.code === 'database/secret-missing',
       'the old password must not reach the new host',
     )
-    assert.equal(await env.credentials.readRecord(credentialRecordKey(saved.id, 'password')), undefined, 'the old record is removed')
+    assert.equal(await env.credentials.readRecord(oldPasswordKey), undefined, 'the old record is removed')
     assert.deepEqual(changed.imported[0]!.secretStatus, [
       { slot: 'password', configured: false, source: 'missing', writable: true },
       { slot: 'apiToken', configured: false, source: 'missing', writable: true },
@@ -226,13 +233,14 @@ test('saving an explicit record placeholder after an endpoint change cannot resu
       name: '改地址', driverId: 'fake', productId: 'fake', options: { host: 'old.example' }, readOnly: false,
       secrets: { password: 'old-password' },
     })
+    const oldKey = activeCredentialKey(env, saved.id, 'password')
     const edited = await env.kernel.connectionService.save({
       id: saved.id, expectedRevision: saved.revision, name: saved.name, driverId: saved.driverId, productId: saved.productId,
       options: { ...saved.options, host: 'new.example' }, readOnly: saved.readOnly, secretBindings: { password: { kind: 'record' } },
     })
     assert.equal(edited.id, saved.id)
     assert.equal((await env.kernel.resolver.resolve({ connectionId: saved.id })).secrets.password, undefined)
-    assert.equal(await env.credentials.readRecord(credentialRecordKey(saved.id, 'password')), undefined)
+    assert.equal(await env.credentials.readRecord(oldKey), undefined)
 
     const metadataOnly = await env.kernel.connectionService.save({
       id: saved.id, expectedRevision: edited.revision, name: '改地址', driverId: saved.driverId, productId: saved.productId,
@@ -245,5 +253,94 @@ test('saving an explicit record placeholder after an endpoint change cannot resu
     })
     assert.equal(sameTargetRename.name, '只改名称')
     assert.equal((await env.kernel.resolver.resolve({ connectionId: saved.id })).secrets.password, 'fresh')
+  } finally { await env.close() }
+})
+
+test('a failed connection-record commit leaves the old endpoint and old credential untouched', async () => {
+  const env = await createTestKernel()
+  try {
+    const saved = await env.kernel.connectionService.save({
+      name: 'atomic-save', driverId: 'fake', productId: 'fake', options: { host: 'old.example' }, readOnly: false,
+      secrets: { password: 'OLD-RECORDED-VALUE' },
+    })
+    const oldKey = activeCredentialKey(env, saved.id, 'password')
+    const originalReplace = env.kernel.records.replace.bind(env.kernel.records)
+    env.kernel.records.replace = async () => { throw new Error('record commit failed') }
+    await assert.rejects(
+      () => env.kernel.connectionService.save({
+        id: saved.id, expectedRevision: saved.revision, name: saved.name, driverId: saved.driverId,
+        productId: saved.productId, options: { host: 'new.example' }, readOnly: false,
+        secrets: { password: 'NEW-RECORDED-VALUE' },
+      }),
+      /record commit failed/,
+    )
+    env.kernel.records.replace = originalReplace
+
+    const record = env.kernel.records.get(saved.id)!
+    assert.equal(record.options.host, 'old.example')
+    assert.equal(record.revision, saved.revision)
+    assert.equal(record.credentialKeys?.password, oldKey)
+    assert.equal((await env.kernel.resolver.resolve({ connectionId: saved.id })).secrets.password, 'OLD-RECORDED-VALUE')
+    assert.deepEqual([...env.credentials.records.keys()], [oldKey], 'the staged credential was rolled back')
+    assert.deepEqual(env.kernel.records.credentialIntents(), [], 'the durable rollback intent was cleared')
+  } finally { await env.close() }
+})
+
+test('a successful rotation switches keys atomically and deletes the old key only after the record commits', async () => {
+  const env = await createTestKernel()
+  try {
+    const saved = await env.kernel.connectionService.save({
+      name: 'atomic-rotation', driverId: 'fake', productId: 'fake', options: {}, readOnly: false,
+      secrets: { password: 'before' },
+    })
+    const oldKey = activeCredentialKey(env, saved.id, 'password')
+    const originalReplace = env.kernel.records.replace.bind(env.kernel.records)
+    let oldStillPresentAtCommit = false
+    let newValueAtCommit: string | undefined
+    env.kernel.records.replace = async (expected, record, obsolete, intent) => {
+      oldStillPresentAtCommit = (await env.credentials.readRecord(oldKey))?.key === 'before'
+      const newKey = record.credentialKeys?.password
+      newValueAtCommit = newKey === undefined ? undefined : (await env.credentials.readRecord(newKey))?.key
+      return originalReplace(expected, record, obsolete, intent)
+    }
+    const updated = await env.kernel.connectionService.save({
+      id: saved.id, expectedRevision: saved.revision, name: saved.name, driverId: saved.driverId,
+      productId: saved.productId, options: {}, readOnly: false, secrets: { password: 'after' },
+    })
+    env.kernel.records.replace = originalReplace
+
+    const newKey = activeCredentialKey(env, saved.id, 'password')
+    assert.notEqual(newKey, oldKey)
+    assert.equal(oldStillPresentAtCommit, true)
+    assert.equal(newValueAtCommit, 'after')
+    assert.equal((await env.kernel.resolver.resolve({ connectionId: saved.id })).secrets.password, 'after')
+    assert.equal(await env.credentials.readRecord(oldKey), undefined, 'the post-commit outbox deleted the old key')
+    assert.equal(updated.revision, saved.revision + 1)
+  } finally { await env.close() }
+})
+
+test('abandoned staged credentials are recovered from the durable intent after a failed cleanup', async () => {
+  const env = await createTestKernel()
+  try {
+    const saved = await env.kernel.connectionService.save({
+      name: 'intent-recovery', driverId: 'fake', productId: 'fake', options: {}, readOnly: false,
+    })
+    const key = stagedCredentialRecordKey(saved.id, 'password', 'abcdef1234567890')
+    const intent = { schemaVersion: 1 as const, id: 'ci_crash', connectionId: saved.id, keys: [key], createdAt: 1 }
+    await env.kernel.records.stageCredentialIntent(intent)
+    await setSecretRecord(env.credentials, key, 'orphaned-secret')
+    const originalDelete = env.credentials.deleteRecord.bind(env.credentials)
+    let failDelete = true
+    env.credentials.deleteRecord = async (candidate) => {
+      if (candidate === key && failDelete) { failDelete = false; throw new Error('credential store down') }
+      await originalDelete(candidate)
+    }
+    await env.kernel.connectionService.recoverCredentialIntents()
+    assert.equal((await env.credentials.readRecord(key))?.key, 'orphaned-secret')
+    assert.equal(env.kernel.records.credentialIntents().length, 1, 'a failed delete keeps the intent for retry')
+
+    await env.kernel.connectionService.recoverCredentialIntents()
+    assert.equal(await env.credentials.readRecord(key), undefined)
+    assert.deepEqual(env.kernel.records.credentialIntents(), [])
   } finally { await env.close() }
 })

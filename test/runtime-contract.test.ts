@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { createTestKernel, type TestKernel } from './helpers/kernel.ts'
 import { DEFAULT_RUNTIME_CONFIG } from '../packages/data-center/src/host/config.ts'
 import { ROUTES, type ApiKey, type RouteSpec } from '../packages/data-center/src/shared/api.ts'
-import { credentialRecordKey } from './helpers/credential-util.ts'
+import { activeCredentialKey } from './helpers/credential-util.ts'
 
 type Kernel = Awaited<ReturnType<typeof createTestKernel>>['kernel']
 
@@ -247,7 +247,7 @@ test('audit: runs, tasks and credential changes reach the append-only log; every
     await env.kernel.supervisor.waitForTerminal(run.runId)
     const task = await env.kernel.tasks.startExport({ target: { connectionId: saved.id }, sql: 'SELECT MANY', format: 'csv' })
     await waitTask(env.kernel, task.id)
-    await env.credentials.modifyRecord(credentialRecordKey(saved.id, 'password'), async () => ({ kind: 'api-key', key: 'rotated' }))
+    await env.credentials.modifyRecord(activeCredentialKey(env, saved.id, 'password'), async () => ({ kind: 'api-key', key: 'rotated' }))
     await env.kernel.audit.flush()
     await new Promise((resolve) => setTimeout(resolve, 20))
     const auditPath = join(env.dir, 'storages', 'dsh_data_center_tasks', 'audit.jsonl')

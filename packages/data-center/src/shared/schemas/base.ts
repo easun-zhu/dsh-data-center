@@ -34,6 +34,7 @@ const secretBindingSchema = z.union([
 export const connectionRecordSchema = z.object({
   schemaVersion: z.literal(1), id: z.string().min(1), name: z.string().min(1), driverId: z.string().min(1),
   productId: z.string().min(1), options: jsonObjectSchema, secretBindings: z.record(z.string(), secretBindingSchema),
+  credentialKeys: z.record(z.string(), z.string().min(1)).optional(),
   readOnly: z.boolean(), environment: z.string().max(60).optional(), color: connectionColorSchema,
   revision: z.number().int().nonnegative(), createdAt: z.number(), updatedAt: z.number(),
 }) as unknown as z.ZodType<T.ConnectionRecord>
