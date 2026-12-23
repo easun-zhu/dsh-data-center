@@ -277,9 +277,13 @@ export class AgentToolSet {
     }
     const digest = createHash('sha256').update(JSON.stringify(digestMaterial)).digest('hex')
     const firstSql = slices[0] === undefined ? (tool === 'db_inspect' ? 'metadata inspection' : sql) : summarizeSql(slices[0].sql, 120)
+    // The environment label leads the approval card's one line: a production target must read as one
+    // before the user reaches the connection, the statement count or the SQL (the old workbench's D27).
+    const environment = found.connection.environment?.trim() ?? ''
+    const environmentPrefix = environment === '' ? '' : `${environment} · `
     const where = `${found.connection.name}${definition.scope.namespace.length > 0 ? `/${definition.scope.namespace.join('/')}` : ''}`
-    const en = `[${tool}] ${where} · ${slices.length} statement(s) · ${firstSql}`
-    const zh = `[${tool}] ${where} · ${slices.length} 条语句 · ${firstSql}`
+    const en = `${environmentPrefix}[${tool}] ${where} · ${slices.length} statement(s) · ${firstSql}`
+    const zh = `${environmentPrefix}[${tool}] ${where} · ${slices.length} 条语句 · ${firstSql}`
     const manifest: PreparedManifest = {
       ...core, decision, id: `manifest_${kernel.environment.random.uuid()}`, digest,
       displayReason: { en, zh }, createdAt: now, expiresAt: now + this.#ttl,

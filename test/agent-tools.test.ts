@@ -88,6 +88,21 @@ test('a write asks once, the body consumes the manifest once, and a replay is ap
   } finally { await env.close() }
 })
 
+test('the approval card leads with the connection environment label', async () => {
+  const { createTestKernel } = await import('./helpers/kernel.ts')
+  const env = await createTestKernel()
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '生产库', driverId: 'fake', productId: 'fake', options: {}, readOnly: false, environment: 'prod' })
+    await env.kernel.bindings.bind({ sessionId: 'agent-1', connectionId: saved.id })
+    const tools = new AgentToolSet({ kernel: () => Promise.resolve(env.kernel) })
+    const call: ToolExecLike = { name: 'db_execute', callId: 'env-1', agent: { id: 'agent-1' }, arguments: { sql: 'DELETE FROM t WHERE id = 1' }, signal: new AbortController().signal }
+    const decision = await tools.preExecute(call, pass) as unknown as { kind: string; displayReason?: { en: string; zh: string } }
+    assert.equal(decision.kind, 'ask')
+    assert.equal(decision.displayReason?.en.startsWith('prod · '), true, decision.displayReason?.en)
+    assert.equal(decision.displayReason?.zh.startsWith('prod · '), true, decision.displayReason?.zh)
+  } finally { await env.close() }
+})
+
 test('approval-stale: SQL, policy, credential and binding drift after preparation all refuse to execute', async () => {
   const { env, tools, exec, definition, saved } = await setup()
   try {
