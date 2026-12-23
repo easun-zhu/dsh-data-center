@@ -67,8 +67,10 @@ function appendWorkspaceEvents(state: WorkspaceStateRecord, events: readonly Wor
 }
 
 function withoutCredentialIntent(state: ControlStateRecord, intentId: string | undefined): ControlStateRecord {
-  if (intentId === undefined || !state.credentialIntents.some((intent) => intent.id === intentId)) return state
-  return { ...state, credentialIntents: state.credentialIntents.filter((intent) => intent.id !== intentId) }
+  if (intentId === undefined) return state
+  const intents = state.credentialIntents ?? []
+  if (!intents.some((intent) => intent.id === intentId)) return state
+  return { ...state, credentialIntents: intents.filter((intent) => intent.id !== intentId) }
 }
 
 export function createControlUnitOfWork(stores: DataCenterStores): StateUnitOfWork<ControlStateRecord> {
@@ -116,13 +118,14 @@ export class ConnectionRepository {
     return Object.values(this.#uow.read().connections).sort((a, b) => a.createdAt - b.createdAt)
   }
   get(id: string): ConnectionRecord | undefined { return this.#uow.read().connections[id] }
-  credentialIntents(): readonly CredentialIntentRecord[] { return this.#uow.read().credentialIntents }
+  credentialIntents(): readonly CredentialIntentRecord[] { return this.#uow.read().credentialIntents ?? [] }
   async stageCredentialIntent(intent: CredentialIntentRecord): Promise<void> {
     await this.#uow.transact((state) => {
-      if (state.credentialIntents.some((candidate) => candidate.id === intent.id)) {
+      const intents = state.credentialIntents ?? []
+      if (intents.some((candidate) => candidate.id === intent.id)) {
         throw new DomainError('database/internal', `Credential intent "${intent.id}" already exists.`)
       }
-      return { state: { ...state, credentialIntents: [...state.credentialIntents, intent] }, result: undefined }
+      return { state: { ...state, credentialIntents: [...intents, intent] }, result: undefined }
     })
   }
   async clearCredentialIntent(intentId: string): Promise<void> {
