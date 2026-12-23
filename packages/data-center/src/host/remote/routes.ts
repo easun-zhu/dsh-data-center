@@ -38,7 +38,7 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
   const diagnostics = async () => {
     const connectionMetrics = sessionRuntime.metrics()
     return {
-      at: Date.now(),
+      at: kernel.environment.clock.now(),
       openSessions: connectionMetrics.openSessions, busySessions: connectionMetrics.busySessions, idleSessions: connectionMetrics.idleSessions,
       zombieSessions: connectionMetrics.zombieSessions,
       activeRuns: supervisor.activeCount(), queuedRuns: supervisor.queuedCount(),

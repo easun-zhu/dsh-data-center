@@ -4,6 +4,7 @@
  * routes that declare one. Business logic lives in application services behind `createRemoteRoutes`.
  */
 import type { Context } from '@deepseek-ai/cordis'
+import { performance } from 'node:perf_hooks'
 import { RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { JsonValue } from '@dsh-data-center/driver-sdk/wire'
 import { DomainError } from '../errors.ts'
@@ -117,12 +118,15 @@ export abstract class DatabaseRemoteBase extends TypertRemoteService {
   private async audit(spec: RouteSpec, caller: OwnerRef, outcome: AuditRecord['outcome'], startedAt: number, args: readonly unknown[], traceId: string, error?: unknown): Promise<void> {
     if (spec.audit === undefined) return
     const detail = this.auditDetail(spec, args)
+    const routes = await this.routes
+    const kernel = routes.kernel
     const record: AuditRecord = {
-      at: Date.now(), traceId, actor: caller, action: spec.audit, outcome, durationMs: Math.max(0, Date.now() - startedAt),
+      at: kernel.environment.clock.now(), traceId, actor: caller, action: spec.audit, outcome,
+      durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
       ...(detail === undefined ? {} : { detail }),
       ...(error === undefined ? {} : { errorKind: error instanceof DomainError ? error.code : 'database/internal' }),
     }
-    try { (await this.routes).kernel.audit.append(record).catch((writeError) => { this.logRuntime(`db.audit.write-failed: ${String(writeError)}`, 'warn') }) }
+    try { kernel.audit.append(record).catch((writeError) => { this.logRuntime(`db.audit.write-failed: ${String(writeError)}`, 'warn') }) }
     catch (error) { this.logRuntime(`db.audit.write-failed: ${String(error)}`, 'warn') }
   }
 
@@ -135,7 +139,7 @@ export abstract class DatabaseRemoteBase extends TypertRemoteService {
     const traceId = newTraceId()
     return runWithTraceId(traceId, async () => {
       const spec = SPECS.get(key)
-      const startedAt = Date.now()
+      const startedAt = performance.now()
       let caller: OwnerRef | undefined
       let parsed: unknown[] = []
       try {
@@ -198,7 +202,7 @@ export abstract class DatabaseRemoteBase extends TypertRemoteService {
     const found = SPECS.get(key)
     let routes: RemoteRoutes
     let checkedArgs: unknown[] = []
-    const startedAt = Date.now()
+    const startedAt = performance.now()
     let caller: OwnerRef | undefined
     try {
       if (found === undefined || !('stream' in found) || found.stream !== true) throw new DomainError('database/internal', `Unknown stream route: ${key}`)

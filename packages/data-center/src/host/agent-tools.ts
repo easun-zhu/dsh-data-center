@@ -3,7 +3,7 @@
  * (scope, generation, policy revision, SQL slices) and the body only consumes that manifest once.
  * There is no second approval request in the tool body and no duplicate DSH policy inspection.
  */
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import type { ToolDefinition, ToolRunContext, PreToolDecision } from '@deepseek-ai/dsh-tools'
 import type { CellValue } from '@dsh-data-center/driver-sdk/wire'
 import { DomainError, errorMessage } from './errors.ts'
@@ -76,6 +76,7 @@ function intArg(args: Args, key: string, fallback: number, min: number, max: num
 const TOOL_DEFAULT_ROWS = 200
 export const TOOL_MAX_ROWS = 500
 export const TOOL_MAX_CELL_CHARS = 2048
+const MAX_PENDING_MANIFESTS = 1_000
 
 const PROPERTIES = {
   target: { type: 'string', description: 'Connection name or id the user mentioned; absent = the conversation primary.' },
@@ -136,12 +137,10 @@ class PolicyDeny extends Error {
 export class AgentToolSet {
   readonly #kernel: () => Promise<RuntimeKernel>
   readonly #pending = new Map<string, PreparedManifest>()
-  readonly #now: () => number
   readonly #ttl = 15 * 60_000
 
-  constructor(deps: { kernel: () => Promise<RuntimeKernel>; now?: () => number }) {
+  constructor(deps: { kernel: () => Promise<RuntimeKernel> }) {
     this.#kernel = deps.kernel
-    this.#now = deps.now ?? Date.now
   }
 
   readonly definitions: readonly ToolDefinition[] = [
@@ -175,14 +174,13 @@ export class AgentToolSet {
 
   async preExecute(exec: ToolExecLike, next: () => Promise<PreToolDecision>): Promise<PreToolDecision> {
     if (!isAgentToolName(exec.name)) return next()
-    this.#expire()
     try {
       const result = await this.#prepare(exec, exec.name)
       if (result.decision === 'ask') {
-        this.#pending.set(keyOf(exec), result.manifest)
+        this.#remember(keyOf(exec), result.manifest)
         return { kind: 'ask', reason: result.reason, displayReason: result.manifest.displayReason }
       }
-      this.#pending.set(keyOf(exec), result.manifest)
+      this.#remember(keyOf(exec), result.manifest)
       return next()
     } catch (error) {
       if (error instanceof PolicyDeny) return { kind: 'deny', reason: error.message, info: { name: 'DatabasePolicy', code: error.code } }
@@ -191,9 +189,16 @@ export class AgentToolSet {
     }
   }
 
-  #expire(): void {
-    const now = this.#now()
+  #expire(now: number): void {
     for (const [key, manifest] of this.#pending) if (manifest.expiresAt <= now) this.#pending.delete(key)
+  }
+
+  #remember(key: string, manifest: PreparedManifest): void {
+    if (!this.#pending.has(key) && this.#pending.size >= MAX_PENDING_MANIFESTS) {
+      const oldest = this.#pending.keys().next().value as string | undefined
+      if (oldest !== undefined) this.#pending.delete(oldest)
+    }
+    this.#pending.set(key, manifest)
   }
 
   #actor(exec: ToolExecLike): OwnerRef {
@@ -223,6 +228,8 @@ export class AgentToolSet {
 
   async #prepare(exec: ToolExecLike, tool: ToolName): Promise<PrepareResult> {
     const kernel = await this.#kernel()
+    const now = kernel.environment.clock.now()
+    this.#expire(now)
     const actor = this.#actor(exec) as Extract<OwnerRef, { kind: 'agent' }>
     const args = argsOf(exec.arguments)
     const found = await this.#binding(kernel, actor, stringArg(args, 'target'))
@@ -269,12 +276,14 @@ export class AgentToolSet {
       scope: definition.scope, slices, analyze, policyRevision: policy.revision, generationId,
     }
     const digest = createHash('sha256').update(JSON.stringify(digestMaterial)).digest('hex')
-    const now = this.#now()
     const firstSql = slices[0] === undefined ? (tool === 'db_inspect' ? 'metadata inspection' : sql) : summarizeSql(slices[0].sql, 120)
     const where = `${found.connection.name}${definition.scope.namespace.length > 0 ? `/${definition.scope.namespace.join('/')}` : ''}`
     const en = `[${tool}] ${where} · ${slices.length} statement(s) · ${firstSql}`
     const zh = `[${tool}] ${where} · ${slices.length} 条语句 · ${firstSql}`
-    const manifest: PreparedManifest = { ...core, decision, id: `manifest_${randomUUID()}`, digest, displayReason: { en, zh }, createdAt: now, expiresAt: now + this.#ttl }
+    const manifest: PreparedManifest = {
+      ...core, decision, id: `manifest_${kernel.environment.random.uuid()}`, digest,
+      displayReason: { en, zh }, createdAt: now, expiresAt: now + this.#ttl,
+    }
     return { decision, manifest, ...(reason === undefined ? {} : { reason }) }
   }
 
@@ -283,7 +292,7 @@ export class AgentToolSet {
     const prior = this.#pending.get(key)
     this.#pending.delete(key)
     if (prior === undefined) throw toolError('database/approval-required', 'This tool call has no unconsumed Host-prepared manifest. Call it again so the approval gate can prepare it.')
-    if (prior.tool !== tool || prior.expiresAt <= this.#now()) throw toolError('database/approval-stale', 'The prepared manifest is expired or belongs to another tool call.')
+    if (prior.tool !== tool || prior.expiresAt <= (await this.#kernel()).environment.clock.now()) throw toolError('database/approval-stale', 'The prepared manifest is expired or belongs to another tool call.')
     // The manifest was valid when it was frozen, so any preparation failure now is drift of the
     // target, binding, policy or credentials: stale, never a second kind of refusal.
     let fresh: PrepareResult | undefined

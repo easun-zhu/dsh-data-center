@@ -82,11 +82,11 @@ export class ConnectionSessions implements BrowseSessionPort {
       if (this.#closed || epoch !== this.#epoch(connectionId)) throw new DomainError('database/cancelled', 'The connection was disconnected while it was opening.')
       const generationId = this.#sessionRuntime.generationId(definition)
       const existing = this.#pins.get(connectionId)
-      if (existing !== undefined && this.#idle(existing) && existing.generationId === generationId) {
-        existing.lastUsedAt = this.#now()
+      if (existing !== undefined && existing.generationId === generationId) {
+        if (this.#idle(existing)) existing.lastUsedAt = this.#now()
         return this.#view(existing)
       }
-      if (existing !== undefined) await this.#retire(existing, true, 'target-invalidated')
+      if (existing !== undefined) await this.#retire(existing, !this.#idle(existing), 'target-invalidated')
       return this.#startConnect(definition, connectionId, epoch, generationId)
     })()
     this.#connecting.set(connectionId, { epoch, promise: attempt })

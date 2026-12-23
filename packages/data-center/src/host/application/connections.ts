@@ -2,7 +2,6 @@
  * Connection CRUD, test, import/export v2, secret binding management and authoritative target
  * resolution (`TargetRequest` → `ResolvedConnection`).
  */
-import { randomBytes } from 'node:crypto'
 import type { ConnectionDraft, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import { localized, type FieldSpec, type JsonObject, type ProductManifest } from '@dsh-data-center/driver-sdk/wire'
 import type {
@@ -19,6 +18,7 @@ import {
 import type { DriverCatalog } from '../catalog.ts'
 import type { ResolvedConnection } from '../runtime/lease-table.ts'
 import type { RuntimeLogger } from '../runtime/environment.ts'
+import type { RuntimeEnvironment } from '../runtime/environment.ts'
 import type { CapabilityService } from './capabilities.ts'
 import type { TerminalBarrier } from '../terminal-processor.ts'
 
@@ -79,11 +79,14 @@ export class ConnectionResolver {
   readonly #records: ConnectionRepository
   readonly #credentials: CredentialStorePort
   readonly #catalog: DriverCatalog
-  constructor(records: ConnectionRepository, credentials: CredentialStorePort, catalog: DriverCatalog) {
+  readonly #environment: RuntimeEnvironment
+  constructor(records: ConnectionRepository, credentials: CredentialStorePort, catalog: DriverCatalog, environment: RuntimeEnvironment) {
     this.#records = records
     this.#credentials = credentials
     this.#catalog = catalog
+    this.#environment = environment
   }
+  #randomHex(size: number): string { return Buffer.from(this.#environment.random.bytes(size)).toString('hex') }
 
   async resolve(target: TargetRequest, options: ResolveOptions = {}): Promise<ResolvedConnection> {
     const record = this.#records.get(target.connectionId)
@@ -139,8 +142,8 @@ export class ConnectionResolver {
     for (const slot of loaded.manifest.secretSlots) if (secrets[slot.key] !== undefined) values[slot.key] = secrets[slot.key]!
     const fingerprint = secretFingerprint(values)
     const namespace = this.defaultNamespace({ options }, loaded.manifest)
-    const id = (input.id ?? `test${randomBytes(8).toString('hex')}`) as ConnectionRecord['id']
-    const now = Date.now()
+    const id = (input.id ?? `test${this.#randomHex(8)}`) as ConnectionRecord['id']
+    const now = this.#environment.clock.now()
     const record: ConnectionRecord = {
       schemaVersion: 1, id, name: 'connection-test', driverId: input.driverId, productId: input.productId, options,
       secretBindings: {}, readOnly, color: 'neutral', revision: 0, createdAt: now, updatedAt: now,
@@ -172,13 +175,19 @@ export class ConnectionService {
   readonly #capabilities: CapabilityService
   readonly #logger: RuntimeLogger
   readonly #terminals: TerminalBarrier
+  readonly #environment: RuntimeEnvironment
   readonly #connectionWrites = new Map<string, Promise<void>>()
   readonly #activeCredentialIntents = new Set<string>()
 
-  constructor(records: ConnectionRepository, credentials: CredentialStorePort, catalog: DriverCatalog, resolver: ConnectionResolver, capabilities: CapabilityService, terminals: TerminalBarrier, logger: RuntimeLogger = {}) {
+  constructor(
+    records: ConnectionRepository, credentials: CredentialStorePort, catalog: DriverCatalog, resolver: ConnectionResolver,
+    capabilities: CapabilityService, terminals: TerminalBarrier, environment: RuntimeEnvironment, logger: RuntimeLogger = {},
+  ) {
     this.#records = records; this.#credentials = credentials; this.#catalog = catalog; this.#resolver = resolver
-    this.#capabilities = capabilities; this.#terminals = terminals; this.#logger = logger
+    this.#capabilities = capabilities; this.#terminals = terminals; this.#environment = environment; this.#logger = logger
   }
+
+  #randomHex(size: number): string { return Buffer.from(this.#environment.random.bytes(size)).toString('hex') }
 
   catalogView(): DriverCatalogView { return this.#catalog.list() }
 
@@ -227,7 +236,7 @@ export class ConnectionService {
       if (!existsElsewhere) throw new DomainError('database/driver-unavailable', `No installed driver provides product "${input.productId}".`, { driverId: input.driverId, productId: input.productId })
       throw new DomainError('database/product-not-found', `Driver "${input.driverId}" does not provide product "${input.productId}".`, { driverId: input.driverId, productId: input.productId })
     }
-    const id = (existing?.id ?? `c${randomBytes(16).toString('hex')}`) as ConnectionRecord['id']
+    const id = (existing?.id ?? `c${this.#randomHex(16)}`) as ConnectionRecord['id']
     const options = manifest === undefined ? input.options : applyManifestDefaults(manifest, input.options)
     const endpointChanged = existing !== undefined && !sameEndpoint(existing, { driverId: input.driverId, productId: input.productId, options })
     let secretBindings: Record<string, SecretBinding> = input.secretBindings !== undefined
@@ -236,7 +245,7 @@ export class ConnectionService {
     const nextCredentialKeys: Record<string, string> = {}
     const staged: { readonly slot: string; readonly key: string; readonly value: string }[] = []
     const obsoleteCredentialKeys: string[] = []
-    const commitTime = Date.now()
+    const commitTime = this.#environment.clock.now()
     if (manifest !== undefined) {
       // 1. Validate everything before anything is written: declared slots, field values, product rules.
       //    A failed validation must never touch either the current credential or the control state.
@@ -269,7 +278,7 @@ export class ConnectionService {
       }
       for (const [slot, value] of Object.entries(suppliedSecrets)) {
         secretBindings[slot] = { kind: 'record' }
-        const key = stagedCredentialRecordKey(id, slot, randomBytes(8).toString('hex'))
+        const key = stagedCredentialRecordKey(id, slot, this.#randomHex(8))
         nextCredentialKeys[slot] = key
         staged.push({ slot, key, value })
       }
@@ -300,7 +309,7 @@ export class ConnectionService {
       createdAt: existing?.createdAt ?? commitTime, updatedAt: commitTime,
     }
     const intent: CredentialIntentRecord | undefined = staged.length === 0 ? undefined : {
-      schemaVersion: 1, id: `ci_${randomBytes(12).toString('hex')}`, connectionId: id,
+      schemaVersion: 1, id: `ci_${this.#randomHex(12)}`, connectionId: id,
       keys: staged.map((entry) => entry.key), createdAt: commitTime,
     }
     if (intent !== undefined) {
@@ -394,12 +403,12 @@ export class ConnectionService {
 
   async test(input: ConnectionTestInput): Promise<ConnectionTestResult> {
     const { definition } = await this.#resolver.draft(input)
-    const started = Date.now()
+    const started = this.#environment.clock.now()
     const effective = await this.#capabilities.probe(definition)
     return { serverVersion: effective.serverVersion, effective: {
       serverVersion: effective.serverVersion, versionSupported: effective.versionSupported, facts: effective.facts,
       features: effective.features, probedAt: effective.probedAt,
-    }, probeMs: Date.now() - started }
+    }, probeMs: this.#environment.clock.now() - started }
   }
 
   async resolveTarget(target: TargetRequest, options: ResolveOptions = {}): Promise<ResolvedConnection> { return this.#resolver.resolve(target, options) }
@@ -410,7 +419,7 @@ export class ConnectionService {
       secretSlots: Object.keys(record.secretBindings).sort(), readOnly: record.readOnly,
       ...(record.environment === undefined ? {} : { environment: record.environment }), color: record.color,
     }))
-    return { format: 'dsh-data-center/connections', version: 3, exportedAt: Date.now(), connections }
+    return { format: 'dsh-data-center/connections', version: 3, exportedAt: this.#environment.clock.now(), connections }
   }
 
   async importConnections(file: ConnectionsExport, options: ConnectionsImportOptions = {}): Promise<ConnectionsImportResult> {

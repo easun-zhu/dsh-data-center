@@ -164,8 +164,7 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
 
   async publishCatalogInvalidated(connectionId: string): Promise<void> {
     if (this.#closed || this.#closing) return
-    await this.#outbox.append({ type: 'catalog.invalidated', connectionId })
-    await this.drain()
+    await this.#publishDurable(`catalog.invalidated:${connectionId}`, { type: 'catalog.invalidated', connectionId })
   }
 
   publishCredentialChanged(subject: string, reference: boolean): Promise<void> {

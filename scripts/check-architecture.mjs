@@ -23,6 +23,7 @@
  *   R17 application services depend on runtime ports, never on concrete runtime managers
  *   R18 raw facet maps and the SessionOperations factory stay inside the SessionRuntime adapter
  *   R19 every feature slice contributes its Host module, schema, and (unless core-required) Client consumer
+ *   R20 Host application/runtime code uses RuntimeEnvironment for clocks and timers, never ambient globals
  */
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
@@ -372,6 +373,20 @@ for (const slice of slices) {
       problems.push(`${show(moduleFile)}: feature "${id}" has no Client gate/consumer (${reference}) and is not core-required`)
     }
   }
+}
+
+// ---- R20: application/runtime deadlines and time come from RuntimeEnvironment -------------------
+// DeadlineScheduler is the one implementation allowed to create native timers. Storage id helpers
+// retain Date.now defaults for isolated repository construction; Kernel always injects its clock.
+const TIME_ENVIRONMENT_EXCEPTIONS = new Set([
+  `${core}/host/runtime/deadline.ts`,
+  `${core}/host/storage/repositories.ts`,
+])
+const AMBIENT_TIME = /AbortSignal\.timeout|\bDate\.now\s*\(|(?<![\w$.])set(?:Timeout|Interval)\s*\(/
+for (const file of files(`${core}/host`)) {
+  if (isGenerated(file) || TIME_ENVIRONMENT_EXCEPTIONS.has(show(file))) continue
+  const match = AMBIENT_TIME.exec(stripComments(read(file)))
+  if (match !== null) problems.push(`${show(file)}: ambient "${match[0]}" bypasses RuntimeEnvironment clock/scheduler`)
 }
 
 if (problems.length > 0) {

@@ -8,19 +8,22 @@ import type { RuntimeConfig } from '../config.ts'
 import type { ResolvedConnection } from '../runtime/lease-table.ts'
 import type { SessionRuntimePort } from '../runtime/session-runtime-port.ts'
 import { FEATURE_SLICES, type CoreFeatureId } from '../../shared/features.ts'
+import type { RuntimeEnvironment } from '../runtime/environment.ts'
 
 interface CacheEntry { readonly value: EffectiveCapabilities; readonly connectionId: string; readonly driverId: string }
 
 export class CapabilityService {
   readonly #connections: SessionRuntimePort
   readonly #config: () => RuntimeConfig
+  readonly #environment: RuntimeEnvironment
   readonly #cache = new Map<string, CacheEntry>()
   readonly #inflight = new Map<string, { readonly promise: Promise<EffectiveCapabilities>; readonly connectionId: string; readonly driverId: string }>()
   #epoch = 0
 
-  constructor(connections: SessionRuntimePort, config: () => RuntimeConfig) {
+  constructor(connections: SessionRuntimePort, config: () => RuntimeConfig, environment: RuntimeEnvironment) {
     this.#connections = connections
     this.#config = config
+    this.#environment = environment
   }
 
   async get(definition: ResolvedConnection): Promise<EffectiveCapabilities> {
@@ -51,7 +54,7 @@ export class CapabilityService {
     const probe: ProbeResult = await this.#connections.probeDefinition(
       definition,
       { kind: 'user', id: 'capability-probe' },
-      AbortSignal.timeout(timeout),
+      new AbortController().signal,
       timeout,
     )
     const value = this.#merge(definition, probe)
@@ -78,7 +81,7 @@ export class CapabilityService {
     return {
       driverId: definition.scope.driverId as DriverId, productId: definition.scope.productId as ProductId,
       productLabel: manifest.label, driverVersion: definition.driverVersion, serverVersion: probe.serverVersion,
-      versionSupported, facts: probe.facts, features, probedAt: Date.now(),
+      versionSupported, facts: probe.facts, features, probedAt: this.#environment.clock.now(),
     }
   }
 

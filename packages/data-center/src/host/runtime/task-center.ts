@@ -94,13 +94,15 @@ export class TaskCenter implements TaskRuntimePort {
     for (const record of records) {
       const { schemaVersion: _version, ...view } = record
       const active = view.state === 'queued' || view.state === 'running' || view.state === 'stopping'
-      let next: TaskView = { ...view, artifacts: view.artifacts.filter((artifact) => !removed.has(artifact.id)) }
+      const artifacts = view.artifacts.filter((artifact) => !removed.has(artifact.id))
+      let next: TaskView = { ...view, artifacts }
       if (active) {
         next = { ...next, state: 'interrupted', message: 'Interrupted by a host restart; no SQL was resumed.', finishedAt: now }
         this.#counters.interrupted += 1
       }
       const entry = this.#newEntry(next)
       this.#tasks.set(next.id, entry)
+      if (!active && artifacts.length !== view.artifacts.length) await this.#persist(entry)
       if (active) {
         this.#emit(entry, { type: 'task/terminal', state: 'interrupted', artifacts: next.artifacts })
         // The durable outbox owns both terminal task persistence and audit. A crash or storage

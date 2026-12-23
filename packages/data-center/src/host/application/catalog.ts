@@ -15,6 +15,8 @@ import type { BrowseSessionPort } from '../runtime/browse-session-port.ts'
 import type { SessionOperations } from '../runtime/session-operations.ts'
 import type { SessionRuntimePort } from '../runtime/session-runtime-port.ts'
 import { FEATURE_SLICES, type CoreFeatureId } from '../../shared/features.ts'
+import type { RuntimeEnvironment } from '../runtime/environment.ts'
+import { withRuntimeDeadline } from './runtime-time.ts'
 
 interface CacheEntry { readonly expiresAt: number; readonly connectionId: string; readonly value: unknown }
 
@@ -24,17 +26,26 @@ export class CatalogService {
   readonly #connections: SessionRuntimePort
   readonly #sessions: BrowseSessionPort
   readonly #config: () => RuntimeConfig
+  readonly #environment: RuntimeEnvironment
   readonly #cache = new Map<string, CacheEntry>()
   readonly #epochs = new Map<string, number>()
 
-  constructor(resolver: ConnectionResolver, capabilities: CapabilityService, connections: SessionRuntimePort, sessions: BrowseSessionPort, config: () => RuntimeConfig) {
-    this.#resolver = resolver; this.#capabilities = capabilities; this.#connections = connections; this.#sessions = sessions; this.#config = config
+  constructor(
+    resolver: ConnectionResolver, capabilities: CapabilityService, connections: SessionRuntimePort,
+    sessions: BrowseSessionPort, config: () => RuntimeConfig, environment: RuntimeEnvironment,
+  ) {
+    this.#resolver = resolver; this.#capabilities = capabilities; this.#connections = connections
+    this.#sessions = sessions; this.#config = config; this.#environment = environment
   }
 
   epochFor(connectionId: string): number { return this.#epochs.get(connectionId) ?? 0 }
   invalidateConnection(connectionId: string): void {
     this.#epochs.set(connectionId, this.epochFor(connectionId) + 1)
     for (const [key, entry] of this.#cache) if (entry.connectionId === connectionId) this.#cache.delete(key)
+  }
+  forgetConnection(connectionId: string): void {
+    this.invalidateConnection(connectionId)
+    this.#epochs.delete(connectionId)
   }
   invalidateDriver(driverId: string): void {
     for (const [key, entry] of this.#cache) {
@@ -64,14 +75,20 @@ export class CatalogService {
     })
   }
 
-  #signal(): AbortSignal { return AbortSignal.timeout(Math.max(1_000, Math.min(this.#config().query.statementTimeoutMs, 60_000))) }
+  #timed<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    return withRuntimeDeadline(
+      this.#environment,
+      Math.max(1_000, Math.min(this.#config().query.statementTimeoutMs, 60_000)),
+      work,
+    )
+  }
 
   async #cached<T>(key: string, connectionId: string, load: () => Promise<T>): Promise<T> {
     const hit = this.#cache.get(key)
-    if (hit !== undefined && hit.expiresAt > Date.now()) return hit.value as T
+    if (hit !== undefined && hit.expiresAt > this.#environment.clock.now()) return hit.value as T
     const value = await load()
     const ttl = this.#config().catalog.listCacheTtlMs
-    if (ttl > 0) this.#cache.set(key, { expiresAt: Date.now() + ttl, connectionId, value })
+    if (ttl > 0) this.#cache.set(key, { expiresAt: this.#environment.clock.now() + ttl, connectionId, value })
     return value
   }
 
@@ -79,7 +96,7 @@ export class CatalogService {
     const definition = await this.#resolver.resolve(request.target)
     const key = `${this.#connections.generationId(definition)}|namespaces`
     return this.#cached(key, definition.connectionId, async () => {
-      const items = await this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.browse, (facet) => facet.namespaces(this.#signal()))
+      const items = await this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.browse, (facet) => this.#timed((signal) => facet.namespaces(signal)))
       return { items: items.map((item) => item.name) }
     })
   }
@@ -89,7 +106,7 @@ export class CatalogService {
     const namespace = request.namespace ?? definition.scope.namespace
     const key = `${this.#connections.generationId(definition)}|objects|${JSON.stringify(namespace)}`
     return this.#cached(key, definition.connectionId, async () => {
-      const items = await this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.browse, (facet) => facet.objects(namespace, this.#signal()))
+      const items = await this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.browse, (facet) => this.#timed((signal) => facet.objects(namespace, signal)))
       const limit = Math.max(1, Math.min(request.limit ?? 5_000, 10_000))
       return { items: items.slice(0, limit), ...(items.length > limit ? { truncated: true } : {}) }
     })
@@ -99,7 +116,7 @@ export class CatalogService {
     const definition = await this.#resolver.resolve(request.target)
     const ref = normalizeRef(request.object, definition.scope.namespace)
     return this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.browse, async (facet, def) => {
-      const object = await facet.describe(ref, this.#signal())
+      const object = await this.#timed((signal) => facet.describe(ref, signal))
       return { object, ddlAvailable: def.manifest.features[FEATURE_SLICES.catalog.ddl]?.available === true && typeof facet.ddl === 'function' }
     })
   }
@@ -109,7 +126,7 @@ export class CatalogService {
     const ref = normalizeRef(request.object, definition.scope.namespace)
     return this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.ddl, async (facet) => {
       if (typeof facet.ddl !== 'function') throw new DomainError('database/feature-unavailable', 'The driver does not return DDL.', { featureId: FEATURE_SLICES.catalog.ddl, reason: 'unsupported' })
-      return { ddl: await facet.ddl(ref, this.#signal()) }
+      return { ddl: await this.#timed((signal) => facet.ddl!(ref, signal)) }
     })
   }
 
@@ -118,7 +135,7 @@ export class CatalogService {
     const namespace = definition.scope.namespace
     return this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.routines, async (facet) => {
       if (typeof facet.routines !== 'function') throw new DomainError('database/feature-unavailable', 'The driver does not list routines.', { featureId: FEATURE_SLICES.catalog.routines, reason: 'unsupported' })
-      return { items: await facet.routines(namespace, this.#signal()) }
+      return { items: await this.#timed((signal) => facet.routines!(namespace, signal)) }
     })
   }
 
@@ -127,7 +144,7 @@ export class CatalogService {
     const ref = normalizeRef(request.object, definition.scope.namespace)
     return this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.routines, async (facet) => {
       if (typeof facet.routineSource !== 'function') throw new DomainError('database/feature-unavailable', 'The driver does not provide routine source.', { featureId: FEATURE_SLICES.catalog.routines, reason: 'unsupported' })
-      return facet.routineSource(ref, this.#signal())
+      return this.#timed((signal) => facet.routineSource!(ref, signal))
     })
   }
 
@@ -136,7 +153,7 @@ export class CatalogService {
     const limit = Math.max(1, Math.min(request.limit ?? 50, 200))
     return this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.search, async (facet) => {
       if (typeof facet.search !== 'function') throw new DomainError('database/feature-unavailable', 'The driver does not support object search.', { featureId: FEATURE_SLICES.catalog.search, reason: 'unsupported' })
-      const items = await facet.search(request.text.trim(), request.namespace ?? definition.scope.namespace, limit + 1, this.#signal())
+      const items = await this.#timed((signal) => facet.search!(request.text.trim(), request.namespace ?? definition.scope.namespace, limit + 1, signal))
       return { items: items.slice(0, limit), maybeMore: items.length > limit }
     })
   }

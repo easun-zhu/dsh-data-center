@@ -11,6 +11,8 @@ import type { CapabilityService } from './capabilities.ts'
 import type { BrowseSessionPort } from '../runtime/browse-session-port.ts'
 import type { SessionRuntimePort } from '../runtime/session-runtime-port.ts'
 import { FEATURE_SLICES } from '../../shared/features.ts'
+import type { RuntimeEnvironment } from '../runtime/environment.ts'
+import { withRuntimeDeadline } from './runtime-time.ts'
 
 export class SessionAdminService {
   readonly #resolver: ConnectionResolver
@@ -18,12 +20,23 @@ export class SessionAdminService {
   readonly #connections: SessionRuntimePort
   readonly #sessions: BrowseSessionPort
   readonly #config: () => RuntimeConfig
+  readonly #environment: RuntimeEnvironment
 
-  constructor(resolver: ConnectionResolver, capabilities: CapabilityService, connections: SessionRuntimePort, sessions: BrowseSessionPort, config: () => RuntimeConfig) {
-    this.#resolver = resolver; this.#capabilities = capabilities; this.#connections = connections; this.#sessions = sessions; this.#config = config
+  constructor(
+    resolver: ConnectionResolver, capabilities: CapabilityService, connections: SessionRuntimePort,
+    sessions: BrowseSessionPort, config: () => RuntimeConfig, environment: RuntimeEnvironment,
+  ) {
+    this.#resolver = resolver; this.#capabilities = capabilities; this.#connections = connections
+    this.#sessions = sessions; this.#config = config; this.#environment = environment
   }
 
-  #signal(): AbortSignal { return AbortSignal.timeout(Math.max(1_000, Math.min(this.#config().query.statementTimeoutMs, 60_000))) }
+  #timed<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    return withRuntimeDeadline(
+      this.#environment,
+      Math.max(1_000, Math.min(this.#config().query.statementTimeoutMs, 60_000)),
+      work,
+    )
+  }
 
   /** Live server-side sessions for the v2 target. Read-only listing never outlives this short lease. */
   async listServerSessions(request: CatalogListRequest): Promise<CatalogSessions> {
@@ -33,7 +46,7 @@ export class SessionAdminService {
     return this.#sessions.browse(definition, async (session) => {
       const facet = session.sessions
       if (facet === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide session administration.', { featureId: FEATURE_SLICES.sessions.list, reason: 'unsupported' })
-      return { items: await facet.list(this.#signal()) }
+      return { items: await this.#timed((signal) => facet.list(signal)) }
     })
   }
 
@@ -49,11 +62,11 @@ export class SessionAdminService {
       async (session) => {
         const facet = session.sessions
         if (facet === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide session administration.', { featureId: FEATURE_SLICES.sessions.kill, reason: 'unsupported' })
-        const sessions = await facet.list(this.#signal())
+        const sessions = await this.#timed((signal) => facet.list(signal))
         if (sessions.some((candidate) => String(candidate.id) === String(request.sessionId) && candidate.self === true)) {
           throw new DomainError('database/permission-denied', 'The current workbench session cannot end itself.')
         }
-        await facet.kill(request.sessionId, this.#signal())
+        await this.#timed((signal) => facet.kill(request.sessionId, signal))
       },
     )
   }

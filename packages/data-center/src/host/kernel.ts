@@ -149,6 +149,7 @@ export class RuntimeKernel {
         },
         connectionDeleted: async (connectionId, credentialKeys) => {
           await this.invalidateConnection(connectionId, 'target-invalidated')
+          this.catalogService.forgetConnection(connectionId)
           for (const key of credentialKeys) await this.credentials.deleteRecord(key)
         },
         credentialChanged: async (subject, reference) => {
@@ -183,10 +184,12 @@ export class RuntimeKernel {
     this.tasksRepo = new TaskRepository(stores)
     this.sessionRuntime = new SessionRuntime(runtimeConfig, this.environment, this.workScheduler)
     this.executionGuard = new AgentExecutionGuard(this.bindingsRepo, this.policyRepo, this.sessionRuntime)
-    this.capabilities = new CapabilityService(this.sessionRuntime, runtimeConfig)
-    this.resolver = new ConnectionResolver(this.records, credentials, catalog)
+    this.capabilities = new CapabilityService(this.sessionRuntime, runtimeConfig, this.environment)
+    this.resolver = new ConnectionResolver(this.records, credentials, catalog, this.environment)
     this.connectionSessions = new ConnectionSessions(this.resolver, this.sessionRuntime, runtimeConfig, this.environment)
-    this.connectionService = new ConnectionService(this.records, credentials, catalog, this.resolver, this.capabilities, this.terminalProcessor, logger)
+    this.connectionService = new ConnectionService(
+      this.records, credentials, catalog, this.resolver, this.capabilities, this.terminalProcessor, this.environment, logger,
+    )
     this.resultStore = new ResultStore(runtimeConfig, this.environment)
     this.sources = new ResultSourceManager(this.sessionRuntime, this.resultStore, runtimeConfig, this.environment)
     this.transactionsManager = new TransactionManager(this.sessionRuntime, runtimeConfig, this.environment, this.terminalProcessor)
@@ -202,18 +205,29 @@ export class RuntimeKernel {
       this.tasksRepo, this.supervisor, runtimeConfig, this.environment, this.workScheduler, this.artifacts,
       this.terminalProcessor,
     )
-    this.catalogService = new CatalogService(this.resolver, this.capabilities, this.sessionRuntime, this.connectionSessions, runtimeConfig)
-    this.sessionAdmin = new SessionAdminService(this.resolver, this.capabilities, this.sessionRuntime, this.connectionSessions, runtimeConfig)
+    this.catalogService = new CatalogService(
+      this.resolver, this.capabilities, this.sessionRuntime, this.connectionSessions, runtimeConfig, this.environment,
+    )
+    this.sessionAdmin = new SessionAdminService(
+      this.resolver, this.capabilities, this.sessionRuntime, this.connectionSessions, runtimeConfig, this.environment,
+    )
     this.query = new QueryService({
       resolver: this.resolver, capabilities: this.capabilities, runtime: this.queryRuntime, records: this.records, policy: this.policyRepo,
-      workspace: this.workspaceRepo, history: this.historyRepo, config: runtimeConfig, logger, catalog: this.catalogService, guard: this.executionGuard,
+      workspace: this.workspaceRepo, history: this.historyRepo, config: runtimeConfig, environment: this.environment,
+      logger, catalog: this.catalogService, guard: this.executionGuard,
     })
     this.transactions = new TransactionService(this.resolver, this.capabilities, this.transactionsManager)
-    this.explain = new ExplainService(this.resolver, this.capabilities, this.sessionRuntime, this.executionGuard, runtimeConfig)
-    this.edit = new EditService({ resolver: this.resolver, capabilities: this.capabilities, connections: this.sessionRuntime, transactions: this.transactionsManager, runtime: this.queryRuntime, workspace: this.workspaceRepo, config: runtimeConfig, logger })
+    this.explain = new ExplainService(
+      this.resolver, this.capabilities, this.sessionRuntime, this.executionGuard, runtimeConfig, this.environment,
+    )
+    this.edit = new EditService({
+      resolver: this.resolver, capabilities: this.capabilities, connections: this.sessionRuntime,
+      transactions: this.transactionsManager, runtime: this.queryRuntime, workspace: this.workspaceRepo,
+      config: runtimeConfig, environment: this.environment, logger,
+    })
     this.preferences = new PreferencesService(this.workspaceRepo, this.historyRepo, runtimeConfig)
     this.policy = new PolicyService(this.policyRepo)
-    this.bindings = new BindingService(this.bindingsRepo, this.records)
+    this.bindings = new BindingService(this.bindingsRepo, this.records, this.environment)
     this.tasks = new TaskService(this.resolver, this.capabilities, this.taskCenter)
     this.audit = new FileAuditSink(join(artifactRoot(ctx), '..', 'audit.jsonl'), 64 * 1024 * 1024, (message) => { logger.warn?.(message) })
     this.#unsubscribe = []
@@ -228,25 +242,33 @@ export class RuntimeKernel {
         logger.error?.(`db.outbox.credential-publish-failed: ${errorMessage(error)}`)
       })
     }))
-    this.#sweeper = this.#scheduler.setInterval(() => { void this.sweep().catch((error) => { logger.warn?.(`db.sweep-failed: ${errorMessage(error)}`) }) }, 1_000)
   }
 
   static async open(ctx: Context, config: Config, catalog: DriverCatalog): Promise<RuntimeKernel> {
     const storageDomain = (ctx as unknown as { storageDomain?: { open(spec: unknown): Promise<unknown> } }).storageDomain
     if (storageDomain === undefined) throw new Error('dsh-storage-domain is required.')
     const stores = await openDataCenterDomains(storageDomain)
+    let kernel: RuntimeKernel | undefined
     try {
       const credentials = new DshCredentialStoreAdapter(ctx)
-      const kernel = new RuntimeKernel(ctx, config, catalog, stores, credentials)
+      kernel = new RuntimeKernel(ctx, config, catalog, stores, credentials)
       await kernel.connectionService.recoverCredentialIntents()
       await kernel.terminalProcessor.start()
       await kernel.taskCenter.restore()
+      kernel.#startSweeper()
       loggerOf(ctx).info?.(`db.kernel.open: domains=${DATA_CENTER_DOMAIN_NAMES.length} drivers=${catalog.list().packs.length}`)
       return kernel
     } catch (error) {
-      await stores.close().catch((closeError) => { loggerOf(ctx).warn?.(`db.open.rollback-failed: ${errorMessage(closeError)}`) })
+      if (kernel !== undefined) await kernel.shutdown().catch((closeError) => { loggerOf(ctx).warn?.(`db.open.rollback-failed: ${errorMessage(closeError)}`) })
+      else await stores.close().catch((closeError) => { loggerOf(ctx).warn?.(`db.open.rollback-failed: ${errorMessage(closeError)}`) })
       throw error
     }
+  }
+
+  #startSweeper(): void {
+    this.#sweeper ??= this.#scheduler.setInterval(() => {
+      void this.sweep().catch((error) => { this.#logger.warn?.(`db.sweep-failed: ${errorMessage(error)}`) })
+    }, 1_000)
   }
 
   /** Invalidation and explicit disconnect share one settle path; only the connection-level drain differs. */
@@ -319,6 +341,7 @@ export class RuntimeKernel {
     try {
       await this.connectionService.recoverCredentialIntents()
       await this.connectionSessions.sweep(now)
+      this.edit.sweep()
       const expired = this.resultStore.sweep(now)
       if (expired.length > 0) await this.sources.invalidateResults(expired, 'expired')
       await this.sources.sweep(now)

@@ -29,3 +29,12 @@ test('EventJournal waiter closes on append, abort and close without leaking a su
   journal.close()
   await closed.promise
 })
+
+test('EventJournal reports evicted entries so owner and side-index maps stay bounded', () => {
+  const journal = new EventJournal<Entry>(() => 0)
+  const evicted: number[] = []
+  const limits = { maxEntries: 2, onEvict: (event: Entry) => { evicted.push(event.seq) } }
+  for (let index = 0; index < 5; index += 1) journal.append((seq, at) => ({ seq, at, kind: 'tx' }), limits)
+  assert.deepEqual(evicted, [1, 2, 3])
+  assert.deepEqual(journal.read(0).events.map((event) => event.seq), [4, 5])
+})

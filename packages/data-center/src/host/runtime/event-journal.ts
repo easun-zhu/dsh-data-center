@@ -15,6 +15,8 @@ export interface EventJournalLimits<E extends JournalEntry> {
   readonly sizeOf?: (event: E) => number
   /** Entries that must survive front trimming (for example the terminal event). */
   readonly keep?: (event: E) => boolean
+  /** Releases side indexes that were keyed by an evicted event. */
+  readonly onEvict?: (event: E) => void
 }
 
 export interface EventJournalSnapshot<E extends JournalEntry> {
@@ -61,8 +63,9 @@ export class EventJournal<E extends JournalEntry> {
       const expired = cutoff !== undefined && first.at < cutoff
       if (!exceedsEntries && !exceedsBytes && !expired) break
       if (limits.keep?.(first) === true) break
-      this.#events.shift()
+      const removed = this.#events.shift()!
       this.#bytes -= this.#sizeOf(first, limits)
+      limits.onEvict?.(removed)
     }
     if (this.#events.length === 0) this.#bytes = 0
   }

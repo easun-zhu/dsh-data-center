@@ -44,6 +44,7 @@ function scopeSnapshot(scope: TargetScope): TargetScope {
 
 function abortError(): Error { const error = new Error('The operation was aborted.'); error.name = 'AbortError'; return error }
 const OPERATION_TIMEOUT = Symbol('database-operation-timeout')
+const MAX_RETAINED_ZOMBIES = 64
 /** Outside the method that assigned `busy`, so TypeScript does not narrow the phase away. */
 function stillOpen(state: LeaseState): boolean { return state.phase !== 'closed' && state.phase !== 'releasing' }
 
@@ -57,6 +58,7 @@ export class SessionRuntime implements SessionRuntimePort {
   readonly #reaper: GenerationReaper
   /** Sessions whose close did not finish in time; shutdown retries them once, then lets go. */
   readonly #zombies: LeaseState[] = []
+  #zombieCount = 0
   #closed = false
   #metrics = { opened: 0, released: 0, destroyed: 0, closeFailures: 0, queued: 0 }
 
@@ -467,6 +469,11 @@ export class SessionRuntime implements SessionRuntimePort {
           this.#metrics.closeFailures += 1
           state.broken = true
           this.#zombies.push(state)
+          this.#zombieCount += 1
+          if (this.#zombies.length > MAX_RETAINED_ZOMBIES) {
+            this.#zombies.shift()
+            this.#logger.error?.(`db.lease.zombie-retention-full: keeping at most ${MAX_RETAINED_ZOMBIES} driver handles for shutdown retry`)
+          }
           this.#logger.warn?.('db.lease.close-timeout: the driver did not close the session in time; it was abandoned')
         }
       }
@@ -500,7 +507,7 @@ export class SessionRuntime implements SessionRuntimePort {
     const opening = this.#table.all().filter((state) => state.phase === 'opening').length
     return {
       openSessions: this.#table.size, busySessions: busy, idleSessions: this.#table.size - busy - opening, openingSessions: opening,
-      zombieSessions: this.#zombies.length,
+      zombieSessions: this.#zombieCount,
       generations: this.#reaper.generationMetrics(),
       counters: { ...this.#metrics },
     }

@@ -1,11 +1,15 @@
 import type { SessionBindingInput, SessionBindingRecord } from '../../shared/types.ts'
 import { DomainError } from '../errors.ts'
 import type { BindingRepository, ConnectionRepository } from '../storage/repositories.ts'
+import type { RuntimeEnvironment } from '../runtime/environment.ts'
 
 export class BindingService {
   readonly #bindings: BindingRepository
   readonly #connections: ConnectionRepository
-  constructor(bindings: BindingRepository, connections: ConnectionRepository) { this.#bindings = bindings; this.#connections = connections }
+  readonly #environment: RuntimeEnvironment
+  constructor(bindings: BindingRepository, connections: ConnectionRepository, environment: RuntimeEnvironment) {
+    this.#bindings = bindings; this.#connections = connections; this.#environment = environment
+  }
   list(sessionId: string): readonly SessionBindingRecord[] { return this.#bindings.listSession(sessionId) }
   async bind(input: SessionBindingInput): Promise<SessionBindingRecord> {
     if (this.#connections.get(input.connectionId) === undefined) throw new DomainError('database/connection-not-found', `Connection "${input.connectionId}" was not found.`, { connectionId: input.connectionId })
@@ -20,7 +24,7 @@ export class BindingService {
     }
     const record: SessionBindingRecord = {
       schemaVersion: 1, sessionId: input.sessionId, connectionId: input.connectionId,
-      namespace: input.namespace ?? existing?.namespace ?? [], role, boundAt: existing?.boundAt ?? Date.now(),
+      namespace: input.namespace ?? existing?.namespace ?? [], role, boundAt: existing?.boundAt ?? this.#environment.clock.now(),
     }
     const next = current
       .map((binding) => role === 'primary' && binding.role === 'primary' && binding.connectionId !== input.connectionId

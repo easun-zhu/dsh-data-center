@@ -14,6 +14,7 @@ import type { CatalogService } from './catalog.ts'
 import type { QueryRuntimePort, QueryRuntimeStatement } from '../runtime/query-runtime-port.ts'
 import { FEATURE_SLICES } from '../../shared/features.ts'
 import type { AgentExecutionGuard } from './execution-guard.ts'
+import type { RuntimeEnvironment } from '../runtime/environment.ts'
 
 const MAX_ROWS_HARD = 1_000_000
 const MAX_FETCH_HARD = 5_000
@@ -37,17 +38,19 @@ export class QueryService {
   readonly #logger: { warn?(message: string): void }
   readonly #catalog: CatalogService
   readonly #guard: AgentExecutionGuard
+  readonly #environment: RuntimeEnvironment
 
   constructor(deps: {
     resolver: ConnectionResolver; capabilities: CapabilityService; runtime: QueryRuntimePort; records: ConnectionRepository;
     policy: PolicyRepository; workspace: WorkspaceRepository; history: HistoryRepository; catalog: CatalogService;
-    guard: AgentExecutionGuard; config: () => RuntimeConfig; logger?: { warn?(message: string): void }
+    guard: AgentExecutionGuard; config: () => RuntimeConfig; environment: RuntimeEnvironment; logger?: { warn?(message: string): void }
   }) {
     this.#resolver = deps.resolver; this.#capabilities = deps.capabilities; this.#runtime = deps.runtime
     this.#records = deps.records; this.#policy = deps.policy; this.#workspace = deps.workspace
     this.#history = deps.history; this.#config = deps.config; this.#logger = deps.logger ?? {}
     this.#catalog = deps.catalog
     this.#guard = deps.guard
+    this.#environment = deps.environment
   }
 
   async getCapabilities(target: TargetRequest, bindingRole?: 'primary' | 'comparison'): Promise<EffectiveCapabilities> {
@@ -114,7 +117,7 @@ export class QueryService {
     if (snapshot.owner.kind !== 'user') return
     try {
       if (!this.#workspace.preferences().historyEnabled) return
-      const now = snapshot.finishedAt ?? Date.now()
+      const now = snapshot.finishedAt ?? this.#environment.clock.now()
       let sql = snapshot.statements.map((statement) => statement.sql).join(';\n')
       while (Buffer.byteLength(sql, 'utf8') > HISTORY_SQL_MAX_BYTES) sql = sql.slice(0, Math.floor(sql.length * 0.9))
       const connectionName = this.#records.get(snapshot.target.connectionId)?.name ?? snapshot.target.connectionId

@@ -30,7 +30,10 @@ function serviceThroughShadow(principal: Record<string, string> = { kind: 'owner
   const routes = {
     listDrivers: async () => ({ apiVersion: 2, packs: [] }),
     shutdown: async () => {},
-    kernel: { audit: { append: async (record: unknown) => { audit.push(record) } } },
+    kernel: {
+      environment: { clock: { now: () => 100 } },
+      audit: { append: async (record: unknown) => { audit.push(record) } },
+    },
   } as unknown as RemoteRoutes
   const ctx = { invocation: { peer: { principal } } } as unknown as Context
   const service = Object.assign(Object.create(Probe.prototype), { ctx, routes: Promise.resolve(routes) }) as Probe
@@ -62,7 +65,10 @@ test('audit detail keeps camelCase ids from nested targets and never records SQL
     saveConnection: async () => { throw new Error('stub route failure') },
     explain: async () => { throw new Error('stub route failure') },
     shutdown: async () => {},
-    kernel: { audit: { append: async (record: unknown) => { audit.push(record) } } },
+    kernel: {
+      environment: { clock: { now: () => 100 } },
+      audit: { append: async (record: unknown) => { audit.push(record) } },
+    },
   } as unknown as RemoteRoutes
   const ctx = { invocation: { peer: { principal: { kind: 'owner' } } } } as unknown as Context
   const service = Object.assign(Object.create(AuditProbe.prototype), { ctx, routes: Promise.resolve(routes) }) as AuditProbe

@@ -83,6 +83,7 @@ export class TransactionManager implements TransactionRuntimePort {
   /** Ordered journal of every state change (begin, settle, idle rollback, lost); replayed by watchers. */
   readonly #journal: EventJournal<TransactionEvent>
   readonly #journalOwners = new Map<TransactionId, OwnerRef>()
+  readonly #journalOwnerCounts = new Map<TransactionId, number>()
   readonly #sessionRuntime: SessionRuntime
   readonly #config: () => RuntimeConfig
   readonly #now: () => number
@@ -129,9 +130,20 @@ export class TransactionManager implements TransactionRuntimePort {
       ...(error === undefined ? {} : { error }),
     }
     this.#journalOwners.set(entry.id, entry.owner)
+    this.#journalOwnerCounts.set(entry.id, (this.#journalOwnerCounts.get(entry.id) ?? 0) + 1)
     this.#journal.append(
       (seq, at) => ({ ...input, seq, at, traceId: entry.traceId }),
-      { maxEntries: this.#config().query.eventLogEntries },
+      {
+        maxEntries: this.#config().query.eventLogEntries,
+        onEvict: (event) => {
+          const remaining = (this.#journalOwnerCounts.get(event.transactionId) ?? 1) - 1
+          if (remaining > 0) this.#journalOwnerCounts.set(event.transactionId, remaining)
+          else {
+            this.#journalOwnerCounts.delete(event.transactionId)
+            this.#journalOwners.delete(event.transactionId)
+          }
+        },
+      },
     )
   }
 
@@ -420,5 +432,7 @@ export class TransactionManager implements TransactionRuntimePort {
     this.#journal.close()
   }
 
-  counters(): Readonly<Record<string, number>> { return { transactionFailures: this.#failureCount } }
+  counters(): Readonly<Record<string, number>> {
+    return { transactionFailures: this.#failureCount, transactionJournalOwners: this.#journalOwners.size }
+  }
 }

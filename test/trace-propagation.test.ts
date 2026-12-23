@@ -28,7 +28,10 @@ function createProbe(routes: Record<string, (...args: never[]) => unknown>) {
   const ctx = { invocation: { peer: { principal: { kind: 'owner' } } } } as unknown as Context
   const remoteRoutes = {
     ...routes, shutdown: async () => undefined,
-    kernel: { audit: { append: async (record: AuditRecord) => { audit.push(record) } } },
+    kernel: {
+      environment: { clock: { now: () => 100 } },
+      audit: { append: async (record: AuditRecord) => { audit.push(record) } },
+    },
   }
   const service = Object.assign(Object.create(TraceProbe.prototype), { ctx, routes: Promise.resolve(remoteRoutes) }) as TraceProbe
   return { service: new Proxy(service, {}) as TraceProbe, audit }

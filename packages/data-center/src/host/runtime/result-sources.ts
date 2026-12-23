@@ -11,6 +11,7 @@ import type { SessionRuntime } from './session-runtime.ts'
 import type { ResultStore } from './result-store.ts'
 import type { RuntimeEnvironment } from './environment.ts'
 import { FEATURE_SLICES } from '../../shared/features.ts'
+import { protocolViolation } from './driver-output.ts'
 
 interface SourceEntry {
   readonly resultId: ResultId
@@ -85,6 +86,11 @@ export class ResultSourceManager {
         if (continuation === undefined) throw new DomainError('database/feature-unavailable', 'The driver did not provide a continuation source.', { featureId: FEATURE_SLICES.result.continue, reason: 'unsupported' })
         return continuation.fetch({ maxRows: limit, fetchSize: limit, signal: abort.signal })
       })
+      const width = info.columns.length
+      const wrongWidth = chunk.rows.findIndex((row) => row.length !== width)
+      if (wrongWidth >= 0) {
+        protocolViolation('continuation chunk', `row ${wrongWidth} has ${chunk.rows[wrongWidth]!.length} cells; expected ${width}`)
+      }
       this.#store.append(resultId, chunk.rows)
       let hasMore = chunk.hasMore
       if (hasMore && !this.#store.hasRowRoom(resultId)) {
