@@ -346,7 +346,7 @@ export class AgentToolSet {
       return { binding: { role: manifest.binding.role, namespace: manifest.definition.scope.namespace }, scope: snapshot.scope, generationId: snapshot.generationId, routines: routines.items }
     }
     if (kind === 'sessions') {
-      const sessions = await kernel.catalogService.listServerSessions({ target: manifest.target })
+      const sessions = await kernel.sessionAdmin.listServerSessions({ target: manifest.target })
       return { binding: { role: manifest.binding.role, namespace: manifest.definition.scope.namespace }, scope: snapshot.scope, generationId: snapshot.generationId, sessions: sessions.items }
     }
     const objects = await kernel.catalogService.listObjects({ target: manifest.target, namespace, limit: 2_000 }).catch(() => ({ items: [] }))

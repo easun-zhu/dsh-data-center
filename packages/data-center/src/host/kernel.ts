@@ -26,6 +26,7 @@ import { ConnectionResolver, ConnectionService } from './application/connections
 import { QueryService } from './application/query.ts'
 import { TransactionService } from './application/transactions.ts'
 import { CatalogService } from './application/catalog.ts'
+import { SessionAdminService } from './application/sessions.ts'
 import { ExplainService } from './application/explain.ts'
 import { EditService } from './application/edit.ts'
 import { PreferencesService } from './application/preferences.ts'
@@ -88,6 +89,7 @@ export class RuntimeKernel {
   readonly transactions: TransactionService
   readonly supervisor: ExecutionSupervisor
   readonly catalogService: CatalogService
+  readonly sessionAdmin: SessionAdminService
   readonly explain: ExplainService
   readonly edit: EditService
   readonly preferences: PreferencesService
@@ -186,6 +188,7 @@ export class RuntimeKernel {
       this.terminalProcessor,
     )
     this.catalogService = new CatalogService(this.resolver, this.capabilities, this.sessionRuntime, this.connectionSessions, runtimeConfig)
+    this.sessionAdmin = new SessionAdminService(this.resolver, this.capabilities, this.sessionRuntime, this.connectionSessions, runtimeConfig)
     this.query = new QueryService({
       resolver: this.resolver, capabilities: this.capabilities, runtime: this.queryRuntime, records: this.records, policy: this.policyRepo,
       workspace: this.workspaceRepo, history: this.historyRepo, config: runtimeConfig, logger, catalog: this.catalogService,

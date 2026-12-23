@@ -31,7 +31,7 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
   if (catalog === undefined) throw new Error('DriverCatalog is not mounted by the dsh-data-center Host entry.')
   const kernel = await RuntimeKernel.open(ctx, config, catalog)
   const {
-    connectionService, query, transactions, catalogService, explain, edit, preferences, policy, bindings, tasks,
+    connectionService, query, transactions, catalogService, sessionAdmin, explain, edit, preferences, policy, bindings, tasks,
     supervisor, resultStore, sources, transactionsManager, taskCenter, sessionRuntime, connectionSessions,
   } = kernel
 
@@ -82,8 +82,8 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
     listRoutines(_caller, request) { return catalogService.listRoutines(request) },
     getRoutineSource(_caller, request) { return catalogService.getRoutineSource(request) },
     searchObjects(_caller, request) { return catalogService.searchObjects(request) },
-    listServerSessions(_caller, request) { return catalogService.listServerSessions(request) },
-    killServerSession(_caller, request) { return catalogService.killServerSession(request) },
+    listServerSessions(_caller, request) { return sessionAdmin.listServerSessions(request) },
+    killServerSession(_caller, request) { return sessionAdmin.killServerSession(request) },
 
     startRun(caller, request) { return query.startRun(request, actor(caller)) },
     watchRun(caller, runId, afterSeq, signal) { return query.watch(runId, afterSeq, signal, actor(caller)) },

@@ -1,5 +1,6 @@
 import type { FeatureModule } from './types.ts'
 import { FEATURE_SLICES } from '../../shared/features.ts'
+import * as schema from '../../shared/schemas/catalog.ts'
 
 /** Metadata browse, DDL, routines and name search through the single `catalog` facet. */
 export const catalogModule: FeatureModule = {
@@ -11,4 +12,5 @@ export const catalogModule: FeatureModule = {
     { id: FEATURE_SLICES.catalog.search, description: 'Object-name search.', facet: 'catalog' },
   ],
   routes: ['listNamespaces', 'listObjects', 'describeObject', 'getDdl', 'listRoutines', 'getRoutineSource', 'searchObjects'],
+  schema,
 }

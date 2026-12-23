@@ -216,22 +216,26 @@ for (const file of files(`${core}/host`)) {
 
 // ---- R8: every persisted table schema declares schemaVersion -------------------------------------
 const specText = stripComments(read(`${core}/host/storage/spec.ts`))
-const schemaText = stripComments(read(`${core}/shared/schemas.ts`))
+// Schemas are split per slice under shared/schemas/ and re-exported by shared/schemas.ts; scan every source.
+const schemaTexts = files(`${core}/shared/schemas`).map((file) => stripComments(read(file)))
 function schemaBody(name) {
-  const start = schemaText.search(new RegExp(`export const ${name}\\s*=\\s*z\\.object\\(\\{`))
-  if (start < 0) return undefined
-  let depth = 0
-  let index = schemaText.indexOf('{', start)
-  for (; index < schemaText.length; index += 1) {
-    if (schemaText[index] === '{') depth += 1
-    else if (schemaText[index] === '}') { depth -= 1; if (depth === 0) break }
+  for (const schemaText of schemaTexts) {
+    const start = schemaText.search(new RegExp(`export const ${name}\\s*=\\s*z\\.object\\(\\{`))
+    if (start < 0) continue
+    let depth = 0
+    let index = schemaText.indexOf('{', start)
+    for (; index < schemaText.length; index += 1) {
+      if (schemaText[index] === '{') depth += 1
+      else if (schemaText[index] === '}') { depth -= 1; if (depth === 0) break }
+    }
+    return schemaText.slice(start, index + 1)
   }
-  return schemaText.slice(start, index + 1)
+  return undefined
 }
 for (const match of specText.matchAll(/domainTable\(\s*\w+\s*,\s*['"][\w-]+['"]\s*,\s*(\w+)\s*\)/g)) {
   const body = schemaBody(match[1])
-  if (body === undefined) problems.push(`storage/spec.ts: table schema ${match[1]} is not an exported z.object in shared/schemas.ts`)
-  else if (!/\bschemaVersion\s*:/.test(body)) problems.push(`shared/schemas.ts: persisted schema ${match[1]} must declare schemaVersion`)
+  if (body === undefined) problems.push(`storage/spec.ts: table schema ${match[1]} is not an exported z.object in shared/schemas/*`)
+  else if (!/\bschemaVersion\s*:/.test(body)) problems.push(`shared/schemas: persisted schema ${match[1]} must declare schemaVersion`)
 }
 
 // ---- R9: closed vocabulary and the retired domain never return ----------------------------------

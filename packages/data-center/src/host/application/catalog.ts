@@ -5,7 +5,7 @@
 import type { ObjectRef, ObjectInfo, RoutineSource } from '@dsh-data-center/driver-sdk/wire'
 import type {
   CatalogDescription, CatalogDdl, CatalogList, CatalogListRequest, CatalogObjects, CatalogObjectsRequest,
-  CatalogDescribeRequest, CatalogRoutineSourceRequest, CatalogRoutines, CatalogSearchHits, CatalogSearchRequest, CatalogSessions, RunSnapshot, ServerSessionKillRequest,
+  CatalogDescribeRequest, CatalogRoutineSourceRequest, CatalogRoutines, CatalogSearchHits, CatalogSearchRequest, RunSnapshot,
 } from '../../shared/types.ts'
 import { DomainError } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
@@ -141,38 +141,6 @@ export class CatalogService {
     })
   }
 
-  /** Live server-side sessions for the v2 target. Read-only catalog metadata never outlives this short lease. */
-  async listServerSessions(request: CatalogListRequest): Promise<CatalogSessions> {
-    const definition = await this.#resolver.resolve(request.target)
-    const capabilities = await this.#capabilities.get(definition)
-    this.#capabilities.assertSupported(capabilities, FEATURE_SLICES.sessions.list)
-    return this.#sessions.browse(definition, async (session) => {
-      const facet = session.sessions
-      if (facet === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide session administration.', { featureId: FEATURE_SLICES.sessions.list, reason: 'unsupported' })
-      return { items: await facet.list(this.#signal()) }
-    })
-  }
-
-  /** Kill one other server session. The current workbench connection is always refused, even if a driver would allow it. */
-  async killServerSession(request: ServerSessionKillRequest): Promise<void> {
-    const definition = await this.#resolver.resolve(request.target)
-    const capabilities = await this.#capabilities.get(definition)
-    this.#capabilities.assertSupported(capabilities, FEATURE_SLICES.sessions.kill)
-    if (definition.scope.access === 'read-only') throw new DomainError('database/permission-denied', 'This connection is read-only; it cannot end server sessions.')
-    // Killing a session is an administration write, so it never borrows the warm browse pin.
-    await this.#connections.withSession(
-      definition, 'browse', { kind: 'user', id: 'server-sessions' },
-      async (session) => {
-        const facet = session.sessions
-        if (facet === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide session administration.', { featureId: FEATURE_SLICES.sessions.kill, reason: 'unsupported' })
-        const sessions = await facet.list(this.#signal())
-        if (sessions.some((candidate) => String(candidate.id) === String(request.sessionId) && candidate.self === true)) {
-          throw new DomainError('database/permission-denied', 'The current workbench session cannot end itself.')
-        }
-        await facet.kill(request.sessionId, this.#signal())
-      },
-    )
-  }
 }
 
 function normalizeRef(ref: ObjectRef, fallbackNamespace: readonly string[]): ObjectRef {

@@ -13,4 +13,6 @@ export interface FeatureModule {
   readonly features: readonly FeatureDefinition[]
   /** RPC routes implemented by this slice's Host handler; each route has exactly one owner. */
   readonly routes: readonly ApiKey[]
+  /** The slice's RPC schemas, owned by `shared/schemas/<slice>.ts` and re-exported publicly. */
+  readonly schema: Readonly<Record<string, unknown>>
 }

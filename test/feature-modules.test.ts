@@ -19,6 +19,11 @@ test('feature catalog, Host slices and SDK contract paths agree', () => {
   for (const module of FEATURE_MODULES) {
     const declared = (FEATURE_SLICES as Record<string, Record<string, CoreFeatureId>>)[module.slice]!
     assert.deepEqual(module.features.map((definition) => definition.id).sort(), Object.values(declared).sort(), `${module.slice} declarations match shared/features.ts`)
+    const schemas = Object.entries(module.schema)
+    assert.ok(schemas.length > 0, `${module.slice} owns no RPC schema`)
+    for (const [name, value] of schemas) {
+      assert.equal(typeof (value as { safeParse?: unknown }).safeParse, 'function', `${module.slice}.${name} must be a zod schema`)
+    }
     for (const definition of module.features) {
       assert.equal(seen.has(definition.id), false, `duplicate feature ${definition.id}`)
       seen.add(definition.id)
@@ -68,7 +73,7 @@ test('feature registry is built per composition root from injected modules, neve
   assert.equal(full.ids().has('data.edit'), true)
   assert.equal(onlyQuery.ids().has('data.edit'), false)
 
-  const custom: FeatureModule = { slice: 'custom', features: [{ id: 'custom.probe', description: 'A slice supplied by a composition root.' }], routes: [] }
+  const custom: FeatureModule = { slice: 'custom', features: [{ id: 'custom.probe', description: 'A slice supplied by a composition root.' }], routes: [], schema: {} }
   const extended = createFeatureRegistry([...FEATURE_MODULES, custom])
   assert.equal(extended.has('custom.probe'), true)
   assert.equal(full.has('custom.probe'), false, 'extending one registry never leaks into another')

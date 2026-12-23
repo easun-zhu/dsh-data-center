@@ -1,5 +1,6 @@
 import type { FeatureModule } from './types.ts'
 import { FEATURE_SLICES } from '../../shared/features.ts'
+import * as schema from '../../shared/schemas/sessions.ts'
 
 /** Server-session listing and termination through the `sessions` facet. */
 export const sessionsModule: FeatureModule = {
@@ -9,4 +10,5 @@ export const sessionsModule: FeatureModule = {
     { id: FEATURE_SLICES.sessions.kill, description: 'End another server session.', facet: 'sessions' },
   ],
   routes: ['listServerSessions', 'killServerSession'],
+  schema,
 }
