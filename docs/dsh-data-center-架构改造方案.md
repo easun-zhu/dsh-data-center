@@ -33,7 +33,7 @@
 - `catalog.snapshot` 能力与 Schema Diff 用例（§5.3、§7.2）；`dataCenterUi` 可选 UI 包（§12.4）。
 - savepoint / 隔离级别 facet（§6.4、`transaction.savepoints` 未注册）；通用连接池（§13 第 5 条、§6.2）。
 - 真实 SQL Server / DuckDB 驱动包：只做 `third-party-driver.test.ts` 的 `proto-driver` 扩展点验证（`DriverCatalog.register` 即可走 list/load/connect/execute/unregister）；未落地真实第三方驱动、原生依赖与 UI 路径。
-- 真库矩阵 2026-12-22 实测通过 MySQL 8.4.13（@3308）、PostgreSQL 14（@5432）、PostgreSQL 17（@5433）、Oracle Free 23ai（@1521/FREEPDB1）4 项：connect → probe → SELECT 1 → namespaces → listObjects（含 comment/rowsEstimate）→ begin/rollback，并验证 namespace 作用于运行连接；OceanBase 两个容器未启动成功，`DC_OB_URL` / `DC_OB_ORACLE_URL` 仍 skip。设 4 个 env 后全量测试为 275 pass / 2 skip（默认无 env 为 271 pass / 6 skip，共 277 tests）。
+- 真库矩阵 2026-12-23 实测通过 5 项：MySQL 8.4.13（@3308）、PostgreSQL 14.25（@5432）、PostgreSQL 17.12（@5433）、Oracle AI Database 26ai Free 23.26.3.0.0（`gvenzl/oracle-free:23-slim`，@1521/FREEPDB1）、OceanBase CE 4.4.2.1 MySQL 模式（@2881）。每项均覆盖 connect → probe → SELECT 1 → 三批 `result.continue` 与同会话复用 → namespaces/listObjects/describe（含 comment/rowsEstimate）→ probe 声明可用的 plan/routines/search/sessions → 事务 commit/rollback。带 5 个实库变量运行全量 `npm run verify` 为 370 pass / 1 skip（共 371 tests）；另曾用一次性脚本验证 namespace 作用于运行连接（MySQL、PostgreSQL 17、Oracle）。OceanBase Oracle 兼容模式属于商业企业版能力，公开社区版镜像无法提供 Oracle 租户，仍须以企业版真租户复核。
 
 **与方案原文的偏差（已按代码写入本节或修正表格）**
 
