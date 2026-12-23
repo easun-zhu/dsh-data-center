@@ -24,6 +24,7 @@ export const failureSchema = z.object({
 }) as unknown as z.ZodType<T.RunFailure>
 export const truncatedReason = z.enum(['row-limit', 'byte-limit', 'total-bytes', 'statement-limit', 'not-continuable', 'projection'])
 export const runtimeLimitsViewSchema = z.object({ limits: z.record(z.string(), z.number()), ranges: z.record(z.string(), z.object({ min: z.number(), max: z.number(), defaultValue: z.number() })), source: z.literal('config') })
+export const runtimeLimitsPatchSchema = z.record(z.string(), z.number()) as unknown as z.ZodType<T.RuntimeLimitsPatch>
 
 /* connections */
 const connectionColorSchema = z.enum(['business', 'success', 'warn', 'error', 'neutral'])

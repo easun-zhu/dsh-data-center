@@ -5,7 +5,7 @@
  * newer workspace document. The settings entry point uses the same store with `load()` instead of
  * the workbench bootstrap, so there is exactly one writer implementation.
  */
-import type { AiPolicy, AiPolicySettings, PreferencesPatch, PreferencesView, WorkspaceDocument } from '../../shared/types.ts'
+import type { AiPolicy, AiPolicySettings, PreferencesPatch, PreferencesView, RuntimeLimitsPatch, RuntimeLimitsView, WorkspaceDocument } from '../../shared/types.ts'
 import { toUiError } from '../api.ts'
 import type { DatabaseApi } from '../generated-api.ts'
 import { t } from '../i18n.ts'
@@ -31,6 +31,11 @@ export interface PreferencesStore {
   scheduleWorkspaceSave(): void
   savePatch(patch: PreferencesPatch, failureLabel?: string): Promise<PreferencesView | undefined>
   savePolicy(patch: Partial<AiPolicySettings>): Promise<AiPolicy | undefined>
+  /**
+   * Writes deployment limits through the Host (DSH config editor); the answered limits replace
+   * `prefs.runtime`. Shares the write queue, so a failed save is reported through `configError`.
+   */
+  saveRuntimeLimits(patch: RuntimeLimitsPatch): Promise<RuntimeLimitsView | undefined>
   clearHistory(): Promise<void>
   clearConfigError(): void
   /** For tests: writes that have not settled yet. */
@@ -43,7 +48,7 @@ const WORKSPACE_DEBOUNCE_MS = 500
 const LAYOUT_DEBOUNCE_MS = 350
 
 export interface PreferencesStoreDependencies {
-  readonly api: Pick<DatabaseApi, 'getPreferences' | 'aiPolicy' | 'savePreferences' | 'updateAiPolicy' | 'clearHistory'>
+  readonly api: Pick<DatabaseApi, 'getPreferences' | 'aiPolicy' | 'savePreferences' | 'updateAiPolicy' | 'updateRuntimeLimits' | 'clearHistory'>
   readonly workspace: () => WorkspaceDocument
 }
 
@@ -126,6 +131,16 @@ export function createPreferencesStore(deps: PreferencesStoreDependencies): Pref
         return policy
       } catch (cause) {
         fail(t('策略保存失败'), cause)
+        return undefined
+      }
+    }),
+    saveRuntimeLimits: (patch) => enqueue(async () => {
+      try {
+        const runtime = await deps.api.updateRuntimeLimits(patch)
+        state.update((current) => ({ ...current, configError: undefined, ...(current.prefs === undefined ? {} : { prefs: mergePrefs({ ...current.prefs, runtime }) }) }))
+        return runtime
+      } catch (cause) {
+        fail(t('运行限制保存失败'), cause)
         return undefined
       }
     }),

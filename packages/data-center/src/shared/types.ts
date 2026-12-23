@@ -494,6 +494,11 @@ export interface RuntimeLimitsView {
   readonly ranges: Readonly<Record<string, { readonly min: number; readonly max: number; readonly defaultValue: number }>>
   readonly source: 'config'
 }
+/**
+ * Deployment limit changes keyed by the flat `group.field` names of `RuntimeLimitsView.limits`
+ * (for example `query.statementTimeoutMs`). The Host validates every key against its declared range.
+ */
+export type RuntimeLimitsPatch = Readonly<Record<string, number>>
 
 /* --------------------------------- policy -------------------------------- */
 

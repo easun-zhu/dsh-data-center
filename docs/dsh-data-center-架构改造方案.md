@@ -742,6 +742,8 @@ type SecretBinding = { kind: 'record' } | { kind: 'env'; ref: string }
 
 以下为 v2 初始默认值，全部随 `Config` schema 校验并显示在设置/诊断页；不再散落为常量。键名与范围以 `packages/data-center/src/host/config.ts` 的 `CONFIG_RANGES` 为准（`[min, max, default]`）。标“热”的项在下一次操作边界读取（`runtimeOf(config)` 取 volatile 对象的当前值）：新建 run/事务/fetch/task 步骤/租约获取时使用新值；已经开始的单个驱动调用不追溯截断，但下一个语句、下一批 fetch 或下一次获取立即按新值判定。调低并发上限不杀正在跑的活动调用（空闲的多余会话被关闭，新获取等待/受限直至低于上限）；需要立即停止用取消或 shutdown。用户偏好只能把请求值调低到其范围内，并再被 Config 硬上限 clamp。
 
+设置页「运行限制（部署配置）」可以直接修改这些值：`updateRuntimeLimits(patch)` 按 `group.field` 键校验范围后，经 DSH config editor 写入 profile 的 `cordis.patch.yml`（`database` 行的 `config.runtime`），`runtime` 为 volatile 字段，保存后不重启插件；全部恢复默认时该行的 config 覆盖被移除。被更高层（home patch / 命令行 overlay）覆盖时写入被拒绝，报 `database/config-rejected`。
+
 | Config 项（实际键） | 初始默认 | 允许范围 | 生效 | 超限/触发结果 |
 |---|---:|---:|---|---|
 | `connections.connectTimeoutMs` | 15 s | 1–120 s | 热 | 连接阶段报 `database/timeout`，不留下半开会话 |

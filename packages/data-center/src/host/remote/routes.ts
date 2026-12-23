@@ -10,6 +10,7 @@ import pkg from '../../../package.json' with { type: 'json' }
 import { DriverCatalog } from '../catalog.ts'
 import { RuntimeKernel } from '../kernel.ts'
 import { runtimeLimitsView } from '../config.ts'
+import { RuntimeConfigService, type ConfigEditorPort } from '../application/runtime-config.ts'
 import type { RemoteHandlers } from './generated-controller.ts'
 
 export const WORKBENCH_VERSION: string = pkg.version
@@ -53,6 +54,16 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
   const diagnosticsView = async () => ({
     metrics: await diagnostics(), config: runtimeLimitsView(kernel.config()),
     drivers: connectionService.catalogView(), version: WORKBENCH_VERSION,
+  })
+  // Deployment limits are persisted by the DSH config editor against this plugin's own Loader row.
+  // A child fiber inherits its row entry (cordis-plugin-loader sets `fiber.entry` from the parent
+  // scope), so the controller's scope resolves the row; both lookups stay lazy until a save.
+  const scope = ctx as unknown as { fiber?: { entry?: unknown }; get(name: string): unknown }
+  const runtimeConfig = new RuntimeConfigService(kernel.config, {
+    entry: () => scope.fiber?.entry,
+    editor: () => {
+      try { return (scope.get('configEditor') as ConfigEditorPort | undefined) ?? undefined } catch { return undefined }
+    },
   })
 
   const handlers: RemoteHandlers = {
@@ -109,6 +120,7 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
 
     async getPreferences() { return preferences.get() },
     savePreferences(_caller, patch) { return preferences.save(patch) },
+    async updateRuntimeLimits(_caller, patch) { return runtimeConfig.update(patch) },
     async listHistory(_caller, request) { return preferences.listHistory(request) },
     deleteHistory(_caller, id) { return preferences.deleteHistory(id) },
     clearHistory() { return preferences.clearHistory() },

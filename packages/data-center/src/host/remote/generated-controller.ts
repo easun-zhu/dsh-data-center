@@ -233,6 +233,11 @@ export class DatabaseController extends DatabaseRemoteBase {
   }
 
   @Remote
+  updateRuntimeLimits(patch: Parameters<ApiFunctions['updateRuntimeLimits']>[0]): ReturnType<ApiFunctions['updateRuntimeLimits']> {
+    return this.unaryRoute('updateRuntimeLimits', [patch]) as ReturnType<ApiFunctions['updateRuntimeLimits']>
+  }
+
+  @Remote
   listHistory(req: Parameters<ApiFunctions['listHistory']>[0]): ReturnType<ApiFunctions['listHistory']> {
     return this.unaryRoute('listHistory', [req]) as ReturnType<ApiFunctions['listHistory']>
   }

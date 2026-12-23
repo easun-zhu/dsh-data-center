@@ -17,8 +17,8 @@ import { newTraceId, runWithTraceId } from '../observability/trace.ts'
 
 const SPECS = new Map<string, RouteSpec>(ROUTES.map((route) => [route.key, route]))
 const DENIED_CODES = new Set(['database/permission-denied', 'database/policy-denied', 'database/approval-policy-never'])
-/** Argument fields worth keeping in the audit trail: identifiers and labels, never SQL, secrets or option bags. */
-const AUDIT_DETAIL_KEYS = [/(?:^|_)id$/i, /Id$/, /^(?:name|kind|role|format|analyze|action)$/i] as const
+/** Argument fields worth keeping in the audit trail: identifiers, labels and millisecond limits, never SQL, secrets or option bags. */
+const AUDIT_DETAIL_KEYS = [/(?:^|_)id$/i, /Id$/, /Ms$/, /^(?:name|kind|role|format|analyze|action)$/i] as const
 /** Free-form payloads that can contain user data or secrets: never descend into these containers. */
 const AUDIT_DETAIL_SKIP_KEYS = new Set(['sql', 'options', 'secrets', 'secretBindings', 'clearSecrets'])
 const AUDIT_DETAIL_MAX_DEPTH = 4

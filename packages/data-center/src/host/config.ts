@@ -142,3 +142,68 @@ export function runtimeLimitsView(config: RuntimeConfig = DEFAULT_RUNTIME_CONFIG
   }
   return Object.freeze({ limits, ranges, source: 'config' as const })
 }
+
+const RANGE_LOOKUP: Readonly<Record<string, readonly [min: number, max: number, defaultValue: number]>> = CONFIG_RANGES
+
+/** A limit patch that names an unknown key or leaves its declared range; the message is shown to the user. */
+export class LimitPatchError extends Error {
+  readonly key: string
+  constructor(message: string, key: string) {
+    super(message)
+    this.name = 'LimitPatchError'
+    this.key = key
+  }
+}
+
+function limitAt(config: RuntimeConfig, key: string): number | undefined {
+  const [group, field] = key.split('.') as [string, string]
+  return (config[group as keyof RuntimeConfig] as unknown as Record<string, number> | undefined)?.[field]
+}
+
+/**
+ * Applies a flat `group.field` → value patch onto a runtime config and returns the frozen result
+ * (the same object when nothing changes). Unknown keys and values outside the declared range are
+ * refused before anything is written.
+ */
+export function patchRuntimeLimits(config: RuntimeConfig, patch: Readonly<Record<string, number>>): RuntimeConfig {
+  const groups = new Map<string, Record<string, number>>()
+  for (const [group, fields] of Object.entries(config)) groups.set(group, { ...(fields as Record<string, number>) })
+  let changed = false
+  for (const [key, value] of Object.entries(patch)) {
+    const range = RANGE_LOOKUP[key]
+    if (range === undefined) throw new LimitPatchError(`Unknown runtime limit "${key}".`, key)
+    if (!Number.isInteger(value)) throw new LimitPatchError(`Runtime limit "${key}" must be an integer, got ${value}.`, key)
+    const [min, max] = range
+    if (value < min || value > max) throw new LimitPatchError(`Runtime limit "${key}" must be between ${min} and ${max}, got ${value}.`, key)
+    const [group, field] = key.split('.') as [string, string]
+    const fields = groups.get(group)
+    if (fields === undefined || !(field in fields)) throw new Error(`Runtime limit "${key}" is declared but missing from the runtime config.`)
+    if (fields[field] === value) continue
+    fields[field] = value
+    changed = true
+  }
+  if (!changed) return config
+  return Object.freeze(Object.fromEntries([...groups].map(([group, fields]) => [group, Object.freeze(fields)]))) as unknown as RuntimeConfig
+}
+
+/** The runtime config as the plain nested object a profile patch stores (no shared frozen objects). */
+export function runtimeLimitsRecord(config: RuntimeConfig): Record<string, Record<string, number>> {
+  return Object.fromEntries(Object.entries(config).map(([group, fields]) => [group, { ...(fields as Record<string, number>) }]))
+}
+
+/** True when every declared limit sits at its default. */
+export function isDefaultRuntimeConfig(config: RuntimeConfig): boolean {
+  return Object.entries(RANGE_LOOKUP).every(([key, range]) => limitAt(config, key) === range[2])
+}
+
+/**
+ * The raw row config to persist for the next runtime limits: the current row config with `runtime`
+ * replaced by the full next values. A runtime entirely at its defaults drops the override instead,
+ * which makes the DSH config editor remove the row's config (and the row itself) from the profile patch.
+ */
+export function runtimeConfigRow(current: Record<string, unknown>, next: RuntimeConfig): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...current }
+  if (isDefaultRuntimeConfig(next)) delete merged.runtime
+  else merged.runtime = runtimeLimitsRecord(next)
+  return merged
+}

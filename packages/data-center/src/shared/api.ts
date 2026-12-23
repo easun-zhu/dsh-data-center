@@ -70,6 +70,12 @@ export interface ApiFunctions {
 
   getPreferences(): Promise<T.PreferencesView>
   savePreferences(patch: T.PreferencesPatch): Promise<T.PreferencesView>
+  /**
+   * Persists deployment limits (`group.field` → value) into the profile patch through the DSH
+   * config editor and answers with the limits now in effect; the runtime field is volatile, so
+   * the change applies at the next operation boundary without remounting the plugin.
+   */
+  updateRuntimeLimits(patch: T.RuntimeLimitsPatch): Promise<T.RuntimeLimitsView>
   listHistory(req: T.HistoryListRequest): Promise<T.HistoryList>
   deleteHistory(id: T.HistoryRecord['id']): Promise<void>
   clearHistory(): Promise<void>
@@ -173,6 +179,7 @@ export const ROUTES = [
 
   { key: 'getPreferences', method: 'getPreferences', params: [], result: s.preferencesViewSchema },
   { key: 'savePreferences', method: 'savePreferences', params: [{ name: 'patch', schema: s.preferencesPatchSchema }], result: s.preferencesViewSchema },
+  { key: 'updateRuntimeLimits', method: 'updateRuntimeLimits', audit: 'config.update', params: [{ name: 'patch', schema: s.runtimeLimitsPatchSchema }], result: s.runtimeLimitsViewSchema },
   { key: 'listHistory', method: 'listHistory', params: [{ name: 'req', schema: s.historyListRequestSchema }], result: s.historyListSchema },
   { key: 'deleteHistory', method: 'deleteHistory', params: [{ name: 'id', schema: idSchema() }], result: z.undefined() },
   { key: 'clearHistory', method: 'clearHistory', params: [], result: z.undefined() },
