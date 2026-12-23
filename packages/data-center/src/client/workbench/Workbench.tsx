@@ -7,7 +7,9 @@
 import { useEffect, useMemo, useRef, type ReactNode } from 'react'
 import type { DatabaseApi } from '../generated-api.ts'
 import { t } from '../i18n.ts'
+import { installLocale, type BoundTranslator, type LocaleLike } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
+import type { ShellBindings } from '../shell-bindings.ts'
 import { createWorkbenchStores, type WorkbenchStores } from '../store/workbenchStores.ts'
 import { WorkbenchContext, type WorkbenchContextValue } from './bridge.ts'
 import { createAiIntegration } from './ai-integration.ts'
@@ -24,6 +26,12 @@ import { useConnectionMenu, useWorkbenchRuntime } from './workbench-hooks.ts'
 import { createResultViewRegistry, type ResultViewRegistry } from './resultViewRegistry.ts'
 import { registerBuiltinResultViews } from './result-views.tsx'
 
+/** The shell's already-bound locale, installed into this chunk's copy of `i18n.ts` on mount. */
+export interface ShellLocale {
+  readonly translator: BoundTranslator
+  readonly service: LocaleLike | undefined
+}
+
 export interface WorkbenchProps {
   readonly api: DatabaseApi
   readonly report?: (message: string) => void
@@ -32,10 +40,15 @@ export interface WorkbenchProps {
   readonly sessionServices?: AiPanelBridge['sessionServices']
   readonly useContextMenu?: UseContextMenuLike
   readonly openContextMenu?: OpenContextMenu
+  /** Shell-owned singletons (context-menu service, SQL-fence hand-off); chunks cannot import them without duplicating the module. */
+  readonly shell?: ShellBindings
+  readonly locale?: ShellLocale
 }
 
 export function Workbench(props: WorkbenchProps): ReactNode {
-  const { api, report, renderSlot, SessionProvider, sessionServices, useContextMenu, openContextMenu } = props
+  const { api, report, renderSlot, SessionProvider, sessionServices, useContextMenu, openContextMenu, shell } = props
+  // Bind this chunk's translator before the first render so an English UI never flashes the bundled Chinese fallback.
+  if (props.locale !== undefined) installLocale(props.locale.translator, props.locale.service)
   const storesRef = useRef<WorkbenchStores | undefined>(undefined)
   const stores = storesRef.current ?? createWorkbenchStores({ api })
   storesRef.current = stores
@@ -53,7 +66,8 @@ export function Workbench(props: WorkbenchProps): ReactNode {
   const notice = useStoreSelector(stores.ui.store, (state) => state.notice)
   const confirm = useStoreSelector(stores.ui.store, (state) => state.confirm)
   const configError = useStoreSelector(stores.preferences.store, (state) => state.configError)
-  const contextMenu = useContextMenu?.() ?? fallbackContextMenu(openContextMenu)
+  // The slot kit's `useContextMenu` bindings win; the shell bridge's live opener serves the fallback.
+  const contextMenu = useContextMenu?.() ?? fallbackContextMenu(openContextMenu ?? shell?.contextMenus.open)
   // The result-view registry belongs to this workbench instance: contributions are registered
   // once here and die with the component, never in a module-level singleton shared across mounts.
   const resultViews = useMemo<ResultViewRegistry>(() => {
@@ -67,8 +81,8 @@ export function Workbench(props: WorkbenchProps): ReactNode {
     ...(sessionServices === undefined ? {} : { sessionServices }), ...(report === undefined ? {} : { report }),
   }), [stores, renderSlot, SessionProvider, sessionServices, report])
   const context = useMemo<WorkbenchContextValue>(() => ({ api, stores, contextMenu, ai, resultViews, commands: stores.commands }), [api, stores, contextMenu, ai, resultViews])
-  useConnectionMenu(stores)
-  useWorkbenchRuntime(stores)
+  useConnectionMenu(stores, shell?.contextMenus, report)
+  useWorkbenchRuntime(stores, shell?.workbenchRuntime)
 
   if (booting) return <div className="dc-panel dc-muted" style={{ padding: 16, flex: 1 }} data-dc-loading="">{t('数据库工作台正在装载…')}</div>
   if (fatal !== undefined || !prefsReady) {

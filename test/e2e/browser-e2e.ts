@@ -211,6 +211,13 @@ test('browser E2E: built shell loads versioned lazy chunks and the control watch
       assert.ok((snapshot.calls.listConnections ?? 0) >= 2, 'invalidation + resync should refresh connections')
       assert.ok((snapshot.calls.listConnectionSessions ?? 0) >= 1)
       assert.ok((snapshot.calls.listTasks ?? 0) >= 1, 'resync should reload tasks')
+      // The shell only bridges DSH's contextMenus service; the mounted workbench chunk registers the
+      // contributions (a module shared by both bundles would exist twice with separate state).
+      const menus = snapshot.logs.filter((line) => line.startsWith('menu:')).map((line) => line.slice(5)).sort()
+      assert.deepEqual(menus, [
+        'dcConnection/dsh-data-center.connection', 'dcGridCell/dsh-data-center.gridCell',
+        'dcGridColumn/dsh-data-center.gridColumn', 'dcGridRow/dsh-data-center.gridRow',
+      ], 'the workbench registers every context-menu family once the service is bridged')
       assert.deepEqual(snapshot.logs.filter((line) => line.startsWith('unexpected:')) , [])
     } finally {
       cdp?.close()

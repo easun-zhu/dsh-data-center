@@ -177,7 +177,15 @@ const remoteAccess = {
     return () => undefined
   },
 }
-const services: Record<string, unknown> = { slots, locale, remote, remoteAccess }
+const services: Record<string, unknown> = {
+  slots, locale, remote, remoteAccess,
+  // DSH's shared context-menu service: records what the mounted workbench registers through the shell bridge.
+  contextMenus: {
+    register: (contribution: { id: string; target: string }) => { state.logs.push(`menu:${contribution.target}/${contribution.id}`); return () => undefined },
+    open: () => undefined,
+    notify: () => undefined,
+  },
+}
 const ctx = {
   get: (name: string) => services[name],
   effect: (fn: () => unknown, label?: string) => { state.logs.push(`effect:${label ?? ''}`); return fn() },

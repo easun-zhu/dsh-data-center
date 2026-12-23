@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { ProductManifest } from '@dsh-data-center/driver-sdk/wire'
-import { DIAGNOSTICS_POLL_MS, createDiagnosticsPoller, diagnosticsRows, sortedCounters } from '../packages/data-center/src/client/workbench/workbench-hooks.ts'
+import { DIAGNOSTICS_POLL_MS, createDiagnosticsPoller, diagnosticsRows, sortedCounters } from '../packages/data-center/src/client/workbench/diagnostics.ts'
 import type { DiagnosticsView } from '../packages/data-center/src/shared/types.ts'
 
 /** Only `id` and `label` are read by `diagnosticsRows`; the rest of the manifest is irrelevant here. */

@@ -63,3 +63,16 @@ test('built client entry and package-local chunks register through DSH ModuleLoa
     else globals.window = previousWindow
   }
 })
+
+test('module-level singletons live in exactly one bundle: the shell never duplicates the chunk-owned context-menu registries', () => {
+  // Each chunk is bundled on its own, so a module imported by both the shell and a chunk exists
+  // twice with separate state. The context-menu registrations must sit beside the controllers the
+  // mounted Workbench writes (the workbench chunk); the shell only bridges DSH's service.
+  const shell = readFileSync('packages/data-center/lib/client.js', 'utf8')
+  const workbench = readFileSync('packages/data-center/lib/client.workbench.js', 'utf8')
+  const occurrences = (text: string, needle: string): number => text.split(needle).length - 1
+  assert.equal(occurrences(shell, 'dsh-data-center.connection'), 0, 'the shell must not register context-menu contributions')
+  assert.equal(occurrences(workbench, 'dsh-data-center.connection'), 1, 'the workbench chunk owns the registration')
+  assert.equal(occurrences(shell, 'ui.menu.copyInsert'), 0, 'menu labels are built in the chunk that owns the registries')
+  assert.equal(occurrences(workbench, 'ui.menu.copyInsert'), 1)
+})

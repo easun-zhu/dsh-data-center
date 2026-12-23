@@ -82,6 +82,7 @@ npm run stage         # 输出可安装 folder：stage/dsh-data-center 及四个
 - RPC 方法、参数 schema、返回 schema、Client descriptor 全部由 `packages/data-center/src/shared/api.ts` 生成；生成物过期是构建失败。
 - 旧 `Engine` / `Flavor` / `SqlDialect` 封闭词汇、旧 `dsh_data_center` 域字面量在 v2 源码中被禁止。
 - cordis Service 子类（Remote 控制器）不得声明 `#` 私有成员：cordis 通过上下文调用服务方法时以 Proxy 作为 `this`，`#` 成员会触发 V8 品牌检查（`Receiver must be an instance of class anonymous`）；用 TypeScript `private`（R11，`test/remote-receiver.test.ts` 守护）。
+- **Client chunk 各自独立打包**（`scripts/build.mjs`：每个入口一次 esbuild `bundle`，仅外置 React），所以同时被 shell 和懒加载 chunk 运行时引用的模块会存在两份、模块级状态互不相通。含顶层可变状态的模块只能属于一个 bundle：右键菜单注册表（`workbench/context-menu.ts`）归 workbench chunk，shell 通过 `client/shell-bindings.ts` 的 bridge 对象把 DSH `contextMenus` 服务、SQL fence 回传和已绑定的 locale（`installLocale`）**按引用**交给 chunk；`npm run check` 的 R6b 以 import 闭包检查这一点（`test/client-chunks.test.ts` 另在构建产物上断言）。
 
 ## 使用
 

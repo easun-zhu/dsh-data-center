@@ -26,7 +26,7 @@
  *   R20 Host application/runtime code uses RuntimeEnvironment for clocks and timers, never ambient globals
  */
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs'
-import { join, relative, resolve, sep } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { discoverDriverDirs } from './packages.mjs'
 
@@ -145,7 +145,7 @@ for (const file of files(core)) {
 // ---- R16: workbench views never call the generated API client directly ---------------------------
 // Views dispatch through WorkbenchContext.commands (or a store command). The diagnostics poller and
 // the input-trigger mention source are headless controllers outside the view layer.
-const VIEW_API_EXCEPTIONS = new Set([`${core}/client/workbench/workbench-hooks.ts`, `${core}/client/workbench/mentions.ts`, `${core}/client/workbench/bridge.ts`])
+const VIEW_API_EXCEPTIONS = new Set([`${core}/client/workbench/workbench-hooks.ts`, `${core}/client/workbench/diagnostics.ts`, `${core}/client/workbench/mentions.ts`, `${core}/client/workbench/bridge.ts`])
 for (const file of files(`${core}/client/workbench`)) {
   if (VIEW_API_EXCEPTIONS.has(show(file))) continue
   const text = stripComments(read(file))
@@ -225,6 +225,50 @@ for (const file of files(`${core}/client`)) {
 for (const file of files(`${core}/host`)) {
   if (isGenerated(file) || show(file).startsWith(`${core}/host/remote/`)) continue
   if (/\bROUTES\b/.test(stripComments(read(file)))) problems.push(`${show(file)}: ROUTES may only be read under host/remote/`)
+}
+
+// ---- R6b: module-level client state is bundled exactly once --------------------------------------
+// Every client chunk is bundled on its own (scripts/build.mjs: one esbuild bundle per entry, only
+// React external), so a module imported at runtime by both the shell and a lazy chunk exists twice
+// with separate state. A module with top-level mutable state must therefore belong to exactly one
+// bundle; the shell reaches the chunk's copy through client/shell-bindings.ts, never by importing it.
+const SHELL_ENTRY = `${core}/client/index.tsx`
+const CHUNK_ENTRIES = [`${core}/client/workbench/Workbench.tsx`, `${core}/client/workbench/SqlEditor.tsx`, `${core}/client/workbench/exporters.ts`, `${core}/client/chunks/i18n-en.ts`]
+const BRIDGED_STATE_MODULES = new Map([[`${core}/client/i18n.ts`, 'the shell hands its bound translator to chunks through installLocale()']])
+function resolveImport(fromFile, spec) {
+  if (!spec.startsWith('.')) return undefined
+  const base = resolve(dirname(fromFile), spec)
+  for (const candidate of [base, `${base}.ts`, `${base}.tsx`, join(base, 'index.ts')]) {
+    if (existsSync(candidate) && statSync(candidate).isFile()) return relative(root, candidate).split(sep).join('/')
+  }
+  return undefined
+}
+function runtimeClosure(entry) {
+  const seen = new Set()
+  const stack = [entry.split(sep).join('/')]
+  while (stack.length > 0) {
+    const file = stack.pop()
+    if (seen.has(file)) continue
+    seen.add(file)
+    for (const match of stripComments(read(file)).matchAll(IMPORT)) {
+      const clause = match[2] ?? ''
+      const values = clause.replace(/[{}]/g, '').split(',').map((part) => part.trim().replace(/^.*\bas\s+/g, '')).filter((part) => part !== '' && !part.startsWith('type '))
+      if (match[1] === 'type ' || values.length === 0) continue
+      const resolved = resolveImport(file, match[3] ?? match[4] ?? match[5])
+      if (resolved !== undefined) stack.push(resolved)
+    }
+  }
+  return seen
+}
+const shellClosure = runtimeClosure(SHELL_ENTRY)
+const chunkClosure = new Set()
+for (const entry of CHUNK_ENTRIES) for (const file of runtimeClosure(entry)) chunkClosure.add(file)
+for (const file of shellClosure) {
+  if (!chunkClosure.has(file) || BRIDGED_STATE_MODULES.has(file)) continue
+  if (/^(?:let|var)\s/m.test(stripComments(read(file)))) problems.push(`${show(file)}: module-level state bundled into both the shell and a lazy chunk (chunks are bundled on their own; hand it over through client/shell-bindings.ts)`)
+}
+for (const [file, reason] of BRIDGED_STATE_MODULES) {
+  if (!shellClosure.has(file) || !chunkClosure.has(file)) problems.push(`${show(file)}: listed as bridged chunk state but no longer shared (${reason})`)
 }
 for (const file of files(`${core}/host`)) {
   if (isGenerated(file) || /\/remote\/base\.ts$/.test(show(file))) continue

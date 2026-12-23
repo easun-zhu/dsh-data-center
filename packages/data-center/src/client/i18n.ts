@@ -181,3 +181,15 @@ export function registerLocale(locale: LocaleLike | undefined): BoundTranslator 
   localeService = locale
   return translator
 }
+
+/**
+ * Installs a translator the shell already bound (`registerLocale`) into THIS copy of the module.
+ * The workbench chunk is bundled on its own, so its `t()` / `useUiLocaleRevision()` read their own
+ * module state that the shell's `registerLocale` never touches; without this the chunk would show
+ * the bundled Chinese fallback in an English UI and never re-render on a language switch.
+ * Idempotent for the same pair.
+ */
+export function installLocale(translator: BoundTranslator, locale: LocaleLike | undefined): void {
+  if (activeTranslator !== translator) activeTranslator = translator
+  if (localeService !== locale) localeService = locale
+}

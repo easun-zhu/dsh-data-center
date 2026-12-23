@@ -9,11 +9,10 @@ import { SettingsView } from './workbench/SettingsView.tsx'
 import { ensureEnglishDictionary, registerLocale, t, type LocaleLike } from './i18n.ts'
 import { useUiLocaleRevision } from './i18n-react.ts'
 import { useChunk } from './use-chunk.ts'
+import { createShellBindings, type ShellBindings } from './shell-bindings.ts'
 import { EmbeddedConversationEntry, type AiSessionServices, type RenderConversationSlot, type SessionProviderLike, type WorkspaceItem } from './workbench/AiPanel.tsx'
-import {
-  COLUMN_COPY_FORMATS, ROW_COPY_FORMATS, connectionMenuActions, gridMenuActionsFor, type ContextMenusLike, type ContextMenuTargetMap, type MenuAction, type OpenContextMenu,
-  type UseContextMenuLike,
-} from './workbench/context-menu.ts'
+import type { ContextMenusLike, UseContextMenuLike } from './workbench/context-menu.ts'
+import type { ShellLocale } from './workbench/Workbench.tsx'
 import { SqlFenceLayer } from './workbench/SqlFenceLayer.tsx'
 import { createConnectionMentionSource } from './workbench/mentions.ts'
 import { DbExplainToolCard, DbRunToolCard } from './workbench/DbToolCard.tsx'
@@ -80,7 +79,9 @@ interface EntryProps {
   readonly renderSlot?: RenderConversationSlot
   readonly SessionProvider?: SessionProviderLike
   readonly useContextMenu?: UseContextMenuLike
-  readonly openContextMenu?: OpenContextMenu
+  /** Shell-owned singletons and the bound locale, handed to the lazy workbench chunk by reference. */
+  readonly shell: ShellBindings
+  readonly locale: ShellLocale
 }
 
 function MainEntry(props: EntryProps): ReactNode {
@@ -103,7 +104,7 @@ function MainEntry(props: EntryProps): ReactNode {
     ...(props.report === undefined ? {} : { report: props.report }), ...(props.renderSlot === undefined ? {} : { renderSlot: props.renderSlot }),
     ...(props.SessionProvider === undefined ? {} : { SessionProvider: props.SessionProvider }),
     ...(props.useContextMenu === undefined ? {} : { useContextMenu: props.useContextMenu }),
-    ...(props.openContextMenu === undefined ? {} : { openContextMenu: props.openContextMenu }),
+    shell: props.shell, locale: props.locale,
   }))
 }
 /**
@@ -159,60 +160,17 @@ export async function apply(ctx: Context): Promise<void> {
     return () => { element.remove() }
   }, 'database: styles')
 
-  // Restore the old right-click actions on DSH's shared popup. The mounted Workbench/ResultGrid supply
-  // the handlers late, just like the old singleton workbench did; without the service the rows fall
-  // back to `open` or the browser's native menu.
-  let openContextMenu: OpenContextMenu | undefined
+  // Shell-owned singletons for the lazy workbench chunk. Each chunk is bundled on its own, so a
+  // module-level registry imported by both the shell and a chunk exists twice and never shares
+  // state: the shell registers nothing itself, it only publishes DSH's `contextMenus` service on
+  // the bridge and the mounted Workbench (the copy that owns the menu controllers) registers the
+  // contributions. The SQL-fence hand-off and the bound locale travel the same way.
+  const shell = createShellBindings()
   ctx.inject(['contextMenus'], (menuCtx: Context) => {
     const child = menuCtx as unknown as ScopeLike
-    const menus = child.get('contextMenus') as ContextMenusLike | undefined
-    if (menus === undefined) return
-    openContextMenu = (target, point) => menus.open(target, point)
-    const mark = (on: boolean): string => (on ? '✓ ' : '')
-    child.effect(() => menus.register({
-      id: 'dsh-data-center.connection', target: 'dcConnection', order: 10,
-      resolve: (target: ContextMenuTargetMap['dcConnection']): readonly MenuAction[] => connectionMenuActions(target),
-    }), 'database: connection context menu')
-    child.effect(() => menus.register({
-      id: 'dsh-data-center.gridColumn', target: 'dcGridColumn', order: 10,
-      resolve: (target: ContextMenuTargetMap['dcGridColumn']): readonly MenuAction[] => {
-        const grid = gridMenuActionsFor(target.tabKey)
-        if (grid === undefined) return []
-        const direction = grid.sortDirection(target.column)
-        return [
-          { id: 'sort-asc', label: `${mark(direction === 'asc')}${t('ui.menu.sortAsc')}`, run: () => grid.sort(target.column, 'asc') },
-          { id: 'sort-desc', label: `${mark(direction === 'desc')}${t('ui.menu.sortDesc')}`, run: () => grid.sort(target.column, 'desc') },
-          ...(direction === null ? [] : [{ id: 'sort-none', label: t('ui.menu.sortNone'), run: () => grid.sort(target.column, null) }]),
-          { id: 'filter', label: t('ui.menu.filter'), separatorBefore: true, run: () => grid.filter(target.column) },
-          { id: 'autofit', label: t('ui.menu.autofit'), run: () => grid.autofit(target.column) },
-          { id: 'hide', label: t('ui.menu.hide'), run: () => grid.hide(target.column) },
-          { id: 'columns', label: t('ui.menu.columns'), run: () => grid.openColumnList() },
-          ...COLUMN_COPY_FORMATS.map((format, index) => ({
-            id: `copy-${format}`, label: t('ui.menu.copy', { format: format === 'tsv' ? t('TSV（可粘贴到 Excel）') : format.toUpperCase() }), separatorBefore: index === 0,
-            run: () => grid.copyColumn(target.column, format),
-          })),
-        ]
-      },
-    }), 'database: grid column context menu')
-    child.effect(() => menus.register({
-      id: 'dsh-data-center.gridRow', target: 'dcGridRow', order: 10,
-      resolve: (target: ContextMenuTargetMap['dcGridRow']): readonly MenuAction[] => {
-        const grid = gridMenuActionsFor(target.tabKey)
-        if (grid === undefined) return []
-        return ROW_COPY_FORMATS.map((format) => ({
-          id: `copy-${format}`, label: format === 'insert' ? t('ui.menu.copyInsert') : t('ui.menu.copy', { format: format === 'tsv' ? t('TSV（可粘贴到 Excel）') : format === 'json' ? 'JSON' : format === 'markdown' ? 'Markdown' : format.toUpperCase() }),
-          run: () => grid.copyRow(target.rowIndex, format),
-        }))
-      },
-    }), 'database: grid row context menu')
-    child.effect(() => menus.register({
-      id: 'dsh-data-center.gridCell', target: 'dcGridCell', order: 10,
-      resolve: (target: ContextMenuTargetMap['dcGridCell']): readonly MenuAction[] => {
-        const grid = gridMenuActionsFor(target.tabKey)
-        if (grid === undefined) return []
-        return [{ id: 'view', label: t('ui.menu.viewValue'), run: () => grid.viewCell(target.rowIndex, target.column) }]
-      },
-    }), 'database: grid cell context menu')
+    const service = child.get('contextMenus') as ContextMenusLike | undefined
+    if (service === undefined) { child.logger?.error?.('database: contextMenus injected but unavailable'); return }
+    child.effect(() => shell.mountContextMenus(service), 'database: context menu service')
   })
 
   // The old page's embedded conversation needs three services to be mounted together: the Remote
@@ -225,9 +183,10 @@ export async function apply(ctx: Context): Promise<void> {
     const report = (message: string): void => { child.logger?.error?.(`database panel: ${message}`) }
     const layout = child.get('layout') as { selectPanel?(panelId: string): void } | undefined
     const showWorkbench = (): void => { layout?.selectPanel?.('database') }
+    // The locale the shell bound (`registerLocale` ran in the effect above) is handed to the chunk as data.
+    const locale: ShellLocale = { translator: t, service: scope.get('locale') as LocaleLike | undefined }
     const entry = (): EntryProps => ({
-      api, report, ...(sessionServices === undefined ? {} : { sessionServices }),
-      ...(openContextMenu === undefined ? {} : { openContextMenu }),
+      api, report, ...(sessionServices === undefined ? {} : { sessionServices }), shell, locale,
     })
     childCtx.inject(['inputTriggers'], (triggersCtx: Context) => {
       const triggers = (triggersCtx as unknown as ScopeLike).get('inputTriggers') as { registerSource(source: unknown): () => void } | undefined
@@ -245,6 +204,7 @@ export async function apply(ctx: Context): Promise<void> {
         inject: () => ({
           isBound: async (sessionId: string) => (await api.listSessionBindings(sessionId)).length > 0,
           showWorkbench,
+          openSqlInWorkbench: shell.workbenchRuntime.openSql,
         }),
       }, SqlFenceLayer as (props: never) => ReactNode))
     }) as unknown as Iterator<unknown>, 'database: sql fence slot')

@@ -7,7 +7,7 @@ import { useStoreSelector } from '../store/react.ts'
 import type { PreferencesStore } from '../store/preferencesStore.ts'
 import { ConfirmDialog, errorText, ui } from './ui.tsx'
 import { toUiError, type UiError } from '../api.ts'
-import { DIAGNOSTICS_POLL_MS, diagnosticsRows, useDiagnostics, type DiagnosticsApi, type DiagnosticsFeed } from './workbench-hooks.ts'
+import { DIAGNOSTICS_POLL_MS, diagnosticsRows, useDiagnostics, type DiagnosticsApi, type DiagnosticsFeed } from './diagnostics.ts'
 import { formatClock } from './helpers.ts'
 
 function policySwitches(): readonly { readonly key: keyof AiPolicySettings; readonly label: string }[] {
