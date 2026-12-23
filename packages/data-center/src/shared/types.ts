@@ -400,8 +400,8 @@ export interface HistoryRecord {
   readonly schemaVersion: 1
   readonly id: string
   readonly at: number
-  /** Trace of the run invocation whose terminal event produced this history entry. */
-  readonly traceId: string
+  /** Trace of the run invocation whose terminal event produced this history entry; absent for untraced entries. */
+  readonly traceId?: string
   readonly connectionId: string
   readonly connectionName: string
   readonly sql: string

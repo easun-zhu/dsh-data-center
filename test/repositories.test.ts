@@ -59,3 +59,19 @@ test('history repository: list, delete one entry, clear all; the store keeps the
     assert.deepEqual(repo.list().items, [])
   } finally { await env.close() }
 })
+
+test('history repository: untraced persisted entries remain readable and new entries keep their trace id', async () => {
+  const env = await createTestKernel()
+  try {
+    const repo = env.kernel.historyRepo
+    const base = {
+      schemaVersion: 1 as const, at: 1, connectionId: 'c', connectionName: 'conn', sql: 'SELECT 1', durationMs: 1,
+      outcome: 'completed' as const, truncated: false,
+    }
+    await repo.append({ ...base, id: 'untraced' })
+    await repo.append({ ...base, id: 'traced', traceId: 'tr_history_00001' })
+    const items = repo.list().items
+    assert.equal(items.find((item) => item.id === 'untraced')?.traceId, undefined)
+    assert.equal(items.find((item) => item.id === 'traced')?.traceId, 'tr_history_00001')
+  } finally { await env.close() }
+})
