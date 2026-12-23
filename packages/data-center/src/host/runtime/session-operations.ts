@@ -9,6 +9,10 @@ import type {
   ContinueRequest, DriverSession, EditBuildRequest, ProbeResult, RowsChunk,
 } from '@dsh-data-center/driver-sdk/runtime'
 import type { CatalogFacet, ContinuationFacet, EditFacet, PlannerFacet, SessionAdminFacet, TransactionFacet } from '@dsh-data-center/driver-sdk/runtime'
+import {
+  checkedDdlText, checkedEditPlan, checkedNamespaces, checkedObjectDescription, checkedObjects, checkedPlanOutcome,
+  checkedProbeResult, checkedRoutineSource, checkedRoutines, checkedRowsChunk, checkedServerSessions, checkedTransactionState,
+} from './driver-output.ts'
 
 export interface SessionOperations {
   probe(signal: AbortSignal): Promise<ProbeResult>
@@ -22,11 +26,13 @@ export interface SessionOperations {
 
 export function sessionOperations(session: DriverSession): SessionOperations {
   const { continuation, transaction, catalog, planner, sessions, edit } = session.facets
+  // Every value a facet resolves crosses `driver-output` before it reaches application code: a
+  // malformed shape becomes a protocol failure and the session is marked broken by SessionRuntime.
   return {
-    probe: (signal) => session.probe(signal),
+    probe: async (signal) => checkedProbeResult(await session.probe(signal)),
     ...(continuation === undefined ? {} : {
       continuation: {
-        fetch: (request: ContinueRequest): Promise<RowsChunk> => continuation.fetch(request),
+        fetch: async (request: ContinueRequest): Promise<RowsChunk> => checkedRowsChunk(await continuation.fetch(request)),
         close: (): Promise<void> => continuation.close(),
       },
     }),
@@ -35,31 +41,31 @@ export function sessionOperations(session: DriverSession): SessionOperations {
         begin: (signal) => transaction.begin(signal),
         commit: (signal) => transaction.commit(signal),
         rollback: (signal) => transaction.rollback(signal),
-        inTransaction: () => transaction.inTransaction(),
+        inTransaction: async () => checkedTransactionState(await transaction.inTransaction()),
       },
     }),
     ...(catalog === undefined ? {} : {
       catalog: {
-        namespaces: (signal) => catalog.namespaces(signal),
-        objects: (namespace, signal) => catalog.objects(namespace, signal),
-        describe: (ref, signal) => catalog.describe(ref, signal),
-        ...(catalog.ddl === undefined ? {} : { ddl: (ref, signal) => catalog.ddl!(ref, signal) }),
-        ...(catalog.routines === undefined ? {} : { routines: (namespace, signal) => catalog.routines!(namespace, signal) }),
-        ...(catalog.routineSource === undefined ? {} : { routineSource: (ref, signal) => catalog.routineSource!(ref, signal) }),
-        ...(catalog.search === undefined ? {} : { search: (text, namespace, limit, signal) => catalog.search!(text, namespace, limit, signal) }),
+        namespaces: async (signal) => checkedNamespaces(await catalog.namespaces(signal)),
+        objects: async (namespace, signal) => checkedObjects(await catalog.objects(namespace, signal)),
+        describe: async (ref, signal) => checkedObjectDescription(await catalog.describe(ref, signal)),
+        ...(catalog.ddl === undefined ? {} : { ddl: async (ref, signal) => checkedDdlText(await catalog.ddl!(ref, signal)) }),
+        ...(catalog.routines === undefined ? {} : { routines: async (namespace, signal) => checkedRoutines(await catalog.routines!(namespace, signal)) }),
+        ...(catalog.routineSource === undefined ? {} : { routineSource: async (ref, signal) => checkedRoutineSource(await catalog.routineSource!(ref, signal)) }),
+        ...(catalog.search === undefined ? {} : { search: async (text, namespace, limit, signal) => checkedObjects(await catalog.search!(text, namespace, limit, signal)) }),
       },
     }),
     ...(planner === undefined ? {} : {
-      planner: { explain: (sql, options) => planner.explain(sql, options) },
+      planner: { explain: async (sql, options) => checkedPlanOutcome(await planner.explain(sql, options)) },
     }),
     ...(sessions === undefined ? {} : {
       sessions: {
-        list: (signal) => sessions.list(signal),
+        list: async (signal) => checkedServerSessions(await sessions.list(signal)),
         kill: (id, signal) => sessions.kill(id, signal),
       },
     }),
     ...(edit === undefined ? {} : {
-      edit: { build: (request: EditBuildRequest) => edit.build(request) },
+      edit: { build: async (request: EditBuildRequest) => checkedEditPlan(await edit.build(request)) },
     }),
   }
 }

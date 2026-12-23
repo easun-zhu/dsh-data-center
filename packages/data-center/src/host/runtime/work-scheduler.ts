@@ -7,7 +7,7 @@
  */
 import { DomainError } from '../errors.ts'
 import type { CapacityDemand, CapacityLedger } from './capacity-ledger.ts'
-import type { DeadlineHandle, DeadlineScheduler } from './deadline.ts'
+import type { DeadlineHandle, RuntimeScheduler } from './deadline.ts'
 
 export type WorkState = 'queued' | 'running' | 'finished' | 'cancelled'
 export type WorkDiscardReason = 'cancelled' | 'timeout' | 'shutdown'
@@ -51,14 +51,14 @@ export interface WorkSchedulerMetrics {
 
 export class WorkScheduler {
   readonly #ledger: CapacityLedger
-  readonly #scheduler: DeadlineScheduler
+  readonly #scheduler: RuntimeScheduler
   readonly #groups = new Map<string, QueueGroup>()
   readonly #running = new Map<string, InternalWork>()
   readonly #handles = new Map<string, WorkHandle>()
   #nextGroup = 0
   #closed = false
 
-  constructor(ledger: CapacityLedger, scheduler: DeadlineScheduler) {
+  constructor(ledger: CapacityLedger, scheduler: RuntimeScheduler) {
     this.#ledger = ledger
     this.#scheduler = scheduler
   }

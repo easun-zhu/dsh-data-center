@@ -22,7 +22,18 @@ export interface FakeBehavior {
   readonly cursorCloseHangs?: boolean
   /** The dial never settles (and ignores its signal): exercises the connect timeout and late-close paths. */
   readonly connectHangs?: boolean
+  readonly connectError?: Error
   readonly probeFail?: boolean
+  readonly probeHangs?: boolean
+  /** Fault matrix: return wire values that violate the SDK schemas. */
+  readonly invalidProbe?: boolean
+  readonly invalidOutcome?: boolean
+  readonly invalidChunk?: boolean
+  readonly invalidCatalog?: boolean
+  readonly invalidPlan?: boolean
+  /** Fault matrix: the driver-owned classifier itself is broken. */
+  readonly classifyThrows?: boolean
+  readonly classifyMalformed?: boolean
   readonly rows?: number
   readonly serverSessions?: readonly ServerSession[]
   readonly killSessionError?: Error
@@ -122,11 +133,14 @@ export class FakeRuntime implements ProductRuntime {
   async validateConnection(input: ConnectionDraft) { return input.options.host === 'invalid' ? [{ path: 'host', message: 'invalid host' }] : [] }
   async connect(request: ConnectRequest): Promise<DriverSession> {
     if (this.#behavior.connectHangs === true) return await new Promise<DriverSession>(() => undefined)
+    if (this.#behavior.connectError !== undefined) throw this.#behavior.connectError
     const session = new FakeSession(request, this.#productId, this.#behavior, this.killedSessionIds)
     this.opened.push(session)
     return session
   }
   classifyError(error: unknown): DriverError {
+    if (this.#behavior.classifyThrows === true) throw new Error('classifier is broken')
+    if (this.#behavior.classifyMalformed === true) return { kind: 'mystery', message: 42 } as unknown as DriverError
     const candidate = error as { code?: string; message?: string; name?: string } | undefined
     const message = candidate?.message ?? String(error)
     if (candidate?.name === 'AbortError' || candidate?.code === 'DC_CANCELLED') return { kind: 'cancelled', message, retryable: false }
@@ -178,7 +192,7 @@ export class FakeSession implements DriverSession {
       inTransaction: async () => this.inTransaction,
     }
     this.catalog = {
-      namespaces: async () => [{ name: 'main', isDefault: true }],
+      namespaces: async () => (this.behavior.invalidCatalog === true ? [{} as never] : [{ name: 'main', isDefault: true }]),
       objects: async (namespace) => [{ name: 'items', kind: 'table', schema: namespace[0] ?? 'main' }],
       describe: async (ref) => ({ ...fakeDescription(ref), ...(this.behavior.describe ?? {}) }),
       ddl: async (ref) => `CREATE TABLE ${ref.namespace.join('.')}.${ref.name} (id INTEGER PRIMARY KEY, name TEXT)`,
@@ -188,6 +202,7 @@ export class FakeSession implements DriverSession {
       fetch: async (req: ContinueRequest): Promise<RowsChunk> => {
         const cursor = this.#cursor
         if (cursor === undefined) throw Object.assign(new Error('The cursor is closed.'), { code: 'DC_CURSOR_CLOSED' })
+        if (this.behavior.invalidChunk === true) return { rows: null, hasMore: true } as unknown as RowsChunk
         if (this.behavior.ignoreCancel === true && this.behavior.slowMs !== undefined) await new Promise<void>((resolve) => setTimeout(resolve, this.behavior.slowMs))
         const end = Math.min(cursor.total, cursor.offset + req.maxRows)
         const rows = Array.from({ length: end - cursor.offset }, (_, index) => [this.value(cursor.offset + index)])
@@ -201,7 +216,10 @@ export class FakeSession implements DriverSession {
       },
     }
     this.planner = {
-      explain: async (sql: string, opts: { analyze: boolean }): Promise<PlanOutcome> => this.behavior.plan ?? ({ format: 'text', text: `plan(${opts.analyze ? 'analyze' : 'estimate'}): ${sql}`, summary: { text: 'fake plan', estimatedRows: 1 } }),
+      explain: async (sql: string, opts: { analyze: boolean }): Promise<PlanOutcome> => {
+        if (this.behavior.invalidPlan === true) return { format: 'graph', text: 1 } as unknown as PlanOutcome
+        return this.behavior.plan ?? ({ format: 'text', text: `plan(${opts.analyze ? 'analyze' : 'estimate'}): ${sql}`, summary: { text: 'fake plan', estimatedRows: 1 } })
+      },
     }
     this.edit = {
       build: async (build: EditBuildRequest): Promise<EditPlan> => buildFakeEdit(build, this.dialect()),
@@ -221,7 +239,9 @@ export class FakeSession implements DriverSession {
   dialect() { return (this as unknown as { _dialect?: DialectRuntime })._dialect }
   value(index: number): CellValue { return { kind: 'int64', value: String(index) } }
   async probe(_signal: AbortSignal): Promise<ProbeResult> {
+    if (this.behavior.invalidProbe === true) return {} as unknown as ProbeResult
     if (this.behavior.probeFail === true) throw new Error('probe failed')
+    if (this.behavior.probeHangs === true) return await new Promise<ProbeResult>(() => undefined)
     const features = {
       'query.execute': { state: 'supported' as const }, 'query.cancel': { state: 'supported' as const, limits: { mode: 'protocol' } },
       'result.continue': { state: 'supported' as const, limits: { mode: 'cursor' } }, 'transaction.managed': { state: 'supported' as const },
@@ -237,6 +257,7 @@ export class FakeSession implements DriverSession {
     if (this.closed) throw new Error('The session is closed.')
     if (this.behavior.failOnExecuteCall === this.executeCalls) throw Object.assign(new Error('fake execute failed'), { code: this.behavior.failWithCode ?? '42601' })
     if (this.behavior.failWith !== undefined) throw this.behavior.failWith
+    if (this.behavior.invalidOutcome === true) return { columns: [], rows: 'not-an-array', hasMore: false, continuation: false } as unknown as StatementOutcome
     const sql = request.sql.trim()
     if (sql === 'HANG') return await new Promise<StatementOutcome>(() => undefined)
     if (sql === 'SLOW' || sql === 'SELECT SLOW') {

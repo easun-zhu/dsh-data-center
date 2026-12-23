@@ -13,13 +13,14 @@ import type {
 import type { LeaseDisposition, TargetScope, OwnerRef } from '../../shared/types.ts'
 import { DomainError, driverFailure, errorMessage } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
-import { DeadlineScheduler, type DeadlineHandle } from './deadline.ts'
+import type { DeadlineHandle, RuntimeScheduler } from './deadline.ts'
 import type { RuntimeEnvironment, RuntimeLogger } from './environment.ts'
 import { LeaseTable, type FenceReason, type Generation, type Lease, type LeaseKind, type LeaseState, type LeasePhase, type ResolvedConnection } from './lease-table.ts'
 import { sessionOperations, type SessionOperations } from './session-operations.ts'
 import type { SessionRuntimePort } from './session-runtime-port.ts'
 import type { WorkHandle, WorkScheduler } from './work-scheduler.ts'
 import { GenerationReaper } from './generation-reaper.ts'
+import { checkedStatementOutcome, classifyDriverError } from './driver-output.ts'
 
 export type { FenceReason, Generation, Lease, LeaseKind, LeasePhase, LeaseState, ResolvedConnection } from './lease-table.ts'
 export type { RuntimeLogger } from './environment.ts'
@@ -50,7 +51,7 @@ export class SessionRuntime implements SessionRuntimePort {
   readonly #config: () => RuntimeConfig
   readonly #environment: RuntimeEnvironment
   readonly #logger: RuntimeLogger
-  readonly #scheduler: DeadlineScheduler
+  readonly #scheduler: RuntimeScheduler
   readonly #work: WorkScheduler
   readonly #table = new LeaseTable()
   readonly #reaper: GenerationReaper
@@ -95,13 +96,21 @@ export class SessionRuntime implements SessionRuntimePort {
   }
 
   async probeDefinition(definition: ResolvedConnection, owner: OwnerRef, signal: AbortSignal, timeoutMs: number): Promise<ProbeResult> {
-    return this.withSession(
-      definition,
-      'probe',
-      owner,
-      (session) => session.probe(AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, timeoutMs))])),
-      { timeoutMs },
-    )
+    // The driver-facing abort signal is armed by the injected scheduler, like every other deadline
+    // in the runtime; `AbortSignal.timeout` would create a timer outside RuntimeEnvironment.
+    const timeout = new AbortController()
+    const timer = this.#scheduler.setTimeout(() => { timeout.abort() }, Math.max(1, timeoutMs))
+    try {
+      return await this.withSession(
+        definition,
+        'probe',
+        owner,
+        (session) => session.probe(AbortSignal.any([signal, timeout.signal])),
+        { timeoutMs },
+      )
+    } finally {
+      timer.clear()
+    }
   }
 
   /** Resolves once the cached ProductRuntime is held strongly by a generation until drained. */
@@ -236,15 +245,19 @@ export class SessionRuntime implements SessionRuntimePort {
       this.#logger.info?.(`db.connection.open: connection=${definition.connectionId} lease=${leaseId} kind=${kind} driver=${scope.driverId} namespace=${JSON.stringify(scope.namespace)} access=${scope.access} connectMs=${this.#now() - state.createdAt}`)
       return state.lease
     } catch (error) {
+      // Retiring an idle generation flips its state to closed; remember whether the target was
+      // actually invalidated first, otherwise every plain connect failure would be misreported as
+      // target-stale instead of the classified driver error.
+      const invalidated = this.#closed || generation.state !== 'active'
       this.#table.remove(leaseId)
       this.#reaper.retireIfIdle(generation)
       this.#reaper.notifyLeaseClosed()
       if (error instanceof DomainError) throw error
       if (externalSignal?.aborted) throw new DomainError('database/cancelled', 'Connecting was cancelled.')
       if (timedOut) throw new DomainError('database/timeout', `Connecting timed out after ${timeoutMs} ms.`, { timeoutMs })
-      if (this.#closed || generation.state !== 'active') throw new DomainError('database/target-stale', 'The target generation was invalidated while connecting.', { connectionId: definition.connectionId })
+      if (invalidated) throw new DomainError('database/target-stale', 'The target generation was invalidated while connecting.', { connectionId: definition.connectionId })
       if (abort.signal.aborted) throw new DomainError('database/cancelled', 'Connecting was cancelled.')
-      const classified = generation.runtime.classifyError(error)
+      const classified = classifyDriverError(generation.runtime, error, this.#logger)
       throw driverFailure(classified, 'connect failed')
     } finally {
       timer.clear()
@@ -347,7 +360,10 @@ export class SessionRuntime implements SessionRuntimePort {
       if (state.abort.signal.aborted || state.fenced) {
         throw new DomainError('database/cancelled', 'The operation was cancelled.', { reason: 'target-invalidated' })
       }
-      if (error instanceof DomainError) throw error
+      if (error instanceof DomainError) {
+        if (error.details.kind === 'protocol') state.broken = true
+        throw error
+      }
       throw driverFailure(this.classifyError(lease, error))
     } finally {
       timer?.clear()
@@ -370,7 +386,7 @@ export class SessionRuntime implements SessionRuntimePort {
       timer = this.#scheduler.setTimeout(() => { timedOut = true; reject(OPERATION_TIMEOUT) }, timeoutMs)
     })
     try {
-      const outcome = await Promise.race([state.session.execute({ ...request, signal }), guard])
+      const outcome = checkedStatementOutcome(await Promise.race([state.session.execute({ ...request, signal }), guard]))
       if (signal.aborted) throw abortError()
       return outcome
     } catch (error) {
@@ -383,7 +399,12 @@ export class SessionRuntime implements SessionRuntimePort {
         const timedOut = request.signal.aborted && !state.fenced
         throw new DomainError(timedOut ? 'database/timeout' : 'database/cancelled', timedOut ? 'The statement timed out.' : 'The statement was cancelled.', {})
       }
-      if (error instanceof DomainError) throw error
+      if (error instanceof DomainError) {
+        // A schema violation means this driver session can no longer be trusted, even though the
+        // connection itself still works: the lease is destroyed instead of returned to service.
+        if (error.details.kind === 'protocol') state.broken = true
+        throw error
+      }
       throw driverFailure(this.classifyError(lease, error))
     } finally {
       timer?.clear()
@@ -407,7 +428,7 @@ export class SessionRuntime implements SessionRuntimePort {
    */
   classifyError(lease: Lease, error: unknown): DriverError {
     const state = this.#state(lease)
-    const classified = state.generation.runtime.classifyError(error)
+    const classified = classifyDriverError(state.generation.runtime, error, this.#logger)
     if (classified.kind === 'disconnect' || classified.kind === 'protocol') state.broken = true
     return classified
   }

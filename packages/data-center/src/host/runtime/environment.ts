@@ -4,7 +4,7 @@
  */
 import { randomBytes, randomUUID } from 'node:crypto'
 import { CapacityLedger } from './capacity-ledger.ts'
-import { DeadlineScheduler } from './deadline.ts'
+import { DeadlineScheduler, type RuntimeScheduler } from './deadline.ts'
 
 export interface RuntimeLogger {
   info?(message: string): void
@@ -21,7 +21,7 @@ export interface RuntimeEnvironment {
   readonly clock: RuntimeClock
   readonly ids: RuntimeIdSource
   readonly random: RuntimeRandom
-  readonly scheduler: DeadlineScheduler
+  readonly scheduler: RuntimeScheduler
   readonly capacity: CapacityLedger
   readonly logger: RuntimeLogger
   dispose(): void

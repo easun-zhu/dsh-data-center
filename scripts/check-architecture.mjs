@@ -102,6 +102,8 @@ const SESSION_INTERNALS = new Set([
   `${core}/host/runtime/session-runtime.ts`,
   `${core}/host/runtime/session-operations.ts`,
   `${core}/host/runtime/lease-table.ts`,
+  // Runtime-side wire validation of what the facets return; part of the same private adapter.
+  `${core}/host/runtime/driver-output.ts`,
 ])
 const RAW_SESSION_TYPES = /\b(?:DriverSession|ContinueRequest|RowsChunk|CatalogFacet|ContinuationFacet|EditFacet|PlannerFacet|SessionAdminFacet|TransactionFacet)\b/
 for (const file of files(core)) {

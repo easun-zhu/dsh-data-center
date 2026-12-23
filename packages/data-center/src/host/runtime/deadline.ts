@@ -10,6 +10,19 @@ export interface DeadlineHandle {
 
 export type DeadlineOutcome<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly timedOut: true }
 
+/**
+ * The scheduling surface injected through RuntimeEnvironment. Production uses DeadlineScheduler;
+ * tests may substitute a deterministic virtual scheduler to drive deadlines exactly.
+ */
+export interface RuntimeScheduler {
+  /** Milliseconds until `callback`; never keeps the process alive; cleared by dispose(). */
+  setTimeout(callback: () => void, ms: number): DeadlineHandle
+  setInterval(callback: () => void, ms: number): DeadlineHandle
+  readonly pending: number
+  race<T>(work: Promise<T>, ms: number, onTimeout?: () => void): Promise<DeadlineOutcome<T>>
+  dispose(): void
+}
+
 function unref(timer: ReturnType<typeof setTimeout> | ReturnType<typeof setInterval>): void {
   ;(timer as unknown as { unref?: () => void }).unref?.()
 }
@@ -17,7 +30,7 @@ function unref(timer: ReturnType<typeof setTimeout> | ReturnType<typeof setInter
 /** Node clamps any larger delay to 1 ms (TimeoutOverflowWarning); a longer request means "no deadline". */
 export const MAX_TIMER_MS = 2 ** 31 - 1
 
-export class DeadlineScheduler {
+export class DeadlineScheduler implements RuntimeScheduler {
   readonly #timers = new Set<ReturnType<typeof setTimeout>>()
   readonly #intervals = new Set<ReturnType<typeof setInterval>>()
   #disposed = false
