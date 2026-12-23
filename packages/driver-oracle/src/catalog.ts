@@ -417,9 +417,6 @@ export function createPlannerFacet(ctx: OracleQueryContext): PlannerFacet {
       if (options.analyze) {
         throw unsupportedFeature('planner.analyze', 'Actual-plan analysis is not implemented by the Oracle DriverPack.')
       }
-      if (!ctx.profile.plannerEstimated) {
-        throw unsupportedFeature('planner.estimated', `Estimated execution plans are not verified for ${ctx.profile.label}.`)
-      }
       if (sql.trim() === '') throw fault('protocol', 'DC-EMPTY-SQL', 'Cannot explain an empty statement.')
       planSequence += 1
       const statementId = `DC_${Date.now().toString(36)}_${planSequence.toString(36)}`.toUpperCase().slice(0, 30)

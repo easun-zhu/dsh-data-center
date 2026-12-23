@@ -400,14 +400,12 @@ export class OracleSession implements DriverSession {
         }
       }
     }
-    if (profile.plannerEstimated) {
-      const planProbe = await this.#optionalProbe('SELECT 1 AS ok FROM plan_table WHERE ROWNUM = 1', signal)
-      overrides['planner.estimated'] = planProbe.ok
-        ? { state: 'supported' }
-        : { state: 'unavailable', reason: planProbe.reason, message: `PLAN_TABLE is not usable for EXPLAIN PLAN: ${planProbe.message}` }
-    } else {
-      overrides['planner.estimated'] = { state: 'unavailable', reason: 'unsupported', message: 'Estimated plans are not verified for OceanBase Oracle mode.' }
-    }
+    // Both products use the Oracle-protocol EXPLAIN PLAN path; a tenant that cannot read PLAN_TABLE
+    // degrades here instead of failing at first use.
+    const planProbe = await this.#optionalProbe('SELECT 1 AS ok FROM plan_table WHERE ROWNUM = 1', signal)
+    overrides['planner.estimated'] = planProbe.ok
+      ? { state: 'supported' }
+      : { state: 'unavailable', reason: planProbe.reason, message: `PLAN_TABLE is not usable for EXPLAIN PLAN: ${planProbe.message}` }
     const sessionsProbe = await this.#optionalProbe('SELECT 1 AS ok FROM v$session WHERE ROWNUM = 1', signal)
     if (!sessionsProbe.ok) {
       const unavailableState: FeatureState = { state: 'unavailable', reason: sessionsProbe.reason, message: `V$SESSION is not readable: ${sessionsProbe.message}` }

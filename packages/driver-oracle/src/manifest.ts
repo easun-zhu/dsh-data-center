@@ -94,6 +94,12 @@ const sharedFeatures: Readonly<Record<string, DeclaredFeature>> = {
   'planner.analyze': { available: false },
 }
 
+/** Both products share the Oracle-protocol EXPLAIN PLAN path; per-tenant usability is decided by probe(). */
+const protocolFeatures: Readonly<Record<string, DeclaredFeature>> = {
+  ...sharedFeatures,
+  'planner.estimated': { available: true },
+}
+
 function product(id: OracleProductId, label: ProductManifest['label'], description: ProductManifest['description'], features: Readonly<Record<string, DeclaredFeature>>): ProductManifest {
   return {
     id: id as ProductId,
@@ -113,14 +119,8 @@ export const oracleManifest: DriverManifest = {
   version: '1.0.0',
   label: zh('Oracle Thin / OceanBase Oracle'),
   products: [
-    product('oracle', zh('Oracle Database'), zh('通过 node-oracledb Thin 连接 Oracle Database 12c 及以上版本。'), {
-      ...sharedFeatures,
-      'planner.estimated': { available: true },
-    }),
-    product('oceanbase-oracle', zh('OceanBase（Oracle 兼容模式）'), zh('通过 Oracle 协议连接 OceanBase Oracle 兼容模式；部分字典视图可能需要额外权限。'), {
-      ...sharedFeatures,
-      'planner.estimated': { available: false },
-    }),
+    product('oracle', zh('Oracle Database'), zh('通过 node-oracledb Thin 连接 Oracle Database 12c 及以上版本。'), protocolFeatures),
+    product('oceanbase-oracle', zh('OceanBase（Oracle 兼容模式）'), zh('通过 Oracle 协议连接 OceanBase Oracle 兼容模式；部分字典视图可能需要额外权限。'), protocolFeatures),
   ],
 }
 

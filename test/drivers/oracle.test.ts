@@ -70,7 +70,7 @@ test('manifest: first-party Oracle DriverPack with both products', () => {
     assert.ok(!['read', 'insert', 'update', 'delete', 'create', 'alter', 'drop', 'grant', 'call', 'explain', 'transaction'].includes(a.statementCategories.BEGIN!))
   }
   assert.equal(oracleManifest.products[0]?.features['planner.estimated']?.available, true)
-  assert.equal(oracleManifest.products[1]?.features['planner.estimated']?.available, false)
+  assert.equal(oracleManifest.products[1]?.features['planner.estimated']?.available, true)
 })
 
 test('plugin entry registers through dataCenterDrivers and loads lazily', async () => {
@@ -645,7 +645,7 @@ test('oracle runtime connect: the target schema becomes CURRENT_SCHEMA of the se
   await plain.close()
 })
 
-test('driver contract suite: both products honour their manifest, and absent planner features refuse with their featureId', async () => {
+test('driver contract suite: both products honour their manifest and exercise the shared Oracle plan path', async () => {
   const sessions: OracleSession[] = []
   const report = await runContractSuite(contribution, {
     connect: async (product: ProductManifest) => {
@@ -669,7 +669,8 @@ test('driver contract suite: both products honour their manifest, and absent pla
   assert.equal(oracle.find((feature) => feature.id === 'planner.analyze')?.probeState, 'unavailable')
   assert.equal(oracle.find((feature) => feature.id === 'planner.estimated')?.probeState, 'supported')
   assert.equal(oracle.find((feature) => feature.id === 'planner.estimated')?.exercised, true)
-  assert.equal(oceanbase.find((feature) => feature.id === 'planner.estimated')?.probeState, 'unavailable')
+  assert.equal(oceanbase.find((feature) => feature.id === 'planner.estimated')?.probeState, 'supported')
+  assert.equal(oceanbase.find((feature) => feature.id === 'planner.estimated')?.exercised, true)
   assert.equal(oceanbase.find((feature) => feature.id === 'planner.analyze')?.probeState, 'unavailable')
   for (const product of report) {
     assert.equal(product.features.length, 13, product.productId)
@@ -677,25 +678,68 @@ test('driver contract suite: both products honour their manifest, and absent pla
       assert.equal(feature.facet, 'present', `${product.productId}/${feature.id}`)
       assert.notEqual(feature.probeState, 'unknown', `${product.productId}/${feature.id}`)
     }
-    for (const id of ['query.execute', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.routines', 'catalog.search', 'session.list', 'data.edit']) {
+    for (const id of ['query.execute', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.routines', 'catalog.search', 'planner.estimated', 'session.list', 'data.edit']) {
       assert.equal(product.features.find((feature) => feature.id === id)?.exercised, true, `${product.productId}/${id}`)
     }
   }
   for (const session of sessions) await session.close()
 })
 
-test('unavailable planner features refuse with a DriverError carrying the featureId', async () => {
-  const conn = contractConnection('19.3.0.0.0')
-  const session = new OracleSession(conn, { ...baseEnv, profile: ORACLE_PROFILES['oceanbase-oracle'] })
-  try {
-    await assert.rejects(session.planner!.explain('SELECT 1 FROM dual', { analyze: false, signal: signal() }),
-      (error: unknown) => isDriverError(error) && error.kind === 'unsupported' && error.featureId === 'planner.estimated')
-    await assert.rejects(session.planner!.explain('SELECT 1 FROM dual', { analyze: true, signal: signal() }),
-      (error: unknown) => isDriverError(error) && error.kind === 'unsupported' && error.featureId === 'planner.analyze')
-    // The refusal survives classification and a serialisation round trip.
-    const classified = classifyOracleError(fault('unsupported', 'DC-FEATURE', 'nope'))
-    assert.equal(classified.kind, 'unsupported')
-  } finally {
-    await session.close()
+test('planner: both products run the same EXPLAIN PLAN + DBMS_XPLAN path and clean their own PLAN_TABLE row', async () => {
+  for (const profile of Object.values(ORACLE_PROFILES)) {
+    const conn = contractConnection(profile.id === 'oracle' ? '19.3.0.0.0' : '4.2.1.0')
+    const session = new OracleSession(conn, { ...baseEnv, profile })
+    try {
+      const probe = await session.probe(signal())
+      assert.equal(probe.features['planner.estimated']?.state, 'supported', profile.id)
+      const plan = await session.planner!.explain('SELECT 1 FROM dual', { analyze: false, signal: signal() })
+      assert.equal(plan.format, 'text')
+      assert.match(plan.text, /TABLE ACCESS FULL/)
+      assert.ok(plan.tree?.tables.some((table) => table.name === 'T'), `${profile.id}: normalized tree`)
+      const explainCall = conn.calls.find((call) => call.sql.startsWith('EXPLAIN PLAN SET STATEMENT_ID'))
+      assert.ok(explainCall, `${profile.id}: EXPLAIN PLAN executed`)
+      assert.match(explainCall.sql, /FOR SELECT 1 FROM dual$/)
+      const statementId = /STATEMENT_ID = '([^']+)'/.exec(explainCall.sql)?.[1]
+      assert.ok(statementId, `${profile.id}: statement id`)
+      assert.ok(conn.calls.some((call) => call.sql.includes('DBMS_XPLAN.DISPLAY') && call.sql.includes(`'${statementId}'`)), `${profile.id}: DBMS_XPLAN reads the same statement id`)
+      assert.deepEqual(conn.calls.find((call) => call.sql.startsWith('DELETE FROM plan_table'))?.binds, [statementId], `${profile.id}: cleanup binds the statement id`)
+    } finally {
+      await session.close()
+    }
+  }
+})
+
+test('planner: an unreadable PLAN_TABLE degrades estimated plans to privilege on both products instead of advertising them', async () => {
+  for (const profile of Object.values(ORACLE_PROFILES)) {
+    const conn = new FakeConnection()
+    conn.handler = (sql) => {
+      if (sql.includes('ob_version') || sql.includes('product_component_version') || sql.includes('v$version')) return { rows: [{ V: '19.3.0.0.0' }] }
+      if (sql.includes('plan_table')) throw Object.assign(new Error('ORA-00942: table or view does not exist'), { errorNum: 942, code: 'ORA-00942' })
+      return { rows: [{ OK: 1 }] }
+    }
+    const session = new OracleSession(conn, { ...baseEnv, profile })
+    try {
+      const probe = await session.probe(signal())
+      assert.equal(probe.features['planner.estimated']?.state, 'unavailable', profile.id)
+      assert.equal(probe.features['planner.estimated']?.state === 'unavailable' ? probe.features['planner.estimated']?.reason : '', 'privilege', profile.id)
+    } finally {
+      await session.close()
+    }
+  }
+})
+
+test('planner.analyze is refused on both products with a DriverError carrying its featureId', async () => {
+  for (const profile of Object.values(ORACLE_PROFILES)) {
+    const conn = contractConnection('19.3.0.0.0')
+    const session = new OracleSession(conn, { ...baseEnv, profile })
+    try {
+      await assert.rejects(session.planner!.explain('SELECT 1 FROM dual', { analyze: true, signal: signal() }),
+        (error: unknown) => isDriverError(error) && error.kind === 'unsupported' && error.featureId === 'planner.analyze')
+      // The refusal survives classification and a serialisation round trip.
+      const classified = classifyOracleError(fault('unsupported', 'DC-FEATURE', 'nope'))
+      assert.equal(classified.kind, 'unsupported')
+    } finally {
+      await session.close()
+    }
   }
 })

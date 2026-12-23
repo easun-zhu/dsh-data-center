@@ -10,7 +10,6 @@ export interface OracleProfile {
   readonly label: string
   /** Oracle Thin requires a server that node-oracledb 6 supports (12c+); undefined = no gate. */
   readonly minimumMajor: number | undefined
-  readonly plannerEstimated: boolean
   /** Session NLS statements run in order at connect so DATE/TIMESTAMP arrive as ISO-like text. */
   readonly nlsSetup: readonly string[]
   /** Whether a failing NLS statement is tolerated (a product that rejects the combined form). */
@@ -32,7 +31,6 @@ export const ORACLE_PROFILES: Readonly<Record<OracleProductId, OracleProfile>> =
     id: 'oracle',
     label: 'Oracle',
     minimumMajor: 12,
-    plannerEstimated: true,
     nlsSetup: Object.freeze([
       "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF' NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM'",
     ]),
@@ -51,7 +49,6 @@ export const ORACLE_PROFILES: Readonly<Record<OracleProductId, OracleProfile>> =
     id: 'oceanbase-oracle',
     label: 'OceanBase (Oracle mode)',
     minimumMajor: undefined,
-    plannerEstimated: false,
     nlsSetup: Object.freeze([
       "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS'",
       "ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF'",
