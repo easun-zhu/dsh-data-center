@@ -47,6 +47,7 @@ interface PreparedManifest {
   readonly decision: 'allow' | 'ask'
   readonly digest: string
   readonly policyRevision: number
+  readonly generationId: string
   readonly displayReason: { readonly en: string; readonly zh: string }
   readonly createdAt: number
   readonly expiresAt: number
@@ -301,7 +302,10 @@ export class AgentToolSet {
     // The run itself stops at the frozen row budget (one batch), so the model never waits for rows it will not see.
     const started = await kernel.query.startRun(
       { target: manifest.target, sql: manifest.sql, cancelOnDetach: false, maxRows: manifest.maxRows, fetchSize: manifest.maxRows, stopOnError: manifest.stopOnError },
-      manifest.actor, { bindingRole: manifest.binding.role, approvalDigest: manifest.digest },
+      manifest.actor, {
+        bindingRole: manifest.binding.role, approvalDigest: manifest.digest,
+        expectedGenerationId: manifest.generationId, expectedPolicyRevision: manifest.policyRevision,
+      },
     )
     const snapshot = await kernel.queryRuntime.waitForTerminal(started.runId, manifest.actor)
     return this.#runResult(kernel, snapshot, manifest)
@@ -338,6 +342,10 @@ export class AgentToolSet {
   async #inspect(rawArgs: unknown, exec: ToolExecLike): Promise<unknown> {
     const manifest = await this.#consume(exec, 'db_inspect')
     const kernel = await this.#kernel()
+    const current = await kernel.resolver.resolve(manifest.target, { bindingRole: manifest.binding.role })
+    kernel.executionGuard.assert(current, manifest.actor, {
+      bindingRole: manifest.binding.role, expectedGenerationId: manifest.generationId, expectedPolicyRevision: manifest.policyRevision,
+    })
     const args = argsOf(rawArgs)
     const snapshot = await kernel.query.getTargetSnapshot(manifest.target, manifest.binding.role)
     const namespaces = await kernel.catalogService.listNamespaces({ target: manifest.target }).catch(() => ({ items: [] }))
@@ -378,6 +386,9 @@ export class AgentToolSet {
     const kernel = await this.#kernel()
     const result = await kernel.explain.explain({
       target: manifest.target, sql: manifest.sql, analyze: manifest.analyze,
+    }, {
+      actor: manifest.actor, bindingRole: manifest.binding.role, approvalDigest: manifest.digest,
+      expectedGenerationId: manifest.generationId, expectedPolicyRevision: manifest.policyRevision,
     })
     const connection = connectionMetaFor(kernel, manifest)
     const value: CanonicalExplainResult = {

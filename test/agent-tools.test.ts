@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import type { PreToolDecision } from '@deepseek-ai/dsh-tools'
 import { AgentToolSet, type ToolExecLike } from '../packages/data-center/src/host/agent-tools.ts'
 import type { TestKernel } from './helpers/kernel.ts'
+import { activeCredentialKey } from './helpers/credential-util.ts'
 
 const pass = async (): Promise<PreToolDecision> => ({ kind: 'allow' })
 
@@ -114,6 +115,71 @@ test('approval-stale: SQL, policy, credential and binding drift after preparatio
     await env.kernel.bindings.remove('agent-1', saved.id)
     await assert.rejects(() => definition('db_execute').execute(bindCall.arguments, bindCall as never), (error: { code?: string }) => error.code === 'database/approval-stale')
   } finally { await env.close() }
+})
+
+test('Host execution guard closes the window after manifest consumption but before runtime admission', async () => {
+  const { env, tools, exec, definition, saved } = await setup()
+  const originalStart = env.kernel.query.startRun.bind(env.kernel.query)
+  try {
+    let mutate: (() => Promise<void>) | undefined
+    env.kernel.query.startRun = async (request, actor, options) => {
+      const action = mutate
+      mutate = undefined
+      if (action !== undefined) await action()
+      return originalStart(request, actor, options)
+    }
+
+    const bindingCall = exec('db_read', { sql: 'SELECT 1' }, 'late-binding')
+    assert.equal((await tools.preExecute(bindingCall, pass)).kind, 'allow')
+    mutate = async () => { await env.kernel.bindings.remove('agent-1', saved.id) }
+    await assert.rejects(
+      () => definition('db_read').execute(bindingCall.arguments, bindingCall as never),
+      (error: { code?: string }) => error.code === 'database/approval-stale',
+    )
+    assert.equal(env.driver.runtime.opened.every((session) => session.executed.length === 0), true, 'the rejected call never executed a statement')
+
+    await env.kernel.bindings.bind({ sessionId: 'agent-1', connectionId: saved.id })
+    const configuredRevision = env.kernel.records.get(saved.id)!.revision
+    await env.kernel.connectionService.save({
+      id: saved.id, expectedRevision: configuredRevision, name: saved.name, driverId: saved.driverId,
+      productId: saved.productId, options: saved.options, readOnly: false, secrets: { password: 'before-consume' },
+    })
+    const credentialCall = exec('db_read', { sql: 'SELECT 1' }, 'late-credential')
+    assert.equal((await tools.preExecute(credentialCall, pass)).kind, 'allow')
+    mutate = async () => {
+      const key = activeCredentialKey(env, saved.id, 'password')
+      await env.credentials.modifyRecord(key, async () => ({ kind: 'api-key', key: 'changed-after-consume' }))
+    }
+    await assert.rejects(
+      () => definition('db_read').execute(credentialCall.arguments, credentialCall as never),
+      (error: { code?: string }) => error.code === 'database/approval-stale',
+    )
+
+    const policyCall = exec('db_read', { sql: 'SELECT 1' }, 'late-policy')
+    assert.equal((await tools.preExecute(policyCall, pass)).kind, 'allow')
+    mutate = async () => {
+      await env.kernel.policy.update({ confirmBeforeRun: false }, (await env.kernel.policy.get()).revision)
+    }
+    await assert.rejects(
+      () => definition('db_read').execute(policyCall.arguments, policyCall as never),
+      (error: { code?: string }) => error.code === 'database/approval-stale',
+    )
+
+    const explainCall = exec('db_explain', { sql: 'SELECT 1' }, 'late-explain-binding')
+    assert.equal((await tools.preExecute(explainCall, pass)).kind, 'allow')
+    const originalExplain = env.kernel.explain.explain.bind(env.kernel.explain)
+    env.kernel.explain.explain = async (request, options) => {
+      await env.kernel.bindings.remove('agent-1', saved.id)
+      return originalExplain(request, options)
+    }
+    await assert.rejects(
+      () => definition('db_explain').execute(explainCall.arguments, explainCall as never),
+      (error: { code?: string }) => error.code === 'database/approval-stale',
+    )
+  } finally {
+    env.kernel.query.startRun = originalStart
+    await env.close()
+  }
 })
 
 test('the model cannot narrow the target namespace; only the Host binding decides it', async () => {

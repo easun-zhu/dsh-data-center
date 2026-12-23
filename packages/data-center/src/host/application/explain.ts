@@ -1,4 +1,4 @@
-import type { ExplainRequest, ExplainResult } from '../../shared/types.ts'
+import type { ExplainRequest, ExplainResult, OwnerRef } from '../../shared/types.ts'
 import { DomainError } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
 import type { SessionRuntimePort } from '../runtime/session-runtime-port.ts'
@@ -6,18 +6,29 @@ import type { ConnectionResolver } from './connections.ts'
 import type { CapabilityService } from './capabilities.ts'
 import { classifySql, splitSql } from './query-rules.ts'
 import { FEATURE_SLICES } from '../../shared/features.ts'
+import type { AgentExecutionExpectation, AgentExecutionGuard } from './execution-guard.ts'
+
+export interface ExplainExecutionOptions extends AgentExecutionExpectation {
+  readonly actor?: OwnerRef
+  readonly approvalDigest?: string
+}
 
 export class ExplainService {
   readonly #resolver: ConnectionResolver
   readonly #capabilities: CapabilityService
   readonly #connections: SessionRuntimePort
   readonly #config: () => RuntimeConfig
-  constructor(resolver: ConnectionResolver, capabilities: CapabilityService, connections: SessionRuntimePort, config: () => RuntimeConfig) {
-    this.#resolver = resolver; this.#capabilities = capabilities; this.#connections = connections; this.#config = config
+  readonly #guard: AgentExecutionGuard
+  constructor(
+    resolver: ConnectionResolver, capabilities: CapabilityService, connections: SessionRuntimePort,
+    guard: AgentExecutionGuard, config: () => RuntimeConfig,
+  ) {
+    this.#resolver = resolver; this.#capabilities = capabilities; this.#connections = connections; this.#guard = guard; this.#config = config
   }
 
-  async explain(request: ExplainRequest): Promise<ExplainResult> {
-    const definition = await this.#resolver.resolve(request.target)
+  async explain(request: ExplainRequest, options: ExplainExecutionOptions = {}): Promise<ExplainResult> {
+    const definition = await this.#resolver.resolve(request.target, options.bindingRole === undefined ? {} : { bindingRole: options.bindingRole })
+    this.#guard.assert(definition, options.actor ?? { kind: 'user', id: 'explain' }, options)
     const slices = splitSql(request.sql, definition.manifest.authoring)
     if (slices.length !== 1) throw new DomainError('database/bad-request', 'EXPLAIN accepts exactly one SQL statement.')
     const slice = slices[0]!
@@ -28,7 +39,7 @@ export class ExplainService {
     const capabilities = await this.#capabilities.get(definition)
     this.#capabilities.assertSupported(capabilities, capability)
     const outcome = await this.#connections.withSession(
-      definition, 'browse', { kind: 'user', id: 'explain' },
+      definition, 'browse', options.actor ?? { kind: 'user', id: 'explain' },
       async (session) => {
         const facet = session.planner
         if (facet === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide a planner facet.', { featureId: capability, reason: 'unsupported' })

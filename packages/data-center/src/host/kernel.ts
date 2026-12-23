@@ -45,6 +45,7 @@ import { FileAuditSink } from './application/audit.ts'
 import { DomainError, errorMessage } from './errors.ts'
 import { DEFAULT_TERMINAL_PUBLICATION_POLICY, TerminalProcessor } from './terminal-processor.ts'
 import { traceAwareLogger } from './observability/trace.ts'
+import { AgentExecutionGuard } from './application/execution-guard.ts'
 
 function loggerOf(ctx: Context): RuntimeLogger {
   const logger = (ctx as unknown as { logger?: Record<string, (message: string) => void> }).logger
@@ -100,6 +101,7 @@ export class RuntimeKernel {
   readonly taskCenter: TaskCenter
   readonly tasks: TaskService
   readonly artifacts: ArtifactStore
+  readonly executionGuard: AgentExecutionGuard
   readonly audit: FileAuditSink
   readonly config: () => RuntimeConfig
   readonly environment: RuntimeEnvironment
@@ -180,6 +182,7 @@ export class RuntimeKernel {
     this.historyRepo = new HistoryRepository(stores)
     this.tasksRepo = new TaskRepository(stores)
     this.sessionRuntime = new SessionRuntime(runtimeConfig, this.environment, this.workScheduler)
+    this.executionGuard = new AgentExecutionGuard(this.bindingsRepo, this.policyRepo, this.sessionRuntime)
     this.capabilities = new CapabilityService(this.sessionRuntime, runtimeConfig)
     this.resolver = new ConnectionResolver(this.records, credentials, catalog)
     this.connectionSessions = new ConnectionSessions(this.resolver, this.sessionRuntime, runtimeConfig, this.environment)
@@ -203,10 +206,10 @@ export class RuntimeKernel {
     this.sessionAdmin = new SessionAdminService(this.resolver, this.capabilities, this.sessionRuntime, this.connectionSessions, runtimeConfig)
     this.query = new QueryService({
       resolver: this.resolver, capabilities: this.capabilities, runtime: this.queryRuntime, records: this.records, policy: this.policyRepo,
-      workspace: this.workspaceRepo, history: this.historyRepo, config: runtimeConfig, logger, catalog: this.catalogService,
+      workspace: this.workspaceRepo, history: this.historyRepo, config: runtimeConfig, logger, catalog: this.catalogService, guard: this.executionGuard,
     })
     this.transactions = new TransactionService(this.resolver, this.capabilities, this.transactionsManager)
-    this.explain = new ExplainService(this.resolver, this.capabilities, this.sessionRuntime, runtimeConfig)
+    this.explain = new ExplainService(this.resolver, this.capabilities, this.sessionRuntime, this.executionGuard, runtimeConfig)
     this.edit = new EditService({ resolver: this.resolver, capabilities: this.capabilities, connections: this.sessionRuntime, transactions: this.transactionsManager, runtime: this.queryRuntime, workspace: this.workspaceRepo, config: runtimeConfig, logger })
     this.preferences = new PreferencesService(this.workspaceRepo, this.historyRepo, runtimeConfig)
     this.policy = new PolicyService(this.policyRepo)

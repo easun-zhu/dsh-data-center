@@ -13,6 +13,7 @@ import type { OwnerRef } from '../../shared/types.ts'
 import type { CatalogService } from './catalog.ts'
 import type { QueryRuntimePort, QueryRuntimeStatement } from '../runtime/query-runtime-port.ts'
 import { FEATURE_SLICES } from '../../shared/features.ts'
+import type { AgentExecutionGuard } from './execution-guard.ts'
 
 const MAX_ROWS_HARD = 1_000_000
 const MAX_FETCH_HARD = 5_000
@@ -35,16 +36,18 @@ export class QueryService {
   readonly #config: () => RuntimeConfig
   readonly #logger: { warn?(message: string): void }
   readonly #catalog: CatalogService
+  readonly #guard: AgentExecutionGuard
 
   constructor(deps: {
     resolver: ConnectionResolver; capabilities: CapabilityService; runtime: QueryRuntimePort; records: ConnectionRepository;
     policy: PolicyRepository; workspace: WorkspaceRepository; history: HistoryRepository; catalog: CatalogService;
-    config: () => RuntimeConfig; logger?: { warn?(message: string): void }
+    guard: AgentExecutionGuard; config: () => RuntimeConfig; logger?: { warn?(message: string): void }
   }) {
     this.#resolver = deps.resolver; this.#capabilities = deps.capabilities; this.#runtime = deps.runtime
     this.#records = deps.records; this.#policy = deps.policy; this.#workspace = deps.workspace
     this.#history = deps.history; this.#config = deps.config; this.#logger = deps.logger ?? {}
     this.#catalog = deps.catalog
+    this.#guard = deps.guard
   }
 
   async getCapabilities(target: TargetRequest, bindingRole?: 'primary' | 'comparison'): Promise<EffectiveCapabilities> {
@@ -62,8 +65,14 @@ export class QueryService {
     }
   }
 
-  async startRun(request: QueryRunRequest, actor: OwnerRef, options: { readonly bindingRole?: 'primary' | 'comparison'; readonly approvalDigest?: string } = {}): Promise<RunStart> {
+  async startRun(request: QueryRunRequest, actor: OwnerRef, options: {
+    readonly bindingRole?: 'primary' | 'comparison'
+    readonly approvalDigest?: string
+    readonly expectedGenerationId?: string
+    readonly expectedPolicyRevision?: number
+  } = {}): Promise<RunStart> {
     const definition = await this.#resolver.resolve(request.target, options.bindingRole === undefined ? {} : { bindingRole: options.bindingRole })
+    this.#guard.assert(definition, actor, options)
     const capabilities = await this.#capabilities.get(definition)
     this.#capabilities.assertSupported(capabilities, FEATURE_SLICES.query.execute)
     const slices = splitSql(request.sql, definition.manifest.authoring)
