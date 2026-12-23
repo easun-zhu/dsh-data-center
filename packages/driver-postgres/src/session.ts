@@ -1,4 +1,4 @@
-/** The single-connection PostgreSQL session: execute, offset continuation, cancel, transactions, probe. */
+/** The single-connection PostgreSQL session: execute, server-side cursor continuation, cancel, transactions, probe. */
 import type {
   CatalogFacet, ContinuationFacet, ContinueRequest, DriverSession, DriverSessionFacets, EditFacet, ExecuteRequest, PlannerFacet, ProbeResult,
   RowsChunk, SessionAdminFacet, StatementOutcome, TransactionFacet,
@@ -7,12 +7,15 @@ import { deriveFeatureStates, isDriverError, raceAbort, sameStatement, transacti
 import type { CellValue, ColumnMetadata, EffectiveCapabilities, FeatureState } from '@dsh-data-center/driver-sdk/wire'
 import { leadingStatement } from '@dsh-data-center/driver-sdk/runtime'
 import { closeClientQuietly, destroyClientStream } from './async-util.ts'
-import { firstKeyword, isWrappableRead, paginateRead, postgresDialect } from './dialect.ts'
+import { firstKeyword, isCursorRead, postgresDialect } from './dialect.ts'
 import { postgresProduct, MIN_SERVER_VERSION } from './manifest.ts'
 import { createSessionAdminFacet } from './admin.ts'
 import { createCatalogFacet } from './catalog.ts'
-import { CANCEL_TIMEOUT_MS, type PostgresClientLike, type PostgresQueryResult, type QueryRunner } from './client.ts'
+import {
+  CANCEL_TIMEOUT_MS, type PostgresClientLike, type PostgresCursorFactory, type PostgresCursorLike, type PostgresQueryResult, type QueryRunner,
+} from './client.ts'
 import { columnsFromFields, decodeCell, encodeCell, postgresQueryTypes } from './codec.ts'
+import { createPgCursor } from './cursor.ts'
 import { postgresEditFacet } from './edit.ts'
 import { cancelledError, classifyError, makeDriverError } from './errors.ts'
 import { createPlannerFacet } from './planner.ts'
@@ -24,15 +27,19 @@ export interface PostgresSessionOptions {
   readonly defaultNamespace?: readonly string[]
   readonly createCancelClient: () => PostgresClientLike
   readonly cancelTimeoutMs?: number
+  /** Test seam: replaces pg-cursor; production always uses the portal implementation. */
+  readonly createCursor?: PostgresCursorFactory
 }
 
-interface PaginationState {
+interface CursorState {
+  /** Statement text the portal was prepared from: what pg_stat_activity reports during a fetch. */
   readonly sql: string
+  /** Page size used when a fetch asks for maxRows <= 0. */
   readonly limit: number
-  offset: number
   readonly columns: readonly ColumnMetadata[]
-  readonly fieldNames: readonly string[]
-  readonly fieldOids: readonly number[]
+  readonly cursor: PostgresCursorLike
+  /** Look-ahead row already read from the portal and not returned yet. */
+  pending: unknown[]
 }
 
 function nonNegativeInt(value: number): number {
@@ -73,13 +80,14 @@ export class PostgresSession implements DriverSession {
   readonly #defaultNamespace: readonly string[]
   readonly #createCancelClient: () => PostgresClientLike
   readonly #cancelTimeoutMs: number
+  readonly #createCursor: PostgresCursorFactory
   #closed = false
   #closePromise: Promise<void> | undefined
   #invalidated = false
   #invalidReason: string | undefined
   #fatalError: unknown
   #inTransaction = false
-  #lastPaginated: PaginationState | undefined
+  #cursor: CursorState | undefined
   #fetching = false
   #cancelInFlight: Promise<void> | undefined
   /** Statements in flight on the backend, oldest first; the head is what the backend is executing. */
@@ -92,16 +100,19 @@ export class PostgresSession implements DriverSession {
     this.#defaultNamespace = options.defaultNamespace === undefined ? [] : [...options.defaultNamespace]
     this.#createCancelClient = options.createCancelClient
     this.#cancelTimeoutMs = options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS
+    this.#createCursor = options.createCursor ?? createPgCursor
     this.continuation = {
       fetch: (request) => this.#fetchContinuation(request),
-      close: async () => { this.#lastPaginated = undefined },
+      close: () => this.#closeCursor(),
     }
     this.transaction = {
       begin: async (signal) => {
+        await this.#closeCursor()
         await this.#rawQuery('BEGIN', [], signal)
         this.#inTransaction = true
       },
       commit: async (signal) => {
+        await this.#closeCursor()
         try {
           await this.#rawQuery('COMMIT', [], signal)
           this.#inTransaction = false
@@ -111,6 +122,7 @@ export class PostgresSession implements DriverSession {
         }
       },
       rollback: async (signal) => {
+        await this.#closeCursor()
         try {
           await this.#rawQuery('ROLLBACK', [], signal)
           this.#inTransaction = false
@@ -168,6 +180,11 @@ export class PostgresSession implements DriverSession {
 
   async #rawQuery(text: string, values: readonly unknown[] = [], signal?: AbortSignal): Promise<PostgresQueryResult> {
     this.#assertUsable()
+    // A suspended portal is the pg client's active query: another client.query() would sit in its
+    // queue until the cursor closes. Refuse instead of deadlocking behind an unread cursor.
+    if (this.#cursor !== undefined) {
+      throw makeDriverError('protocol', 'A result cursor is open on this session; close it before running another statement.', { driverCode: 'DC_CURSOR_ACTIVE', retryable: false })
+    }
     if (signal?.aborted) throw cancelledError()
     this.#active.push(text)
     const release = (): void => { const index = this.#active.indexOf(text); if (index >= 0) this.#active.splice(index, 1) }
@@ -188,29 +205,47 @@ export class PostgresSession implements DriverSession {
     }
   }
 
+  /**
+   * Fetch the next batch from the portal. While the read is in flight the statement is registered
+   * as active so the cancel path can match pg_stat_activity.query (the portal's original SQL).
+   */
+  async #readCursor(cursor: PostgresCursorLike, sql: string, rows: number, signal: AbortSignal): Promise<unknown[][]> {
+    this.#assertUsable()
+    if (signal.aborted) throw cancelledError()
+    this.#active.push(sql)
+    const release = (): void => { const index = this.#active.indexOf(sql); if (index >= 0) this.#active.splice(index, 1) }
+    try {
+      return await raceAbort(cursor.read(rows), signal, {
+        onAbort: () => { void this.cancel('user').catch(() => undefined) },
+        abortedError: () => cancelledError(),
+      })
+    } finally {
+      release()
+    }
+  }
+
+  /** Close the open portal (if any); ReadyForQuery settles whether a transaction is still open. */
+  async #closeCursor(): Promise<void> {
+    const state = this.#cursor
+    if (state === undefined) return
+    this.#cursor = undefined
+    try {
+      await state.cursor.close()
+    } finally {
+      this.#refreshTransaction()
+    }
+  }
+
   async execute(request: ExecuteRequest): Promise<StatementOutcome> {
     this.#assertUsable()
-    this.#lastPaginated = undefined
+    // One cursor per connection: a new statement releases the previous portal before it runs.
+    if (this.#cursor !== undefined) await this.#closeCursor()
     if (request.signal.aborted) throw cancelledError()
     const maxRows = nonNegativeInt(request.maxRows)
-    const offset = nonNegativeInt(request.offset)
-    const params = request.params ?? []
-    if (params.length === 0 && isWrappableRead(request.sql)) {
-      const result = await this.#rawQuery(paginateRead(request.sql, maxRows, offset), [], request.signal)
-      const columns = columnsFromFields(result.fields)
-      const all = this.#decodeRows(result.rows, columns)
-      const hasMore = all.length > maxRows
-      const rows = hasMore ? all.slice(0, maxRows) : all
-      const continuation = hasMore && request.continuable
-      if (continuation) {
-        this.#lastPaginated = {
-          sql: request.sql, limit: maxRows, offset: offset + rows.length, columns,
-          fieldNames: result.fields.map((field) => field.name), fieldOids: result.fields.map((field) => field.dataTypeID),
-        }
-      }
-      return { columns, rows, hasMore, continuation }
+    const values = (request.params ?? []).map((cell) => encodeCell(cell))
+    if (isCursorRead(request.sql)) {
+      return await this.#executeCursor(request.sql, values, maxRows, request.continuable, request.signal)
     }
-    const values = params.map((cell) => encodeCell(cell))
     const result = await this.#rawQuery(request.sql, values, request.signal)
     const columns = columnsFromFields(result.fields)
     const rows = this.#decodeRows(result.rows, columns)
@@ -225,8 +260,36 @@ export class PostgresSession implements DriverSession {
     }
   }
 
+  /**
+   * Run a row-returning read through a named portal. The statement is parsed and bound once and the
+   * server keeps its snapshot and cursor position, so later batches neither re-execute the query nor
+   * skip/duplicate rows when the data changes. maxRows+1 is the look-ahead that detects hasMore.
+   */
+  async #executeCursor(sql: string, values: readonly unknown[], maxRows: number, continuable: boolean, signal: AbortSignal): Promise<StatementOutcome> {
+    const cursor = this.#createCursor(this.#client, sql, values)
+    let rawRows: unknown[][]
+    try {
+      rawRows = await this.#readCursor(cursor, sql, maxRows + 1, signal)
+    } catch (error) {
+      await cursor.close().catch(() => undefined)
+      this.#settleTransaction(sql, false)
+      throw error
+    }
+    this.#settleTransaction(sql, true)
+    const columns = columnsFromFields(cursor.fields)
+    const hasMore = rawRows.length > maxRows
+    const rows = this.#decodeRows(rawRows.slice(0, maxRows), columns)
+    if (!hasMore || !continuable) {
+      // A single page (or a non-continuable request) must not leave the portal open on the wire.
+      try { await cursor.close() } finally { this.#refreshTransaction() }
+      return { columns, rows, hasMore, continuation: false }
+    }
+    this.#cursor = { sql, limit: maxRows, columns, cursor, pending: rawRows[maxRows]! }
+    return { columns, rows, hasMore: true, continuation: true }
+  }
+
   async #fetchContinuation(request: ContinueRequest): Promise<RowsChunk> {
-    const state = this.#lastPaginated
+    const state = this.#cursor
     if (state === undefined) return { rows: [], hasMore: false }
     this.#assertUsable()
     if (request.signal.aborted) throw cancelledError()
@@ -238,21 +301,26 @@ export class PostgresSession implements DriverSession {
       const requested = nonNegativeInt(request.maxRows)
       const limit = requested > 0 ? requested : state.limit
       if (limit <= 0) return { rows: [], hasMore: true }
-      const result = await this.#rawQuery(paginateRead(state.sql, limit, state.offset), [], request.signal)
-      const aligned = result.fields.length === state.columns.length
-        && result.fields.every((field, index) => field.name === state.fieldNames[index] && field.dataTypeID === state.fieldOids[index])
-      if (!aligned) {
-        if (this.#lastPaginated === state) this.#lastPaginated = undefined
-        throw makeDriverError('protocol', 'The continuation query returned different columns; the result cannot be continued.', { driverCode: 'DC_CONTINUATION_COLUMNS', retryable: false })
+      let raw: unknown[][]
+      try {
+        raw = await this.#readCursor(state.cursor, state.sql, limit, request.signal)
+      } catch (error) {
+        // A cancelled or failed fetch kills the portal with the statement; drop it either way.
+        if (this.#cursor === state) this.#cursor = undefined
+        await state.cursor.close().catch(() => undefined)
+        this.#refreshTransaction()
+        throw error
       }
-      const all = this.#decodeRows(result.rows, state.columns)
+      const all = [state.pending, ...raw]
       const hasMore = all.length > limit
-      const rows = hasMore ? all.slice(0, limit) : all
-      if (this.#lastPaginated === state) {
-        if (hasMore) state.offset += rows.length
-        else this.#lastPaginated = undefined
+      const page = hasMore ? all.slice(0, limit) : all
+      if (hasMore) {
+        state.pending = all[limit]!
+      } else {
+        if (this.#cursor === state) this.#cursor = undefined
+        try { await state.cursor.close() } finally { this.#refreshTransaction() }
       }
-      return { rows, hasMore }
+      return { rows: this.#decodeRows(page, state.columns), hasMore }
     } finally {
       this.#fetching = false
     }
@@ -324,7 +392,8 @@ export class PostgresSession implements DriverSession {
   close(): Promise<void> {
     if (this.#closePromise !== undefined) return this.#closePromise
     this.#closed = true
-    this.#lastPaginated = undefined
+    // Ending a client with a suspended portal destroys the socket, which releases the portal too.
+    this.#cursor = undefined
     this.#closePromise = closeClientQuietly(this.#client)
     return this.#closePromise
   }
@@ -332,6 +401,7 @@ export class PostgresSession implements DriverSession {
   async probe(signal: AbortSignal): Promise<ProbeResult> {
     this.#assertUsable()
     if (signal.aborted) throw cancelledError()
+    await this.#closeCursor()
     const result = await this.#rawQuery(PROBE_SQL, [], signal)
     const row = result.rows[0] ?? []
     const rawVersion = textOf(row[0]) ?? ''

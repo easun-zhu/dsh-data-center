@@ -17,7 +17,8 @@
   "scripts": { "build": "node ../../scripts/build-driver.mjs postgres" },
   "dependencies": {
     "@dsh-data-center/driver-sdk": "1.0.0",
-    "pg": "^8.23.1"
+    "pg": "^8.23.1",
+    "pg-cursor": "^2.22.1"
   },
   "peerDependencies": { "zod": "^4" }
 }

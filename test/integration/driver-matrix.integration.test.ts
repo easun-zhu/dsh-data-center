@@ -73,6 +73,33 @@ for (const target of TARGETS) {
       assert.equal(outcome.rows.length, 1)
       assert.equal(firstCellText(outcome), '1')
       assert.equal(outcome.columns.length, 1)
+      if (target.kind === 'postgres') {
+        // result.continue must be a real server-side portal: one execution, look-ahead carried
+        // across pages, and the same session reusable once the cursor is exhausted.
+        const cursorSignal = new AbortController().signal
+        const collected: string[] = []
+        const collect = (rows: readonly (readonly { kind: string; value?: unknown }[])[]): void => {
+          for (const row of rows) collected.push(firstCellText({ rows: [row] }))
+        }
+        const first = await session.execute({
+          sql: 'SELECT g AS n FROM generate_series(1, 5) AS g ORDER BY g',
+          maxRows: 2, fetchSize: 2, offset: 0, continuable: true, signal: cursorSignal,
+        })
+        assert.equal(first.columns.length, 1)
+        assert.equal(first.rows.length, 2)
+        assert.equal(first.hasMore, true)
+        assert.equal(first.continuation, true)
+        collect(first.rows)
+        let hasMore: boolean = first.hasMore
+        while (hasMore) {
+          const chunk = await session.facets.continuation!.fetch({ maxRows: 2, fetchSize: 2, signal: cursorSignal })
+          collect(chunk.rows)
+          hasMore = chunk.hasMore
+        }
+        assert.deepEqual(collected, ['1', '2', '3', '4', '5'])
+        const after = await session.execute({ sql: 'SELECT 2 AS n', maxRows: 10, fetchSize: 10, offset: 0, continuable: false, signal: cursorSignal })
+        assert.equal(firstCellText(after), '2')
+      }
       if (session.facets.catalog !== undefined) {
         const namespaces = await session.facets.catalog.namespaces(new AbortController().signal)
         assert.ok(Array.isArray(namespaces))

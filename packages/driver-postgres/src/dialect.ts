@@ -1,4 +1,4 @@
-/** PostgreSQL identifiers, placeholders, offset pagination and preview-only literal rendering. */
+/** PostgreSQL identifiers, placeholders, cursor-eligible reads and preview-only literal rendering. */
 import type { CellValue, ColumnMetadata, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
 import { leadingKeyword as scanLeadingKeyword, quoteIdentifier as quoteWith, type DialectRuntime, type SqlTriviaSyntax } from '@dsh-data-center/driver-sdk/runtime'
 import { bytesFromBase64Cell } from '@dsh-data-center/driver-sdk/cells'
@@ -43,31 +43,19 @@ export function postgresComparable(column: Pick<ColumnMetadata, 'nativeType' | '
 
 const POSTGRES_TRIVIA: SqlTriviaSyntax = Object.freeze({ lineComments: postgresProduct.authoring.lineComments, blockComments: postgresProduct.authoring.blockComments })
 
-function nonNegativeInteger(value: number): number {
-  if (!Number.isFinite(value) || value <= 0) return 0
-  return Math.min(Math.trunc(value), Number.MAX_SAFE_INTEGER - 1)
-}
-
 /** First keyword after whitespace, comments and leading parentheses, upper-cased. */
 export function firstKeyword(sql: string): string | undefined {
   return scanLeadingKeyword(sql, POSTGRES_TRIVIA, { skipParentheses: true })
 }
 
-/** Only leading SELECT / VALUES / TABLE (without parameters) are safe to wrap and paginate. */
-export function isWrappableRead(sql: string): boolean {
+/**
+ * Leading SELECT / VALUES / TABLE are row-returning reads a server-side portal can own. The SQL is
+ * executed exactly as written (no wrapping), so bound parameters are allowed; WITH is left to the
+ * ordinary path because a data-modifying CTE is not a read.
+ */
+export function isCursorRead(sql: string): boolean {
   const keyword = firstKeyword(sql)
   return keyword === 'SELECT' || keyword === 'VALUES' || keyword === 'TABLE'
-}
-
-/**
- * Wraps a read so the server returns at most limit+1 rows. `limit` is the page size; the extra
- * row is the look-ahead that tells us whether another page exists. Numbers only, never text.
- */
-export function paginateRead(sql: string, limit: number, offset: number): string {
-  const inner = sql.trim().replace(/;+\s*$/, '')
-  const pageSize = nonNegativeInteger(limit)
-  const skip = nonNegativeInteger(offset)
-  return `SELECT * FROM (${inner}) AS "dc_page" LIMIT ${pageSize + 1} OFFSET ${skip}`
 }
 
 function quoteString(text: string): string { return `'${text.replaceAll("'", "''")}'` }
@@ -120,6 +108,5 @@ export const postgresDialect: DialectRuntime = {
   quoteIdentifier,
   qualify: qualifyObject,
   placeholder,
-  paginateRead,
   literal,
 }

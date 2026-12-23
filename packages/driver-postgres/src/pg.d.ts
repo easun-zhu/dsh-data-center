@@ -49,3 +49,17 @@ declare module 'pg' {
     getTypeParser(oid: number, format?: string): (value: string) => unknown
   }
 }
+
+declare module 'pg-cursor' {
+  export interface CursorConfig {
+    rowMode?: 'array'
+    types?: { getTypeParser(oid: number, format?: string): (value: string) => unknown }
+  }
+
+  /** The subset of pg-cursor@2 this DriverPack uses; the portal is submitted via client.query(cursor). */
+  export default class Cursor {
+    constructor(text: string, values?: unknown[], config?: CursorConfig)
+    read(rows: number): Promise<unknown[][]>
+    close(): Promise<void>
+  }
+}

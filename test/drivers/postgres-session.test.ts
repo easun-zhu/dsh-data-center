@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { EventEmitter } from 'node:events'
 import type { ConnectRequest, ContinueRequest, DriverError, ExecuteRequest } from '@dsh-data-center/driver-sdk/runtime'
 import { driverId, productId } from '@dsh-data-center/driver-sdk/wire'
 import { runContractSuite } from '@dsh-data-center/driver-sdk/contract'
 import type { EditBuildRequest, ProductManifest } from '@dsh-data-center/driver-sdk/wire'
-import type { PostgresClientConfig, PostgresClientLike, PostgresQueryConfig, PostgresQueryResult } from '../../packages/driver-postgres/src/client.ts'
+import type {
+  PostgresClientConfig, PostgresClientLike, PostgresCursorFactory, PostgresCursorLike, PostgresQueryConfig, PostgresQueryResult,
+} from '../../packages/driver-postgres/src/client.ts'
 import { createPostgresProductRuntime, parsePostgresOptions, sslOption } from '../../packages/driver-postgres/src/runtime.ts'
 import { PostgresSession } from '../../packages/driver-postgres/src/session.ts'
 import { contribution } from '../../packages/driver-postgres/src/index.ts'
-import { paginateRead } from '../../packages/driver-postgres/src/dialect.ts'
+import { postgresQueryTypes } from '../../packages/driver-postgres/src/codec.ts'
+import { createPgCursor } from '../../packages/driver-postgres/src/cursor.ts'
 
 type Handler = (config: PostgresQueryConfig) => Promise<PostgresQueryResult> | PostgresQueryResult
 
@@ -42,10 +46,44 @@ function result(rows: unknown[][], fields: { name: string; dataTypeID: number }[
 }
 const SIGNAL = new AbortController().signal
 
-function makeSession(client: PostgresClientLike, options: { pid?: number; access?: 'read-only' | 'read-write'; createCancelClient?: () => PostgresClientLike } = {}): PostgresSession {
+/**
+ * An in-memory portal over the FakeClient: the statement is executed once on the first read and
+ * later reads slice the buffered rows. Exercises the session state machine; the pg-cursor adapter
+ * itself is covered by its own test below.
+ */
+function fakeCursorFactory(client: FakeClient, log: string[] = []): PostgresCursorFactory {
+  return (_client, text, values): PostgresCursorLike => {
+    let rows: unknown[][] | undefined
+    let fields: readonly { name: string; dataTypeID: number }[] = []
+    let position = 0
+    let closed = false
+    return {
+      get fields() { return fields },
+      async read(count: number) {
+        if (closed) throw new Error('read after close')
+        log.push(`read:${count}`)
+        if (rows === undefined) {
+          const opened = await client.query({ text, values: [...values], rowMode: 'array', queryMode: 'extended', types: postgresQueryTypes })
+          rows = opened.rows
+          fields = opened.fields
+        }
+        const batch = rows.slice(position, position + count)
+        position += batch.length
+        return batch
+      },
+      async close() { if (!closed) { closed = true; log.push('close') } },
+    }
+  }
+}
+
+function makeSession(
+  client: PostgresClientLike,
+  options: { pid?: number; access?: 'read-only' | 'read-write'; createCancelClient?: () => PostgresClientLike; createCursor?: PostgresCursorFactory } = {},
+): PostgresSession {
   return new PostgresSession({
     client, pid: options.pid ?? 42, access: options.access ?? 'read-write', defaultNamespace: ['public'],
     createCancelClient: options.createCancelClient ?? (() => { throw new Error('no cancel client expected') }),
+    createCursor: options.createCursor ?? (client instanceof FakeClient ? fakeCursorFactory(client) : undefined),
   })
 }
 
@@ -62,20 +100,19 @@ function connectRequest(extra: Partial<ConnectRequest> = {}): ConnectRequest {
   }
 }
 
-test('postgres session execute: plain SELECT is wrapped, capped, decoded and continued by stored offset', async () => {
+test('postgres session execute: a plain SELECT runs once in a server-side portal and continues from the same cursor', async () => {
   const fields = [{ name: 'id', dataTypeID: 23 }, { name: 'big', dataTypeID: 20 }]
   const responses: PostgresQueryResult[] = [
     result([[1, '9007199254740993'], [2, '9007199254740994'], [3, '9007199254740995']], fields),
-    result([[3, '9007199254740995']], fields),
   ]
   const client = new FakeClient(() => {
     const next = responses.shift()
-    if (next === undefined) throw new Error('unexpected extra query')
+    if (next === undefined) throw new Error('continuing must not re-execute the statement')
     return next
   })
   const session = makeSession(client)
   const outcome = await session.execute(executeRequest('SELECT id, big FROM big', { maxRows: 2 }))
-  assert.equal(client.queries[0]!.text, 'SELECT * FROM (SELECT id, big FROM big) AS "dc_page" LIMIT 3 OFFSET 0')
+  assert.equal(client.queries[0]!.text, 'SELECT id, big FROM big', 'the portal executes the statement as written')
   assert.equal(client.queries[0]!.rowMode, 'array')
   assert.equal(client.queries[0]!.queryMode, 'extended')
   assert.deepEqual(client.queries[0]!.values, [])
@@ -89,35 +126,179 @@ test('postgres session execute: plain SELECT is wrapped, capped, decoded and con
   assert.equal(outcome.continuation, true)
 
   const more: Awaited<ReturnType<PostgresSession['continuation']['fetch']>> = await session.continuation.fetch({ maxRows: 2, fetchSize: 2, signal: SIGNAL })
-  assert.equal(client.queries[1]!.text, 'SELECT * FROM (SELECT id, big FROM big) AS "dc_page" LIMIT 3 OFFSET 2')
   assert.equal(more.rows.length, 1)
   assert.equal(more.hasMore, false)
   assert.deepEqual(more.rows[0], [{ kind: 'number', value: 3 }, { kind: 'int64', value: '9007199254740995' }])
   const exhausted = await session.continuation.fetch({ maxRows: 2, fetchSize: 2, signal: SIGNAL })
   assert.deepEqual(exhausted, { rows: [], hasMore: false })
-  assert.equal(client.queries.length, 2)
+  assert.equal(client.queries.length, 1)
+  await session.continuation.close()
   await session.continuation.close()
   await session.close()
 })
 
-test('postgres session execute: request.offset is used, subsequent fetch honours request.maxRows, column drift is rejected', async () => {
+test('postgres session cursor: each fetch honours its own maxRows, look-ahead survives uneven pages and offset never rewrites SQL', async () => {
   const fields = [{ name: 'id', dataTypeID: 23 }]
-  const responses = [result([[6], [7], [8]], fields), result([[8], [9]], fields)]
-  const client = new FakeClient(() => responses.shift()!)
-  const session = makeSession(client)
-  const first = await session.execute(executeRequest('SELECT id FROM t', { maxRows: 2, offset: 5 }))
-  assert.equal(client.queries[0]!.text, 'SELECT * FROM (SELECT id FROM t) AS "dc_page" LIMIT 3 OFFSET 5')
+  const client = new FakeClient((config) => {
+    assert.equal(config.text, 'SELECT id FROM t')
+    return result([[1], [2], [3], [4], [5], [6], [7], [8]], fields)
+  })
+  const log: string[] = []
+  const session = makeSession(client, { createCursor: fakeCursorFactory(client, log) })
+  const first = await session.execute(executeRequest('SELECT id FROM t', { maxRows: 3, offset: 5 }))
+  assert.equal(client.queries[0]!.text, 'SELECT id FROM t', 'cursor mode has no LIMIT/OFFSET wrapper, and offset is ignored like the other cursor drivers')
+  assert.deepEqual(first.rows, [[{ kind: 'number', value: 1 }], [{ kind: 'number', value: 2 }], [{ kind: 'number', value: 3 }]])
   assert.equal(first.hasMore, true)
-  const next = await session.continuation.fetch({ maxRows: 1, fetchSize: 1, signal: SIGNAL } satisfies ContinueRequest)
-  assert.equal(client.queries[1]!.text, 'SELECT * FROM (SELECT id FROM t) AS "dc_page" LIMIT 2 OFFSET 7')
-  assert.deepEqual(next.rows, [[{ kind: 'number', value: 8 }]])
-  assert.equal(next.hasMore, true)
-  // A later fetch whose column list changed must not silently return misaligned rows.
-  responses.push(result([[9]], [{ name: 'other', dataTypeID: 25 }]))
-  await assert.rejects(() => session.continuation.fetch({ maxRows: 1, fetchSize: 1, signal: SIGNAL }),
-    (error: unknown) => (error as DriverError).driverCode === 'DC_CONTINUATION_COLUMNS')
+  const one = await session.continuation.fetch({ maxRows: 1, fetchSize: 1, signal: SIGNAL } satisfies ContinueRequest)
+  assert.deepEqual(one.rows, [[{ kind: 'number', value: 4 }]])
+  assert.equal(one.hasMore, true)
+  const rest = await session.continuation.fetch({ maxRows: 4, fetchSize: 4, signal: SIGNAL })
+  assert.deepEqual(rest.rows, [[{ kind: 'number', value: 5 }], [{ kind: 'number', value: 6 }], [{ kind: 'number', value: 7 }], [{ kind: 'number', value: 8 }]])
+  assert.equal(rest.hasMore, false)
+  assert.equal(client.queries.length, 1, 'all batches came from one execution of the portal')
+  assert.deepEqual(log, ['read:4', 'read:1', 'read:4', 'close'])
   await session.continuation.close()
   await session.close()
+})
+
+test('postgres session cursor: bound parameters ride the same portal and can continue', async () => {
+  const fields = [{ name: 'id', dataTypeID: 23 }]
+  const client = new FakeClient((config) => {
+    assert.equal(config.text, 'SELECT id FROM t WHERE id >= $1')
+    assert.deepEqual(config.values, ['7'])
+    return result([[7], [8], [9]], fields)
+  })
+  const session = makeSession(client)
+  const first = await session.execute(executeRequest('SELECT id FROM t WHERE id >= $1', { maxRows: 1, params: [{ kind: 'int64', value: '7' }] }))
+  assert.deepEqual(first.rows, [[{ kind: 'number', value: 7 }]])
+  assert.equal(first.hasMore, true)
+  assert.equal(first.continuation, true)
+  const more = await session.continuation.fetch({ maxRows: 2, fetchSize: 2, signal: SIGNAL })
+  assert.deepEqual(more.rows, [[{ kind: 'number', value: 8 }], [{ kind: 'number', value: 9 }]])
+  assert.equal(more.hasMore, false)
+  assert.equal(client.queries.length, 1)
+  await session.close()
+})
+
+test('postgres session cursor: one page and abandoned cursors close their portal; other SQL cannot queue behind an open cursor', async () => {
+  const fields = [{ name: 'id', dataTypeID: 23 }]
+  const client = new FakeClient(() => result([[1], [2], [3]], fields))
+  const log: string[] = []
+  const session = makeSession(client, { createCursor: fakeCursorFactory(client, log) })
+  const page = await session.execute(executeRequest('SELECT id FROM t', { maxRows: 2, continuable: false }))
+  assert.equal(page.hasMore, true)
+  assert.equal(page.continuation, false)
+  assert.deepEqual(log, ['read:3', 'close'], 'a non-continuable read releases the portal immediately')
+
+  log.length = 0
+  const open = await session.execute(executeRequest('SELECT id FROM t', { maxRows: 1 }))
+  assert.equal(open.continuation, true)
+  assert.deepEqual(log, ['read:2'])
+  await assert.rejects(() => session.catalog.namespaces(SIGNAL),
+    (error: unknown) => (error as DriverError).driverCode === 'DC_CURSOR_ACTIVE')
+
+  // Transaction control and a new execute both release the suspended portal before running SQL.
+  await session.transaction.rollback(SIGNAL)
+  assert.deepEqual(log, ['read:2', 'close'])
+  assert.equal(client.queries.at(-1)!.text, 'ROLLBACK')
+
+  log.length = 0
+  const first = await session.execute(executeRequest('SELECT id FROM t', { maxRows: 1 }))
+  assert.equal(first.continuation, true)
+  const next = await session.execute(executeRequest('SELECT id FROM t', { maxRows: 1 }))
+  assert.equal(next.continuation, true)
+  assert.deepEqual(log, ['read:2', 'close', 'read:2'])
+  await session.continuation.close()
+  assert.deepEqual(log, ['read:2', 'close', 'read:2', 'close'])
+  await session.close()
+})
+
+interface PgCursorInternals {
+  submit(connection: unknown): void
+  handleRowDescription(message: unknown): void
+  handleDataRow(message: unknown): void
+  handlePortalSuspended(): void
+  handleCommandComplete(message: unknown): void
+  handleReadyForQuery(): void
+}
+
+test('postgres cursor adapter: pg-cursor opens one named portal, fetches batches through it and closes it on the wire', async () => {
+  const wireRows = [['1'], ['2'], ['3'], ['4'], ['5']]
+  const descriptors = [{ name: 'id', tableID: 0, columnID: 1, dataTypeID: 23, dataTypeSize: 4, dataTypeModifier: -1, format: 'text' }]
+  const open = () => {
+    const emitter = new EventEmitter()
+    const messages: string[] = []
+    let cursor: PgCursorInternals | undefined
+    let position = 0
+    let described = false
+    let portalName = ''
+    let parsedText = ''
+    let boundValues: unknown[] | null = null
+    // This stands in for pg.Client + pg's Connection: it feeds protocol messages straight into the Cursor.
+    const connection = Object.assign(emitter, {
+      parse(message: { text: string }) { messages.push('parse'); parsedText = message.text },
+      bind(message: { portal: string; values: unknown[] | null }) { messages.push('bind'); portalName = message.portal; boundValues = message.values },
+      describe(message: { type: string; name: string }) { messages.push('describe'); assert.equal(message.name, portalName) },
+      flush() { messages.push('flush') },
+      execute(message: { portal: string; rows: number }) {
+        messages.push(`execute:${message.rows}`)
+        assert.equal(message.portal, portalName)
+        queueMicrotask(() => {
+          if (!described) {
+            described = true
+            cursor!.handleRowDescription({ fields: descriptors })
+            emitter.emit('rowDescription', { fields: descriptors })
+          }
+          const batch = wireRows.slice(position, position + message.rows)
+          position += batch.length
+          for (const row of batch) cursor!.handleDataRow({ fields: row })
+          if (position < wireRows.length) {
+            cursor!.handlePortalSuspended()
+          } else {
+            cursor!.handleCommandComplete({ text: `SELECT ${wireRows.length}` })
+            cursor!.handleReadyForQuery()
+          }
+        })
+      },
+      close(message: { type: string; name: string }) { messages.push(`close:${message.name}`) },
+      sync() { messages.push('sync'); queueMicrotask(() => emitter.emit('readyForQuery')) },
+    })
+    const client = {
+      query(query: unknown) {
+        cursor = query as PgCursorInternals
+        cursor.submit(connection)
+        return query
+      },
+    } as unknown as PostgresClientLike
+    const handle = createPgCursor(client, 'SELECT id FROM t WHERE id > $1', ['0'])
+    return { handle, messages, state: () => ({ cursor, parsedText, boundValues, portalName }) }
+  }
+
+  const first = open()
+  assert.deepEqual(await first.handle.read(2), [[1], [2]])
+  assert.deepEqual(first.handle.fields.map((field) => [field.name, field.dataTypeID]), [['id', 23]])
+  assert.deepEqual(await first.handle.read(2), [[3], [4]])
+  assert.deepEqual(await first.handle.read(2), [[5]])
+  const state = first.state()
+  assert.ok(state.cursor !== undefined)
+  assert.equal(state.parsedText, 'SELECT id FROM t WHERE id > $1')
+  assert.deepEqual(state.boundValues, ['0'])
+  assert.deepEqual(first.messages, [
+    'parse', 'bind', 'describe', 'flush', 'execute:2', 'flush', 'execute:2', 'flush', 'execute:2', 'flush',
+    `close:${state.portalName}`, 'sync',
+  ], 'one Parse/Bind opens the portal; every batch is an Execute on the same portal')
+  await first.handle.close()
+  assert.equal(first.messages.filter((message) => message === 'sync').length, 1, 'an exhausted cursor closes on CommandComplete without extra traffic')
+
+  const early = open()
+  assert.deepEqual(await early.handle.read(1), [[1]])
+  assert.equal(early.messages.some((message) => message.startsWith('close:')), false, 'the portal stays open while rows remain')
+  await early.handle.close()
+  const earlyState = early.state()
+  assert.ok(early.messages.includes(`close:${earlyState.portalName}`))
+  assert.ok(early.messages.includes('sync'))
+  await early.handle.close()
+  assert.equal(early.messages.filter((message) => message.startsWith('close:')).length, 1, 'closing an already closed cursor is a no-op')
 })
 
 test('postgres session execute: non-wrappable SQL, bound parameters, DML results and non-continuable reads', async () => {
@@ -159,7 +340,7 @@ test('postgres session execute: non-wrappable SQL, bound parameters, DML results
   assert.equal(explain.outcome.rows.length, 1)
 
   const notContinuable = await run('SELECT * FROM big', result([[1], [2], [3]], [{ name: 'id', dataTypeID: 23 }]), { maxRows: 2, continuable: false })
-  assert.equal(notContinuable.calls[0]!.text, 'SELECT * FROM (SELECT * FROM big) AS "dc_page" LIMIT 3 OFFSET 0')
+  assert.equal(notContinuable.calls[0]!.text, 'SELECT * FROM big')
   assert.equal(notContinuable.outcome.rows.length, 2)
   assert.equal(notContinuable.outcome.hasMore, true)
   assert.equal(notContinuable.outcome.continuation, false)
@@ -234,7 +415,7 @@ test('postgres cancel: second client calls pg_cancel_backend(pid), repeats are s
   const badPrimary = new FakeClient()
   const badRunning = new FakeClient(() => new Promise<PostgresQueryResult>(() => undefined))
   // The server reports the wrapped statement the session actually sent for a plain read.
-  const bad = makeSession(badRunning, { createCancelClient: () => scriptedKiller(paginateRead('SELECT pg_sleep(10)', 10, 0), false) })
+  const bad = makeSession(badRunning, { createCancelClient: () => scriptedKiller('SELECT pg_sleep(10)', false) })
   const badPending = bad.execute(executeRequest('SELECT pg_sleep(10)'))
   await new Promise<void>((resolve) => setImmediate(resolve))
   await bad.cancel('user')
@@ -259,7 +440,7 @@ function scriptedKiller(runningQuery: string | null, confirmed: boolean = true):
 
 test('postgres cancel: aborting an in-flight execute rejects promptly and asks the cancel connection to stop the backend', async () => {
   const primary = new FakeClient(() => new Promise<PostgresQueryResult>(() => undefined))
-  const killer = scriptedKiller(paginateRead('SELECT pg_sleep(10)', 10, 0))
+  const killer = scriptedKiller('SELECT pg_sleep(10)')
   const session = makeSession(primary, { createCancelClient: () => killer })
   const controller = new AbortController()
   const pending = session.execute(executeRequest('SELECT pg_sleep(10)', { signal: controller.signal }))
@@ -305,7 +486,7 @@ test('postgres probe: version, escape fact, read-only enforcement and feature ga
   assert.equal(ready.facts.version, 'PostgreSQL 17.2 on x86_64')
   assert.equal(ready.facts.currentSchema, 'public')
   assert.equal(ready.features['query.execute']?.state, 'supported')
-  assert.deepEqual(ready.features['result.continue'], { state: 'supported', limits: { mode: 'offset', stableOrderRequired: false } })
+  assert.deepEqual(ready.features['result.continue'], { state: 'supported', limits: { mode: 'cursor' } })
   assert.equal(ready.features['catalog.browse']?.state, 'supported')
   assert.equal(ready.features['planner.analyze']?.state, 'supported')
   assert.equal(ready.features['data.edit']?.state, 'unavailable')

@@ -28,6 +28,20 @@ export interface PostgresClientLike {
   readonly processID?: number | null
 }
 
+/** One server-side portal: the statement is parsed and bound once, then fetched in batches. */
+export interface PostgresCursorLike {
+  /** Column metadata from the portal's RowDescription; valid after the first read resolves. */
+  readonly fields: readonly PostgresField[]
+  read(rows: number): Promise<unknown[][]>
+  /** Idempotent; an exhausted cursor closes immediately. */
+  close(): Promise<void>
+}
+
+/** Test seam: replaces pg-cursor without touching the session state machine. */
+export type PostgresCursorFactory = (
+  client: PostgresClientLike, text: string, values: readonly unknown[],
+) => PostgresCursorLike
+
 export interface PostgresClientConfig {
   readonly host: string
   readonly port: number

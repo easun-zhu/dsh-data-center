@@ -28,7 +28,7 @@ const fields: readonly FieldSpec[] = [
 const features: Readonly<Record<string, DeclaredFeature>> = {
   'query.execute': { available: true },
   'query.cancel': { available: true, limits: { mode: 'protocol' } },
-  'result.continue': { available: true, limits: { mode: 'offset', stableOrderRequired: false } },
+  'result.continue': { available: true, limits: { mode: 'cursor' } },
   'transaction.managed': { available: true },
   'catalog.browse': { available: true, minServerVersion: MIN_SERVER_VERSION },
   'catalog.ddl': { available: true, minServerVersion: MIN_SERVER_VERSION },

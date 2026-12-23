@@ -11,7 +11,7 @@ import {
   postgresQueryTypes,
 } from '../../packages/driver-postgres/src/codec.ts'
 import {
-  firstKeyword, isWrappableRead, literal, paginateRead, pgArrayLiteralFromCells, postgresComparable, postgresDialect, quoteIdentifier,
+  firstKeyword, isCursorRead, literal, pgArrayLiteralFromCells, postgresComparable, postgresDialect, quoteIdentifier,
 } from '../../packages/driver-postgres/src/dialect.ts'
 import { buildEditPlan, postgresEditFacet } from '../../packages/driver-postgres/src/edit.ts'
 import { classifyError, makeDriverError } from '../../packages/driver-postgres/src/errors.ts'
@@ -49,7 +49,7 @@ test('postgres manifest: apiVersion 2, product fields, Chinese labels and known 
     if (id !== 'query.execute' && id !== 'query.cancel' && id !== 'result.continue' && id !== 'transaction.managed') assert.equal(feature.minServerVersion, '12', id)
   }
   assert.deepEqual(product.features['query.cancel'], { available: true, limits: { mode: 'protocol' } })
-  assert.deepEqual(product.features['result.continue'], { available: true, limits: { mode: 'offset', stableOrderRequired: false } })
+  assert.deepEqual(product.features['result.continue'], { available: true, limits: { mode: 'cursor' } })
   assert.deepEqual(product.namespaces, [{ key: 'schema', label: { zh: '模式', en: 'Schema' } }])
   assert.deepEqual(product.secretSlots.map((slot) => [slot.key, slot.required]), [['password', false]])
 
@@ -112,9 +112,9 @@ test('postgres plugin entry: injects dataCenterDrivers, registers through ctx.ef
   const patch = readFileSync(new URL('../../packages/driver-postgres/cordis.patch.yml', import.meta.url), 'utf8')
   assert.match(patch, /id:\s*dc-driver-postgres/)
   assert.match(patch, /name:\s*['"]?@dsh-data-center\/driver-postgres['"]?/)
-  const runtime = await plugin.contribution.load('postgres') as { connect: unknown; dialect: { paginateRead: unknown } }
+  const runtime = await plugin.contribution.load('postgres') as { connect: unknown; dialect: { paginateRead?: unknown } }
   assert.equal(typeof runtime.connect, 'function')
-  assert.equal(typeof runtime.dialect.paginateRead, 'function')
+  assert.equal(runtime.dialect.paginateRead, undefined, 'PostgreSQL continues with a server-side cursor and never re-queries by offset')
   await assert.rejects(() => plugin.contribution.load('mysql'))
 })
 
@@ -220,22 +220,21 @@ test('postgres value codec: encode binds canonical values as lossless driver par
   assert.equal(pgArrayLiteralFromCells([intCell('1'), { kind: 'array', value: [textCell('x')] }]), '{"1",{"x"}}')
 })
 
-test('postgres dialect: identifiers, placeholders, pagination wrapping and safe preview literals', () => {
+test('postgres dialect: identifiers, placeholders, cursor-eligible reads and safe preview literals', () => {
   assert.equal(quoteIdentifier('a"b'), '"a""b"')
   assert.equal(postgresDialect.qualify({ namespace: ['s"1'], name: 't' }), '"s""1"."t"')
   assert.equal(postgresDialect.qualify({ namespace: [], name: 't' }), '"t"')
   assert.equal(postgresDialect.placeholder(3), '$3')
   assert.throws(() => postgresDialect.placeholder(0))
-  assert.equal(paginateRead('SELECT 1;', 10, 20), 'SELECT * FROM (SELECT 1) AS "dc_page" LIMIT 11 OFFSET 20')
-  assert.equal(paginateRead('VALUES (1), (2)', 0, -5), 'SELECT * FROM (VALUES (1), (2)) AS "dc_page" LIMIT 1 OFFSET 0')
+  assert.equal(postgresDialect.paginateRead, undefined, 'a cursor product exposes no offset pagination hook')
   assert.equal(firstKeyword(' -- comment\n /* outer /* inner */ end */ ( SELECT 1'), 'SELECT')
-  assert.equal(isWrappableRead('SELECT 1'), true)
-  assert.equal(isWrappableRead('VALUES (1)'), true)
-  assert.equal(isWrappableRead('TABLE foo'), true)
-  assert.equal(isWrappableRead('WITH x AS (SELECT 1) SELECT * FROM x'), false)
-  assert.equal(isWrappableRead('EXPLAIN SELECT 1'), false)
-  assert.equal(isWrappableRead('SHOW server_version'), false)
-  assert.equal(isWrappableRead('INSERT INTO t VALUES (1) RETURNING *'), false)
+  assert.equal(isCursorRead('SELECT 1'), true)
+  assert.equal(isCursorRead('VALUES (1)'), true)
+  assert.equal(isCursorRead('TABLE foo'), true)
+  assert.equal(isCursorRead('WITH x AS (SELECT 1) SELECT * FROM x'), false)
+  assert.equal(isCursorRead('EXPLAIN SELECT 1'), false)
+  assert.equal(isCursorRead('SHOW server_version'), false)
+  assert.equal(isCursorRead('INSERT INTO t VALUES (1) RETURNING *'), false)
 
   assert.equal(literal({ kind: 'null' }), 'NULL')
   assert.equal(literal({ kind: 'bool', value: false }), 'FALSE')
