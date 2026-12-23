@@ -43,7 +43,8 @@ export const connectionSessionViewSchema = z.object({
   lastUsedAt: z.number(), expiresAt: z.number(), busy: z.boolean(),
 }) as unknown as z.ZodType<T.ConnectionSessionView>
 export const connectionSaveInputSchema = z.object({
-  id: z.string().min(1).optional(), name: z.string().trim().min(1).max(120), driverId: z.string().min(1),
+  id: z.string().min(1).optional(), expectedRevision: z.number().int().nonnegative().optional(),
+  name: z.string().trim().min(1).max(120), driverId: z.string().min(1),
   productId: z.string().min(1), options: jsonObjectSchema, readOnly: z.boolean(), environment: z.string().max(60).optional(),
   color: connectionColorSchema.optional(), secrets: z.record(z.string(), z.string()).optional(),
   clearSecrets: z.array(z.string()).optional(), secretBindings: z.record(z.string(), secretBindingSchema).optional(),
@@ -318,6 +319,54 @@ export const artifactChunkSchema = z.object({
   artifact: taskArtifactRawSchema, offset: z.number(), nextOffset: z.number(), done: z.boolean(), base64: z.string(),
 }) as unknown as z.ZodType<T.ArtifactChunk>
 export const downloadArtifactRequestSchema = z.object({ artifactId: z.string(), offset: z.number().int().nonnegative().optional() }) as unknown as z.ZodType<T.DownloadArtifactRequest>
+
+/* durable control plane */
+const outboxRecordBaseSchema = z.object({
+  schemaVersion: z.literal(1), seq: z.number().int().positive(), at: z.number(), attempts: z.number().int().nonnegative(),
+  nextAttemptAt: z.number().optional(), lastError: z.string().optional(),
+})
+export const controlOutboxEventSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('connection.saved'), connectionId: z.string(), revision: z.number().int().positive(),
+    obsoleteCredentialKeys: z.array(z.string()),
+  }),
+  z.object({
+    type: z.literal('connection.deleted'), connectionId: z.string(), credentialKeys: z.array(z.string()),
+  }),
+  z.object({ type: z.literal('credential.changed'), subject: z.string(), reference: z.boolean() }),
+  z.object({ type: z.literal('binding.changed'), sessionId: z.string(), revision: z.number().int().nonnegative() }),
+  z.object({ type: z.literal('policy.changed'), revision: z.number().int().nonnegative() }),
+  z.object({ type: z.literal('catalog.invalidated'), connectionId: z.string() }),
+  z.object({ type: z.literal('run.terminal'), snapshot: runSnapshotSchema }),
+  z.object({ type: z.literal('task.terminal'), task: taskViewSchema }),
+]) as unknown as z.ZodType<T.ControlOutboxEvent>
+export const controlOutboxRecordSchema = z.object({
+  ...outboxRecordBaseSchema.shape, event: controlOutboxEventSchema,
+}) as unknown as z.ZodType<T.ControlOutboxRecord>
+export const workspaceOutboxRecordSchema = z.object({
+  ...outboxRecordBaseSchema.shape,
+  event: z.object({
+    type: z.literal('workspace.changed'), documentRevision: z.number().int().nonnegative().optional(),
+    preferencesRevision: z.number().int().nonnegative().optional(),
+  }),
+}) as unknown as z.ZodType<T.WorkspaceOutboxRecord>
+export const sessionBindingSetRecordSchema = z.object({
+  schemaVersion: z.literal(1), sessionId: z.string().min(1), revision: z.number().int().nonnegative(), updatedAt: z.number(),
+  bindings: z.array(sessionBindingRecordSchema),
+}) as unknown as z.ZodType<T.SessionBindingSetRecord>
+export const controlStateSchema = z.object({
+  schemaVersion: z.literal(2), connections: z.record(z.string(), connectionRecordSchema), policy: aiPolicySchema,
+  bindings: z.record(z.string(), sessionBindingSetRecordSchema), outbox: z.array(controlOutboxRecordSchema),
+  nextOutboxSeq: z.number().int().positive(),
+}) as unknown as z.ZodType<T.ControlStateRecord>
+const workspaceAggregateSchema = <V>(value: z.ZodType<V>) => z.object({
+  schemaVersion: z.literal(1), revision: z.number().int().nonnegative(), updatedAt: z.number(), value,
+})
+export const workspaceStateSchema = z.object({
+  schemaVersion: z.literal(2), document: workspaceAggregateSchema(workspaceDocumentSchema),
+  preferences: workspaceAggregateSchema(workspacePreferencesSchema), outbox: z.array(workspaceOutboxRecordSchema),
+  nextOutboxSeq: z.number().int().positive(),
+}) as unknown as z.ZodType<T.WorkspaceStateRecord>
 
 /* observability */
 export const metricsSnapshotSchema = z.object({

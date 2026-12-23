@@ -68,7 +68,7 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
     connectConnection(_caller, connectionId, expectedRevision) { return connectionSessions.connect(connectionId, expectedRevision) },
     disconnectConnection(_caller, connectionId) { return kernel.disconnectConnection(connectionId) },
     saveConnection(_caller, input) { return connectionService.save(input) },
-    deleteConnection(_caller, connectionId) { return connectionService.delete(connectionId) },
+    deleteConnection(_caller, connectionId, expectedRevision) { return connectionService.delete(connectionId, expectedRevision) },
     testConnection(_caller, input) { return connectionService.test(input) },
     exportConnections() { return connectionService.exportConnections() },
     importConnections(_caller, file, options) { return connectionService.importConnections(file, options) },
@@ -97,11 +97,7 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
     beginTransaction(caller, request) {
       return transactions.begin(request.target, actor(caller))
     },
-    async commitTransaction(caller, ref) {
-      const view = await transactions.commit(ref.transactionId, actor(caller))
-      if (view.state === 'disposed') catalogService.invalidateConnection(view.target.connectionId)
-      return view
-    },
+    commitTransaction(caller, ref) { return transactions.commit(ref.transactionId, actor(caller)) },
     rollbackTransaction(caller, ref) { return transactions.rollback(ref.transactionId, actor(caller)) },
     async listTransactions(caller) { return transactions.list(actor(caller)) },
     watchTransactions(caller, afterSeq, signal) { return transactions.watch(afterSeq, signal, actor(caller)) },
@@ -116,7 +112,7 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
     deleteHistory(_caller, id) { return preferences.deleteHistory(id) },
     clearHistory() { return preferences.clearHistory() },
     aiPolicy() { return policy.get() },
-    updateAiPolicy(_caller, patch) { return policy.update(patch) },
+    updateAiPolicy(_caller, patch, expectedRevision) { return policy.update(patch, expectedRevision) },
 
     async listSessionBindings(_caller, sessionId) { return bindings.list(sessionId) },
     bindSession(_caller, input) { return bindings.bind(input) },

@@ -17,6 +17,7 @@
  *   R11 cordis Service subclasses declare no `#private` member (cordis calls their methods with a Proxy `this`)
  *   R12 raw DriverSession/facet types stay inside SessionRuntime's private adapter files
  *   R13 query use cases cross QueryRuntimePort instead of coordinating individual runtime managers
+ *   R14 runtime/application terminal and change side effects use the durable outbox, never hooks
  */
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
@@ -111,6 +112,15 @@ const QUERY_RUNTIME_MANAGERS = /\b(?:ExecutionSupervisor|ResultStore|ResultSourc
 for (const file of [`${core}/host/application/query.ts`, `${core}/host/agent-tools.ts`]) {
   if (QUERY_RUNTIME_MANAGERS.test(stripComments(read(file)))) {
     problems.push(`${show(file)}: query use cases must go through QueryRuntimePort, not coordinate runtime managers directly`)
+  }
+}
+
+// ---- R14: terminal/change side effects cannot return to fire-and-forget hook properties -------
+const FIRE_AND_FORGET_HOOK = /\b(?:onTerminal|onChanged)\b/
+for (const file of files(`${core}/host`)) {
+  if (isGenerated(file)) continue
+  if (FIRE_AND_FORGET_HOOK.test(stripComments(read(file)))) {
+    problems.push(`${show(file)}: terminal/change side effects must use the durable outbox and TerminalProcessor, not a callback hook`)
   }
 }
 for (const file of files(`${core}/shared`)) {

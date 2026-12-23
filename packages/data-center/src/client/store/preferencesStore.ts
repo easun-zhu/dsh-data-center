@@ -119,7 +119,9 @@ export function createPreferencesStore(deps: PreferencesStoreDependencies): Pref
     savePatch: (patch, failureLabel = t('设置保存失败')) => write(patch, failureLabel),
     savePolicy: (patch) => enqueue(async () => {
       try {
-        const policy = await deps.api.updateAiPolicy(patch)
+        const current = state.get().policy
+        if (current === undefined) return undefined
+        const policy = await deps.api.updateAiPolicy(patch, current.revision)
         state.update((current) => ({ ...current, policy, configError: undefined }))
         return policy
       } catch (cause) {

@@ -13,6 +13,8 @@ import { DomainError, driverFailure, errorMessage } from '../errors.ts'
 import { assertOwner, ownerKey, sameOwner } from '../ownership.ts'
 import type { RuntimeConfig } from '../config.ts'
 import type { RuntimeEnvironment } from './environment.ts'
+import { EventJournal } from './event-journal.ts'
+import type { TerminalSink } from '../terminal-processor.ts'
 import type { FenceReason, Lease, ResolvedConnection } from './lease-table.ts'
 import type { SessionRuntime } from './session-runtime.ts'
 
@@ -75,26 +77,27 @@ export class TransactionManager {
   /** begin() calls in flight per owner; a concurrent request for another target is a conflict. */
   readonly #opening = new Map<string, { readonly generationId: string; readonly promise: Promise<TransactionView> }>()
   /** Ordered journal of every state change (begin, settle, idle rollback, lost); replayed by watchers. */
-  readonly #journal: TransactionEvent[] = []
+  readonly #journal: EventJournal<TransactionEvent>
   readonly #journalOwners = new Map<TransactionId, OwnerRef>()
-  readonly #watchers = new Set<() => void>()
-  #nextSeq = 1
   readonly #sessionRuntime: SessionRuntime
   readonly #config: () => RuntimeConfig
   readonly #now: () => number
   readonly #logger: { warn?(message: string): void }
   readonly #scheduler: RuntimeEnvironment['scheduler']
   readonly #ids: RuntimeEnvironment['ids']
+  readonly #terminals: TerminalSink
   #closed = false
   #failureCount = 0
 
-  constructor(sessionRuntime: SessionRuntime, config: () => RuntimeConfig, environment: RuntimeEnvironment) {
+  constructor(sessionRuntime: SessionRuntime, config: () => RuntimeConfig, environment: RuntimeEnvironment, terminals: TerminalSink) {
     this.#sessionRuntime = sessionRuntime
     this.#config = config
     this.#logger = environment.logger
     this.#now = () => environment.clock.now()
     this.#scheduler = environment.scheduler
     this.#ids = environment.ids
+    this.#terminals = terminals
+    this.#journal = new EventJournal(() => this.#now())
   }
 
   list(requester?: OwnerRef): readonly TransactionView[] {
@@ -117,25 +120,20 @@ export class TransactionManager {
   }
 
   #emit(entry: TransactionEntry, action: TransactionEvent['action'], error?: RunFailure): void {
-    const event: TransactionEvent = {
-      seq: this.#nextSeq++, at: this.#now(), type: 'tx/state', transactionId: entry.id, state: entry.state, action,
+    const input = {
+      type: 'tx/state' as const, transactionId: entry.id, state: entry.state, action,
       ...(error === undefined ? {} : { error }),
     }
-    this.#journal.push(event)
     this.#journalOwners.set(entry.id, entry.owner)
-    while (this.#journal.length > this.#config().query.eventLogEntries) {
-      const dropped = this.#journal.shift()
-      if (dropped !== undefined && !this.#journal.some((candidate) => candidate.transactionId === dropped.transactionId)) {
-        this.#journalOwners.delete(dropped.transactionId)
-      }
-    }
-    for (const wake of this.#watchers) wake()
+    this.#journal.append(
+      (seq, at) => ({ ...input, seq, at }),
+      { maxEntries: this.#config().query.eventLogEntries },
+    )
   }
 
   /** Events after `afterSeq`; `resyncRequired` when that position was already evicted (reconcile with list()). */
   status(afterSeq = 0): { readonly events: readonly TransactionEvent[]; readonly minSeq: number; readonly nextSeq: number; readonly resyncRequired: boolean } {
-    const minSeq = this.#journal[0]?.seq ?? this.#nextSeq
-    return { events: this.#journal.filter((event) => event.seq > afterSeq), minSeq, nextSeq: this.#nextSeq, resyncRequired: afterSeq < minSeq - 1 }
+    return this.#journal.read(afterSeq)
   }
 
   /** Replays the journal from `afterSeq`, then follows live changes until `signal` aborts or the manager closes. */
@@ -147,14 +145,8 @@ export class TransactionManager {
         // Subscribe before reading the journal. A wake that arrives while events are being
         // yielded (or between the status read and the await) is remembered by this promise,
         // and the next iteration always re-reads the journal instead of waiting on old state.
-        let wake!: () => void
-        const notified = new Promise<void>((resolve) => {
-          wake = (): void => { this.#watchers.delete(wake); signal.removeEventListener('abort', wake); resolve() }
-          this.#watchers.add(wake)
-          signal.addEventListener('abort', wake, { once: true })
-        })
-        const stop = (): void => { this.#watchers.delete(wake); signal.removeEventListener('abort', wake) }
-        cleanup = stop
+        const waiter = this.#journal.wait(signal)
+        cleanup = waiter.cancel
         try {
           const status = this.status(cursor)
           if (status.resyncRequired) throw new DomainError('database/events-resync-required', 'Some transaction events were evicted; reconcile with listTransactions.', { minSeq: status.minSeq })
@@ -168,9 +160,9 @@ export class TransactionManager {
             if (cursor < status.nextSeq - 1) continue
           }
           if (signal.aborted || this.#closed) return
-          await notified
+          await waiter.promise
         } finally {
-          stop()
+          waiter.cancel()
           cleanup = undefined
         }
       }
@@ -344,6 +336,11 @@ export class TransactionManager {
       })
       entry.state = 'disposed'
       await this.#sessionRuntime.release(entry.lease, action === 'commit' ? 'released' : 'rolled-back')
+      if (action === 'commit') {
+        await this.#terminals.publishCatalogInvalidated(entry.scope.connectionId).catch((error) => {
+          this.#logger.warn?.(`db.tx.catalog-invalidation-failed: ${errorMessage(error)}`)
+        })
+      }
       this.#emit(entry, reason === 'idle' ? 'idle-rollback' : action)
       const view = this.#view(entry)
       this.#cleanup(entry)
@@ -415,7 +412,7 @@ export class TransactionManager {
       await this.#sessionRuntime.destroy(entry.lease, 'shutdown')
       this.#cleanup(entry)
     }))
-    for (const wake of this.#watchers) wake()
+    this.#journal.close()
   }
 
   counters(): Readonly<Record<string, number>> { return { transactionFailures: this.#failureCount } }

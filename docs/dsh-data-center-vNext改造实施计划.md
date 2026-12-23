@@ -51,12 +51,14 @@
 
 generation 与目标身份的退休、排队取消、fence、drain barrier 已独立到 `GenerationReaper`；Query 的事务目标校验、运行生命周期、结果所有权、source/store 联动释放和统计已统一到 `QueryRuntimePort`。`RuntimeKernel` 及其运行时组件不再保留旧的 `connections` 属性命名。
 
-### 步骤 D：控制面与事件终态
+### 步骤 D：控制面与事件终态（已完成）
 
 - Connection、Policy、BindingSet、Workspace 改为 revisioned aggregate；仓储写操作全部 CAS。
 - UnitOfWork 同事务提交聚合变更和 outbox；catalog 失效、凭据 GC、审计、UI 失效由有序的 `TerminalProcessor` 消费。
 - 删除 fire-and-forget terminal hook 和各模块独立的 event journal/watcher，改用带 seq、TTL、字节上限和 resync 的通用 `EventJournal<T>`。
 - 删除连接由领域操作级联清理 binding；catalog 只在 Host 失效事件或显式 refresh 时重取。
+
+实现落点：storage-domain 只提供单键原子写，因此 control/workspace 域各使用一条版本化状态记录；聚合突变、CAS 检查与 outbox 记录在同一次 `update/put` 中提交。Connection 改为 `revision + expectedRevision`，Policy/BindingSet/Workspace 仓储全部做 CAS；删除连接在同一领域事务中级联移除所属 session binding。Run/Task 终态、credential 变化和事务提交后的 catalog 失效只写持久化 outbox，由单实例 `TerminalProcessor` 按源内顺序消费、失败退避重试并写入可重放的 UI invalidation journal。Run/Task/Transaction 的有界日志统一到 `EventJournal<T>`。
 
 验收：两个相同 revision 的并发写仅一个成功；进程在提交聚合后、处理 outbox 前崩溃，重启仍能完成副作用；事件淘汰后客户端得到确定 resync，不丢终态。
 
@@ -96,7 +98,7 @@ generation 与目标身份的退休、排队取消、fence、drain barrier 已�
 | A 身份与秘密边界 | 已完成 | 随机公开 generationId；进程内 keyed target index；连接失效即退休 ID；keyed 内部秘密指纹；保存/导入跨 endpoint 清旧凭据；导出升级为 v3，只声明 slot | 287 测试中 281 通过、6 真库跳过；verify 全通过；新增秘密指纹、改 host、显式 record 占位、v3 导入回归 |
 | B 单次授权与并发所有权 | 已完成 | edit claim 在首个 await 前同步完成；事务 opening 按完整 generation 判等；Gateway actor 下沉到 run/result/transaction/task/artifact/edit；TransactionBegin 不再接受客户端 owner；db_inspect 删除并忽略模型 namespace | 并发 apply 仅一条 UPDATE；同 owner 双 namespace begin 明确冲突；跨 owner 的查询、续取、取消、事务、任务、产物与编辑均 permission-denied；全套通过 |
 | C 统一运行时底座 | 已完成 | `RuntimeEnvironment` 统一注入 clock/id/random/timer/logger/capacity；唯一 `CapacityLedger + WorkScheduler` 同时调度交互运行、导出任务和多池物理会话，旧 Supervisor/TaskCenter 队列及 SessionRuntime waiter 全删；导出一次原子预留 task+run 池；`ConnectionManager` 拆为 `SessionRuntime + GenerationReaper`，应用只依赖 `SessionRuntimePort`，每次调用仅获受控 `SessionOperations`，原始 DriverSession/facet 不再越界；rollback/commit/cursor.close 均受硬 deadline；Query 与 Agent 查询路径统一经 `QueryRuntimePort`，`RuntimeKernel` 改用 `sessionRuntime`；新增 R12/R13 架构门禁 | 293 测试中 287 通过、6 真库跳过；verify 全通过；新增共享容量原子性、queueMax=0、round-robin 防饥饿、task 与 interactive 竞争同 run 池、注入时钟/ID、打开中被失效的 generation drain、Query 运行时边界回归；client bundle 895,200 B（超预警线、仍低于 900 KiB 硬线） |
-| D 控制面与事件终态 | 未开始 | — | — |
+| D 控制面与事件终态 | 已完成 | control/workspace 域升级为单记录原子状态；Connection/Policy/BindingSet/Workspace 全部 revision + CAS；聚合与 outbox 同一次原子写；删除连接原子级联清理 binding；Connection/Policy 写 RPC 透传 `expectedRevision`；新增 `StateUnitOfWork`、`DurableOutbox`、有序重试 `TerminalProcessor` 与 UI invalidation journal；Run/Task/Transaction 全部改用通用 `EventJournal<T>`；删除 `onChanged`/`onTerminal` fire-and-forget hook，终态历史使用幂等 run key；新增 R14 架构门禁 | 301 测试中 295 通过、6 真库跳过；verify 全通过；新增 Connection/Policy/BindingSet/Workspace 并发 CAS、失败凭据编辑不得覆盖胜者、连接删除级联 binding、聚合+outbox 原子重启恢复、失败头阻塞保序与重试、EventJournal 边界/waiter 回归；client bundle 895,378 B（超预警线、低于 900 KiB 硬线） |
 | E Driver SDK v2 与 FeatureModule | 未开始 | — | — |
 | F 产物与客户端彻底迁移 | 未开始 | — | — |
 | G 数据能力、工程门禁与交付 | 未开始 | — | — |

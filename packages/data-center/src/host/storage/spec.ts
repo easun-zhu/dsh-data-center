@@ -8,27 +8,26 @@
 import { defineDomain, domainTable, type DomainSpec } from '@deepseek-ai/dsh-storage-domain'
 import type { ZodType } from 'zod'
 import { z } from 'zod'
-import type { AiPolicy, ConnectionRecord, HistoryRecord, PersistedTaskRecord, SessionBindingRecord, WorkspaceDocument, WorkspacePreferences } from '../../shared/types.ts'
-import { aiPolicySchema, connectionRecordSchema, historyRecordSchema, persistedTaskRecordSchema, sessionBindingRecordSchema, workspaceDocumentSchema, workspacePreferencesSchema } from '../../shared/schemas.ts'
+import type {
+  ControlStateRecord, HistoryRecord, PersistedTaskRecord, WorkspaceDocument, WorkspacePreferences, WorkspaceStateRecord,
+} from '../../shared/types.ts'
+import { controlStateSchema, historyRecordSchema, persistedTaskRecordSchema, workspaceStateSchema } from '../../shared/schemas.ts'
 
 function table<V>(schema: z.ZodType<V>): ReturnType<typeof domainTable<string, V>> {
   return domainTable<string, V>(schema as unknown as ZodType<V>)
 }
 
 export const controlSpec = defineDomain({
-  name: 'dsh_data_center_control', version: 1, layout: 'per-record',
+  name: 'dsh_data_center_control', version: 2, layout: 'per-record',
   tables: {
-    connections: table<ConnectionRecord>(connectionRecordSchema),
-    policy: table<AiPolicy>(aiPolicySchema),
-    bindings: table<SessionBindingRecord>(sessionBindingRecordSchema),
+    state: table<ControlStateRecord>(controlStateSchema),
   },
 } as unknown as DomainSpec)
 
 export const workspaceSpec = defineDomain({
-  name: 'dsh_data_center_workspace', version: 1, layout: 'per-record',
+  name: 'dsh_data_center_workspace', version: 2, layout: 'per-record',
   tables: {
-    editor: table<WorkspaceDocument>(workspaceDocumentSchema),
-    preferences: table<WorkspacePreferences>(workspacePreferencesSchema),
+    state: table<WorkspaceStateRecord>(workspaceStateSchema),
   },
 } as unknown as DomainSpec)
 

@@ -67,7 +67,7 @@ test('connection definition changes invalidate a pin, and the retained-session c
     await env.kernel.connectionSessions.connect(second.id, second.revision)
     assert.deepEqual(env.kernel.connectionSessions.list().map((view) => view.connectionId), [second.id])
     assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 1)
-    const saved = await env.kernel.connectionService.save({ id: second.id, name: '第二个（已改）', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const saved = await env.kernel.connectionService.save({ id: second.id, expectedRevision: second.revision, name: '第二个（已改）', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
     assert.equal(env.kernel.connectionSessions.list().length, 0)
     assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
     const view = await env.kernel.connectionSessions.connect(saved.id, saved.revision)

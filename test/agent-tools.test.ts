@@ -99,13 +99,13 @@ test('approval-stale: SQL, policy, credential and binding drift after preparatio
     // 2. Policy drift: the revision is part of the digest.
     const policyCall = exec('db_execute', { sql: 'DELETE FROM t WHERE id = 1' }, 'policy')
     assert.equal((await tools.preExecute(policyCall, pass)).kind, 'ask')
-    await env.kernel.policy.update({ confirmNoWhere: false })
+    await env.kernel.policy.update({ confirmNoWhere: false }, (await env.kernel.policy.get()).revision)
     await assert.rejects(() => definition('db_execute').execute(policyCall.arguments, policyCall as never), (error: { code?: string }) => error.code === 'database/approval-stale')
 
     // 3. Credential drift: a new secret fingerprint changes the generation inside the digest.
     const credCall = exec('db_execute', { sql: 'DELETE FROM t WHERE id = 1' }, 'cred')
     assert.equal((await tools.preExecute(credCall, pass)).kind, 'ask')
-    await env.kernel.connectionService.save({ id: saved.id, name: '主库', driverId: 'fake', productId: 'fake', options: {}, secrets: { password: 'rotated' }, readOnly: false })
+    await env.kernel.connectionService.save({ id: saved.id, expectedRevision: saved.revision, name: '主库', driverId: 'fake', productId: 'fake', options: {}, secrets: { password: 'rotated' }, readOnly: false })
     await assert.rejects(() => definition('db_execute').execute(credCall.arguments, credCall as never), (error: { code?: string }) => error.code === 'database/approval-stale')
 
     // 4. Binding drift: unbinding the session removes the target.

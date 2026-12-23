@@ -114,6 +114,7 @@ export function ManifestForm({ editing, onClose, onSaved }: {
     try {
       const input: ConnectionSaveInput = {
         ...(draft.id === undefined ? {} : { id: draft.id }), name: draft.name.trim(), driverId: draft.driverId, productId: draft.productId,
+        ...(editing === undefined ? {} : { expectedRevision: editing.revision }),
         options: draft.options, readOnly: draft.readOnly, ...(draft.environment.trim() === '' ? {} : { environment: draft.environment.trim() }), color: draft.color,
         ...(secretPlan === undefined || Object.keys(secretPlan.secrets).length === 0 ? {} : { secrets: secretPlan.secrets }),
         ...(secretPlan === undefined || secretPlan.clearSecrets.length === 0 ? {} : { clearSecrets: secretPlan.clearSecrets }),

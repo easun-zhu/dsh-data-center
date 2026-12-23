@@ -20,6 +20,7 @@ import type { DriverCatalog } from '../catalog.ts'
 import type { ResolvedConnection } from '../runtime/lease-table.ts'
 import type { RuntimeLogger } from '../runtime/environment.ts'
 import type { CapabilityService } from './capabilities.ts'
+import type { TerminalBarrier } from '../terminal-processor.ts'
 
 export function applyManifestDefaults(manifest: ProductManifest, options: JsonObject): JsonObject {
   const out: JsonObject = { ...(manifest.defaultOptions ?? {}) }
@@ -166,8 +167,6 @@ export class ConnectionResolver {
 // Imported late to keep the resolver's public surface compact; credential keys never derive from a name.
 import { credentialRecordKey as credentialKey } from '../storage/credentials.ts'
 
-export interface ConnectionChangedHook { (connectionId: string): Promise<void> }
-
 export class ConnectionService {
   readonly #records: ConnectionRepository
   readonly #credentials: CredentialStorePort
@@ -176,11 +175,12 @@ export class ConnectionService {
   readonly #capabilities: CapabilityService
   readonly #config: () => RuntimeConfig
   readonly #logger: RuntimeLogger
-  onChanged?: ConnectionChangedHook
+  readonly #terminals: TerminalBarrier
+  readonly #connectionWrites = new Map<string, Promise<void>>()
 
-  constructor(records: ConnectionRepository, credentials: CredentialStorePort, catalog: DriverCatalog, resolver: ConnectionResolver, capabilities: CapabilityService, config: () => RuntimeConfig, logger: RuntimeLogger = {}) {
+  constructor(records: ConnectionRepository, credentials: CredentialStorePort, catalog: DriverCatalog, resolver: ConnectionResolver, capabilities: CapabilityService, config: () => RuntimeConfig, terminals: TerminalBarrier, logger: RuntimeLogger = {}) {
     this.#records = records; this.#credentials = credentials; this.#catalog = catalog; this.#resolver = resolver
-    this.#capabilities = capabilities; this.#config = config; this.#logger = logger
+    this.#capabilities = capabilities; this.#config = config; this.#terminals = terminals; this.#logger = logger
   }
 
   catalogView(): DriverCatalogView { return this.#catalog.list() }
@@ -204,9 +204,23 @@ export class ConnectionService {
   }
 
   async save(input: ConnectionSaveInput): Promise<ConnectionView> {
+    return input.id === undefined
+      ? await this.#save(input)
+      : await this.#serialize(input.id, () => this.#save(input))
+  }
+
+  async #save(input: ConnectionSaveInput): Promise<ConnectionView> {
     const name = input.name.trim()
     if (name.length === 0) throw new DomainError('database/bad-request', 'Connection name must not be empty.')
     const existing = input.id === undefined ? undefined : this.#records.get(input.id)
+    if (existing !== undefined && input.expectedRevision === undefined) {
+      throw new DomainError('database/bad-request', 'Editing a connection requires expectedRevision.', { connectionId: existing.id })
+    }
+    if (existing !== undefined && input.expectedRevision !== undefined && input.expectedRevision !== existing.revision) {
+      throw new DomainError('database/revision-conflict', `Connection "${existing.id}" changed; reload it before saving.`, {
+        entity: 'connection', id: existing.id, expectedRevision: input.expectedRevision, currentRevision: existing.revision,
+      })
+    }
     const duplicate = this.#records.list().find((record) => record.id !== existing?.id && record.name.toLowerCase() === name.toLowerCase())
     if (duplicate !== undefined) throw new DomainError('database/already-exists', `A connection named "${name}" already exists.`, { conflictId: duplicate.id })
     const manifest = this.#catalog.productManifest(input.driverId, input.productId)
@@ -222,6 +236,7 @@ export class ConnectionService {
     let secretBindings: Record<string, SecretBinding> = input.secretBindings !== undefined
       ? { ...input.secretBindings }
       : endpointChanged || existing === undefined ? {} : { ...existing.secretBindings }
+    const obsoleteCredentialKeys: string[] = []
     if (manifest !== undefined) {
       // 1. Validate everything before anything is written: declared slots, field values, product rules.
       //    A failed save must never leave an orphaned credential record behind.
@@ -265,6 +280,11 @@ export class ConnectionService {
       // values. Thus a `{ kind: record }` placeholder on a changed endpoint is genuinely missing
       // until the owner supplies a new value; it can never resolve the previous endpoint's secret.
       for (const slot of staleRecordSlots) await deleteSecretRecord(this.#credentials, id, slot)
+      for (const slot of staleRecordSlots) {
+        // A value supplied in this same save replaces the old record at the same key. Listing it
+        // as obsolete would make the post-commit GC delete the freshly installed credential.
+        if (suppliedSecrets[slot] === undefined) obsoleteCredentialKeys.push(credentialKey(id, slot))
+      }
 
       // 3. Install new values after validation and cleanup.
       for (const [slot, value] of Object.entries(suppliedSecrets)) {
@@ -285,18 +305,48 @@ export class ConnectionService {
       color: input.color ?? existing?.color ?? 'neutral', revision: existing === undefined ? 1 : existing.revision + 1,
       createdAt: existing?.createdAt ?? now, updatedAt: now,
     }
-    await this.#records.put(record)
-    await this.onChanged?.(id)
+    if (existing === undefined) await this.#records.create(record, obsoleteCredentialKeys)
+    else await this.#records.replace(existing.revision, record, obsoleteCredentialKeys)
+    await this.#terminals.drain()
     return this.#view(record)
   }
 
-  async delete(id: string): Promise<void> {
+  async delete(id: string, expectedRevision?: number): Promise<void> {
+    await this.#serialize(id, async () => {
+      await this.#delete(id, expectedRevision)
+    })
+  }
+
+  async #delete(id: string, expectedRevision?: number): Promise<void> {
     const record = this.#records.get(id)
     if (record === undefined) throw new DomainError('database/connection-not-found', `Connection "${id}" was not found.`, { connectionId: id })
-    await this.onChanged?.(id)
-    await this.#records.delete(id)
-    for (const [slot, binding] of Object.entries(record.secretBindings)) {
-      if (binding.kind === 'record') await deleteSecretRecord(this.#credentials, id, slot).catch((error) => this.#logger.warn?.(`db.secret.delete-failed: ${errorMessage(error)}`))
+    if (expectedRevision !== undefined && expectedRevision !== record.revision) {
+      throw new DomainError('database/revision-conflict', `Connection "${id}" changed; reload it before deleting.`, {
+        entity: 'connection', id, expectedRevision, currentRevision: record.revision,
+      })
+    }
+    const credentialKeys = Object.entries(record.secretBindings)
+      .filter(([, binding]) => binding.kind === 'record')
+      .map(([slot]) => credentialKey(id, slot))
+    await this.#records.delete(id, expectedRevision ?? record.revision, credentialKeys)
+    // Eager cleanup is fail-safe; the durable outbox repeats the same idempotent GC if the
+    // process exits before this loop or a credential backend transiently fails.
+    for (const key of credentialKeys) await this.#credentials.deleteRecord(key).catch((error) => this.#logger.warn?.(`db.secret.delete-failed: ${errorMessage(error)}`))
+    await this.#terminals.drain()
+  }
+
+  async #serialize<T>(connectionId: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.#connectionWrites.get(connectionId) ?? Promise.resolve()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const queued = previous.catch(() => undefined).then(() => gate)
+    this.#connectionWrites.set(connectionId, queued)
+    await previous.catch(() => undefined)
+    try {
+      return await work()
+    } finally {
+      release()
+      if (this.#connectionWrites.get(connectionId) === queued) this.#connectionWrites.delete(connectionId)
     }
   }
 
@@ -357,6 +407,7 @@ export class ConnectionService {
         ]))
         const record = await this.save({
           ...(existing === undefined ? {} : { id: existing.id }),
+          ...(existing === undefined ? {} : { expectedRevision: existing.revision }),
           name: item.name, driverId: item.driverId, productId: item.productId, options: item.options, readOnly: item.readOnly,
           ...(item.environment === undefined ? {} : { environment: item.environment }), color: item.color,
           secretBindings,
@@ -372,7 +423,7 @@ export class ConnectionService {
 
   /**
    * Connections bound to a credential that just changed (record key or explicit env ref). Revisions
-   * do not change on rotation; the kernel drains their generations through onChanged's invalidation.
+   * do not change on rotation; the durable credential outbox event drains their generations.
    */
   connectionsForCredential(subject: string, reference: boolean): string[] {
     const ids: string[] = []

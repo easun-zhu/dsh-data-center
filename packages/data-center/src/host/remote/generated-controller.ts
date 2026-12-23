@@ -58,8 +58,8 @@ export class DatabaseController extends DatabaseRemoteBase {
   }
 
   @Remote
-  deleteConnection(connectionId: Parameters<ApiFunctions['deleteConnection']>[0]): ReturnType<ApiFunctions['deleteConnection']> {
-    return this.unaryRoute('deleteConnection', [connectionId]) as ReturnType<ApiFunctions['deleteConnection']>
+  deleteConnection(connectionId: Parameters<ApiFunctions['deleteConnection']>[0], expectedRevision: Parameters<ApiFunctions['deleteConnection']>[1]): ReturnType<ApiFunctions['deleteConnection']> {
+    return this.unaryRoute('deleteConnection', [connectionId, expectedRevision]) as ReturnType<ApiFunctions['deleteConnection']>
   }
 
   @Remote
@@ -248,8 +248,8 @@ export class DatabaseController extends DatabaseRemoteBase {
   }
 
   @Remote
-  updateAiPolicy(patch: Parameters<ApiFunctions['updateAiPolicy']>[0]): ReturnType<ApiFunctions['updateAiPolicy']> {
-    return this.unaryRoute('updateAiPolicy', [patch]) as ReturnType<ApiFunctions['updateAiPolicy']>
+  updateAiPolicy(patch: Parameters<ApiFunctions['updateAiPolicy']>[0], expectedRevision: Parameters<ApiFunctions['updateAiPolicy']>[1]): ReturnType<ApiFunctions['updateAiPolicy']> {
+    return this.unaryRoute('updateAiPolicy', [patch, expectedRevision]) as ReturnType<ApiFunctions['updateAiPolicy']>
   }
 
   @Remote

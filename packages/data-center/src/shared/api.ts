@@ -28,7 +28,7 @@ export interface ApiFunctions {
   connectConnection(connectionId: T.ConnectionRecord['id'], expectedRevision: number | undefined): Promise<T.ConnectionSessionView>
   disconnectConnection(connectionId: T.ConnectionRecord['id']): Promise<void>
   saveConnection(input: T.ConnectionSaveInput): Promise<T.ConnectionView>
-  deleteConnection(connectionId: T.ConnectionRecord['id']): Promise<void>
+  deleteConnection(connectionId: T.ConnectionRecord['id'], expectedRevision: number): Promise<void>
   testConnection(input: T.ConnectionTestInput): Promise<T.ConnectionTestResult>
   exportConnections(): Promise<T.ConnectionsExport>
   /** `overwrite` replaces an existing connection with the same name (bumping its revision); otherwise duplicates are skipped. */
@@ -72,7 +72,7 @@ export interface ApiFunctions {
   deleteHistory(id: T.HistoryRecord['id']): Promise<void>
   clearHistory(): Promise<void>
   aiPolicy(): Promise<T.AiPolicy>
-  updateAiPolicy(patch: Partial<T.AiPolicySettings>): Promise<T.AiPolicy>
+  updateAiPolicy(patch: Partial<T.AiPolicySettings>, expectedRevision: number): Promise<T.AiPolicy>
 
   listSessionBindings(sessionId: string): Promise<readonly T.SessionBindingRecord[]>
   bindSession(input: T.SessionBindingInput): Promise<T.SessionBindingRecord>
@@ -127,7 +127,7 @@ export const ROUTES = [
   { key: 'connectConnection', method: 'connectConnection', params: [{ name: 'connectionId', schema: idSchema() }, { name: 'expectedRevision', schema: z.number().int().nonnegative().optional() }], result: s.connectionSessionViewSchema },
   { key: 'disconnectConnection', method: 'disconnectConnection', params: [{ name: 'connectionId', schema: idSchema() }], result: z.undefined() },
   { key: 'saveConnection', method: 'saveConnection', audit: 'connection.save', params: [{ name: 'input', schema: s.connectionSaveInputSchema }], result: s.connectionViewSchema },
-  { key: 'deleteConnection', method: 'deleteConnection', audit: 'connection.delete', params: [{ name: 'connectionId', schema: idSchema() }], result: z.undefined() },
+  { key: 'deleteConnection', method: 'deleteConnection', audit: 'connection.delete', params: [{ name: 'connectionId', schema: idSchema() }, { name: 'expectedRevision', schema: z.number().int().nonnegative() }], result: z.undefined() },
   { key: 'testConnection', method: 'testConnection', audit: 'connection.test', params: [{ name: 'input', schema: s.connectionTestInputSchema }], result: s.connectionTestResultSchema },
   { key: 'exportConnections', method: 'exportConnections', audit: 'connection.export', params: [], result: s.connectionsExportSchema },
   { key: 'importConnections', method: 'importConnections', audit: 'connection.import', params: [{ name: 'file', schema: s.connectionsExportSchema }, { name: 'options', schema: s.connectionsImportOptionsSchema.optional() }], result: s.connectionsImportResultSchema },
@@ -169,7 +169,7 @@ export const ROUTES = [
   { key: 'deleteHistory', method: 'deleteHistory', params: [{ name: 'id', schema: idSchema() }], result: z.undefined() },
   { key: 'clearHistory', method: 'clearHistory', params: [], result: z.undefined() },
   { key: 'aiPolicy', method: 'aiPolicy', params: [], result: s.aiPolicySchema },
-  { key: 'updateAiPolicy', method: 'updateAiPolicy', audit: 'policy.update', params: [{ name: 'patch', schema: s.aiPolicyPatchSchema }], result: s.aiPolicySchema },
+  { key: 'updateAiPolicy', method: 'updateAiPolicy', audit: 'policy.update', params: [{ name: 'patch', schema: s.aiPolicyPatchSchema }, { name: 'expectedRevision', schema: z.number().int().nonnegative() }], result: s.aiPolicySchema },
 
   { key: 'listSessionBindings', method: 'listSessionBindings', params: [{ name: 'sessionId', schema: idSchema() }], result: z.array(s.sessionBindingRecordSchema) },
   { key: 'bindSession', method: 'bindSession', audit: 'binding.bind', params: [{ name: 'input', schema: s.sessionBindingInputSchema }], result: s.sessionBindingRecordSchema },

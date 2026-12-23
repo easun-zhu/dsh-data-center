@@ -17,6 +17,8 @@ import type { RuntimeConfig } from '../config.ts'
 import type { TaskRepository } from '../storage/repositories.ts'
 import type { ResolvedConnection } from './lease-table.ts'
 import type { RuntimeEnvironment } from './environment.ts'
+import { EventJournal, type EventJournalLimits } from './event-journal.ts'
+import type { TerminalSink } from '../terminal-processor.ts'
 import type { ExecutionSupervisor } from './execution-supervisor.ts'
 import { createExportWriter } from './export-writer.ts'
 import type { WorkHandle, WorkScheduler } from './work-scheduler.ts'
@@ -41,9 +43,7 @@ export interface ExportPlan {
 
 interface TaskEntry {
   view: TaskView
-  readonly events: TaskEvent[]
-  nextSeq: number
-  readonly notify: Set<() => void>
+  readonly journal: EventJournal<TaskEvent>
   work?: WorkHandle
   runId?: RunId
   /** Set by cancel() when the run has not been started yet; #run honours it before starting. */
@@ -51,7 +51,6 @@ interface TaskEntry {
   launched: boolean
   finishPromise?: Promise<void>
   persist: Promise<void>
-  logBytes: number
 }
 
 type TaskEventInput<E extends TaskEvent = TaskEvent> = E extends unknown ? Omit<E, 'seq' | 'taskId' | 'at'> : never
@@ -68,6 +67,7 @@ export class TaskCenter {
   readonly #scheduler: RuntimeEnvironment['scheduler']
   readonly #ids: RuntimeEnvironment['ids']
   readonly #work: WorkScheduler
+  readonly #terminals: TerminalSink
   readonly #artifactDir: string
   readonly #now: () => number
   readonly #logger: RuntimeEnvironment['logger']
@@ -78,9 +78,6 @@ export class TaskCenter {
   #active = 0
   #closed = false
   #counters = { created: 0, succeeded: 0, failed: 0, cancelled: 0, interrupted: 0, queueTimeouts: 0, artifactsDeleted: 0 }
-  /** Application hook (audit) invoked after a terminal state is persisted. */
-  onTerminal?: (task: TaskView) => void | Promise<void>
-
   constructor(
     repo: TaskRepository,
     supervisor: ExecutionSupervisor,
@@ -88,6 +85,7 @@ export class TaskCenter {
     environment: RuntimeEnvironment,
     work: WorkScheduler,
     artifactDir: string,
+    terminals: TerminalSink,
   ) {
     this.#repo = repo
     this.#supervisor = supervisor
@@ -95,6 +93,7 @@ export class TaskCenter {
     this.#scheduler = environment.scheduler
     this.#ids = environment.ids
     this.#work = work
+    this.#terminals = terminals
     this.#artifactDir = resolve(artifactDir)
     this.#logger = environment.logger
     this.#now = () => environment.clock.now()
@@ -125,7 +124,7 @@ export class TaskCenter {
   }
 
   #newEntry(view: TaskView): TaskEntry {
-    return { view, events: [], nextSeq: 1, notify: new Set(), cancelRequested: false, launched: false, persist: Promise.resolve(), logBytes: 0 }
+    return { view, journal: new EventJournal(() => this.#now()), cancelRequested: false, launched: false, persist: Promise.resolve() }
   }
 
   #pathFor(artifactId: string): string { return join(this.#artifactDir, `${artifactId}.artifact`) }
@@ -139,8 +138,8 @@ export class TaskCenter {
   get(taskId: TaskId, requester?: OwnerRef): TaskStatusView {
     const entry = this.#require(taskId)
     if (requester !== undefined) assertOwner(entry.view.owner, requester, 'task', taskId)
-    const minSeq = entry.events[0]?.seq ?? entry.nextSeq
-    return { task: entry.view, events: [...entry.events], minSeq, nextSeq: entry.nextSeq, resyncRequired: false }
+    const journal = entry.journal.read(0)
+    return { task: entry.view, events: journal.events, minSeq: journal.minSeq, nextSeq: journal.nextSeq, resyncRequired: false }
   }
 
   list(requester?: OwnerRef): TaskList {
@@ -339,25 +338,28 @@ export class TaskCenter {
     this.#emit(entry, { type: 'task/terminal', state, ...(failure === undefined ? {} : { error: failure }), artifacts })
     await this.#persist(entry)
     this.#plans.delete(entry.view.id)
-    try {
-      await Promise.resolve(this.onTerminal?.(entry.view)).catch((error) => { this.#logger.warn?.(`db.task.terminal-hook-failed: ${errorMessage(error)}`) })
-    } catch (error) { this.#logger.warn?.(`db.task.terminal-hook-failed: ${errorMessage(error)}`) }
+    this.#terminals.publishTaskTerminal(entry.view)
   }
 
   #update(entry: TaskEntry, patch: Partial<TaskView>): void { entry.view = { ...entry.view, ...patch } }
 
   #emit(entry: TaskEntry, event: TaskEventInput): void {
-    const full = { ...event, seq: entry.nextSeq++, taskId: entry.view.id, at: this.#now() } as TaskEvent
-    entry.events.push(full)
+    const full = entry.journal.append(
+      (seq, at) => ({ ...event, seq, taskId: entry.view.id, at }) as TaskEvent,
+      this.#journalLimits(),
+    )
     if (full.type === 'task/state') this.#logger.info?.(`db.task.transition: task=${entry.view.id} kind=${entry.view.kind} state=${full.state} progress=${full.progress}`)
+  }
+
+  #journalLimits(): EventJournalLimits<TaskEvent> {
     const cfg = this.#config()
-    // Bounded by entries and bytes: whichever limit is hit first drops the oldest event and marks the log lossy.
-    entry.logBytes += JSON.stringify(full).length
-    while (entry.events.length > 1 && (entry.events.length > cfg.query.eventLogEntries || entry.logBytes > cfg.tasks.logBytes || entry.events[0]!.at < this.#now() - Math.max(cfg.query.eventLogTtlMs, cfg.tasks.artifactTtlMs))) {
-      const dropped = entry.events.shift()!
-      entry.logBytes -= JSON.stringify(dropped).length
+    return {
+      maxEntries: cfg.query.eventLogEntries,
+      maxBytes: cfg.tasks.logBytes,
+      ttlMs: Math.max(cfg.query.eventLogTtlMs, cfg.tasks.artifactTtlMs),
+      sizeOf: (event) => JSON.stringify(event).length,
+      keep: (event) => event.type === 'task/terminal',
     }
-    for (const wake of [...entry.notify]) wake()
   }
 
   #persist(entry: TaskEntry): Promise<void> {
@@ -376,22 +378,15 @@ export class TaskCenter {
       while (!terminalSeen && !signal.aborted) {
         // Subscribe before reading the journal: a task event emitted while the consumer is
         // handling a yielded event resolves this promise and the next iteration re-reads.
-        let wake!: () => void
-        const notified = new Promise<void>((resolve) => {
-          wake = (): void => { entry.notify.delete(wake); signal.removeEventListener('abort', wake); resolve() }
-          entry.notify.add(wake)
-          signal.addEventListener('abort', wake, { once: true })
-        })
-        const stop = (): void => { entry.notify.delete(wake); signal.removeEventListener('abort', wake) }
-        cleanup = stop
+        const waiter = entry.journal.wait(signal)
+        cleanup = waiter.cancel
         try {
-          const minSeq = entry.events[0]?.seq ?? entry.nextSeq
-          if (cursor < minSeq - 1) {
-            throw new DomainError('database/events-resync-required', 'Some task events were evicted; read the task snapshot again.', { taskId, minSeq })
+          const journal = entry.journal.read(cursor)
+          if (journal.resyncRequired) {
+            throw new DomainError('database/events-resync-required', 'Some task events were evicted; read the task snapshot again.', { taskId, minSeq: journal.minSeq })
           }
-          const pending = entry.events.filter((candidate) => candidate.seq > cursor)
-          if (pending.length > 0) {
-            for (const event of pending) {
+          if (journal.events.length > 0) {
+            for (const event of journal.events) {
               cursor = event.seq
               yield event
               if (event.type === 'task/terminal') { terminalSeen = true; break }
@@ -401,9 +396,9 @@ export class TaskCenter {
             continue
           }
           if (isTerminal(entry.view.state) || signal.aborted) return
-          await notified
+          await waiter.promise
         } finally {
-          stop()
+          waiter.cancel()
           cleanup = undefined
         }
       }

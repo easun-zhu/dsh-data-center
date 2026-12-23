@@ -16,6 +16,8 @@ import { assertOwner } from '../ownership.ts'
 import type { RuntimeConfig } from '../config.ts'
 import { MAX_TIMER_MS, type DeadlineHandle } from './deadline.ts'
 import type { RuntimeEnvironment } from './environment.ts'
+import { EventJournal, type EventJournalLimits } from './event-journal.ts'
+import type { TerminalSink } from '../terminal-processor.ts'
 import type { FenceReason, Lease, ResolvedConnection } from './lease-table.ts'
 import type { SessionRuntime } from './session-runtime.ts'
 import type { ResultStore } from './result-store.ts'
@@ -79,8 +81,7 @@ interface RunRecord {
   startedAt?: number
   finishedAt?: number
   state: RunState
-  events: RunEvent[]
-  nextSeq: number
+  readonly journal: EventJournal<RunEvent>
   resultIds: ResultId[]
   statements: MutableStatement[]
   terminal?: Extract<RunEvent, { type: 'run/terminal' }>
@@ -96,7 +97,6 @@ interface RunRecord {
   forcedCancel: boolean
   resolveForceCancel: () => void
   readonly forceCancel: Promise<void>
-  readonly notify: Set<() => void>
   readonly terminalPromise: Promise<RunSnapshot>
   resolveTerminal: (snapshot: RunSnapshot) => void
   currentIndex: number
@@ -149,14 +149,12 @@ export class ExecutionSupervisor {
   readonly #scheduler: RuntimeEnvironment['scheduler']
   readonly #ids: RuntimeEnvironment['ids']
   readonly #work: WorkScheduler
+  readonly #terminals: TerminalSink
   readonly #runs = new Map<RunId, RunRecord>()
   readonly #workers = new Set<Promise<void>>()
   #activeWorkers = 0
   #closed = false
   #counters = { started: 0, completed: 0, failed: 0, cancelled: 0, queued: 0, forcedDestroyed: 0 }
-  /** Application hooks (history/audit) attach here; failures never affect the terminal transition. */
-  onTerminal?: (snapshot: RunSnapshot) => void | Promise<void>
-
   constructor(
     sessionRuntime: SessionRuntime,
     store: ResultStore,
@@ -165,6 +163,7 @@ export class ExecutionSupervisor {
     config: () => RuntimeConfig,
     environment: RuntimeEnvironment,
     work: WorkScheduler,
+    terminals: TerminalSink,
   ) {
     this.#sessionRuntime = sessionRuntime
     this.#store = store
@@ -176,6 +175,7 @@ export class ExecutionSupervisor {
     this.#scheduler = environment.scheduler
     this.#ids = environment.ids
     this.#work = work
+    this.#terminals = terminals
   }
 
   /** Runtime-owned target identity; callers never derive public IDs from target material. */
@@ -240,10 +240,10 @@ export class ExecutionSupervisor {
     const forceCancel = new Promise<void>((resolve) => { resolveForceCancel = resolve })
     const run: RunRecord = {
       id, plan, definition: plan.definition, target: plan.definition.scope, generationId: this.#sessionRuntime.generationId(plan.definition),
-      createdAt: now, state: 'queued', events: [], nextSeq: 1, resultIds: [],
+      createdAt: now, state: 'queued', journal: new EventJournal(() => this.#now()), resultIds: [],
       statements: plan.statements.map((statement, index) => ({ index, sql: statement.sql, category: statement.category, risk: statement.risk, status: 'pending' })),
       abort: new AbortController(), handedOff: false, forcedCancel: false, resolveForceCancel, forceCancel,
-      notify: new Set(), terminalPromise, resolveTerminal, currentIndex: -1, launched: false, finishing: false,
+      terminalPromise, resolveTerminal, currentIndex: -1, launched: false, finishing: false,
     }
     this.#runs.set(id, run)
     this.#emit(run, { type: 'run/queued' })
@@ -494,33 +494,39 @@ export class ExecutionSupervisor {
   }
 
   #emit(run: RunRecord, event: EventInput): void {
-    const full = { ...event, seq: run.nextSeq++, runId: run.id, at: this.#now() } as RunEvent
-    run.events.push(full)
-    this.#trimEvents(run)
-    for (const wake of [...run.notify]) wake()
+    run.journal.append(
+      (seq, at) => ({ ...event, seq, runId: run.id, at }) as RunEvent,
+      this.#journalLimits(run.terminal !== undefined),
+    )
   }
 
   #trimEvents(run: RunRecord): void {
+    run.journal.trim(this.#journalLimits(run.terminal !== undefined))
+  }
+
+  #journalLimits(terminal: boolean): EventJournalLimits<RunEvent> {
     const cfg = this.#config()
-    while (run.events.length > cfg.query.eventLogEntries && run.events.length > 1) run.events.shift()
-    const ttl = run.terminal === undefined ? cfg.query.eventLogTtlMs : Math.max(cfg.query.eventLogTtlMs, cfg.results.ttlMs)
-    const cutoff = this.#now() - ttl
-    while (run.events.length > 1 && run.events[0]!.at < cutoff && run.events[0] !== run.terminal) run.events.shift()
+    return {
+      maxEntries: cfg.query.eventLogEntries,
+      ttlMs: terminal ? Math.max(cfg.query.eventLogTtlMs, cfg.results.ttlMs) : cfg.query.eventLogTtlMs,
+      keep: (event) => event.type === 'run/terminal',
+    }
   }
 
   #terminalize(run: RunRecord, state: 'completed' | 'failed' | 'cancelled', leaseDisposition: LeaseDisposition, failure?: RunFailure): void {
     if (run.terminal !== undefined) return
     run.state = state
     run.finishedAt = this.#now()
-    const terminal: Extract<RunEvent, { type: 'run/terminal' }> = {
-      seq: run.nextSeq++, runId: run.id, at: this.#now(), type: 'run/terminal', state, leaseDisposition,
+    const terminalInput: EventInput<Extract<RunEvent, { type: 'run/terminal' }>> = {
+      type: 'run/terminal', state, leaseDisposition,
       resultIds: [...run.resultIds], statements: run.statements.map((summary) => ({ ...summary, sql: summary.sql })),
       ...(failure === undefined ? {} : { error: failure }),
     }
+    const terminal = run.journal.append(
+      (seq, at) => ({ ...terminalInput, seq, runId: run.id, at }) as Extract<RunEvent, { type: 'run/terminal' }>,
+      this.#journalLimits(true),
+    ) as Extract<RunEvent, { type: 'run/terminal' }>
     run.terminal = terminal
-    run.events.push(terminal)
-    this.#trimEvents(run)
-    for (const wake of [...run.notify]) wake()
     if (state === 'completed') this.#counters.completed += 1
     else if (state === 'cancelled') this.#counters.cancelled += 1
     else this.#counters.failed += 1
@@ -529,8 +535,7 @@ export class ExecutionSupervisor {
     if (run.launched) this.#activeWorkers = Math.max(0, this.#activeWorkers - 1)
     const snapshot = this.#snapshot(run)
     run.resolveTerminal(snapshot)
-    try { void Promise.resolve(this.onTerminal?.(snapshot)).catch((error) => this.#logger.warn?.(`db.run.terminal-hook-failed: ${errorMessage(error)}`)) }
-    catch (error) { this.#logger.warn?.(`db.run.terminal-hook-failed: ${errorMessage(error)}`) }
+    this.#terminals.publishRunTerminal(snapshot)
   }
 
   #snapshot(run: RunRecord): RunSnapshot {
@@ -545,17 +550,14 @@ export class ExecutionSupervisor {
     }
   }
 
-  #minSeq(run: RunRecord): number { return run.events[0]?.seq ?? run.nextSeq }
-
   status(runId: RunId, afterSeq = 0, requester?: OwnerRef): RunStatusView {
     const run = this.#runs.get(runId)
     if (run === undefined) throw new DomainError('database/run-not-found', `Run "${runId}" was not found.`, { runId })
     if (requester !== undefined) assertOwner(run.plan.owner, requester, 'run', runId)
-    const minSeq = this.#minSeq(run)
-    const resync = afterSeq < minSeq - 1
+    const journal = run.journal.read(afterSeq)
     return {
-      run: this.#snapshot(run), events: run.events.filter((event) => event.seq > afterSeq), minSeq,
-      nextSeq: run.nextSeq, resyncRequired: resync,
+      run: this.#snapshot(run), events: journal.events, minSeq: journal.minSeq,
+      nextSeq: journal.nextSeq, resyncRequired: journal.resyncRequired,
     }
   }
 
@@ -570,14 +572,8 @@ export class ExecutionSupervisor {
       while (!terminalSeen && !signal.aborted) {
         // Subscribe before reading the journal: an event emitted while the consumer is handling
         // a yielded event resolves this promise, and the next iteration re-reads from the cursor.
-        let wake!: () => void
-        const notified = new Promise<void>((resolve) => {
-          wake = (): void => { run.notify.delete(wake); signal.removeEventListener('abort', wake); resolve() }
-          run.notify.add(wake)
-          signal.addEventListener('abort', wake, { once: true })
-        })
-        const stop = (): void => { run.notify.delete(wake); signal.removeEventListener('abort', wake) }
-        cleanup = stop
+        const waiter = run.journal.wait(signal)
+        cleanup = waiter.cancel
         try {
           const status = this.status(runId, cursor)
           if (status.resyncRequired) {
@@ -594,9 +590,9 @@ export class ExecutionSupervisor {
             continue
           }
           if (status.run.terminal !== undefined || signal.aborted) return
-          await notified
+          await waiter.promise
         } finally {
-          stop()
+          waiter.cancel()
           cleanup = undefined
         }
       }

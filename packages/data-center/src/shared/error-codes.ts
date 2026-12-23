@@ -13,7 +13,7 @@ export const ERROR_CODES = [
   'database/result-source-closed', 'database/result-busy', 'database/result-not-found', 'database/run-not-found',
   'database/task-not-found', 'database/artifact-not-found', 'database/artifact-expired', 'database/artifact-quota',
   'database/invalid-connection', 'database/already-exists', 'database/shutdown',
-  'database/row-key-required', 'database/row-key-invalid',
+  'database/row-key-required', 'database/row-key-invalid', 'database/revision-conflict',
 ] as const
 
 export type ErrorCode = (typeof ERROR_CODES)[number]

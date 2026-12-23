@@ -6,7 +6,7 @@ import type {
 import { DomainError, errorMessage } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'
 import type { ConnectionRepository, HistoryRepository, PolicyRepository, WorkspaceRepository } from '../storage/repositories.ts'
-import { historyId, HISTORY_SQL_MAX_BYTES } from '../storage/repositories.ts'
+import { historyIdForRun, HISTORY_SQL_MAX_BYTES } from '../storage/repositories.ts'
 import type { ConnectionResolver } from './connections.ts'
 import type { CapabilityService } from './capabilities.ts'
 import { assertReadOnlyAllowed, policyDecision, splitSql } from './query-rules.ts'
@@ -111,7 +111,7 @@ export class QueryService {
       const connectionName = this.#records.get(snapshot.target.connectionId)?.name ?? snapshot.target.connectionId
       const errorKind = snapshot.terminal?.error?.kind ?? snapshot.terminal?.error?.code
       await this.#history.append({
-        schemaVersion: 1, id: historyId(now), at: now, connectionId: snapshot.target.connectionId, connectionName, sql,
+        schemaVersion: 1, id: historyIdForRun(snapshot.runId, now), at: now, connectionId: snapshot.target.connectionId, connectionName, sql,
         durationMs: Math.max(0, now - snapshot.createdAt),
         outcome: snapshot.state === 'completed' ? 'completed' : snapshot.state === 'cancelled' ? 'cancelled' : 'failed',
         ...(errorKind === undefined ? {} : { errorKind }), truncated: this.#runtime.resultStats(snapshot.resultIds).truncated,

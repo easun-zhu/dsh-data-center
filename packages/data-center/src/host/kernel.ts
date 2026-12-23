@@ -11,7 +11,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { DriverCatalog } from './catalog.ts'
 import { runtimeOf, type Config, type RuntimeConfig } from './config.ts'
 import { DATA_CENTER_DOMAIN_NAMES, openDataCenterDomains, type DataCenterStores } from './storage/spec.ts'
-import { BindingRepository, ConnectionRepository, HistoryRepository, PolicyRepository, TaskRepository, WorkspaceRepository } from './storage/repositories.ts'
+import {
+  BindingRepository, ConnectionRepository, HistoryRepository, PolicyRepository, TaskRepository, WorkspaceRepository,
+  createControlOutbox, createControlUnitOfWork, createWorkspaceOutbox, createWorkspaceUnitOfWork,
+} from './storage/repositories.ts'
 import { DshCredentialStoreAdapter, credentialRecordKey, type CredentialStorePort } from './storage/credentials.ts'
 import { SessionRuntime } from './runtime/session-runtime.ts'
 import type { RuntimeLogger } from './runtime/environment.ts'
@@ -35,9 +38,10 @@ import { TransactionManager } from './runtime/transactions.ts'
 import { ExecutionSupervisor } from './runtime/execution-supervisor.ts'
 import { QueryRuntime } from './runtime/query-runtime.ts'
 import { TaskCenter } from './runtime/task-center.ts'
-import type { RunSnapshot } from '../shared/types.ts'
+import type { RunSnapshot, TaskView } from '../shared/types.ts'
 import { FileAuditSink } from './application/audit.ts'
 import { DomainError, errorMessage } from './errors.ts'
+import { TerminalProcessor } from './terminal-processor.ts'
 
 function loggerOf(ctx: Context): RuntimeLogger {
   const logger = (ctx as unknown as { logger?: Record<string, (message: string) => void> }).logger
@@ -95,6 +99,9 @@ export class RuntimeKernel {
   readonly config: () => RuntimeConfig
   readonly environment: RuntimeEnvironment
   readonly workScheduler: WorkScheduler
+  readonly controlOutbox: ReturnType<typeof createControlOutbox>
+  readonly workspaceOutbox: ReturnType<typeof createWorkspaceOutbox>
+  readonly terminalProcessor: TerminalProcessor
   readonly #logger: RuntimeLogger
   readonly #scheduler: RuntimeEnvironment['scheduler']
   readonly #stores: DataCenterStores
@@ -115,25 +122,69 @@ export class RuntimeKernel {
     this.catalog = catalog
     this.#stores = stores
     this.credentials = credentials
-    this.records = new ConnectionRepository(stores)
-    this.policyRepo = new PolicyRepository(stores)
-    this.bindingsRepo = new BindingRepository(stores)
-    this.workspaceRepo = new WorkspaceRepository(stores)
+    const now = () => this.environment.clock.now()
+    const controlUow = createControlUnitOfWork(stores)
+    const workspaceUow = createWorkspaceUnitOfWork(stores)
+    this.controlOutbox = createControlOutbox(controlUow, now)
+    this.workspaceOutbox = createWorkspaceOutbox(workspaceUow, now)
+    this.terminalProcessor = new TerminalProcessor({
+      control: this.controlOutbox, workspace: this.workspaceOutbox, environment: this.environment,
+      maxJournalEntries: runtimeConfig().query.eventLogEntries,
+      handlers: {
+        connectionSaved: async (connectionId, obsoleteCredentialKeys) => {
+          await this.invalidateConnection(connectionId, 'target-invalidated')
+          for (const key of obsoleteCredentialKeys) await this.credentials.deleteRecord(key)
+        },
+        connectionDeleted: async (connectionId, credentialKeys) => {
+          await this.invalidateConnection(connectionId, 'target-invalidated')
+          for (const key of credentialKeys) await this.credentials.deleteRecord(key)
+        },
+        credentialChanged: async (subject, reference) => {
+          await this.audit.append({
+            at: this.environment.clock.now(), actor: { kind: 'system', id: 'credentials' },
+            action: reference ? 'credential.reference-changed' : 'credential.record-changed', outcome: 'observed',
+          })
+          for (const connectionId of this.connectionService.connectionsForCredential(subject, reference)) {
+            await this.invalidateConnection(connectionId, 'target-invalidated')
+          }
+        },
+        bindingChanged: async () => undefined,
+        policyChanged: async () => undefined,
+        catalogInvalidated: async (connectionId) => { this.catalogService.invalidateConnection(connectionId) },
+        workspaceChanged: async () => undefined,
+        runTerminal: async (snapshot) => {
+          await this.query.recordTerminal(snapshot)
+          await this.#auditRun(snapshot)
+          this.catalogService.onRunTerminal(snapshot)
+        },
+        taskTerminal: async (task) => { await this.#auditTask(task) },
+      },
+    })
+    this.records = new ConnectionRepository(controlUow, now)
+    this.policyRepo = new PolicyRepository(controlUow, now)
+    this.bindingsRepo = new BindingRepository(controlUow, now)
+    this.workspaceRepo = new WorkspaceRepository(workspaceUow, now)
     this.historyRepo = new HistoryRepository(stores)
     this.tasksRepo = new TaskRepository(stores)
     this.sessionRuntime = new SessionRuntime(runtimeConfig, this.environment, this.workScheduler)
     this.capabilities = new CapabilityService(this.sessionRuntime, runtimeConfig)
     this.resolver = new ConnectionResolver(this.records, credentials, catalog)
     this.connectionSessions = new ConnectionSessions(this.resolver, this.sessionRuntime, runtimeConfig, this.environment)
-    this.connectionService = new ConnectionService(this.records, credentials, catalog, this.resolver, this.capabilities, runtimeConfig, logger)
+    this.connectionService = new ConnectionService(this.records, credentials, catalog, this.resolver, this.capabilities, runtimeConfig, this.terminalProcessor, logger)
     this.resultStore = new ResultStore(runtimeConfig, this.environment)
     this.sources = new ResultSourceManager(this.sessionRuntime, this.resultStore, runtimeConfig, this.environment)
-    this.transactionsManager = new TransactionManager(this.sessionRuntime, runtimeConfig, this.environment)
-    this.supervisor = new ExecutionSupervisor(this.sessionRuntime, this.resultStore, this.sources, this.transactionsManager, runtimeConfig, this.environment, this.workScheduler)
+    this.transactionsManager = new TransactionManager(this.sessionRuntime, runtimeConfig, this.environment, this.terminalProcessor)
+    this.supervisor = new ExecutionSupervisor(
+      this.sessionRuntime, this.resultStore, this.sources, this.transactionsManager,
+      runtimeConfig, this.environment, this.workScheduler, this.terminalProcessor,
+    )
     this.queryRuntime = new QueryRuntime({
       supervisor: this.supervisor, store: this.resultStore, sources: this.sources, transactions: this.transactionsManager,
     })
-    this.taskCenter = new TaskCenter(this.tasksRepo, this.supervisor, runtimeConfig, this.environment, this.workScheduler, artifactRoot(ctx))
+    this.taskCenter = new TaskCenter(
+      this.tasksRepo, this.supervisor, runtimeConfig, this.environment, this.workScheduler, artifactRoot(ctx),
+      this.terminalProcessor,
+    )
     this.catalogService = new CatalogService(this.resolver, this.capabilities, this.sessionRuntime, this.connectionSessions, runtimeConfig)
     this.query = new QueryService({
       resolver: this.resolver, capabilities: this.capabilities, runtime: this.queryRuntime, records: this.records, policy: this.policyRepo,
@@ -148,20 +199,9 @@ export class RuntimeKernel {
     this.tasks = new TaskService(this.resolver, this.capabilities, this.taskCenter)
     this.audit = new FileAuditSink(join(artifactRoot(ctx), '..', 'audit.jsonl'), 64 * 1024 * 1024, (message) => { logger.warn?.(message) })
     this.#unsubscribe = []
-    this.connectionService.onChanged = (connectionId) => this.invalidateConnection(connectionId, 'target-invalidated')
-    this.supervisor.onTerminal = async (snapshot) => {
-      await this.query.recordTerminal(snapshot)
-      await this.#auditRun(snapshot)
-      this.catalogService.onRunTerminal(snapshot)
-    }
-    this.taskCenter.onTerminal = (task) => this.audit.append({
-      at: Date.now(), actor: task.owner, action: `task.${task.kind}`, scope: task.scope, outcome: task.state === 'succeeded' ? 'ok' : task.state === 'cancelled' ? 'cancelled' : 'failed',
-      durationMs: task.finishedAt === undefined ? undefined : task.finishedAt - task.createdAt, rows: task.counters.rows, bytes: task.counters.bytes,
-      ...(task.error?.code === undefined ? {} : { errorKind: task.error.code }),
-    })
     this.#unsubscribe.push(catalog.onEvict((driverId) => this.invalidateDriver(driverId)))
-    this.#unsubscribe.push(credentials.onRecordUpdated((key) => { this.#credentialChanged(key, false) }))
-    this.#unsubscribe.push(credentials.onReferenceUpdated((ref) => { this.#credentialChanged(ref, true) }))
+    this.#unsubscribe.push(credentials.onRecordUpdated((key) => { this.terminalProcessor.publishCredentialChanged(key, false) }))
+    this.#unsubscribe.push(credentials.onReferenceUpdated((ref) => { this.terminalProcessor.publishCredentialChanged(ref, true) }))
     this.#sweeper = this.#scheduler.setInterval(() => { void this.sweep().catch((error) => { logger.warn?.(`db.sweep-failed: ${errorMessage(error)}`) }) }, 1_000)
   }
 
@@ -172,20 +212,13 @@ export class RuntimeKernel {
     try {
       const credentials = new DshCredentialStoreAdapter(ctx)
       const kernel = new RuntimeKernel(ctx, config, catalog, stores, credentials)
+      await kernel.terminalProcessor.start()
       await kernel.taskCenter.restore()
       loggerOf(ctx).info?.(`db.kernel.open: domains=${DATA_CENTER_DOMAIN_NAMES.length} drivers=${catalog.list().packs.length}`)
       return kernel
     } catch (error) {
       await stores.close().catch((closeError) => { loggerOf(ctx).warn?.(`db.open.rollback-failed: ${errorMessage(closeError)}`) })
       throw error
-    }
-  }
-
-  #credentialChanged(subject: string, reference: boolean): void {
-    void this.audit.append({ at: Date.now(), actor: { kind: 'system', id: 'credentials' }, action: reference ? 'credential.reference-changed' : 'credential.record-changed', outcome: 'observed' })
-      .catch((error) => { this.#logger.warn?.(`db.audit.write-failed: ${errorMessage(error)}`) })
-    for (const connectionId of this.connectionService.connectionsForCredential(subject, reference)) {
-      void this.invalidateConnection(connectionId, 'target-invalidated')
     }
   }
 
@@ -230,16 +263,23 @@ export class RuntimeKernel {
 
   async #auditRun(snapshot: RunSnapshot): Promise<void> {
     const { rows, bytes } = this.queryRuntime.resultStats(snapshot.resultIds)
-    try {
-      await this.audit.append({
-        at: snapshot.finishedAt ?? Date.now(), actor: snapshot.owner,
-        action: snapshot.owner.kind === 'agent' ? 'run.agent-execute' : 'run.execute', scope: snapshot.target,
-        ...(snapshot.approvalDigest === undefined ? {} : { approvalDigest: snapshot.approvalDigest }),
-        outcome: snapshot.state === 'completed' ? 'ok' : snapshot.state === 'cancelled' ? 'cancelled' : 'failed',
-        durationMs: Math.max(0, (snapshot.finishedAt ?? Date.now()) - snapshot.createdAt), rows, bytes,
-        ...(snapshot.terminal?.error?.code === undefined ? {} : { errorKind: snapshot.terminal.error.code }),
-      })
-    } catch (error) { this.#logger.warn?.(`db.audit.write-failed: ${errorMessage(error)}`) }
+    await this.audit.append({
+      at: snapshot.finishedAt ?? this.environment.clock.now(), actor: snapshot.owner,
+      action: snapshot.owner.kind === 'agent' ? 'run.agent-execute' : 'run.execute', scope: snapshot.target,
+      ...(snapshot.approvalDigest === undefined ? {} : { approvalDigest: snapshot.approvalDigest }),
+      outcome: snapshot.state === 'completed' ? 'ok' : snapshot.state === 'cancelled' ? 'cancelled' : 'failed',
+      durationMs: Math.max(0, (snapshot.finishedAt ?? this.environment.clock.now()) - snapshot.createdAt), rows, bytes,
+      ...(snapshot.terminal?.error?.code === undefined ? {} : { errorKind: snapshot.terminal.error.code }),
+    })
+  }
+
+  async #auditTask(task: TaskView): Promise<void> {
+    await this.audit.append({
+      at: task.finishedAt ?? this.environment.clock.now(), actor: task.owner, action: `task.${task.kind}`, scope: task.scope,
+      outcome: task.state === 'succeeded' ? 'ok' : task.state === 'cancelled' ? 'cancelled' : 'failed',
+      durationMs: task.finishedAt === undefined ? undefined : task.finishedAt - task.createdAt, rows: task.counters.rows, bytes: task.counters.bytes,
+      ...(task.error?.code === undefined ? {} : { errorKind: task.error.code }),
+    })
   }
 
   /**
@@ -273,6 +313,8 @@ export class RuntimeKernel {
     this.workScheduler.shutdown()
     const stops = await Promise.allSettled([this.supervisor.shutdown(), this.taskCenter.shutdown()])
     reportSettled(this.#logger, 'stop', stops)
+    const outbox = await Promise.allSettled([this.terminalProcessor.shutdown()])
+    reportSettled(this.#logger, 'outbox', outbox)
     const closes = await Promise.allSettled([this.sources.shutdown(), this.transactionsManager.shutdown(), this.connectionSessions.shutdown()])
     reportSettled(this.#logger, 'close', closes)
     const drained = await Promise.allSettled([this.sessionRuntime.shutdown()])

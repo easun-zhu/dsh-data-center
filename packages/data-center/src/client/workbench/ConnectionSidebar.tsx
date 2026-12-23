@@ -86,7 +86,7 @@ export function ConnectionSidebar(): ReactNode {
   const confirmDelete = async (): Promise<void> => {
     if (deleting === undefined) return
     setDeleteBusy(true); setDeleteError(undefined)
-    try { await api.deleteConnection(deleting.id); await connections.reload(); stores.ui.notify(t('已删除连接「{name}」。', { name: deleting.name })); setDeleting(undefined) }
+    try { await api.deleteConnection(deleting.id, deleting.revision); await connections.reload(); stores.ui.notify(t('已删除连接「{name}」。', { name: deleting.name })); setDeleting(undefined) }
     catch (cause) { setDeleteError(toUiError(cause)) } finally { setDeleteBusy(false) }
   }
   const setLayoutValue = (key: string, value: string): void => preferences.setLayoutValue(key, value)

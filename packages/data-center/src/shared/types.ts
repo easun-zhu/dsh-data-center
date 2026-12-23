@@ -75,6 +75,8 @@ export interface ConnectionSessionView {
 
 export interface ConnectionSaveInput {
   readonly id?: ConnectionId
+  /** Required when editing an existing connection; protects the whole record and credential transition. */
+  readonly expectedRevision?: number
   readonly name: string
   readonly driverId: string
   readonly productId: string
@@ -565,6 +567,83 @@ export interface ArtifactChunk {
 }
 export interface TaskWatchRequest { readonly taskId: TaskId; readonly afterSeq: number }
 export interface RunWatchRequest { readonly runId: RunId; readonly afterSeq: number }
+
+/* ------------------------- durable control plane ------------------------- */
+
+export interface SessionBindingSetRecord {
+  readonly schemaVersion: 1
+  readonly sessionId: string
+  readonly revision: number
+  readonly updatedAt: number
+  readonly bindings: readonly SessionBindingRecord[]
+}
+
+export type ControlOutboxEvent =
+  | {
+      readonly type: 'connection.saved'
+      readonly connectionId: string
+      readonly revision: number
+      /** Record keys that are no longer referenced by the saved aggregate and are safe to GC. */
+      readonly obsoleteCredentialKeys: readonly string[]
+    }
+  | {
+      readonly type: 'connection.deleted'
+      readonly connectionId: string
+      readonly credentialKeys: readonly string[]
+    }
+  | { readonly type: 'credential.changed'; readonly subject: string; readonly reference: boolean }
+  | { readonly type: 'binding.changed'; readonly sessionId: string; readonly revision: number }
+  | { readonly type: 'policy.changed'; readonly revision: number }
+  | { readonly type: 'catalog.invalidated'; readonly connectionId: string }
+  | { readonly type: 'run.terminal'; readonly snapshot: RunSnapshot }
+  | { readonly type: 'task.terminal'; readonly task: TaskView }
+
+export interface OutboxRecordBase {
+  readonly schemaVersion: 1
+  readonly seq: number
+  readonly at: number
+  readonly attempts: number
+  readonly nextAttemptAt?: number
+  readonly lastError?: string
+}
+
+export interface ControlOutboxRecord extends OutboxRecordBase {
+  readonly event: ControlOutboxEvent
+}
+
+export type WorkspaceOutboxEvent = {
+  readonly type: 'workspace.changed'
+  readonly documentRevision?: number
+  readonly preferencesRevision?: number
+}
+
+export interface WorkspaceOutboxRecord extends OutboxRecordBase {
+  readonly event: WorkspaceOutboxEvent
+}
+
+export interface ControlStateRecord {
+  readonly schemaVersion: 2
+  readonly connections: Readonly<Record<string, ConnectionRecord>>
+  readonly policy: AiPolicy
+  readonly bindings: Readonly<Record<string, SessionBindingSetRecord>>
+  readonly outbox: readonly ControlOutboxRecord[]
+  readonly nextOutboxSeq: number
+}
+
+export interface WorkspaceAggregateRecord<T> {
+  readonly schemaVersion: 1
+  readonly revision: number
+  readonly updatedAt: number
+  readonly value: T
+}
+
+export interface WorkspaceStateRecord {
+  readonly schemaVersion: 2
+  readonly document: WorkspaceAggregateRecord<WorkspaceDocument>
+  readonly preferences: WorkspaceAggregateRecord<WorkspacePreferences>
+  readonly outbox: readonly WorkspaceOutboxRecord[]
+  readonly nextOutboxSeq: number
+}
 
 /* ------------------------------- observability --------------------------- */
 

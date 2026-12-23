@@ -208,7 +208,7 @@ test('changing an overwrite endpoint removes the old record and env bindings ins
     ])
 
     const updated = await env.kernel.connectionService.save({
-      id: saved.id, name: '多槽连接', driverId: saved.driverId, productId: saved.productId,
+      id: saved.id, expectedRevision: changed.imported[0]!.revision, name: '多槽连接', driverId: saved.driverId, productId: saved.productId,
       options: changed.imported[0]!.options, readOnly: false, secrets: { password: 'new-password' },
     })
     assert.equal(updated.id, saved.id)
@@ -227,7 +227,7 @@ test('saving an explicit record placeholder after an endpoint change cannot resu
       secrets: { password: 'old-password' },
     })
     const edited = await env.kernel.connectionService.save({
-      id: saved.id, name: saved.name, driverId: saved.driverId, productId: saved.productId,
+      id: saved.id, expectedRevision: saved.revision, name: saved.name, driverId: saved.driverId, productId: saved.productId,
       options: { ...saved.options, host: 'new.example' }, readOnly: saved.readOnly, secretBindings: { password: { kind: 'record' } },
     })
     assert.equal(edited.id, saved.id)
@@ -235,12 +235,12 @@ test('saving an explicit record placeholder after an endpoint change cannot resu
     assert.equal(await env.credentials.readRecord(credentialRecordKey(saved.id, 'password')), undefined)
 
     const metadataOnly = await env.kernel.connectionService.save({
-      id: saved.id, name: '改地址', driverId: saved.driverId, productId: saved.productId,
+      id: saved.id, expectedRevision: edited.revision, name: '改地址', driverId: saved.driverId, productId: saved.productId,
       options: { ...saved.options, port: 4321 }, readOnly: false, secrets: { password: 'fresh' },
     })
     assert.equal(metadataOnly.id, saved.id)
     const sameTargetRename = await env.kernel.connectionService.save({
-      id: saved.id, name: '只改名称', driverId: saved.driverId, productId: saved.productId,
+      id: saved.id, expectedRevision: metadataOnly.revision, name: '只改名称', driverId: saved.driverId, productId: saved.productId,
       options: metadataOnly.options, readOnly: false,
     })
     assert.equal(sameTargetRename.name, '只改名称')
