@@ -10,6 +10,7 @@ import type {
   ControlInvalidationEvent, ControlOutboxEvent, ControlOutboxRecord, ControlStateRecord, RunSnapshot, TaskView, WorkspaceOutboxEvent,
   WorkspaceOutboxRecord, WorkspaceStateRecord,
 } from '../shared/types.ts'
+import { ZodError } from 'zod'
 import { DomainError, errorMessage } from './errors.ts'
 import type { DeadlineHandle } from './runtime/deadline.ts'
 import { EventJournal, type EventJournalLimits } from './runtime/event-journal.ts'
@@ -28,10 +29,17 @@ export interface TerminalHandlers {
   taskTerminal(task: TaskView): Promise<void>
 }
 
-/** Runtime-facing publisher used instead of direct terminal hooks. */
+/**
+ * Runtime-facing publisher used instead of direct terminal hooks.
+ *
+ * `publishRunTerminal` / `publishTaskTerminal` / `publishCredentialChanged` resolve only once the
+ * durable outbox record exists; a storage failure is retried on the injected scheduler and the
+ * promise rejects only when the processor gives up during shutdown. Callers therefore never
+ * observe a terminal that was not durably recorded.
+ */
 export interface TerminalSink {
-  publishRunTerminal(snapshot: RunSnapshot): void
-  publishTaskTerminal(task: TaskView): void
+  publishRunTerminal(snapshot: RunSnapshot): Promise<void>
+  publishTaskTerminal(task: TaskView): Promise<void>
   publishCatalogInvalidated(connectionId: string): Promise<void>
 }
 
@@ -43,9 +51,24 @@ export interface TerminalBarrier {
 export interface TerminalProcessorMetrics {
   readonly pendingControl: number
   readonly pendingWorkspace: number
+  readonly pendingPublications: number
   readonly delivered: number
   readonly failedAttempts: number
   readonly lastError?: string
+}
+
+export interface TerminalPublicationPolicy {
+  /** First retry delay after a failed outbox append; doubles per attempt. */
+  readonly initialDelayMs: number
+  readonly maxDelayMs: number
+  /** How long shutdown keeps retrying mandatory terminal publications before giving up. */
+  readonly shutdownBudgetMs: number
+}
+
+export const DEFAULT_TERMINAL_PUBLICATION_POLICY: TerminalPublicationPolicy = {
+  initialDelayMs: 50,
+  maxDelayMs: 5_000,
+  shutdownBudgetMs: 5_000,
 }
 
 interface Lane {
@@ -66,8 +89,13 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
   readonly #workspaceOutbox: DurableOutbox<WorkspaceStateRecord, WorkspaceOutboxRecord>
   readonly #journal: EventJournal<ControlInvalidationEvent>
   readonly #maxJournalEntries: number
+  readonly #publicationPolicy: TerminalPublicationPolicy
   readonly #lanes: readonly Lane[]
   readonly #unsubscribe: (() => void)[] = []
+  readonly #publications = new Set<Promise<void>>()
+  readonly #publicationAbandoned: Promise<void>
+  #abandonPublications?: () => void
+  #abandoned = false
   #active?: Promise<void>
   #retryTimer?: DeadlineHandle
   #closed = false
@@ -83,6 +111,7 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
     readonly handlers: TerminalHandlers
     readonly environment: RuntimeEnvironment
     readonly maxJournalEntries: number
+    readonly publicationPolicy?: TerminalPublicationPolicy
   }) {
     this.#outbox = options.control
     this.#workspaceOutbox = options.workspace
@@ -91,6 +120,8 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
     this.#logger = options.environment.logger
     this.#journal = new EventJournal(() => this.#environment.clock.now())
     this.#maxJournalEntries = options.maxJournalEntries
+    this.#publicationPolicy = options.publicationPolicy ?? DEFAULT_TERMINAL_PUBLICATION_POLICY
+    this.#publicationAbandoned = new Promise<void>((resolve) => { this.#abandonPublications = resolve })
     this.#lanes = [
       this.#controlLane(),
       this.#workspaceLane(options.workspace),
@@ -117,12 +148,12 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
     void this.drain().catch((error) => { this.#logger.error?.(`db.outbox.drain-failed: ${errorMessage(error)}`) })
   }
 
-  publishRunTerminal(snapshot: RunSnapshot): void {
-    this.#publish({ type: 'run.terminal', snapshot })
+  publishRunTerminal(snapshot: RunSnapshot): Promise<void> {
+    return this.#publishDurable(`run.terminal:${snapshot.runId}`, { type: 'run.terminal', snapshot })
   }
 
-  publishTaskTerminal(task: TaskView): void {
-    this.#publish({ type: 'task.terminal', task })
+  publishTaskTerminal(task: TaskView): Promise<void> {
+    return this.#publishDurable(`task.terminal:${task.id}`, { type: 'task.terminal', task })
   }
 
   async publishCatalogInvalidated(connectionId: string): Promise<void> {
@@ -131,8 +162,8 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
     await this.drain()
   }
 
-  publishCredentialChanged(subject: string, reference: boolean): void {
-    this.#publish({ type: 'credential.changed', subject, reference })
+  publishCredentialChanged(subject: string, reference: boolean): Promise<void> {
+    return this.#publishDurable(`credential.changed:${subject}`, { type: 'credential.changed', subject, reference })
   }
 
   status(afterSeq = 0): {
@@ -183,6 +214,7 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
   metrics(): TerminalProcessorMetrics {
     return {
       pendingControl: this.#outbox.size(), pendingWorkspace: this.#workspaceOutbox.size(),
+      pendingPublications: this.#publications.size,
       delivered: this.#delivered, failedAttempts: this.#failedAttempts,
       ...(this.#lastError === undefined ? {} : { lastError: this.#lastError }),
     }
@@ -194,6 +226,7 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
     this.#shutdown = (async () => {
       this.#retryTimer?.clear()
       this.#retryTimer = undefined
+      await this.#settlePublications()
       await Promise.allSettled([this.#outbox.flush(), this.#workspaceOutbox.flush()])
       await this.drain()
       this.#closed = true
@@ -201,6 +234,29 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
       this.#journal.close()
     })()
     return this.#shutdown
+  }
+
+  /**
+   * Give in-flight mandatory publications a bounded chance to become durable before the outbox
+   * closes. Retry loops wake through the abandonment signal; the outer race still bounds shutdown
+   * when the storage write itself hangs and cannot be interrupted.
+   */
+  async #settlePublications(): Promise<void> {
+    const pending = [...this.#publications]
+    if (pending.length > 0) {
+      const budget = this.#publicationPolicy.shutdownBudgetMs
+      const completed = await this.#environment.scheduler.race(Promise.allSettled(pending), budget, () => { this.#abandon() })
+      if (!completed.ok) {
+        this.#logger.error?.(`db.outbox.publish-shutdown-timeout: ${this.#publications.size} terminal publication(s) did not become durable within ${budget} ms`)
+      }
+    }
+    this.#abandon()
+  }
+
+  #abandon(): void {
+    if (this.#abandoned) return
+    this.#abandoned = true
+    this.#abandonPublications?.()
   }
 
   async #drain(): Promise<void> {
@@ -320,10 +376,57 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
     }, delayMs)
   }
 
-  #publish(event: ControlOutboxEvent): void {
-    if (this.#closed) return
-    void this.#outbox.append(event).catch((error) => {
-      this.#logger.error?.(`db.outbox.publish-failed: ${errorMessage(error)}`)
-    })
+  /**
+   * Mandatory terminal fact: the returned promise resolves only once the outbox record is durable.
+   * Transient storage failures retry with exponential backoff on the injected scheduler; when the
+   * processor abandons the wait during shutdown the promise rejects instead of reporting success.
+   */
+  #publishDurable(label: string, event: ControlOutboxEvent): Promise<void> {
+    if (this.#abandoned || this.#closed) {
+      return Promise.reject(new DomainError('database/shutdown', `Terminal event "${label}" cannot be recorded after the terminal processor shut down.`))
+    }
+    const publication = this.#appendWithRetry(label, event)
+    this.#publications.add(publication)
+    const release = (): void => { this.#publications.delete(publication) }
+    void publication.then(release, release)
+    return publication
+  }
+
+  async #appendWithRetry(label: string, event: ControlOutboxEvent): Promise<void> {
+    let attempt = 0
+    for (;;) {
+      if (this.#abandoned) throw new DomainError('database/shutdown', `Terminal event "${label}" could not be recorded before shutdown.`)
+      try {
+        await this.#outbox.append(event)
+        this.wake()
+        return
+      } catch (error) {
+        if (this.#abandoned) {
+          throw new DomainError('database/shutdown', `Terminal event "${label}" could not be recorded before shutdown: ${errorMessage(error)}`)
+        }
+        // A schema rejection is a defect in the event shape, not a transient storage failure;
+        // retrying would spin forever on the same invalid record.
+        if (error instanceof ZodError) {
+          const detail = error.issues.slice(0, 4).map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ')
+          this.#logger.error?.(`db.outbox.publish-invalid: ${label} ${detail}`)
+          throw error
+        }
+        attempt += 1
+        const delay = Math.min(this.#publicationPolicy.maxDelayMs, this.#publicationPolicy.initialDelayMs * 2 ** Math.min(8, attempt - 1))
+        this.#logger.warn?.(`db.outbox.publish-retry: ${label} attempt=${attempt} in=${delay}ms error=${errorMessage(error)}`)
+        await this.#retryDelay(delay)
+      }
+    }
+  }
+
+  /** Sleeps on the injected scheduler; shutdown abandons the wait without leaving a timer behind. */
+  async #retryDelay(delayMs: number): Promise<void> {
+    if (this.#abandoned) return
+    let timer: DeadlineHandle | undefined
+    await Promise.race([
+      new Promise<void>((resolve) => { timer = this.#environment.scheduler.setTimeout(() => { resolve() }, delayMs) }),
+      this.#publicationAbandoned,
+    ])
+    timer?.clear()
   }
 }

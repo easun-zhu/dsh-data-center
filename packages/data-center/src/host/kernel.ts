@@ -43,7 +43,7 @@ import { ArtifactStore } from './runtime/artifact-store.ts'
 import type { RunSnapshot, TaskView } from '../shared/types.ts'
 import { FileAuditSink } from './application/audit.ts'
 import { DomainError, errorMessage } from './errors.ts'
-import { TerminalProcessor } from './terminal-processor.ts'
+import { DEFAULT_TERMINAL_PUBLICATION_POLICY, TerminalProcessor } from './terminal-processor.ts'
 
 function loggerOf(ctx: Context): RuntimeLogger {
   const logger = (ctx as unknown as { logger?: Record<string, (message: string) => void> }).logger
@@ -134,6 +134,10 @@ export class RuntimeKernel {
     this.terminalProcessor = new TerminalProcessor({
       control: this.controlOutbox, workspace: this.workspaceOutbox, environment: this.environment,
       maxJournalEntries: runtimeConfig().query.eventLogEntries,
+      publicationPolicy: {
+        ...DEFAULT_TERMINAL_PUBLICATION_POLICY,
+        shutdownBudgetMs: runtimeConfig().query.cancelGraceMs + runtimeConfig().connections.closeTimeoutMs * 2,
+      },
       handlers: {
         connectionSaved: async (connectionId, obsoleteCredentialKeys) => {
           await this.invalidateConnection(connectionId, 'target-invalidated')
@@ -206,8 +210,16 @@ export class RuntimeKernel {
     this.audit = new FileAuditSink(join(artifactRoot(ctx), '..', 'audit.jsonl'), 64 * 1024 * 1024, (message) => { logger.warn?.(message) })
     this.#unsubscribe = []
     this.#unsubscribe.push(catalog.onEvict((driverId) => this.invalidateDriver(driverId)))
-    this.#unsubscribe.push(credentials.onRecordUpdated((key) => { this.terminalProcessor.publishCredentialChanged(key, false) }))
-    this.#unsubscribe.push(credentials.onReferenceUpdated((ref) => { this.terminalProcessor.publishCredentialChanged(ref, true) }))
+    this.#unsubscribe.push(credentials.onRecordUpdated((key) => {
+      void this.terminalProcessor.publishCredentialChanged(key, false).catch((error: unknown) => {
+        logger.error?.(`db.outbox.credential-publish-failed: ${errorMessage(error)}`)
+      })
+    }))
+    this.#unsubscribe.push(credentials.onReferenceUpdated((ref) => {
+      void this.terminalProcessor.publishCredentialChanged(ref, true).catch((error: unknown) => {
+        logger.error?.(`db.outbox.credential-publish-failed: ${errorMessage(error)}`)
+      })
+    }))
     this.#sweeper = this.#scheduler.setInterval(() => { void this.sweep().catch((error) => { logger.warn?.(`db.sweep-failed: ${errorMessage(error)}`) }) }, 1_000)
   }
 

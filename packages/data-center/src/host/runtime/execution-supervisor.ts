@@ -100,6 +100,7 @@ interface RunRecord {
   readonly forceCancel: Promise<void>
   readonly terminalPromise: Promise<RunSnapshot>
   resolveTerminal: (snapshot: RunSnapshot) => void
+  rejectTerminal: (error: unknown) => void
   currentIndex: number
   launched: boolean
   finishing: boolean
@@ -153,6 +154,7 @@ export class ExecutionSupervisor {
   readonly #terminals: TerminalSink
   readonly #runs = new Map<RunId, RunRecord>()
   readonly #workers = new Set<Promise<void>>()
+  readonly #publications = new Set<Promise<void>>()
   #activeWorkers = 0
   #closed = false
   #counters = { started: 0, completed: 0, failed: 0, cancelled: 0, queued: 0, forcedDestroyed: 0 }
@@ -236,7 +238,11 @@ export class ExecutionSupervisor {
     const now = this.#now()
     const id = this.#ids.next('run') as RunId
     let resolveTerminal!: (snapshot: RunSnapshot) => void
-    const terminalPromise = new Promise<RunSnapshot>((resolve) => { resolveTerminal = resolve })
+    let rejectTerminal!: (error: unknown) => void
+    const terminalPromise = new Promise<RunSnapshot>((resolve, reject) => { resolveTerminal = resolve; rejectTerminal = reject })
+    // Waiters that never call waitForTerminal must not turn a shutdown abandonment into an
+    // unhandled rejection; consumers still observe the rejection through terminalPromise.
+    void terminalPromise.catch(() => undefined)
     let resolveForceCancel!: () => void
     const forceCancel = new Promise<void>((resolve) => { resolveForceCancel = resolve })
     const run: RunRecord = {
@@ -244,7 +250,7 @@ export class ExecutionSupervisor {
       createdAt: now, state: 'queued', journal: new EventJournal(() => this.#now()), resultIds: [],
       statements: plan.statements.map((statement, index) => ({ index, sql: statement.sql, category: statement.category, risk: statement.risk, status: 'pending' })),
       abort: new AbortController(), handedOff: false, forcedCancel: false, resolveForceCancel, forceCancel,
-      terminalPromise, resolveTerminal, currentIndex: -1, launched: false, finishing: false,
+      terminalPromise, resolveTerminal, rejectTerminal, currentIndex: -1, launched: false, finishing: false,
     }
     this.#runs.set(id, run)
     this.#emit(run, { type: 'run/queued' })
@@ -535,8 +541,18 @@ export class ExecutionSupervisor {
     this.#logger.info?.(`db.run.finish: run=${run.id} state=${state} lease=${leaseDisposition} statements=${terminal.statements.length} rows=${rows} durationMs=${Math.max(0, (run.finishedAt ?? this.#now()) - run.createdAt)}${failure === undefined ? '' : ` error=${failure.code}`}`)
     if (run.launched) this.#activeWorkers = Math.max(0, this.#activeWorkers - 1)
     const snapshot = this.#snapshot(run)
-    run.resolveTerminal(snapshot)
-    this.#terminals.publishRunTerminal(snapshot)
+    // The terminal becomes observable to waiters only after its outbox record is durable. A
+    // storage failure retries inside TerminalProcessor; the promise rejects only when shutdown
+    // abandons the wait, and then waitForTerminal rejects instead of reporting a lost terminal.
+    const publication = this.#terminals.publishRunTerminal(snapshot).then(
+      () => { run.resolveTerminal(snapshot) },
+      (error: unknown) => {
+        this.#logger.error?.(`db.run.terminal-unrecorded: run=${run.id} error=${errorMessage(error)}`)
+        run.rejectTerminal(error)
+      },
+    )
+    this.#publications.add(publication)
+    void publication.finally(() => { this.#publications.delete(publication) })
   }
 
   #snapshot(run: RunRecord): RunSnapshot {
@@ -657,7 +673,10 @@ export class ExecutionSupervisor {
     run.resolveForceCancel()
   }
 
-  /** Wait for a run's terminal snapshot (bounded by its own cancels/timeouts). */
+  /**
+   * Wait for a run's terminal snapshot (bounded by its own cancels/timeouts). The promise resolves
+   * only once the terminal outbox record is durable; it rejects if shutdown abandons recording it.
+   */
   waitForTerminal(runId: RunId): Promise<RunSnapshot> {
     const run = this.#runs.get(runId)
     if (run === undefined) return Promise.reject(new DomainError('database/run-not-found', `Run "${runId}" was not found.`, { runId }))
@@ -690,6 +709,11 @@ export class ExecutionSupervisor {
     const budget = cfg.query.cancelGraceMs + cfg.connections.closeTimeoutMs * 2
     const settled = await this.#scheduler.race(Promise.allSettled([...this.#workers]), budget)
     if (!settled.ok) this.#logger.error?.(`db.shutdown.workers-timeout: ${this.#workers.size} run worker(s) did not settle within ${budget} ms; their sessions are destroyed by the connection manager`)
+    const pending = [...this.#publications]
+    if (pending.length > 0) {
+      const recorded = await this.#scheduler.race(Promise.allSettled(pending), budget)
+      if (!recorded.ok) this.#logger.error?.(`db.shutdown.run-terminals-timeout: ${this.#publications.size} run terminal(s) were not durably recorded within ${budget} ms`)
+    }
     for (const run of this.#runs.values()) {
       run.runTimer?.clear()
       run.statementTimer?.clear()

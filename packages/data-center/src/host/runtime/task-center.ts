@@ -113,7 +113,12 @@ export class TaskCenter {
       }
       const entry = this.#newEntry(next)
       this.#tasks.set(next.id, entry)
-      if (active) await this.#persist(entry)
+      if (active) {
+        await this.#persist(entry)
+        // The interrupted terminal is as real as any other; record it in the audit/invalidation
+        // outbox so a restart cannot silently drop the task's terminal side effects.
+        await this.#terminals.publishTaskTerminal(entry.view)
+      }
     }
   }
 
@@ -192,7 +197,11 @@ export class TaskCenter {
     this.#active += 1
     const worker = this.#run(entry, plan).catch((error) => {
       this.#logger.error?.(`db.task.worker-failed: ${errorMessage(error)}`)
-      if (!isTerminal(entry.view.state)) void this.#complete(entry, 'failed', { code: 'database/internal', message: errorMessage(error) })
+      if (!isTerminal(entry.view.state)) {
+        void this.#complete(entry, 'failed', { code: 'database/internal', message: errorMessage(error) }).catch((finishError: unknown) => {
+          this.#logger.error?.(`db.task.finish-failed: ${errorMessage(finishError)}`)
+        })
+      }
     }).finally(() => { this.#workers.delete(worker) })
     this.#workers.add(worker)
     entry.finishPromise = worker
@@ -203,10 +212,16 @@ export class TaskCenter {
     if (isTerminal(entry.view.state)) return
     if (reason === 'timeout') {
       this.#counters.queueTimeouts += 1
-      entry.finishPromise = this.#complete(entry, 'failed', { code: 'database/busy', message: 'Timed out waiting for an export task slot.' })
+      entry.finishPromise = this.#finishDiscarded(entry, 'failed', { code: 'database/busy', message: 'Timed out waiting for an export task slot.' })
     } else {
-      entry.finishPromise = this.#complete(entry, 'cancelled')
+      entry.finishPromise = this.#finishDiscarded(entry, 'cancelled')
     }
+  }
+
+  #finishDiscarded(entry: TaskEntry, state: 'failed' | 'cancelled', failure?: RunFailure): Promise<void> {
+    return this.#complete(entry, state, failure).catch((error: unknown) => {
+      this.#logger.error?.(`db.task.finish-failed: task=${entry.view.id} error=${errorMessage(error)}`)
+    })
   }
 
   /** The export body: one supervisor run streams every batch into an ArtifactStore write; this method only owns the task view. */
@@ -299,7 +314,9 @@ export class TaskCenter {
     this.#emit(entry, { type: 'task/terminal', state, ...(failure === undefined ? {} : { error: failure }), artifacts })
     await this.#persist(entry)
     this.#plans.delete(entry.view.id)
-    this.#terminals.publishTaskTerminal(entry.view)
+    // Resolves once the task terminal is durable; TerminalProcessor retries storage failures and
+    // rejects only when shutdown abandons the wait, which surfaces as finish-failed above.
+    await this.#terminals.publishTaskTerminal(entry.view)
   }
 
   #update(entry: TaskEntry, patch: Partial<TaskView>): void { entry.view = { ...entry.view, ...patch } }
@@ -456,6 +473,11 @@ export class TaskCenter {
     const budget = cfg.query.cancelGraceMs + cfg.connections.closeTimeoutMs * 2
     const settled = await this.#scheduler.race(Promise.allSettled([...this.#workers]), budget)
     if (!settled.ok) this.#logger.error?.(`db.shutdown.task-workers-timeout: ${this.#workers.size} task worker(s) did not settle within ${budget} ms`)
+    const finishing = [...this.#tasks.values()].flatMap((entry) => entry.finishPromise === undefined ? [] : [entry.finishPromise])
+    if (finishing.length > 0) {
+      const completed = await this.#scheduler.race(Promise.allSettled(finishing), budget)
+      if (!completed.ok) this.#logger.error?.(`db.shutdown.task-terminals-timeout: ${finishing.length} task terminal(s) were not recorded within ${budget} ms`)
+    }
     await Promise.allSettled([...this.#tasks.values()].map((entry) => entry.persist))
   }
 }
