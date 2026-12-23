@@ -16,7 +16,7 @@ import { useConnectionDialogs } from './workbench-hooks.ts'
 function widthOf(raw: string | undefined): number { const n = Number(raw); return Number.isFinite(n) && raw !== undefined && raw !== '' ? Math.min(560, Math.max(160, Math.round(n))) : 240 }
 
 export function ConnectionSidebar(): ReactNode {
-  const { api, stores } = useWorkbench()
+  const { commands, stores } = useWorkbench()
   const { connections, editor, preferences } = stores
   const connectionList = useStoreSelector(connections.store, (state) => state.connections)
   const selectedConnectionId = useStoreSelector(editor.store, (state) => state.selectedConnectionId)
@@ -54,7 +54,7 @@ export function ConnectionSidebar(): ReactNode {
   }
   const exportAll = async (): Promise<void> => {
     try {
-      const file = await api.exportConnections()
+      const file = await commands.connections.exportAll()
       downloadConnections(file)
       stores.ui.notify(t('已导出 {count} 个连接（v2，不含秘密）。', { count: connectionList.length }))
     } catch (cause) { setPanelError(toUiError(cause)) }
@@ -70,23 +70,18 @@ export function ConnectionSidebar(): ReactNode {
     if (pendingImport === undefined) return
     setBusy(true); setPanelError(undefined)
     try {
-      const result = await api.importConnections(pendingImport, { overwrite: importOverwrite })
-      await connections.reload()
-      stores.ui.notify(result.skipped.length > 0
-        ? t('已导入 {imported} 个连接，跳过 {skipped} 个（v2，不含秘密）。请为缺失的凭据配置值。', { imported: result.imported.length, skipped: result.skipped.length })
-        : t('已导入 {imported} 个连接（v2，不含秘密）。请为缺失的凭据配置值。', { imported: result.imported.length }))
+      const result = await commands.connections.importConnections(pendingImport, { overwrite: importOverwrite })
       // The dialog stays open to show the per-item outcome; "关闭" dismisses it.
       setImportResult(result)
     } catch (cause) {
-      // Host saves entries sequentially: refresh rows already written, then show the failure.
+      // The command refreshes rows already written on failure before rethrowing.
       setPanelError(toUiError(cause))
-      try { await connections.reload() } catch { /* keep the original import failure visible */ }
     } finally { setBusy(false) }
   }
   const confirmDelete = async (): Promise<void> => {
     if (deleting === undefined) return
     setDeleteBusy(true); setDeleteError(undefined)
-    try { await api.deleteConnection(deleting.id, deleting.revision); await connections.reload(); stores.ui.notify(t('已删除连接「{name}」。', { name: deleting.name })); setDeleting(undefined) }
+    try { await commands.connections.remove(deleting); setDeleting(undefined) }
     catch (cause) { setDeleteError(toUiError(cause)) } finally { setDeleteBusy(false) }
   }
   const setLayoutValue = (key: string, value: string): void => preferences.setLayoutValue(key, value)
@@ -142,7 +137,6 @@ export function ConnectionSidebar(): ReactNode {
         <ManifestForm
           editing={editing === 'new' ? undefined : editing}
           onClose={() => setEditing(undefined)}
-          onSaved={async (saved) => { await connections.reload(); editor.selectConnection(saved.id) }}
         />
       )}
       {deleting !== undefined && (

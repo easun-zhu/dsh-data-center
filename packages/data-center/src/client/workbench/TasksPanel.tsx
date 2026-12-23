@@ -3,14 +3,13 @@ import { useState, type ReactNode } from 'react'
 import type { TaskStatusView } from '../../shared/types.ts'
 import { toUiError } from '../api.ts'
 import { t } from '../i18n.ts'
-import { taskIdOf } from '../ids.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { formatBytes, formatClock, formatDuration, shortId } from './helpers.ts'
 import { errorText } from './ui.tsx'
 
 export function TasksPanel({ onClose }: { readonly onClose: () => void }): ReactNode {
-  const { api, stores } = useWorkbench()
+  const { stores } = useWorkbench()
   const { tasks, ui } = stores
   const taskList = useStoreSelector(tasks.store, (state) => state.tasks)
   const tasksError = useStoreSelector(tasks.store, (state) => state.error)
@@ -21,7 +20,7 @@ export function TasksPanel({ onClose }: { readonly onClose: () => void }): React
     setLogBusy(taskId)
     setLogErrors((current) => { const next = { ...current }; delete next[taskId]; return next })
     try {
-      const status = await api.getTask({ taskId: taskIdOf(taskId) })
+      const status = await tasks.getTask(taskId)
       setLogs((current) => ({ ...current, [taskId]: status }))
     } catch (cause) { setLogErrors((current) => ({ ...current, [taskId]: errorText(toUiError(cause)) })) } finally { setLogBusy(undefined) }
   }

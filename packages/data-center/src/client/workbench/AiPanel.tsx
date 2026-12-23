@@ -86,7 +86,7 @@ export function RefAiPanel({ bridge }: { readonly bridge: AiPanelBridge }): Reac
 }
 
 function Conversation({ bridge, services, connectionId, connectionName }: { readonly bridge: AiPanelBridge; readonly services: AiSessionServices; readonly connectionId: string; readonly connectionName: string }): ReactNode {
-  const { api, stores } = useWorkbench()
+  const { commands, stores } = useWorkbench()
   const { connections, preferences } = stores
   const layout = useStoreSelector(preferences.store, (state) => state.layout)
   const drivers = useStoreSelector(stores.connections.store, (state) => state.drivers)
@@ -114,26 +114,26 @@ function Conversation({ bridge, services, connectionId, connectionName }: { read
       let sessionId: string | undefined
       if (hint !== undefined && hint !== '') {
         try {
-          const existing = await api.listSessionBindings(hint)
+          const existing = await commands.bindings.list(hint)
           if (existing.some((binding) => binding.connectionId === connectionId)) sessionId = hint
         } catch { /* stale hint: create a new bound session below */ }
       }
       if (sessionId === undefined) {
         const workspaceId = services.preferredWorkspaceId(pinnedWorkspace)
         sessionId = await services.sessions.create({ ...(workspaceId === undefined ? {} : { workspaceId }), agentPreset: DBA_PRESET })
-        await api.bindSession({ sessionId, connectionId, role: 'primary' })
+        await commands.bindings.bind({ sessionId, connectionId, role: 'primary' })
         bridgeRef.current.rememberSession(connectionId, sessionId)
       }
       const retained = services.sessions.retain(sessionId, RETAIN)
       held = retained
       if (!alive) { retained.release(); return }
       setReference(retained)
-      const bindings = await api.listSessionBindings(sessionId)
+      const bindings = await commands.bindings.list(sessionId)
       if (alive) { setPrimary(bindings.find((binding) => binding.connectionId === connectionId)); setComparisons(bindings.filter((binding) => binding.role === 'comparison')) }
     }
     void open().then(() => { if (alive) setConnecting(false) }, (cause: unknown) => { if (alive) { setFailure(toUiError(cause)); setConnecting(false) } })
     return () => { alive = false; held?.release() }
-  }, [connectionId, generation, api, services])
+  }, [connectionId, generation, commands, services])
 
   const connection = connectionList.find((candidate) => candidate.id === connectionId)
   const target = useMemo(() => (connection === undefined ? undefined : targetFromConnection(connection, drivers)), [connection, drivers])
@@ -142,12 +142,12 @@ function Conversation({ bridge, services, connectionId, connectionName }: { read
   const chooseNamespace = (value: string): void => {
     if (reference === null) return
     setFailure(undefined)
-    void api.bindSession({ sessionId: reference.sessionId, connectionId, namespace: value === '' ? [] : [value], role: 'primary' }).then((next) => { setPrimary(next) })
+    void commands.bindings.bind({ sessionId: reference.sessionId, connectionId, namespace: value === '' ? [] : [value], role: 'primary' }).then((next) => { setPrimary(next) })
       .catch((cause: unknown) => setFailure(toUiError(cause)))
   }
   const removeComparison = (id: string): void => {
     if (reference === null) return
-    void api.removeSessionBinding(reference.sessionId, id).then(() => { setComparisons((current) => current.filter((binding) => binding.connectionId !== id)) })
+    void commands.bindings.remove(reference.sessionId, id).then(() => { setComparisons((current) => current.filter((binding) => binding.connectionId !== id)) })
       .catch((cause: unknown) => setFailure(toUiError(cause)))
   }
   const newConversation = (): void => { freshRef.current = true; setGeneration((value) => value + 1) }

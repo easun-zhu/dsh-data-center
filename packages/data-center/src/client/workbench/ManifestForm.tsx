@@ -65,12 +65,11 @@ function secretDraftOf(draft: ConnectionDraft): SecretDraft {
   return { source, values: draft.secrets, refs: draft.envRefs, none }
 }
 
-export function ManifestForm({ editing, onClose, onSaved }: {
+export function ManifestForm({ editing, onClose }: {
   readonly editing?: ConnectionView
   readonly onClose: () => void
-  readonly onSaved: (saved: ConnectionView) => Promise<void>
 }): ReactNode {
-  const { api, stores } = useWorkbench()
+  const { commands, stores } = useWorkbench()
   const drivers = useStoreSelector(stores.connections.store, (state) => state.drivers)
   const [draft, setDraft] = useState<ConnectionDraft>(() => (editing === undefined ? blankDraft(drivers) : draftOf(editing)))
   const [busy, setBusy] = useState(false)
@@ -120,9 +119,7 @@ export function ManifestForm({ editing, onClose, onSaved }: {
         ...(secretPlan === undefined || secretPlan.clearSecrets.length === 0 ? {} : { clearSecrets: secretPlan.clearSecrets }),
         ...(secretPlan?.secretBindings === undefined ? {} : { secretBindings: secretPlan.secretBindings }),
       }
-      const saved = await api.saveConnection(input)
-      await onSaved(saved)
-      stores.ui.notify(t('已保存连接「{name}」。凭据只保存在 Host 的凭据记录中。', { name: draft.name.trim() }))
+      await commands.connections.save(input)
       onClose()
     } catch (cause) { setError(toUiError(cause)) } finally { setBusy(false) }
   }
@@ -132,9 +129,8 @@ export function ManifestForm({ editing, onClose, onSaved }: {
     try {
       const secrets: Record<string, string> = {}
       for (const slot of manifest?.secretSlots ?? []) if ((draft.secretSource[slot.key] ?? 'record') === 'record' && (draft.secrets[slot.key] ?? '') !== '') secrets[slot.key] = draft.secrets[slot.key]!
-      const result = await api.testConnection({ ...(draft.id === undefined ? {} : { id: draft.id }), driverId: draft.driverId, productId: draft.productId, options: draft.options, secrets, readOnly: draft.readOnly })
+      const result = await commands.connections.test({ ...(draft.id === undefined ? {} : { id: draft.id }), driverId: draft.driverId, productId: draft.productId, options: draft.options, secrets, readOnly: draft.readOnly })
       setTestResult(result)
-      stores.ui.notify(t('连接测试成功：{version}（{probe} ms）', { version: result.serverVersion, probe: result.probeMs }))
     } catch (cause) { setError(toUiError(cause)) } finally { setBusy(false) }
   }
 

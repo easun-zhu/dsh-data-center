@@ -39,6 +39,7 @@ function harness(streaming: boolean) {
     api: {
       startExport: async () => { throw new Error('unused') },
       listTasks: async () => ({ tasks: [] }),
+      getTask: async () => { throw new Error('unused') },
       cancelTask: async () => undefined,
       deleteArtifact: async () => undefined,
       downloadArtifact: async function* () { downloads += 1; for (const chunk of chunks) yield chunk },

@@ -28,7 +28,7 @@ export function nextActiveIndex(current: number, delta: -1 | 1, length: number):
 }
 
 export function ObjectSearchBox({ query, connectionId }: { readonly query: string; readonly connectionId: string }): ReactNode | null {
-  const { api, stores } = useWorkbench()
+  const { commands, stores } = useWorkbench()
   const connection = useStoreSelector(stores.connections.store, (state) => state.connections.find((candidate) => candidate.id === connectionId))
   const drivers = useStoreSelector(stores.connections.store, (state) => state.drivers)
   const session = useStoreSelector(stores.connections.store, (state) => (connectionId === '' ? undefined : state.sessions[connectionId]))
@@ -51,14 +51,14 @@ export function ObjectSearchBox({ query, connectionId }: { readonly query: strin
     let cancelled = false
     setInfo({ loading: true, text: objectQuery })
     const timer = setTimeout(() => {
-      void api.searchObjects({ target, text: objectQuery, limit: HIT_LIMIT }).then((result) => {
+      void commands.catalog.searchObjects(target, objectQuery, HIT_LIMIT).then((result) => {
         if (cancelled) return
         setHits(result.items)
         setInfo({ loading: false, maybeMore: result.maybeMore, text: objectQuery })
       }).catch((cause) => { if (!cancelled) setInfo({ loading: false, error: toUiError(cause), text: objectQuery }) })
     }, SEARCH_DEBOUNCE_MS)
     return () => { cancelled = true; clearTimeout(timer) }
-  }, [api, canSearch, objectQuery, targetKeyText, generation, epoch, target])
+  }, [commands, canSearch, objectQuery, targetKeyText, generation, epoch, target])
 
   // Roving focus: the highlighted option is the focused option, so aria-selected and the keyboard
   // target never disagree. Setting active is the only way arrows move the selection.

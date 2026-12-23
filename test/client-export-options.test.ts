@@ -24,6 +24,7 @@ function taskHarness() {
     api: {
       startExport: async (request: ExportTaskRequest) => { started.push(request); calls += 1; return task },
       listTasks: async () => ({ tasks: [] }),
+      getTask: async () => { throw new Error('unused') },
       cancelTask: async () => undefined,
       deleteArtifact: async () => undefined,
       downloadArtifact: async () => { throw new Error('unused') },

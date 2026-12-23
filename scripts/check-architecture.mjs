@@ -19,6 +19,7 @@
  *   R13 query use cases cross QueryRuntimePort instead of coordinating individual runtime managers
  *   R14 runtime/application terminal and change side effects use the durable outbox, never hooks
  *   R15 feature ids come from the shared feature catalog, never from raw string literals
+ *   R16 workbench views dispatch commands/stores and never call the generated API client directly
  */
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
@@ -133,6 +134,16 @@ const FEATURE_ID_OWNERS = new Set([`${core}/shared/features.ts`, `${core}/shared
 for (const file of files(core)) {
   if (isGenerated(file) || FEATURE_ID_OWNERS.has(show(file))) continue
   if (RAW_FEATURE_ID.test(stripComments(read(file)))) problems.push(`${show(file)}: raw feature id literal; reference FEATURE_SLICES from shared/features.ts instead`)
+}
+
+// ---- R16: workbench views never call the generated API client directly ---------------------------
+// Views dispatch through WorkbenchContext.commands (or a store command). The diagnostics poller and
+// the input-trigger mention source are headless controllers outside the view layer.
+const VIEW_API_EXCEPTIONS = new Set([`${core}/client/workbench/workbench-hooks.ts`, `${core}/client/workbench/mentions.ts`, `${core}/client/workbench/bridge.ts`])
+for (const file of files(`${core}/client/workbench`)) {
+  if (VIEW_API_EXCEPTIONS.has(show(file))) continue
+  const text = stripComments(read(file))
+  if (/\bapi\.[A-Za-z_$][\w$]*\s*\(|\bstores\.api\./.test(text)) problems.push(`${show(file)}: workbench view calls the generated API client directly; dispatch through commands instead`)
 }
 for (const file of files(`${core}/shared`)) {
   if (PRODUCT.test(stripComments(read(file)))) problems.push(`${show(file)}: shared contracts contain a product id; product facts belong in a DriverPack manifest`)

@@ -16,6 +16,7 @@ import { createTaskStore, type TaskStore } from './taskStore.ts'
 import { createTransactionStore, type TransactionStore } from './transactionStore.ts'
 import { createUiStore, type UiStore } from './uiStore.ts'
 import { createBrowserFileSinkFactory, type FileSinkFactory } from './file-sink.ts'
+import { createWorkbenchCommands, type WorkbenchCommands } from '../commands/index.ts'
 
 export interface WorkbenchStoreDependencies {
   readonly api: DatabaseApi
@@ -34,6 +35,8 @@ export interface WorkbenchStores {
   readonly runs: RunStore
   readonly transactions: TransactionStore
   readonly tasks: TaskStore
+  /** Command layer: the single writer for connection/table-edit/catalog/binding/history flows. */
+  readonly commands: WorkbenchCommands
   /** Connects the connection when needed and re-reads its default target snapshot; cached catalog entries are dropped first. */
   refreshConnection(connectionId: string): Promise<void>
   /** 10 s Host session poll; starts once. */
@@ -90,6 +93,11 @@ export function createWorkbenchStores(deps: WorkbenchStoreDependencies): Workben
     exportTarget: (tabId) => { const tab = editor.tabOf(tabId); return tab?.targetRef === undefined ? undefined : { target: tab.targetRef, sql: tab.text } },
     onError: (tabId, error) => runs.setTabError(tabId, error),
   })
+  const commands = createWorkbenchCommands({
+    api, ui,
+    reloadConnections: () => connections.reload(),
+    selectConnection: (connectionId) => editor.selectConnection(connectionId),
+  })
 
   connections.onRemoved.listen((removed) => {
     editor.removeConnections(removed)
@@ -109,7 +117,7 @@ export function createWorkbenchStores(deps: WorkbenchStoreDependencies): Workben
   let transactionWatch: AbortController | undefined
   const pageHide = (): void => { preferences.flush() }
   return {
-    api, ui, preferences, connections, editor, catalog, results, runs, transactions, tasks,
+    api, ui, preferences, connections, editor, catalog, results, runs, transactions, tasks, commands,
     refreshConnection: async (connectionId) => {
       const connection = connections.connectionOf(connectionId)
       if (connection === undefined) return

@@ -5,7 +5,7 @@
  * actions ask through the shared confirm dialog; downloads stream through the injected FileSink
  * (never merging every chunk in memory when the environment can write directly to a file).
  */
-import type { ExportTaskRequest, TaskArtifact, TaskView } from '../../shared/types.ts'
+import type { ExportTaskRequest, TaskArtifact, TaskStatusView, TaskView } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
 import { artifactIdOf, taskIdOf } from '../ids.ts'
 import { t } from '../i18n.ts'
@@ -22,7 +22,7 @@ export interface TaskState {
 }
 
 export interface TaskStoreDependencies {
-  readonly api: Pick<DatabaseApi, 'startExport' | 'listTasks' | 'cancelTask' | 'deleteArtifact' | 'downloadArtifact'>
+  readonly api: Pick<DatabaseApi, 'startExport' | 'listTasks' | 'getTask' | 'cancelTask' | 'deleteArtifact' | 'downloadArtifact'>
   readonly ui: Pick<UiStore, 'confirm' | 'notify' | 'setOverlay'>
   /** The target of the SQL tab that starts an export; undefined when the tab is gone. */
   readonly exportTarget: (tabId: string) => { readonly target: ExportTaskRequest['target']; readonly sql: string } | undefined
@@ -34,6 +34,8 @@ export interface TaskStoreDependencies {
 export interface TaskStore {
   readonly store: StateStore<TaskState>
   reload(): Promise<void>
+  /** One task's current view plus its bounded event log, for the task log overlay. */
+  getTask(taskId: string): Promise<TaskStatusView>
   /** 1 s poll while the tasks overlay is open; starting twice is a no-op. */
   startPolling(): void
   stopPolling(): void
@@ -87,6 +89,7 @@ export function createTaskStore(deps: TaskStoreDependencies): TaskStore {
   return {
     store: state,
     reload,
+    getTask: (taskId) => deps.api.getTask({ taskId: taskIdOf(taskId) }),
     startPolling: () => {
       if (timer !== undefined) return
       void reload()

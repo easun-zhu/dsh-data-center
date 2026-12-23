@@ -52,7 +52,7 @@ function ObjectDetailView({ tab, target, snapshot, namespace, object, initialSec
   readonly onBack: () => void
   readonly onSectionChange: (section: ObjectSection) => void
 }): ReactNode {
-  const { api, stores } = useWorkbench()
+  const { commands, stores } = useWorkbench()
   const { editor } = stores
   const connections = useStoreSelector(stores.connections.store, (state) => state.connections)
   const drivers = useStoreSelector(stores.connections.store, (state) => state.drivers)
@@ -70,9 +70,9 @@ function ObjectDetailView({ tab, target, snapshot, namespace, object, initialSec
     let cancelled = false
     setDdl(undefined); setDdlError(undefined)
     if (!ddlAvailable) return
-    void api.getDdl({ target, object: ref }).then((result) => { if (!cancelled) setDdl(result.ddl) }).catch((cause) => { if (!cancelled) setDdlError(toUiError(cause)) })
+    void commands.catalog.getDdl(target, ref).then((ddlText) => { if (!cancelled) setDdl(ddlText) }).catch((cause) => { if (!cancelled) setDdlError(toUiError(cause)) })
     return () => { cancelled = true }
-  }, [api, target, ref, ddlAvailable, reload, snapshot.catalogEpoch])
+  }, [commands, target, ref, ddlAvailable, reload, snapshot.catalogEpoch])
 
   const connection = connections.find((candidate) => candidate.id === tab.connectionId)
   const manifest = connection === undefined ? undefined : manifestFor(drivers, connection.driverId, connection.productId)
@@ -141,7 +141,7 @@ function ObjectDetailView({ tab, target, snapshot, namespace, object, initialSec
 }
 
 function RoutinesView({ target, namespace, snapshot, reload }: { readonly target: TargetRequest; readonly namespace: string; readonly snapshot: TargetSnapshot; readonly reload: number }): ReactNode {
-  const { api } = useWorkbench()
+  const { commands } = useWorkbench()
   const [routines, setRoutines] = useState<readonly RoutineInfo[]>()
   const [error, setError] = useState<UiError>()
   const [source, setSource] = useState<RoutineSource>()
@@ -152,12 +152,12 @@ function RoutinesView({ target, namespace, snapshot, reload }: { readonly target
     if (!supported) return
     let cancelled = false
     setRoutines(undefined); setError(undefined); setSource(undefined); setSourceError(undefined)
-    void api.listRoutines({ target: scoped }).then((result) => { if (!cancelled) setRoutines(result.items) }).catch((cause) => { if (!cancelled) setError(toUiError(cause)) })
+    void commands.catalog.listRoutines(scoped).then((items) => { if (!cancelled) setRoutines(items) }).catch((cause) => { if (!cancelled) setError(toUiError(cause)) })
     return () => { cancelled = true }
-  }, [api, scoped, supported, snapshot.generationId, snapshot.catalogEpoch, reload])
+  }, [commands, scoped, supported, snapshot.generationId, snapshot.catalogEpoch, reload])
   const open = (routine: RoutineInfo): void => {
     setSourceError(undefined)
-    void api.getRoutineSource({ target: scoped, object: { namespace: routine.namespace.length === 0 ? (namespace === '' ? [] : [namespace]) : routine.namespace, name: routine.name, kind: routine.kind } })
+    void commands.catalog.getRoutineSource(scoped, { namespace: routine.namespace.length === 0 ? (namespace === '' ? [] : [namespace]) : routine.namespace, name: routine.name, kind: routine.kind })
       .then(setSource).catch((cause) => setSourceError(toUiError(cause)))
   }
   if (!supported) return <div className="dc-muted" style={{ padding: 10 }}>{t('当前驱动未提供过程 / 函数目录：{reason}', { reason: featureReason(snapshot.capabilities.features[FEATURE_SLICES.catalog.routines]) ?? t('未声明 catalog.routines') })}</div>
@@ -174,7 +174,7 @@ function RoutinesView({ target, namespace, snapshot, reload }: { readonly target
 }
 
 export function ConnectionDetail({ tab }: { readonly tab: DetailTab }): ReactNode {
-  const { stores } = useWorkbench()
+  const { commands, stores } = useWorkbench()
   const { connections, editor, catalog, preferences } = stores
   const connection = useStoreSelector(connections.store, (state) => state.connections.find((candidate) => candidate.id === tab.connectionId))
   const drivers = useStoreSelector(connections.store, (state) => state.drivers)
@@ -248,16 +248,16 @@ export function ConnectionDetail({ tab }: { readonly tab: DetailTab }): ReactNod
     if (section !== 'sessions' || !sessionsSupported || target === undefined) return
     let cancelled = false
     setSessionsLoading(true); setSessionsError(undefined)
-    void stores.api.listServerSessions({ target }).then((result) => { if (!cancelled) setSessionsList(result.items) })
+    void commands.catalog.listServerSessions(target).then((items) => { if (!cancelled) setSessionsList(items) })
       .catch((cause) => { if (!cancelled) setSessionsError(toUiError(cause)) })
       .finally(() => { if (!cancelled) setSessionsLoading(false) })
     return () => { cancelled = true }
-  }, [stores.api, section, target, sessionsSupported, generationId, catalogEpoch, reload])
+  }, [commands, section, target, sessionsSupported, generationId, catalogEpoch, reload])
   const confirmKill = async (): Promise<void> => {
     if (killing === undefined || target === undefined) return
     setKillBusy(true); setKillError(undefined)
     try {
-      await stores.api.killServerSession({ target, sessionId: killing.id })
+      await commands.catalog.killServerSession(target, killing.id)
       stores.ui.notify(t('已结束服务器会话 {id}。', { id: killing.id }))
       setKilling(undefined); setReload((value) => value + 1)
     } catch (cause) { setKillError(toUiError(cause)) } finally { setKillBusy(false) }

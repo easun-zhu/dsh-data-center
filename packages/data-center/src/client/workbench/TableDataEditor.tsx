@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { CellValue, ColumnMetadata, ObjectDescription, SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
 import { compareCells, displayValue, parseEditText } from '@dsh-data-center/driver-sdk/cells'
-import type { EditOperation, RunEvent, RunId, TableEditPreview, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
+import type { EditOperation, TableEditPreview, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
 import { FEATURE_SLICES } from '../../shared/features.ts'
 import { toUiError, type UiError } from '../api.ts'
 import { t } from '../i18n.ts'
@@ -10,7 +10,6 @@ import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { clearedCell, columnLockReason, editErrorText, featureReason, isSupported, moveCell, rowMatchesFilter, targetKey, type GridKey } from './helpers.ts'
 import { errorText, Modal, ui } from './ui.tsx'
-import { previewSelect } from './sql.ts'
 
 const EDIT_ROWS = 200
 
@@ -56,7 +55,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
   readonly description: ObjectDescription
   readonly authoring?: SqlAuthoringProfile
 }): ReactNode {
-  const { api, stores } = useWorkbench()
+  const { commands, stores } = useWorkbench()
   const prefs = useStoreSelector(stores.preferences.store, (state) => state.prefs)
   const [rows, setRows] = useState<readonly WorkRow[]>([])
   const [loading, setLoading] = useState(false)
@@ -118,42 +117,17 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
   useEffect(() => {
     if (!supported || !hasAnyIdentity || authoring === undefined) return
     let cancelled = false
-    let controller: AbortController | undefined
-    let runId: RunId | undefined
-    let finished = false
+    const controller = new AbortController()
     setLoading(true); setError(undefined); setPreview(undefined); setEditor(undefined)
-    void (async () => {
-      try {
-        const started = await api.startRun({
-          target, sql: previewSelect(authoring, description.ref.namespace, description.ref.name), maxRows: EDIT_ROWS, fetchSize: EDIT_ROWS,
-          maxMb: prefs?.preferences.results.maxMb ?? 16, cancelOnDetach: true,
-        })
-        runId = started.runId
-        if (cancelled) { void api.cancelRun(runId).catch(() => undefined); return }
-        controller = new AbortController()
-        let terminal: Extract<RunEvent, { type: 'run/terminal' }> | undefined
-        for await (const event of api.watchRun(runId, 0, controller.signal)) if (event.type === 'run/terminal') { terminal = event; break }
+    void commands.tableEdit.loadRows({
+      target, object: description.ref, authoring, maxRows: EDIT_ROWS, maxMb: prefs?.preferences.results.maxMb ?? 16,
+    }, controller.signal).then((loaded) => {
         if (cancelled) return
-        if (terminal === undefined) {
-          const latest = await api.runStatus(runId, 0)
-          if (latest.run.terminal !== undefined) terminal = latest.run.terminal
-          if (terminal === undefined) throw new Error(t('读取表数据未完成：{state}', { state: latest.run.state }))
-        }
-        if (terminal.state !== 'completed') throw new Error(terminal.error?.message ?? (terminal.state === 'cancelled' ? t('读取表数据被取消。') : t('读取表数据失败。')))
-        const resultId = terminal.resultIds[0]
-        if (resultId === undefined) { setRows([]); return }
-        const page = await api.resultPage({ resultId, offset: 0, limit: EDIT_ROWS })
-        if (cancelled) return
-        setRows(page.rows.map((row, index): WorkRow => ({ key: `r${index}`, original: [...row], values: [...row], deleted: false })))
-      } catch (cause) { if (!cancelled) setError(toUiError(cause)) }
-      finally {
-        finished = true
-        if (!cancelled) setLoading(false)
-        if (runId !== undefined) void api.releaseRunResults(runId).catch(() => undefined)
-      }
-    })()
-    return () => { cancelled = true; if (!finished) { controller?.abort(); if (runId !== undefined) void api.cancelRun(runId).catch(() => undefined) } }
-  }, [targetId, refKey, reload, supported, hasAnyIdentity, authoring])
+        setRows(loaded.map((row, index): WorkRow => ({ key: `r${index}`, original: [...row], values: [...row], deleted: false })))
+      }).catch((cause) => { if (!cancelled) setError(toUiError(cause)) })
+      .finally(() => { if (!cancelled) setLoading(false) })
+    return () => { cancelled = true; controller.abort() }
+  }, [commands, targetId, refKey, reload, supported, hasAnyIdentity, authoring])
 
   if (!supported) return <div className="dc-muted" style={{ padding: 10 }}>{t('数据编辑不可用：{reason}', { reason: featureReason(snapshot.capabilities.features[FEATURE_SLICES.edit.run]) ?? t('未声明 data.edit') })}</div>
   if (authoring === undefined) return <div className="dc-muted" style={{ padding: 10 }}>{t('缺少 SQL 方言信息，无法读取表数据。')}</div>
@@ -211,7 +185,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
     setBusy(true)
     try {
       const batch = { target, object: description.ref, operations: list, ...(implicitIdentity ? {} : { confirmedKey: identityColumns }) }
-      setPreview(await api.previewEditBatch(batch))
+      setPreview(await commands.tableEdit.previewBatch(batch))
     }
     catch (cause) {
       const uiError = toUiError(cause)
@@ -225,7 +199,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
     if (!accepted) return
     setBusy(true); setError(undefined)
     try {
-      const result = await api.applyEdit({ previewId: preview.previewId, digest: preview.digest })
+      const result = await commands.tableEdit.apply({ previewId: preview.previewId, digest: preview.digest })
       setNotice(t('已应用，影响 {rows} 行（replayed={replayed}）。', { rows: result.affectedRows, replayed: String(result.replayed) })); setPreview(undefined); setEditor(undefined)
       setReload((value) => value + 1)
     } catch (cause) {

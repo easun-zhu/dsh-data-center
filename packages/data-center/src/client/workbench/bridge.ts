@@ -9,6 +9,7 @@ import type { WorkbenchStores } from '../store/workbenchStores.ts'
 import type { ContextMenuBindingsLike } from './context-menu.ts'
 import type { AiIntegration } from './ai-integration.ts'
 import type { ResultViewRegistry } from './resultViewRegistry.ts'
+import type { WorkbenchCommands } from '../commands/index.ts'
 
 export type { DetailTab, DetailFocus, PlanView, ResultOverlay, ResultView, RunScopeMode, RunView, WorkbenchMode } from './view-model.ts'
 
@@ -19,6 +20,8 @@ export interface WorkbenchContextValue {
   readonly ai: AiIntegration
   /** Result-view contributions owned by this mounted workbench; no module-level registry. */
   readonly resultViews: ResultViewRegistry
+  /** Command layer: views dispatch these; mutating Remote calls live only in commands. */
+  readonly commands: WorkbenchCommands
 }
 
 export const WorkbenchContext = createContext<WorkbenchContextValue | null>(null)

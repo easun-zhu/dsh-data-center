@@ -15,7 +15,7 @@ function timeOf(at: number): string {
 function firstLineOf(sql: string): string { return sql.split('\n').find((line) => line.trim() !== '')?.trim().slice(0, 180) ?? '' }
 
 export function HistoryPanel({ onClose }: { readonly onClose: () => void }): ReactNode {
-  const { api, stores } = useWorkbench()
+  const { commands, stores } = useWorkbench()
   const { connections, editor, runs, preferences } = stores
   const connectionList = useStoreSelector(connections.store, (state) => state.connections)
   const historyTick = useStoreSelector(runs.store, (state) => state.historyTick)
@@ -33,12 +33,12 @@ export function HistoryPanel({ onClose }: { readonly onClose: () => void }): Rea
   const load = async (before: string | undefined, append: boolean): Promise<void> => {
     setLoading(true); setError(undefined)
     try {
-      const page = await api.listHistory({ limit: 100, ...(connectionId === '' ? {} : { connectionId }), ...(before === undefined ? {} : { before }) })
+      const page = await commands.history.list({ limit: 100, ...(connectionId === '' ? {} : { connectionId }), ...(before === undefined ? {} : { before }) })
       setEntries((current) => append ? [...current, ...page.items] : page.items)
       setNextBefore(page.nextBefore)
     } catch (cause) { setError(toUiError(cause)) } finally { setLoading(false) }
   }
-  useEffect(() => { void load(undefined, false) }, [connectionId, historyTick])
+  useEffect(() => { void load(undefined, false) }, [commands, connectionId, historyTick])
   useEffect(() => { if (tick.current !== historyTick) { tick.current = historyTick } }, [historyTick])
 
   const copy = async (entry: HistoryRecord): Promise<void> => { if (await copyText(entry.sql)) { setCopied(entry.id); setTimeout(() => setCopied((current) => current === entry.id ? '' : current), 1500) } }
@@ -51,7 +51,7 @@ export function HistoryPanel({ onClose }: { readonly onClose: () => void }): Rea
     setDeleting(undefined)
     if (entry === undefined) return
     try {
-      await api.deleteHistory(entry.id)
+      await commands.history.remove(entry.id)
       setEntries((current) => current.filter((candidate) => candidate.id !== entry.id))
       // `nextBefore` may have pointed at the entry just removed; Host then can't find the cursor
       // and would return the first page again as "more". Reload from the top so the cursor is

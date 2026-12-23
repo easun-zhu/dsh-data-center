@@ -66,7 +66,7 @@ export function Workbench(props: WorkbenchProps): ReactNode {
     ...(renderSlot === undefined ? {} : { renderSlot }), ...(SessionProvider === undefined ? {} : { SessionProvider }),
     ...(sessionServices === undefined ? {} : { sessionServices }), ...(report === undefined ? {} : { report }),
   }), [stores, renderSlot, SessionProvider, sessionServices, report])
-  const context = useMemo<WorkbenchContextValue>(() => ({ api, stores, contextMenu, ai, resultViews }), [api, stores, contextMenu, ai, resultViews])
+  const context = useMemo<WorkbenchContextValue>(() => ({ api, stores, contextMenu, ai, resultViews, commands: stores.commands }), [api, stores, contextMenu, ai, resultViews])
   useConnectionMenu(stores)
   useWorkbenchRuntime(stores)
 
