@@ -450,6 +450,21 @@ export class TaskCenter implements TaskRuntimePort {
 
   async sweep(now = this.#now()): Promise<void> {
     for (const artifact of await this.#artifacts.removeExpired(now)) await this.#dropArtifactReference(artifact.id)
+    // Terminal tasks are history, not permanent state: keep them for the longer of the event-log
+    // and artifact retention windows (while any artifact is still alive), then drop the entry and
+    // its persisted record. Without this, every export ever started would stay in memory and
+    // storage forever.
+    const cfg = this.#config()
+    const retention = Math.max(cfg.query.eventLogTtlMs, cfg.tasks.artifactTtlMs)
+    for (const [id, entry] of [...this.#tasks]) {
+      const view = entry.view
+      if (!isTerminal(view.state) || view.finishedAt === undefined) continue
+      if (now - view.finishedAt <= retention || view.artifacts.length > 0) continue
+      // Let the last snapshot write finish so the delete cannot be undone by a late put().
+      await entry.persist.catch(() => undefined)
+      await this.#repo.delete(id)
+      this.#tasks.delete(id)
+    }
   }
 
   /** Bounded: queued tasks are cancelled, running ones through the supervisor; never throws. */

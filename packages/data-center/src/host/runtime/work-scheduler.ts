@@ -46,6 +46,8 @@ interface QueueGroup {
 export interface WorkSchedulerMetrics {
   readonly running: number
   readonly queued: number
+  /** Queue groups currently retained (empty groups are pruned so per-connection names cannot accumulate). */
+  readonly groupCount: number
   readonly groups: Readonly<Record<string, number>>
 }
 
@@ -79,7 +81,7 @@ export class WorkScheduler {
 
   metrics(): WorkSchedulerMetrics {
     return {
-      running: this.#running.size,
+      running: this.#running.size, groupCount: this.#groups.size,
       queued: this.queued(),
       groups: Object.fromEntries([...this.#groups].filter(([, group]) => group.items.length > 0).map(([name, group]) => [name, group.items.length])),
     }
@@ -90,7 +92,6 @@ export class WorkScheduler {
     if (!Number.isInteger(request.queueMax) || request.queueMax < 0) throw new RangeError('queueMax must be a non-negative integer.')
     if (!Number.isFinite(request.waitTimeoutMs) || request.waitTimeoutMs <= 0) throw new RangeError('waitTimeoutMs must be positive.')
     if (this.#handles.has(request.id)) throw new DomainError('database/internal', `Work "${request.id}" is already registered.`)
-    const group = this.#group(request.queueGroup)
     const work: InternalWork = { request, state: 'queued', released: false }
     const handle: WorkHandle = {
       id: request.id,
@@ -99,8 +100,11 @@ export class WorkScheduler {
     }
     this.#handles.set(request.id, handle)
     if (this.#tryStart(work)) return handle
+    // Only queued work needs a group row; work that started immediately must not leave one behind.
+    const group = this.#group(request.queueGroup)
     if (group.items.length >= request.queueMax) {
       this.#handles.delete(request.id)
+      this.#pruneEmptyGroups()
       throw new DomainError('database/busy', 'Too many active and queued work items.', {
         group: request.queueGroup, active: this.#runningInGroup(request.queueGroup), queued: group.items.length,
       })
@@ -118,6 +122,7 @@ export class WorkScheduler {
     const index = group?.items.indexOf(work) ?? -1
     if (index >= 0) group!.items.splice(index, 1)
     this.#discard(work, 'cancelled')
+    this.#pruneEmptyGroups()
     return true
   }
 
@@ -197,6 +202,7 @@ export class WorkScheduler {
     const index = group?.items.indexOf(work) ?? -1
     if (index >= 0) group!.items.splice(index, 1)
     this.#discard(work, 'timeout')
+    this.#pruneEmptyGroups()
   }
 
   #discard(work: InternalWork, reason: WorkDiscardReason): void {
@@ -214,10 +220,23 @@ export class WorkScheduler {
     this.#handles.delete(id)
   }
 
+  /**
+   * SessionRuntime queues leases per connection (`connection:<id>`). Those names are transient:
+   * keeping an empty QueueGroup for every connection ever opened would grow without bound in a
+   * long-lived host, so empty groups are dropped and recreated on demand.
+   */
+  #pruneEmptyGroups(): void {
+    for (const [name, group] of this.#groups) {
+      if (group.items.length === 0) this.#groups.delete(name)
+    }
+  }
+
   #pump(): void {
     if (this.#closed) return
     while (true) {
+      this.#pruneEmptyGroups()
       const names = [...this.#groups.keys()]
+      if (names.length === 0) return
       let progressed = false
       for (let offset = 0; offset < names.length; offset += 1) {
         const index = (this.#nextGroup + offset) % names.length
@@ -231,7 +250,10 @@ export class WorkScheduler {
         progressed = true
         break
       }
-      if (!progressed) return
+      if (!progressed) {
+        this.#pruneEmptyGroups()
+        return
+      }
     }
   }
 }

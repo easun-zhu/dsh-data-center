@@ -57,6 +57,11 @@ export class ConnectionSessions implements BrowseSessionPort {
     return [...this.#pins.values()].map((pin) => this.#view(pin))
   }
 
+  /** In-memory bookkeeping sizes (diagnostics/tests): pins, in-flight dials and their invalidation epochs. */
+  metrics(): { readonly pins: number; readonly connecting: number; readonly epochs: number } {
+    return { pins: this.#pins.size, connecting: this.#connecting.size, epochs: this.#epochs.size }
+  }
+
   #view(pin: PinState): ConnectionSessionView {
     return {
       connectionId: pin.connectionId as ConnectionId, state: 'connected', generationId: pin.generationId,
@@ -85,7 +90,12 @@ export class ConnectionSessions implements BrowseSessionPort {
       return this.#startConnect(definition, connectionId, epoch, generationId)
     })()
     this.#connecting.set(connectionId, { epoch, promise: attempt })
-    void attempt.finally(() => { if (this.#connecting.get(connectionId)?.promise === attempt) this.#connecting.delete(connectionId) }).catch(() => undefined)
+    void attempt.finally(() => {
+      if (this.#connecting.get(connectionId)?.promise === attempt) this.#connecting.delete(connectionId)
+      // Invalidation detaches the old attempt from #connecting early; the settling attempt is what
+      // makes the fenced epoch safe to forget once no pin or newer dial references it.
+      this.#pruneEpoch(connectionId)
+    }).catch(() => undefined)
     return attempt
   }
 
@@ -156,6 +166,11 @@ export class ConnectionSessions implements BrowseSessionPort {
 
   #epoch(connectionId: string): number { return this.#epochs.get(connectionId) ?? 0 }
 
+  /** Epochs only fence dials that are still in flight; once neither a pin nor a dial exists the entry is dropped. */
+  #pruneEpoch(connectionId: string): void {
+    if (!this.#pins.has(connectionId) && !this.#connecting.has(connectionId)) this.#epochs.delete(connectionId)
+  }
+
   async #retire(pin: PinState, force: boolean, reason: RetireReason = 'user'): Promise<void> {
     if (pin.retiring !== undefined) return pin.retiring
     if (this.#pins.get(pin.connectionId) === pin) this.#pins.delete(pin.connectionId)
@@ -165,6 +180,7 @@ export class ConnectionSessions implements BrowseSessionPort {
     })()
     pin.retiring = closing
     await closing
+    this.#pruneEpoch(pin.connectionId)
   }
 
   async sweep(now = this.#now()): Promise<void> {
@@ -181,7 +197,8 @@ export class ConnectionSessions implements BrowseSessionPort {
 
   /** Invalidation (connection edited/deleted, credentials changed, driver unload) always fences the warm session. */
   async invalidateConnection(connectionId: string, reason: RetireReason = 'target-invalidated'): Promise<void> {
-    this.#epochs.set(connectionId, this.#epoch(connectionId) + 1)
+    if (this.#pins.has(connectionId) || this.#connecting.has(connectionId)) this.#epochs.set(connectionId, this.#epoch(connectionId) + 1)
+    else this.#epochs.delete(connectionId)
     this.#connecting.delete(connectionId)
     const pin = this.#pins.get(connectionId)
     if (pin !== undefined) await this.#retire(pin, true, reason)
