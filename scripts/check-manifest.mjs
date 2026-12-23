@@ -54,16 +54,16 @@ else {
   const text = readFileSync(clientFile, 'utf8')
   if (!text.includes('window.__ModuleLoader__.load({ id: "dsh-data-center", factory: (require) => {')) problems.push('core Client loader banner mismatch')
   if (!text.trimEnd().endsWith('return module.exports; } });')) problems.push('core Client loader footer mismatch')
-  if (!text.includes('__dshDcRuntime') || !text.includes('document.currentScript')) problems.push('core Client shell does not initialise the chunk runtime / capture its script URL')
+  if (!text.includes('globalThis.__dshDataCenterRequire = require;')) problems.push('core Client shell does not expose the DSH module-loader require to package-local chunks')
   if (/require\("(?:node:|mysql2|pg|oracledb|@deepseek-ai\/dsh-(?:typert|storage|tools|credentials|storage-domain))/.test(text)) problems.push('core Client references Host-only or Node packages')
 }
 for (const name of CHUNK_NAMES) {
-  const file = `packages/data-center/lib/client-chunks/${name}.js`
+  const chunk = `client.${name}.js`
+  const file = `packages/data-center/lib/${chunk}`
   if (!existsSync(file)) { problems.push(`missing client chunk ${file} (run npm run build)`); continue }
   const text = readFileSync(file, 'utf8')
-  if (!text.startsWith('(function(){var h=globalThis.__dshDcRuntime=')) problems.push(`client chunk ${name}: registration banner mismatch`)
-  if (!text.includes(`h.factories[${JSON.stringify(name)}]=function(require){`)) problems.push(`client chunk ${name}: factory registration mismatch`)
-  if (!text.trimEnd().endsWith('return module.exports;};})();')) problems.push(`client chunk ${name}: footer mismatch`)
+  if (!text.startsWith(`window.__ModuleLoader__.load({ id: "dsh-data-center", chunk: ${JSON.stringify(chunk)}, factory: (require) => {`)) problems.push(`client chunk ${name}: DSH module registration banner mismatch`)
+  if (!text.trimEnd().endsWith('return module.exports; } });')) problems.push(`client chunk ${name}: footer mismatch`)
   if (/require\("(?:node:|mysql2|pg|oracledb|@deepseek-ai\/dsh-(?:typert|storage|tools|credentials|storage-domain))/.test(text)) problems.push(`client chunk ${name} references Host-only or Node packages`)
 }
 for (const file of ['packages/data-center/lib/index.js', 'packages/data-center/lib/tools.js']) if (!existsSync(file)) problems.push(`missing core Host bundle ${file}`)
@@ -72,10 +72,10 @@ for (const file of ['packages/data-center/lib/index.js', 'packages/data-center/l
 const budgets = [
   // Client entry budgets: the shell stays tiny; each lazy chunk has its own hard cap.
   ['packages/data-center/lib/client.js', kib(128), kib(112)],
-  ['packages/data-center/lib/client-chunks/workbench.js', kib(340), kib(320)],
-  ['packages/data-center/lib/client-chunks/editor.js', kib(512), kib(480)],
-  ['packages/data-center/lib/client-chunks/i18n-en.js', kib(96), kib(88)],
-  ['packages/data-center/lib/client-chunks/exporters.js', kib(32), kib(28)],
+  ['packages/data-center/lib/client.workbench.js', kib(340), kib(320)],
+  ['packages/data-center/lib/client.editor.js', kib(512), kib(480)],
+  ['packages/data-center/lib/client.i18n-en.js', kib(96), kib(88)],
+  ['packages/data-center/lib/client.exporters.js', kib(32), kib(28)],
   ['packages/data-center/lib/index.js', kib(3_200), kib(3_000)],
   ['packages/data-center/lib/tools.js', kib(160), kib(128)],
 ]

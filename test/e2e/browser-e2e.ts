@@ -1,10 +1,12 @@
 /**
  * Browser E2E for the built client. No browser automation dependency: it serves the real
- * `packages/data-center/lib/client.js` + `lib/client-chunks/*.js` over HTTP, drives a local
+ * `packages/data-center/lib/client.js` + package-local `lib/client.*.js` over HTTP, drives a local
  * headless Chrome/Edge through the DevTools protocol, and lets the harness in
  * `browser-harness.tsx` mount the real shell. Asserts that:
- *   - document.currentScript.src captures the versioned shell URL so chunks load next to it with
- *     the same query string;
+ *   - DSH registers the shell in a revisioned combo URL and serves package-local chunks only at
+ *     `/plugins/dsh-data-center/client.<name>.js?rev=<artifact revision>`;
+ *   - the client loads chunks through the scoped `require.async`, so URLs are never guessed from
+ *     `document.currentScript`;
  *   - i18n-en, workbench and editor are fetched lazily (exporters stays unloaded) and the real
  *     Workbench + CodeMirror render;
  *   - watchControl starts at 0, an invalidation refreshes connections, and an evicted-journal gap
@@ -34,10 +36,10 @@ interface HarnessState {
 }
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url))
-const SHELL = join(ROOT, 'packages', 'data-center', 'lib', 'client.js')
-const CHUNKS = join(ROOT, 'packages', 'data-center', 'lib', 'client-chunks')
+const CLIENT_LIB = join(ROOT, 'packages', 'data-center', 'lib')
+const SHELL = join(CLIENT_LIB, 'client.js')
 const HARNESS = fileURLToPath(new URL('./browser-harness.tsx', import.meta.url))
-const SHELL_URL = '/plugins/dsh-data-center/lib/client.js?hash=e2e-abc'
+const SHELL_URL = '/plugins/??dsh-data-center/client.js&rev=e2e-combo'
 
 function findBrowser(): string | undefined {
   const candidates = [
@@ -128,10 +130,13 @@ test('browser E2E: built shell loads versioned lazy chunks and the control watch
           return
         }
         if (url.pathname === '/harness.js') { send(200, 'application/javascript; charset=utf-8', readFileSync(harnessOut)); return }
-        if (url.pathname === '/plugins/dsh-data-center/lib/client.js') { send(200, 'application/javascript; charset=utf-8', readFileSync(SHELL)); return }
-        const chunk = /^\/plugins\/dsh-data-center\/lib\/client-chunks\/([a-z0-9-]+)\.js$/.exec(url.pathname)
-        if (chunk !== null) {
-          const file = join(CHUNKS, `${chunk[1]!}.js`)
+        if (url.pathname === '/plugins/' && url.search === '??dsh-data-center/client.js&rev=e2e-combo') {
+          send(200, 'application/javascript; charset=utf-8', readFileSync(SHELL))
+          return
+        }
+        const chunk = /^\/plugins\/dsh-data-center\/(client\.[a-z0-9-]+\.js)$/.exec(url.pathname)
+        if (chunk !== null && url.search === '?rev=e2e-package') {
+          const file = join(CLIENT_LIB, chunk[1]!)
           if (existsSync(file)) { send(200, 'application/javascript; charset=utf-8', readFileSync(file)); return }
         }
         if (url.pathname === '/favicon.ico') { send(204, 'image/x-icon', ''); return }
@@ -196,10 +201,12 @@ test('browser E2E: built shell loads versioned lazy chunks and the control watch
 
       assert.ok(requests.includes(SHELL_URL), `the versioned shell URL should be requested: ${requests.join(', ')}`)
       for (const name of ['i18n-en', 'workbench', 'editor']) {
-        assert.ok(requests.includes(`/plugins/dsh-data-center/lib/client-chunks/${name}.js?hash=e2e-abc`),
-          `${name} chunk should resolve relative to document.currentScript.src with the query preserved: ${requests.join(', ')}`)
+        assert.ok(requests.includes(`/plugins/dsh-data-center/client.${name}.js?rev=e2e-package`),
+          `${name} should load through DSH's package-local chunk route: ${requests.join(', ')}`)
       }
-      assert.equal(requests.some((url) => url.includes('/client-chunks/exporters.js')), false, 'the exporters chunk must stay lazy')
+      assert.equal(requests.some((url) => url.includes('/client.exporters.js')), false, 'the exporters chunk must stay lazy')
+      assert.equal(requests.some((url) => url.includes('/client-chunks/') || url.includes('/lib/client.')), false,
+        'chunks must never be guessed from document.currentScript or loaded from the wrong route')
       assert.ok(requests.includes('/harness.js'))
       assert.ok((snapshot.calls.listConnections ?? 0) >= 2, 'invalidation + resync should refresh connections')
       assert.ok((snapshot.calls.listConnectionSessions ?? 0) >= 1)

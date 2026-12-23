@@ -79,7 +79,7 @@ generation 与目标身份的退休、排队取消、fence、drain barrier 已�
 - [x] Client 通过 `FileSink` 边收边写；没有流式落盘能力时在开始前拒绝大产物（> 64 MiB），不再把全部 chunk 合并进内存；流式环境经 File System Access API 直接写文件。
 - [x] Views 只展示和派发命令；Commands 是一个流程的唯一写入者，并协调跨 store 更新。删除组件直连 RPC：新增 `client/commands/`（connections / table-edit / catalog / bindings / history）由 `createWorkbenchStores` 组合注入 `WorkbenchContext.commands`；ManifestForm / ConnectionSidebar / TableDataEditor / ConnectionDetail / AiPanel / HistoryPanel / TasksPanel / ObjectSearchBox 全部改为派发命令（TaskStore 新增 `getTask`）；R16 架构门禁禁止 Workbench 视图直连生成 API。
 - [x] Host revision 推动控制面 watch，取消常驻轮询：新增 `watchControl(afterSeq, signal)` 流（复用 TerminalProcessor 失效日志，事件带 seq/kind/id/revision，淘汰位置返回 `events-resync-required + minSeq`）；修复聚合事务提交后未唤醒 TerminalProcessor 的问题（StateUnitOfWork 提交通知 → DurableOutbox 监听 → processor 立即 drain）；Client 新增单一 control watch 循环，负责游标续传、resync 后刷新快照、断流重连；连接/凭据/目录/任务事件按类合并刷新；删除连接会话 10 s 轮询与任务浮层 1 s 轮询（诊断仅在设置页可见时按需轮询，保留）。
-- [x] 按 shell、workbench、editor/CodeMirror、英文词典和大导出器拆包并分别设置硬预算：主入口 `lib/client.js` 保留 ModuleLoader 外壳与 chunk runtime（评估时捕获自身 script URL）；按需块 `lib/client-chunks/{workbench,editor,i18n-en,exporters}.js` 由 `client/chunk-loader.ts` + `useChunk` 按需注入并缓存（复用主工厂 `require`，保留 query 串）；shell 首次打开工作台加载 workbench 块，首个 SQL 标签加载 editor/CodeMirror 块，`apply` 前加载英文词典块，首次本地导出加载 exporters/fflate 块；`check-manifest` 分别校验各块加载器契约与硬预算。
+- [x] 按 shell、workbench、editor/CodeMirror、英文词典和大导出器拆包并分别设置硬预算：主入口 `lib/client.js` 与按需块 `lib/client.{workbench,editor,i18n-en,exporters}.js` 都注册为 DSH ModuleLoader 模块；`client/chunk-loader.ts` 仅通过主工厂提供的 scoped `require.async("./client.<name>.js")` 请求包内 chunk，URL、revision、缓存、并发去重与 HMR 均由 DSH 模块系统负责；shell 首次打开工作台加载 workbench 块，首个 SQL 标签加载 editor/CodeMirror 块，`apply` 前加载英文词典块，首次本地导出加载 exporters/fflate 块；`check-manifest` 分别校验 DSH chunk 注册契约与硬预算。
 
 验收：并发产物不能超卖配额；崩溃遗留 tmp 可恢复；1 GiB 下载不随体积增加堆内存；核心入口和按需入口分别低于预算。
 
@@ -199,4 +199,11 @@ generation 与目标身份的退休、排队取消、fence、drain barrier 已�
   - 任务保留期：12 个导出任务全部成功后，在 `finishedAt + 500ms`（保留期 1s 内）任务列表与 `tasksRepo` 仍各 12 条；`finishedAt + 5000ms` 后 artifact 计数/字节归 0、任务列表与持久记录均 0、`get` 报 `database/task-not-found`。
 - 验证：361 测试中 355 通过、6 真库跳过；verify 全通过；`runtime-longrun` 6/6（约 1.6s）。
 
-**步骤 G 收尾状态**：G1–G10 全部完成；仅剩需要外部数据库环境的六类真库矩阵复核（`DC_MYSQL_URL` / `DC_PG14_URL` / `DC_PG17_URL` / `DC_ORACLE_URL` / `DC_OB_URL` / `DC_OB_ORACLE_URL`），未设置的变量在测试中显式 skip。其中 OceanBase-Oracle 计划路径按 Oracle 模式启用，待有租户环境后复核。
+**G11 DSH 原生包内 chunk 加载（修复真实客户端工作台资源加载失败）**
+
+- 真实 DSH 把多个插件 Client 合并到 `/plugins/??<id>/client.js,...&rev=<combo revision>`；`document.currentScript.src` 指向这个 combo URL，不包含插件目录，且其中的 `rev` 是组合 revision。F5 按脚本相对路径推导 chunk 会错误请求 `/plugins/client-chunks/workbench.js??...`。
+- 删除插件自制的 URL 推导、script 注入、全局 factory 表和旁路缓存。主入口与可选块统一注册为 DSH ModuleLoader 模块：入口 `lib/client.js`，包内 chunk 为 `lib/client.{workbench,editor,i18n-en,exporters}.js`；入口 factory 保存 scoped `require`，`chunk-loader.ts` 只调用 `require.async("./client.<name>.js")`。DSH 从 `window.__DSH_BOOT__` 的包条目取得 artifact revision，实际请求 `/plugins/dsh-data-center/client.<name>.js?rev=<artifact revision>`，并负责缓存、并发去重、HMR 替换与失败重试。
+- `scripts/build.mjs` / `check-manifest.mjs` 校验 DSH 注册格式、包内文件名、Host-only 依赖隔离与分项预算；`test/client-chunks.test.ts` 验证 scoped `require.async` 委派与构建产物注册；浏览器 E2E 改为真实 combo URL + 包内 chunk 路由，并断言不会请求旧 `/plugins/client-chunks/*` 或 `/lib/client.*` 错路径。
+- 验证：全量校验与真实无头 Chromium E2E 通过；重新 stage 后在 DSH Desktop 中打开数据库工作台，确认 Workbench、CodeMirror 与懒加载块均正常。
+
+**步骤 G 收尾状态**：G1–G11 全部完成；仅剩需要外部数据库环境的六类真库矩阵复核（`DC_MYSQL_URL` / `DC_PG14_URL` / `DC_PG17_URL` / `DC_ORACLE_URL` / `DC_OB_URL` / `DC_OB_ORACLE_URL`），未设置的变量在测试中显式 skip。其中 OceanBase-Oracle 计划路径按 Oracle 模式启用，待有租户环境后复核。

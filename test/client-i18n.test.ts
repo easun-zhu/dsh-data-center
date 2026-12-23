@@ -3,11 +3,21 @@ import assert from 'node:assert/strict'
 import { currentUiLocale, dictionaries, ensureEnglishDictionary, getUiLocaleRevision, registerLocale, setUiLocale, subscribeUiLocale, t as tr, translate } from '../packages/data-center/src/client/i18n.ts'
 import { EN_TEXT_A } from '../packages/data-center/src/client/i18n-text-a.ts'
 import { EN_TEXT_B } from '../packages/data-center/src/client/i18n-text-b.ts'
-import { registerChunk } from '../packages/data-center/src/client/chunk-loader.ts'
 
-// The English source-key dictionary is a separate chunk in the browser build; tests register it in-process.
-registerChunk('i18n-en', () => ({ EN_TEXT_A, EN_TEXT_B }))
-await ensureEnglishDictionary()
+// The English source-key dictionary is a DSH package-local chunk in the browser build; tests
+// supply the same require.async contract in-process.
+const globals = globalThis as unknown as {
+  __dshDataCenterRequire?: ((id: string) => unknown) & { async(specifier: string): Promise<unknown> }
+}
+globals.__dshDataCenterRequire = Object.assign((id: string): never => {
+  throw new Error(`unexpected synchronous module request: ${id}`)
+}, {
+  async: async (specifier: string): Promise<unknown> => {
+    if (specifier === './client.i18n-en.js') return { EN_TEXT_A, EN_TEXT_B }
+    throw new Error(`unexpected chunk request: ${specifier}`)
+  },
+})
+try { await ensureEnglishDictionary() } finally { delete globals.__dshDataCenterRequire }
 
 test('i18n: locale JSON is flattened to dotted keys and both languages carry the same ui keys', () => {
   assert.ok(dictionaries.zh['meta.title'])

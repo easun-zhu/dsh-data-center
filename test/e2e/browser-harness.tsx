@@ -2,8 +2,9 @@
  * Browser E2E harness, bundled by `test/e2e/browser-e2e.ts` and executed in headless Chromium.
  * It provides just enough of DSH's ModuleLoader / Cordis / Remote surface for the REAL built
  * `lib/client.js` and its lazy chunks to run, then records what happened on `window.__dshE2e`.
- * Nothing here re-implements client behaviour: chunk URLs, the ModuleLoader factory contract,
- * React mounting, CodeMirror and the control watch are all the production client code.
+ * Nothing here re-implements client behaviour: ModuleLoader registrations, scoped
+ * `require.async` chunk loading, React mounting, CodeMirror and the control watch are all the
+ * production client code.
  */
 import * as React from 'react'
 import * as jsxRuntime from 'react/jsx-runtime'
@@ -23,7 +24,13 @@ interface HarnessState {
 
 interface PluginDefinition {
   id: string
-  factory(require: (id: string) => unknown): Record<string, unknown>
+  chunk?: string
+  factory(require: HarnessRequire): Record<string, unknown>
+}
+
+interface HarnessRequire {
+  (id: string): unknown
+  async(specifier: string, options?: { readonly deps?: readonly string[] }): Promise<unknown>
 }
 
 interface RegisteredSlot {
@@ -181,23 +188,50 @@ const ctx = {
 /* --------------------------------- runner ---------------------------------- */
 
 async function main(): Promise<void> {
-  const definitions: PluginDefinition[] = []
+  const definitions = new Map<string, PluginDefinition>()
+  const definitionKey = (definition: Pick<PluginDefinition, 'id' | 'chunk'>): string =>
+    definition.chunk === undefined ? definition.id : `${definition.id}/${definition.chunk}`
   host.__ModuleLoader__ = {
     load(definition: PluginDefinition) {
-      definitions.push(definition)
-      state.logs.push(`module:${definition.id}`)
+      definitions.set(definitionKey(definition), definition)
+      state.logs.push(`module:${definitionKey(definition)}`)
     },
   }
-  await loadScript('/plugins/dsh-data-center/lib/client.js?hash=e2e-abc')
-  const definition = definitions.find((candidate) => candidate.id === 'dsh-data-center')
+  await loadScript('/plugins/??dsh-data-center/client.js&rev=e2e-combo')
+  const definition = definitions.get('dsh-data-center')
   if (definition === undefined) throw new Error('client.js did not register through __ModuleLoader__.load')
   const modules: Record<string, unknown> = {
     react: React, 'react/jsx-runtime': jsxRuntime, 'react-dom': ReactDOM, 'react-dom/client': { createRoot },
   }
-  const requireFn = (id: string): unknown => {
-    if (!(id in modules)) throw new Error(`the client requested an unexpected external module "${id}"`)
-    return modules[id]
-  }
+  const materializedChunks = new Map<string, unknown>()
+  const requireFn: HarnessRequire = Object.assign(
+    (id: string): unknown => {
+      if (!(id in modules)) throw new Error(`the client requested an unexpected external module "${id}"`)
+      return modules[id]
+    },
+    {
+      async: async (specifier: string): Promise<unknown> => {
+        if (!specifier.startsWith('./')) {
+          if (specifier in modules) return modules[specifier]
+          throw new Error(`the client requested an unexpected async module "${specifier}"`)
+        }
+        const fileName = specifier.slice(2)
+        if (!/^client\.[A-Za-z0-9][A-Za-z0-9._-]*\.js$/.test(fileName)) {
+          throw new Error(`the client requested an invalid package-local chunk "${specifier}"`)
+        }
+        const key = `dsh-data-center/${fileName}`
+        if (materializedChunks.has(key)) return materializedChunks.get(key)
+        if (!definitions.has(key)) {
+          await loadScript(`/plugins/dsh-data-center/${fileName}?rev=e2e-package`)
+        }
+        const chunk = definitions.get(key)
+        if (chunk === undefined) throw new Error(`${fileName} loaded without registering ${key}`)
+        const exports = chunk.factory(requireFn)
+        materializedChunks.set(key, exports)
+        return exports
+      },
+    },
+  )
   const plugin = definition.factory(requireFn)
   await (plugin.apply as (scope: unknown) => Promise<void>)(ctx)
   state.phase = 'applied'

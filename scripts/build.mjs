@@ -41,7 +41,7 @@ const CLIENT_CHUNKS = {
   exporters: `${CORE}/src/client/workbench/exporters.ts`,
 }
 const CLIENT_LOADER_BANNER = 'window.__ModuleLoader__.load({ id: "dsh-data-center", factory: (require) => {'
-const CLIENT_SHELL_BANNER = `var __dshDcClientBaseUrl = (typeof document !== "undefined" && document.currentScript && document.currentScript.src) || "";\n${CLIENT_LOADER_BANNER}\nwindow.__dshDcRuntime = window.__dshDcRuntime || {};\nwindow.__dshDcRuntime.require = require;\nwindow.__dshDcRuntime.baseUrl = __dshDcClientBaseUrl;\nwindow.__dshDcRuntime.factories = window.__dshDcRuntime.factories || {};\nwindow.__dshDcRuntime.loaded = window.__dshDcRuntime.loaded || {};\nwindow.__dshDcRuntime.loading = window.__dshDcRuntime.loading || {};\nvar module = { exports: {} }; var exports = module.exports;`
+const CLIENT_SHELL_BANNER = `${CLIENT_LOADER_BANNER}\nglobalThis.__dshDataCenterRequire = require;\nvar module = { exports: {} }; var exports = module.exports;`
 const CLIENT_FOOTER = 'return module.exports; } });'
 const clientBuild = await esbuild.build({
   ...clientCommon,
@@ -56,18 +56,17 @@ if (!client.includes(CLIENT_LOADER_BANNER)) throw new Error('client bundle contr
 if (!client.trimEnd().endsWith(CLIENT_FOOTER)) throw new Error('client bundle contract: footer mismatch')
 console.log(`build: core client ${client.length} bytes`)
 
-// Optional client code is shipped as separate classic scripts under lib/client-chunks/. Each one
-// registers a factory on the global chunk runtime; the shell's chunk-loader injects the script
-// relative to its own URL and invokes the factory with the module loader's `require`.
-mkdirSync(`${CORE}/lib/client-chunks`, { recursive: true })
+// Optional client code is shipped as DSH package-local chunks beside the entry. DSH's module
+// system owns their revisioned URLs, lazy loading, deduplication and HMR; loadChunk only calls the
+// scoped `require.async("./client.<name>.js")` supplied to the entry factory.
 const chunkBuilds = []
 for (const [name, entry] of Object.entries(CLIENT_CHUNKS)) {
-  const banner = `(function(){var h=globalThis.__dshDcRuntime=globalThis.__dshDcRuntime||{factories:{},loaded:{},loading:{}};h.factories[${JSON.stringify(name)}]=function(require){\nvar module = { exports: {} }; var exports = module.exports;`
-  const footer = 'return module.exports;};})();'
-  const result = await esbuild.build({ ...clientCommon, entryPoints: [entry], outfile: `${CORE}/lib/client-chunks/${name}.js`, banner: { js: banner }, footer: { js: footer }, metafile: true })
-  const text = readFileSync(`${CORE}/lib/client-chunks/${name}.js`, 'utf8')
-  if (!text.startsWith('(function(){var h=globalThis.__dshDcRuntime=')) throw new Error(`client chunk ${name}: banner mismatch`)
-  if (!text.trimEnd().endsWith(footer)) throw new Error(`client chunk ${name}: footer mismatch`)
+  const chunk = `client.${name}.js`
+  const banner = `window.__ModuleLoader__.load({ id: "dsh-data-center", chunk: ${JSON.stringify(chunk)}, factory: (require) => {\nvar module = { exports: {} }; var exports = module.exports;`
+  const result = await esbuild.build({ ...clientCommon, entryPoints: [entry], outfile: `${CORE}/lib/${chunk}`, banner: { js: banner }, footer: { js: CLIENT_FOOTER }, metafile: true })
+  const text = readFileSync(`${CORE}/lib/${chunk}`, 'utf8')
+  if (!text.startsWith('window.__ModuleLoader__.load({ id: "dsh-data-center", chunk: ')) throw new Error(`client chunk ${name}: banner mismatch`)
+  if (!text.trimEnd().endsWith(CLIENT_FOOTER)) throw new Error(`client chunk ${name}: footer mismatch`)
   chunkBuilds.push({ name, metafile: result.metafile })
   console.log(`build: client chunk ${name} ${text.length} bytes`)
 }
@@ -96,8 +95,5 @@ for (const pkg of ['driver-sdk', 'data-center', ...drivers.map((name) => `driver
   for (const file of readdirSync(`packages/${pkg}/lib`).filter((name) => name.endsWith('.js')).sort()) {
     report.bundles[`packages/${pkg}/lib/${file}`] = readFileSync(`packages/${pkg}/lib/${file}`).length
   }
-}
-for (const file of readdirSync(`${CORE}/lib/client-chunks`).filter((name) => name.endsWith('.js')).sort()) {
-  report.bundles[`packages/data-center/lib/client-chunks/${file}`] = readFileSync(`${CORE}/lib/client-chunks/${file}`).length
 }
 writeFileSync('build-report.json', JSON.stringify(report, null, 2) + '\n')
