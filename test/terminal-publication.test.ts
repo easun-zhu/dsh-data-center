@@ -186,3 +186,76 @@ test('waitForTerminal resolves only after the terminal outbox record is durable,
     assert.ok(audit.includes('"run.execute"'), 'the run audit entry survived the transient outbox failure')
   } finally { await env.close() }
 })
+
+test('a failed handler whose failure state cannot be persisted still retries until the lane recovers', async () => {
+  const storage = new MemoryStorageDomain()
+  const environment = createRuntimeEnvironment()
+  const stores = await openDataCenterDomains(storage)
+  const control = createControlUnitOfWork(stores)
+  const outbox = createControlOutbox(control, () => environment.clock.now())
+  await outbox.append({ type: 'binding.changed', sessionId: 'retry-after-fail-write', revision: 1 })
+  let calls = 0
+  const noop = async (): Promise<void> => undefined
+  const handlers: TerminalHandlers = {
+    connectionSaved: noop, connectionDeleted: noop, credentialChanged: noop,
+    bindingChanged: async () => { calls += 1; if (calls === 1) throw new Error('handler failed') },
+    policyChanged: noop, catalogInvalidated: noop, workspaceChanged: noop, runTerminal: noop, taskTerminal: noop,
+  }
+  let failRetryMetadata = true
+  storage.setWriteHook((domain, _table, key) => {
+    if (domain === CONTROL_STATE.domain && key === CONTROL_STATE.key && failRetryMetadata) {
+      failRetryMetadata = false
+      throw new Error('failure metadata write also failed')
+    }
+  })
+  const processor = new TerminalProcessor({
+    control: outbox, workspace: createWorkspaceOutbox(createWorkspaceUnitOfWork(stores), () => environment.clock.now()),
+    handlers, environment, maxJournalEntries: 32,
+    publicationPolicy: { initialDelayMs: 5, maxDelayMs: 10, shutdownBudgetMs: 100 },
+  })
+  await processor.start()
+  await drainTimers(40)
+  try {
+    assert.equal(calls, 2, 'the scheduled retry recovered even though lane.fail initially threw')
+    assert.equal(outbox.size(), 0)
+    assert.equal(processor.metrics().pendingControl, 0)
+  } finally {
+    await processor.shutdown()
+    await stores.close()
+    environment.dispose()
+  }
+})
+
+test('a handler that ignores completion is bounded by its deadline and retried without pinning the lane', async () => {
+  const storage = new MemoryStorageDomain()
+  const environment = createRuntimeEnvironment()
+  const stores = await openDataCenterDomains(storage)
+  const outbox = createControlOutbox(createControlUnitOfWork(stores), () => environment.clock.now())
+  await outbox.append({ type: 'binding.changed', sessionId: 'handler-timeout', revision: 1 })
+  let calls = 0
+  const noop = async (): Promise<void> => undefined
+  const handlers: TerminalHandlers = {
+    connectionSaved: noop, connectionDeleted: noop, credentialChanged: noop,
+    bindingChanged: async () => {
+      calls += 1
+      if (calls === 1) return await new Promise<void>(() => undefined)
+    },
+    policyChanged: noop, catalogInvalidated: noop, workspaceChanged: noop, runTerminal: noop, taskTerminal: noop,
+  }
+  const processor = new TerminalProcessor({
+    control: outbox, workspace: createWorkspaceOutbox(createWorkspaceUnitOfWork(stores), () => environment.clock.now()),
+    handlers, environment, maxJournalEntries: 32, handlerTimeoutMs: 10,
+    publicationPolicy: { initialDelayMs: 5, maxDelayMs: 10, shutdownBudgetMs: 100 },
+  })
+  await processor.start()
+  await drainTimers(50)
+  try {
+    assert.equal(calls, 2)
+    assert.equal(outbox.size(), 0)
+    assert.equal(processor.metrics().failedAttempts, 1)
+  } finally {
+    await processor.shutdown()
+    await stores.close()
+    environment.dispose()
+  }
+})

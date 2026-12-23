@@ -71,6 +71,7 @@ export const DEFAULT_TERMINAL_PUBLICATION_POLICY: TerminalPublicationPolicy = {
   maxDelayMs: 5_000,
   shutdownBudgetMs: 5_000,
 }
+export const DEFAULT_TERMINAL_HANDLER_TIMEOUT_MS = 30_000
 
 interface Lane {
   readonly name: 'control' | 'workspace'
@@ -91,6 +92,7 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
   readonly #journal: EventJournal<ControlInvalidationEvent>
   readonly #maxJournalEntries: number
   readonly #publicationPolicy: TerminalPublicationPolicy
+  readonly #handlerTimeoutMs: number
   readonly #lanes: readonly Lane[]
   readonly #unsubscribe: (() => void)[] = []
   readonly #publications = new Set<Promise<void>>()
@@ -99,6 +101,7 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
   #abandoned = false
   #active?: Promise<void>
   #retryTimer?: DeadlineHandle
+  #retryAt = Number.POSITIVE_INFINITY
   #closed = false
   #closing = false
   #shutdown?: Promise<void>
@@ -113,6 +116,7 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
     readonly environment: RuntimeEnvironment
     readonly maxJournalEntries: number
     readonly publicationPolicy?: TerminalPublicationPolicy
+    readonly handlerTimeoutMs?: number
   }) {
     this.#outbox = options.control
     this.#workspaceOutbox = options.workspace
@@ -122,6 +126,7 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
     this.#journal = new EventJournal(() => this.#environment.clock.now())
     this.#maxJournalEntries = options.maxJournalEntries
     this.#publicationPolicy = options.publicationPolicy ?? DEFAULT_TERMINAL_PUBLICATION_POLICY
+    this.#handlerTimeoutMs = Math.max(1, options.handlerTimeoutMs ?? DEFAULT_TERMINAL_HANDLER_TIMEOUT_MS)
     this.#publicationAbandoned = new Promise<void>((resolve) => { this.#abandonPublications = resolve })
     this.#lanes = [
       this.#controlLane(),
@@ -227,6 +232,7 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
     this.#shutdown = (async () => {
       this.#retryTimer?.clear()
       this.#retryTimer = undefined
+      this.#retryAt = Number.POSITIVE_INFINITY
       await this.#settlePublications()
       await Promise.allSettled([this.#outbox.flush(), this.#workspaceOutbox.flush()])
       await this.drain()
@@ -268,7 +274,14 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
         const head = lane.peek()
         if (head === undefined || (head.nextAttemptAt !== undefined && head.nextAttemptAt > now)) continue
         try {
-          const event = await lane.handle(await this.#eventFor(lane, head.seq))
+          const handled = await this.#environment.scheduler.race(
+            lane.handle(await this.#eventFor(lane, head.seq)),
+            this.#handlerTimeoutMs,
+          )
+          if (!handled.ok) {
+            throw new DomainError('database/timeout', `Outbox handler "${lane.name}" exceeded ${this.#handlerTimeoutMs} ms.`)
+          }
+          const event = handled.value
           await lane.ack(head.seq)
           this.#delivered += 1
           this.#lastError = undefined
@@ -283,8 +296,19 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
         } catch (error) {
           this.#failedAttempts += 1
           this.#lastError = errorMessage(error)
-          const delay = Math.min(30_000, 250 * 2 ** Math.min(7, head.attempts))
-          await lane.fail(head.seq, error, now + delay)
+          const delay = Math.min(
+            this.#publicationPolicy.maxDelayMs,
+            this.#publicationPolicy.initialDelayMs * 2 ** Math.min(7, head.attempts),
+          )
+          try {
+            await lane.fail(head.seq, error, now + delay)
+          } catch (failError) {
+            // The same storage outage that failed the handler can also reject recording the failed
+            // attempt. Never let that escape and strand the lane: keep the record where it is and
+            // retry the whole idempotent delivery after the backoff.
+            this.#lastError = `${this.#lastError}; failed to persist retry metadata: ${errorMessage(failError)}`
+            this.#logger.error?.(`db.outbox.fail-write-failed: lane=${lane.name} seq=${head.seq} error=${errorMessage(failError)}`)
+          }
           this.#logger.warn?.(`db.outbox.handler-failed: lane=${lane.name} seq=${head.seq} error=${this.#lastError}`)
           this.#scheduleRetry(delay)
         }
@@ -375,9 +399,14 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
   }
 
   #scheduleRetry(delayMs: number): void {
-    if (this.#closed || this.#retryTimer !== undefined) return
+    if (this.#closed) return
+    const dueAt = this.#environment.clock.now() + delayMs
+    if (this.#retryTimer !== undefined && this.#retryAt <= dueAt) return
+    this.#retryTimer?.clear()
+    this.#retryAt = dueAt
     this.#retryTimer = this.#environment.scheduler.setTimeout(() => {
       this.#retryTimer = undefined
+      this.#retryAt = Number.POSITIVE_INFINITY
       this.wake()
     }, delayMs)
   }
