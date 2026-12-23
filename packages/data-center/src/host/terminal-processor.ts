@@ -16,6 +16,7 @@ import type { DeadlineHandle } from './runtime/deadline.ts'
 import { EventJournal, type EventJournalLimits } from './runtime/event-journal.ts'
 import type { RuntimeEnvironment } from './runtime/environment.ts'
 import type { DurableOutbox } from './storage/outbox.ts'
+import { currentTraceId, runWithTraceId } from './observability/trace.ts'
 
 export interface TerminalHandlers {
   connectionSaved(connectionId: string, obsoleteCredentialKeys: readonly string[]): Promise<void>
@@ -272,7 +273,10 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
           this.#delivered += 1
           this.#lastError = undefined
           this.#journal.append(
-            (seq, at) => ({ ...event, seq, at }),
+            (seq, at) => {
+              const traceId = event.traceId ?? currentTraceId()
+              return { ...event, seq, at, ...(traceId === undefined ? {} : { traceId }) }
+            },
             this.#journalLimits(),
           )
           progressed = true
@@ -345,19 +349,21 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
         await this.#handlers.catalogInvalidated(event.connectionId)
         return { seq: 0, at: 0, kind: 'catalog', id: event.connectionId }
       case 'run.terminal':
-        await this.#handlers.runTerminal(event.snapshot)
-        return { seq: 0, at: 0, kind: 'run', id: event.snapshot.runId }
+        await runWithTraceId(event.snapshot.traceId, () => this.#handlers.runTerminal(event.snapshot))
+        return { seq: 0, at: 0, kind: 'run', id: event.snapshot.runId, traceId: event.snapshot.traceId }
       case 'task.terminal':
-        await this.#handlers.taskTerminal(event.task)
-        return { seq: 0, at: 0, kind: 'task', id: event.task.id }
+        await runWithTraceId(event.task.traceId, () => this.#handlers.taskTerminal(event.task))
+        return { seq: 0, at: 0, kind: 'task', id: event.task.id, traceId: event.task.traceId }
     }
   }
 
   async #handleWorkspace(event: WorkspaceOutboxEvent): Promise<ControlInvalidationEvent> {
     await this.#handlers.workspaceChanged(event.documentRevision, event.preferencesRevision)
+    const traceId = currentTraceId()
     return {
       seq: 0, at: 0, kind: 'workspace',
       ...(event.preferencesRevision === undefined ? {} : { revision: event.preferencesRevision }),
+      ...(traceId === undefined ? {} : { traceId }),
     }
   }
 

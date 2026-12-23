@@ -9,14 +9,14 @@ const taskArtifactRawSchema = z.object({
 })
 const taskViewRawSchema = z.object({
   id: z.string(), kind: z.literal('export'), title: z.string(), owner: actorSchema, scope: targetScopeSchema,
-  generationId: z.string(), createdAt: z.number(), startedAt: z.number().optional(), finishedAt: z.number().optional(),
+  generationId: z.string(), traceId: z.string(), createdAt: z.number(), startedAt: z.number().optional(), finishedAt: z.number().optional(),
   state: z.enum(['queued', 'running', 'stopping', 'succeeded', 'failed', 'cancelled', 'interrupted']), progress: z.number(),
   message: z.string(), error: failureSchema.optional(), counters: z.object({ rows: z.number().optional(), bytes: z.number().optional() }),
   artifacts: z.array(taskArtifactRawSchema),
 })
 export const taskViewSchema = taskViewRawSchema as unknown as z.ZodType<T.TaskView>
 export const persistedTaskRecordSchema = taskViewSchema.and(z.object({ schemaVersion: z.literal(1) })) as unknown as z.ZodType<T.PersistedTaskRecord>
-const taskEventBase = { seq: z.number().int().positive(), taskId: z.string(), at: z.number() }
+const taskEventBase = { seq: z.number().int().positive(), taskId: z.string(), at: z.number(), traceId: z.string() }
 export const taskEventSchema = z.union([
   z.object({ ...taskEventBase, type: z.literal('task/state'), state: z.string(), message: z.string(), progress: z.number() }),
   z.object({ ...taskEventBase, type: z.literal('task/log'), level: z.enum(['info', 'warn', 'error']), text: z.string(), lossy: z.boolean().optional() }),

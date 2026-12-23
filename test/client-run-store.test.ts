@@ -17,8 +17,8 @@ const settle = async (rounds = 8): Promise<void> => { for (let index = 0; index 
 const tab: EditorTabRecord = { id: 'tab-1', title: 'SQL 1', text: 'SELECT 1', targetRef: { connectionId: 'a', expectedRevision: 2 }, createdAt: 0 }
 const connection = { id: 'a' as never, name: 'a', driverId: 'drv', productId: 'prod', options: {}, secretStatus: [], readOnly: false, color: 'neutral' as const, revision: 2, createdAt: 0, updatedAt: 0, driverInstalled: true }
 const resultInfo = { resultId: 'r1' as never, runId: 'run-1' as never, statementIndex: 0, columns: [], scope: { connectionId: 'a', connectionRevision: 2, driverId: 'drv', productId: 'prod', driverVersion: '1', namespace: [], access: 'read-write' as const }, generationId: 'g1', rowCount: 1, byteCount: 0, hasMore: false, sourceClosed: true, sourceState: 'closed' as const, truncated: [], createdAt: 0, expiresAt: 9, activeFetch: false }
-const terminal = (runId: string, resultIds: readonly string[]): RunEvent => ({ type: 'run/terminal', seq: 2, runId: runId as never, at: 0, state: 'completed', leaseDisposition: 'released', resultIds: resultIds as never, statements: [] })
-const terminalAt = (seq: number, resultIds: readonly string[] = []): RunEvent => ({ type: 'run/terminal', seq, runId: 'run-1' as never, at: 0, state: 'completed', leaseDisposition: 'released', resultIds: resultIds as never, statements: [] })
+const terminal = (runId: string, resultIds: readonly string[]): RunEvent => ({ type: 'run/terminal', seq: 2, runId: runId as never, at: 0, traceId: 'tr_test_trace_0001', state: 'completed', leaseDisposition: 'released', resultIds: resultIds as never, statements: [] })
+const terminalAt = (seq: number, resultIds: readonly string[] = []): RunEvent => ({ type: 'run/terminal', seq, runId: 'run-1' as never, at: 0, traceId: 'tr_test_trace_0001', state: 'completed', leaseDisposition: 'released', resultIds: resultIds as never, statements: [] })
 
 function harness() {
   const signals = new Map<string, AbortSignal>()
@@ -31,7 +31,7 @@ function harness() {
       signals.set(runId, signal)
       return (async function* () {
         if (runId === 'run-1') {
-          yield { type: 'result/created', seq: 1, runId: 'run-1' as never, at: 0, index: 0, resultId: 'r1' as never } satisfies RunEvent
+      yield { type: 'result/created', seq: 1, runId: 'run-1' as never, at: 0, traceId: 'tr_test_trace_0001', index: 0, resultId: 'r1' as never } satisfies RunEvent
           yield terminal('run-1', ['r1'])
           return
         }
@@ -113,7 +113,7 @@ test('a page for a previous run is dropped: fetchMore carries the run token and 
 })
 
 const snapshot = (state: RunState, resultIds: readonly string[] = []): RunSnapshot => ({
-  runId: 'run-1' as never, state, target: resultInfo.scope, generationId: 'g1', createdAt: 0,
+  runId: 'run-1' as never, state, target: resultInfo.scope, generationId: 'g1', traceId: 'tr_test_trace_0001', createdAt: 0,
   resultIds: resultIds as never, statements: [], owner: { kind: 'user', id: 'u' },
 })
 
@@ -175,7 +175,7 @@ test('run watch heals an initial afterSeq=0 resync from details.minSeq and keeps
     watchRun: (afterSeq) => (async function* (): AsyncGenerator<RunEvent> {
       if (afterSeq === 0) throw new DatabaseClientError('database/events-resync-required', 'Some run events were evicted.', { minSeq: 5 })
       if (afterSeq === 4) {
-        yield { type: 'statement/completed', seq: 5, runId: 'run-1' as never, at: 0, index: 0, status: 'completed', rowCount: 1, hasMore: false, truncated: [] }
+      yield { type: 'statement/completed', seq: 5, runId: 'run-1' as never, at: 0, traceId: 'tr_test_trace_0001', index: 0, status: 'completed', rowCount: 1, hasMore: false, truncated: [] }
         yield terminalAt(6)
         return
       }
@@ -196,7 +196,7 @@ test('a terminal-less watch end that is resync-required resumes from status.minS
   const env = resyncHarness({
     watchRun: (afterSeq) => (async function* (): AsyncGenerator<RunEvent> {
       if (afterSeq === 0) {
-        yield { type: 'run/started', seq: 1, runId: 'run-1' as never, at: 0, generationId: 'g1' }
+      yield { type: 'run/started', seq: 1, runId: 'run-1' as never, at: 0, traceId: 'tr_test_trace_0001', generationId: 'g1' }
         return
       }
       if (afterSeq === 4) {

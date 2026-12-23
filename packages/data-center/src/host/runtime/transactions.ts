@@ -19,6 +19,7 @@ import type { FenceReason, Lease, ResolvedConnection } from './lease-table.ts'
 import type { SessionRuntime } from './session-runtime.ts'
 import type { TransactionRuntimePort } from './transaction-runtime-port.ts'
 import { FEATURE_SLICES } from '../../shared/features.ts'
+import { currentTraceId, newTraceId } from '../observability/trace.ts'
 
 interface Waiter {
   readonly resolve: (permit: TransactionPermitImpl) => void
@@ -34,6 +35,7 @@ interface TransactionEntry {
   readonly definition: ResolvedConnection
   readonly scope: TargetScope
   readonly generationId: string
+  readonly traceId: string
   readonly lease: Lease
   readonly createdAt: number
   lastUsedAt: number
@@ -128,7 +130,7 @@ export class TransactionManager implements TransactionRuntimePort {
     }
     this.#journalOwners.set(entry.id, entry.owner)
     this.#journal.append(
-      (seq, at) => ({ ...input, seq, at }),
+      (seq, at) => ({ ...input, seq, at, traceId: entry.traceId }),
       { maxEntries: this.#config().query.eventLogEntries },
     )
   }
@@ -177,7 +179,7 @@ export class TransactionManager implements TransactionRuntimePort {
 
   #view(entry: TransactionEntry): TransactionView {
     return {
-      id: entry.id, owner: entry.owner, target: entry.scope, generationId: entry.generationId,
+      id: entry.id, owner: entry.owner, target: entry.scope, generationId: entry.generationId, traceId: entry.traceId,
       state: entry.state, inTransaction: entry.state === 'active' || entry.state === 'settling', statementCount: entry.statementCount,
       busy: entry.held, createdAt: entry.createdAt, lastUsedAt: entry.lastUsedAt, idleExpiresAt: entry.idleExpiresAt,
       ...(entry.error === undefined ? {} : { error: entry.error }),
@@ -227,7 +229,8 @@ export class TransactionManager implements TransactionRuntimePort {
       } finally { timer.clear() }
       const now = this.#now()
       const entry: TransactionEntry = {
-        id: this.#ids.next('tx') as TransactionId, owner, definition, scope: definition.scope, generationId, lease,
+        id: this.#ids.next('tx') as TransactionId, owner, definition, scope: definition.scope, generationId,
+        traceId: currentTraceId() ?? newTraceId(), lease,
         createdAt: now, lastUsedAt: now, statementCount: 0, state: 'active', held: false,
         idleExpiresAt: now + this.#config().transactions.idleMs, waiters: [],
       }

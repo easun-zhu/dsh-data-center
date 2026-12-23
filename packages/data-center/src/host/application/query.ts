@@ -112,7 +112,7 @@ export class QueryService {
       const connectionName = this.#records.get(snapshot.target.connectionId)?.name ?? snapshot.target.connectionId
       const errorKind = snapshot.terminal?.error?.kind ?? snapshot.terminal?.error?.code
       await this.#history.append({
-        schemaVersion: 1, id: historyIdForRun(snapshot.runId, now), at: now, connectionId: snapshot.target.connectionId, connectionName, sql,
+        schemaVersion: 1, id: historyIdForRun(snapshot.runId, now), at: now, traceId: snapshot.traceId, connectionId: snapshot.target.connectionId, connectionName, sql,
         durationMs: Math.max(0, now - snapshot.createdAt),
         outcome: snapshot.state === 'completed' ? 'completed' : snapshot.state === 'cancelled' ? 'cancelled' : 'failed',
         ...(errorKind === undefined ? {} : { errorKind }), truncated: this.#runtime.resultStats(snapshot.resultIds).truncated,

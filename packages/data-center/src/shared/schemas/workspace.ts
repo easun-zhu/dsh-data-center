@@ -4,7 +4,7 @@ import type * as T from '../types.ts'
 import { runtimeLimitsViewSchema, targetRequestSchema } from './base.ts'
 
 export const historyRecordSchema = z.object({
-  schemaVersion: z.literal(1), id: z.string(), at: z.number(), connectionId: z.string(), connectionName: z.string(),
+  schemaVersion: z.literal(1), id: z.string(), at: z.number(), traceId: z.string(), connectionId: z.string(), connectionName: z.string(),
   sql: z.string().max(200_000), durationMs: z.number().nonnegative(), outcome: z.enum(['completed', 'failed', 'cancelled']),
   errorKind: z.string().optional(), truncated: z.boolean().optional(),
 }) as unknown as z.ZodType<T.HistoryRecord>

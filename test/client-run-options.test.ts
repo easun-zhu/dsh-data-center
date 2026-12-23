@@ -26,7 +26,7 @@ function harness(options?: { readonly storage?: StopOnErrorStorage; readonly run
       return { runId: `run-${runCount}`, state: 'running' as const }
     },
     watchRun: (runId: string) => (async function* (): AsyncGenerator<RunEvent> {
-      yield { type: 'run/terminal', seq: 1, runId: runId as never, at: 0, state: 'completed', leaseDisposition: 'released', resultIds: [], statements: [] }
+      yield { type: 'run/terminal', seq: 1, runId: runId as never, at: 0, traceId: 'tr_test_trace_0001', state: 'completed', leaseDisposition: 'released', resultIds: [], statements: [] }
     })(),
     runStatus: async (): Promise<never> => { throw new Error('unused') },
     cancelRun: async (): Promise<never> => { throw new Error('unused') },

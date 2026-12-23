@@ -5,7 +5,7 @@ import { createTransactionStore } from '../packages/data-center/src/client/store
 import type { TransactionEvent } from '../packages/data-center/src/shared/types.ts'
 
 const txEvent = (seq: number): TransactionEvent => ({
-  seq, at: seq, type: 'tx/state', transactionId: 'tx_1' as never, state: 'active', action: 'begin',
+  seq, at: seq, traceId: 'tr_test_trace_0001', type: 'tx/state', transactionId: 'tx_1' as never, state: 'active', action: 'begin',
 })
 
 function within<T>(promise: Promise<T>, ms: number, controller: AbortController, label: string): Promise<T> {

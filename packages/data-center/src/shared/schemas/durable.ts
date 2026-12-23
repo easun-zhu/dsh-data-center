@@ -76,5 +76,5 @@ export const emptyRequestSchema = z.object({})
 export const controlInvalidationEventSchema = z.object({
   seq: z.number().int().positive(), at: z.number(),
   kind: z.enum(['connection', 'credential', 'binding', 'policy', 'catalog', 'workspace', 'run', 'task']),
-  id: z.string().optional(), revision: z.number().optional(),
+  id: z.string().optional(), revision: z.number().optional(), traceId: z.string().optional(),
 }) as unknown as z.ZodType<T.ControlInvalidationEvent>

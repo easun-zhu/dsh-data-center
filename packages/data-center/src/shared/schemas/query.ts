@@ -13,7 +13,7 @@ const statementSummarySchema = z.object({
   status: z.enum(['pending', 'running', 'completed', 'failed', 'skipped']), resultId: z.string().optional(),
   affectedRows: z.number().optional(), rowCount: z.number().optional(), durationMs: z.number().optional(), error: failureSchema.optional(),
 }) as unknown as z.ZodType<T.StatementSummary>
-const eventBase = { seq: z.number().int().positive(), runId: z.string(), at: z.number() }
+const eventBase = { seq: z.number().int().positive(), runId: z.string(), at: z.number(), traceId: z.string() }
 export const runEventSchema = z.union([
   z.object({ ...eventBase, type: z.literal('run/queued') }),
   z.object({ ...eventBase, type: z.literal('run/started'), generationId: z.string() }),
@@ -28,7 +28,7 @@ export const runStartSchema = z.object({ runId: z.string(), state: z.enum(['queu
 export const ownerRefSchema = actorSchema as unknown as z.ZodType<T.OwnerRef>
 export const runSnapshotSchema = z.object({
   runId: z.string(), state: z.enum(['queued', 'running', 'stopping', 'completed', 'failed', 'cancelled']), target: targetScopeSchema,
-  generationId: z.string(), createdAt: z.number(), startedAt: z.number().optional(), finishedAt: z.number().optional(),
+  generationId: z.string(), traceId: z.string(), createdAt: z.number(), startedAt: z.number().optional(), finishedAt: z.number().optional(),
   resultIds: z.array(z.string()), statements: z.array(statementSummarySchema), terminal: runEventSchema.optional(),
   transactionId: z.string().optional(), owner: actorSchema, approvalDigest: z.string().optional(),
 }) as unknown as z.ZodType<T.RunSnapshot>

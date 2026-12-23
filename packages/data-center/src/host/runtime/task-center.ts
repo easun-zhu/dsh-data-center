@@ -24,6 +24,7 @@ import { createExportWriter } from './export-writer.ts'
 import type { WorkHandle, WorkScheduler } from './work-scheduler.ts'
 import type { ArtifactStore, ArtifactWrite } from './artifact-store.ts'
 import type { ExportPlan, TaskRuntimePort } from './task-runtime-port.ts'
+import { currentTraceId, newTraceId } from '../observability/trace.ts'
 
 /** Export tasks have no run deadline of their own; per-statement timeouts and cancellation still apply. */
 const NO_RUN_DEADLINE = Number.MAX_SAFE_INTEGER
@@ -40,7 +41,7 @@ interface TaskEntry {
   persist: Promise<void>
 }
 
-type TaskEventInput<E extends TaskEvent = TaskEvent> = E extends unknown ? Omit<E, 'seq' | 'taskId' | 'at'> : never
+type TaskEventInput<E extends TaskEvent = TaskEvent> = E extends unknown ? Omit<E, 'seq' | 'taskId' | 'at' | 'traceId'> : never
 
 function taskFailure(error: unknown): RunFailure {
   if (error instanceof DomainError) return { code: error.code, message: error.message }
@@ -158,6 +159,7 @@ export class TaskCenter implements TaskRuntimePort {
     const view: TaskView = {
       id, kind: 'export', title: plan.title ?? `Export ${plan.format.toUpperCase()}`, owner: plan.owner,
       scope: plan.definition.scope, generationId: this.#supervisor.generationId(plan.definition), createdAt: now,
+      traceId: plan.traceId ?? currentTraceId() ?? newTraceId(),
       state: 'queued', progress: 0, message: 'Queued', counters: {}, artifacts: [],
     }
     const entry = this.#newEntry(view)
@@ -251,6 +253,7 @@ export class TaskCenter implements TaskRuntimePort {
       }
       const started = this.#supervisor.startAdmittedRun({
         definition: plan.definition, owner: { kind: 'task', id: taskId },
+        traceId: entry.view.traceId,
         statements: [{ sql: plan.sql, category: 'read', risk: 'read' }],
         options: {
           statementTimeoutMs: cfg.query.statementTimeoutMs, runTimeoutMs: NO_RUN_DEADLINE, cancelGraceMs: cfg.query.cancelGraceMs,
@@ -311,7 +314,7 @@ export class TaskCenter implements TaskRuntimePort {
 
   #emit(entry: TaskEntry, event: TaskEventInput): void {
     const full = entry.journal.append(
-      (seq, at) => ({ ...event, seq, taskId: entry.view.id, at }) as TaskEvent,
+      (seq, at) => ({ ...event, seq, taskId: entry.view.id, at, traceId: entry.view.traceId }) as TaskEvent,
       this.#journalLimits(),
     )
     if (full.type === 'task/state') this.#logger.info?.(`db.task.transition: task=${entry.view.id} kind=${entry.view.kind} state=${full.state} progress=${full.progress}`)

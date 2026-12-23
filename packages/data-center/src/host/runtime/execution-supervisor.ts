@@ -25,6 +25,7 @@ import type { ResultSourceManager } from './result-sources.ts'
 import type { TransactionManager, TransactionPermit } from './transactions.ts'
 import type { WorkHandle, WorkScheduler } from './work-scheduler.ts'
 import { FEATURE_SLICES } from '../../shared/features.ts'
+import { currentTraceId, newTraceId } from '../observability/trace.ts'
 
 const MB = 1024 * 1024
 const STREAM_FETCH = 500
@@ -55,9 +56,11 @@ export interface SupervisorPlan {
   readonly transactionId?: TransactionId
   readonly approvalDigest?: string
   readonly sink?: RunSink
+  /** Explicit trace override; otherwise the calling trace scope (or a new id) is captured. */
+  readonly traceId?: string
 }
 
-type EventInput<E extends RunEvent = RunEvent> = E extends unknown ? Omit<E, 'seq' | 'runId' | 'at'> : never
+type EventInput<E extends RunEvent = RunEvent> = E extends unknown ? Omit<E, 'seq' | 'runId' | 'at' | 'traceId'> : never
 
 interface MutableStatement {
   index: number
@@ -78,6 +81,7 @@ interface RunRecord {
   readonly definition: ResolvedConnection
   readonly target: TargetScope
   readonly generationId: string
+  readonly traceId: string
   readonly createdAt: number
   startedAt?: number
   finishedAt?: number
@@ -237,6 +241,7 @@ export class ExecutionSupervisor {
   #createRun(plan: SupervisorPlan): RunRecord {
     const now = this.#now()
     const id = this.#ids.next('run') as RunId
+    const traceId = plan.traceId ?? currentTraceId() ?? newTraceId()
     let resolveTerminal!: (snapshot: RunSnapshot) => void
     let rejectTerminal!: (error: unknown) => void
     const terminalPromise = new Promise<RunSnapshot>((resolve, reject) => { resolveTerminal = resolve; rejectTerminal = reject })
@@ -247,7 +252,7 @@ export class ExecutionSupervisor {
     const forceCancel = new Promise<void>((resolve) => { resolveForceCancel = resolve })
     const run: RunRecord = {
       id, plan, definition: plan.definition, target: plan.definition.scope, generationId: this.#sessionRuntime.generationId(plan.definition),
-      createdAt: now, state: 'queued', journal: new EventJournal(() => this.#now()), resultIds: [],
+      traceId, createdAt: now, state: 'queued', journal: new EventJournal(() => this.#now()), resultIds: [],
       statements: plan.statements.map((statement, index) => ({ index, sql: statement.sql, category: statement.category, risk: statement.risk, status: 'pending' })),
       abort: new AbortController(), handedOff: false, forcedCancel: false, resolveForceCancel, forceCancel,
       terminalPromise, resolveTerminal, rejectTerminal, currentIndex: -1, launched: false, finishing: false,
@@ -502,7 +507,7 @@ export class ExecutionSupervisor {
 
   #emit(run: RunRecord, event: EventInput): void {
     run.journal.append(
-      (seq, at) => ({ ...event, seq, runId: run.id, at }) as RunEvent,
+      (seq, at) => ({ ...event, seq, runId: run.id, at, traceId: run.traceId }) as RunEvent,
       this.#journalLimits(run.terminal !== undefined),
     )
   }
@@ -530,7 +535,7 @@ export class ExecutionSupervisor {
       ...(failure === undefined ? {} : { error: failure }),
     }
     const terminal = run.journal.append(
-      (seq, at) => ({ ...terminalInput, seq, runId: run.id, at }) as Extract<RunEvent, { type: 'run/terminal' }>,
+      (seq, at) => ({ ...terminalInput, seq, runId: run.id, at, traceId: run.traceId }) as Extract<RunEvent, { type: 'run/terminal' }>,
       this.#journalLimits(true),
     ) as Extract<RunEvent, { type: 'run/terminal' }>
     run.terminal = terminal
@@ -557,7 +562,7 @@ export class ExecutionSupervisor {
 
   #snapshot(run: RunRecord): RunSnapshot {
     return {
-      runId: run.id, state: run.state, target: run.target, generationId: run.generationId, createdAt: run.createdAt,
+      runId: run.id, state: run.state, target: run.target, generationId: run.generationId, traceId: run.traceId, createdAt: run.createdAt,
       ...(run.startedAt === undefined ? {} : { startedAt: run.startedAt }), ...(run.finishedAt === undefined ? {} : { finishedAt: run.finishedAt }),
       resultIds: [...run.resultIds],
       statements: run.statements.map((summary) => ({ ...summary, sql: summary.sql })),

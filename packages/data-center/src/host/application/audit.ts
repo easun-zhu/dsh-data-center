@@ -6,6 +6,8 @@ import type { OwnerRef, TargetScope } from '../../shared/types.ts'
 
 export interface AuditRecord {
   readonly at: number
+  /** Originating invocation trace; absent only for untraced background/system work. */
+  readonly traceId?: string
   readonly actor: OwnerRef | { readonly kind: 'system'; readonly id: string }
   readonly action: string
   readonly scope?: TargetScope

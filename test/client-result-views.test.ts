@@ -38,8 +38,8 @@ test('registering the same kind twice replaces the contribution and only the liv
   assert.equal(registry.get('messages'), second, 'a stale disposer never removes a newer contribution')
 })
 
-const event = (seq: number): RunEvent => ({ type: 'statement/started', seq, runId: 'run' as never, at: 0, index: 0 })
-const terminalEvent = (seq: number): RunEvent => ({ type: 'run/terminal', seq, runId: 'run' as never, at: 0, state: 'completed', leaseDisposition: 'released', resultIds: [], statements: [] })
+const event = (seq: number): RunEvent => ({ type: 'statement/started', seq, runId: 'run' as never, at: 0, traceId: 'tr_test_trace_0001', index: 0 })
+const terminalEvent = (seq: number): RunEvent => ({ type: 'run/terminal', seq, runId: 'run' as never, at: 0, traceId: 'tr_test_trace_0001', state: 'completed', leaseDisposition: 'released', resultIds: [], statements: [] })
 
 test('appending to the event log copies only the last chunk: earlier chunks keep their identity', () => {
   let log = emptyLog<RunEvent>()

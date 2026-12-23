@@ -45,7 +45,7 @@ test('history repository: list, delete one entry, clear all; the store keeps the
   try {
     const repo = env.kernel.historyRepo
     const record = (id: string, at: number) => ({
-      schemaVersion: 1 as const, id, at, connectionId: 'c', connectionName: 'conn', sql: 'SELECT 1', durationMs: 1,
+      schemaVersion: 1 as const, id, at, traceId: 'tr_test_trace_0001', connectionId: 'c', connectionName: 'conn', sql: 'SELECT 1', durationMs: 1,
       outcome: 'completed' as const, truncated: false,
     })
     await repo.append(record('h1', 1)); await repo.append(record('h2', 2)); await repo.append(record('h3', 3))

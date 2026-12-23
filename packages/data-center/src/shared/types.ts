@@ -238,7 +238,7 @@ export interface StatementSummary {
   readonly error?: RunFailure
 }
 
-export interface RunEventBase { readonly seq: number; readonly runId: RunId; readonly at: number }
+export interface RunEventBase { readonly seq: number; readonly runId: RunId; readonly at: number; readonly traceId: string }
 export interface RunQueuedEvent extends RunEventBase { readonly type: 'run/queued' }
 export interface RunStartedEvent extends RunEventBase { readonly type: 'run/started'; readonly generationId: string }
 export interface StatementStartedEvent extends RunEventBase { readonly type: 'statement/started'; readonly index: number }
@@ -266,6 +266,8 @@ export interface RunSnapshot {
   readonly state: RunState
   readonly target: TargetScope
   readonly generationId: string
+  /** Structured trace of the invocation that started this run; stamped on every event. */
+  readonly traceId: string
   readonly createdAt: number
   readonly startedAt?: number
   readonly finishedAt?: number
@@ -323,6 +325,8 @@ export interface TransactionView {
   readonly owner: OwnerRef
   readonly target: TargetScope
   readonly generationId: string
+  /** Structured trace of the invocation that began this transaction. */
+  readonly traceId: string
   readonly state: TransactionState
   readonly inTransaction: boolean
   readonly statementCount: number
@@ -338,6 +342,7 @@ export interface TransactionRef { readonly transactionId: TransactionId }
 export interface TransactionEvent {
   readonly seq: number
   readonly at: number
+  readonly traceId: string
   readonly type: 'tx/state'
   readonly transactionId: TransactionId
   readonly state: TransactionState
@@ -395,6 +400,8 @@ export interface HistoryRecord {
   readonly schemaVersion: 1
   readonly id: string
   readonly at: number
+  /** Trace of the run invocation whose terminal event produced this history entry. */
+  readonly traceId: string
   readonly connectionId: string
   readonly connectionName: string
   readonly sql: string
@@ -518,6 +525,8 @@ export interface TaskView {
   readonly owner: OwnerRef
   readonly scope: TargetScope
   readonly generationId: string
+  /** Structured trace of the invocation that created this export task. */
+  readonly traceId: string
   readonly createdAt: number
   readonly startedAt?: number
   readonly finishedAt?: number
@@ -530,10 +539,10 @@ export interface TaskView {
 }
 export interface PersistedTaskRecord extends TaskView { readonly schemaVersion: 1 }
 export type TaskEvent =
-  | { readonly seq: number; readonly taskId: TaskId; readonly at: number; readonly type: 'task/state'; readonly state: TaskState; readonly message: string; readonly progress: number }
-  | { readonly seq: number; readonly taskId: TaskId; readonly at: number; readonly type: 'task/log'; readonly level: 'info' | 'warn' | 'error'; readonly text: string; readonly lossy?: boolean }
-  | { readonly seq: number; readonly taskId: TaskId; readonly at: number; readonly type: 'task/artifact'; readonly artifact: TaskArtifact }
-  | { readonly seq: number; readonly taskId: TaskId; readonly at: number; readonly type: 'task/terminal'; readonly state: Exclude<TaskState, 'queued' | 'running' | 'stopping'>; readonly error?: RunFailure; readonly artifacts: readonly TaskArtifact[] }
+  | { readonly seq: number; readonly taskId: TaskId; readonly at: number; readonly traceId: string; readonly type: 'task/state'; readonly state: TaskState; readonly message: string; readonly progress: number }
+  | { readonly seq: number; readonly taskId: TaskId; readonly at: number; readonly traceId: string; readonly type: 'task/log'; readonly level: 'info' | 'warn' | 'error'; readonly text: string; readonly lossy?: boolean }
+  | { readonly seq: number; readonly taskId: TaskId; readonly at: number; readonly traceId: string; readonly type: 'task/artifact'; readonly artifact: TaskArtifact }
+  | { readonly seq: number; readonly taskId: TaskId; readonly at: number; readonly traceId: string; readonly type: 'task/terminal'; readonly state: Exclude<TaskState, 'queued' | 'running' | 'stopping'>; readonly error?: RunFailure; readonly artifacts: readonly TaskArtifact[] }
 export interface TaskStatusView {
   readonly task: TaskView
   readonly events: readonly TaskEvent[]
@@ -659,6 +668,8 @@ export interface ControlInvalidationEvent {
   readonly kind: ControlInvalidationKind
   readonly id?: string
   readonly revision?: number
+  /** Originating trace when the side effect came from a traced invocation. */
+  readonly traceId?: string
 }
 
 /* ------------------------------- observability --------------------------- */

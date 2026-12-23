@@ -20,16 +20,16 @@ const target: TargetScope = {
 function snapshot(runId: string): RunSnapshot {
   const id = runId as RunSnapshot['runId']
   return {
-    runId: id, state: 'completed', target, generationId: 'g1', createdAt: 1, finishedAt: 2,
+    runId: id, state: 'completed', target, generationId: 'g1', traceId: 'tr_test_trace_0001', createdAt: 1, finishedAt: 2,
     resultIds: [], owner: { kind: 'user', id: 'u1' },
     statements: [{ index: 0, sql: 'SELECT 1', category: 'read', risk: 'read', status: 'completed', rowCount: 1 }],
-    terminal: { seq: 2, runId: id, at: 2, type: 'run/terminal', state: 'completed', leaseDisposition: 'released', resultIds: [], statements: [] },
+    terminal: { seq: 2, runId: id, at: 2, traceId: 'tr_test_trace_0001', type: 'run/terminal', state: 'completed', leaseDisposition: 'released', resultIds: [], statements: [] },
   }
 }
 
 function taskView(id: string): TaskView {
   return {
-    id: id as TaskView['id'], kind: 'export', title: 'Export', owner: { kind: 'user', id: 'u1' }, scope: target, generationId: 'g1',
+    id: id as TaskView['id'], kind: 'export', title: 'Export', owner: { kind: 'user', id: 'u1' }, scope: target, generationId: 'g1', traceId: 'tr_test_trace_0001',
     createdAt: 1, finishedAt: 2, state: 'succeeded', progress: 1, message: 'Exported 1 row', counters: { rows: 1, bytes: 10 }, artifacts: [],
   }
 }

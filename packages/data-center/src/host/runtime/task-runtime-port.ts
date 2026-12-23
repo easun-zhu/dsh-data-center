@@ -14,6 +14,8 @@ export interface ExportPlan {
   /** INSERT target as typed by the user; required for `insert`. */
   readonly table?: string
   readonly rowsPerInsert?: number
+  /** Explicit trace override; otherwise the calling trace scope (or a new id) is captured. */
+  readonly traceId?: string
 }
 
 /**

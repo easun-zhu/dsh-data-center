@@ -12,6 +12,7 @@ import type { Config } from '../config.ts'
 import { openRemoteRoutes, type RemoteRoutes } from './routes.ts'
 import type { OwnerRef } from '../../shared/types.ts'
 import type { AuditRecord } from '../application/audit.ts'
+import { newTraceId, runWithTraceId } from '../observability/trace.ts'
 
 const SPECS = new Map<string, RouteSpec>(ROUTES.map((route) => [route.key, route]))
 const DENIED_CODES = new Set(['database/permission-denied', 'database/policy-denied', 'database/approval-policy-never'])
@@ -69,12 +70,14 @@ export abstract class DatabaseRemoteBase extends TypertRemoteService {
     return { kind: 'user', id: 'owner' }
   }
 
-  private toRemoteError(error: unknown): RemoteError {
+  private toRemoteError(error: unknown, traceId: string): RemoteError {
     if (error instanceof RemoteError) return error
-    if (error instanceof DomainError) return remoteError(error.code, error.message, error.details)
+    // Every failure the caller sees carries the trace id of this invocation, so a UI error can be
+    // matched against the Host log, the audit entry and any run/task events it produced.
+    if (error instanceof DomainError) return remoteError(error.code, error.message, { ...error.details, traceId })
     // An unexpected failure keeps its stack in the Host log; the peer only receives the message.
-    this.logRuntime(`database: unexpected route failure: ${error instanceof Error ? error.stack ?? error.message : String(error)}`, 'error')
-    return remoteError('database/internal', error instanceof Error ? error.message : String(error), {})
+    this.logRuntime(`database: unexpected route failure: ${error instanceof Error ? error.stack ?? error.message : String(error)} trace=${traceId}`, 'error')
+    return remoteError('database/internal', error instanceof Error ? error.message : String(error), { traceId })
   }
 
   /** Identifiers and labels of a call for its audit record; SQL text, option bags and secrets never enter it. */
@@ -111,11 +114,11 @@ export abstract class DatabaseRemoteBase extends TypertRemoteService {
   }
 
   /** One audit record per audited route: actor, action, outcome (ok/failed/denied/cancelled), duration, error kind, identifiers. */
-  private async audit(spec: RouteSpec, caller: OwnerRef, outcome: AuditRecord['outcome'], startedAt: number, args: readonly unknown[], error?: unknown): Promise<void> {
+  private async audit(spec: RouteSpec, caller: OwnerRef, outcome: AuditRecord['outcome'], startedAt: number, args: readonly unknown[], traceId: string, error?: unknown): Promise<void> {
     if (spec.audit === undefined) return
     const detail = this.auditDetail(spec, args)
     const record: AuditRecord = {
-      at: Date.now(), actor: caller, action: spec.audit, outcome, durationMs: Math.max(0, Date.now() - startedAt),
+      at: Date.now(), traceId, actor: caller, action: spec.audit, outcome, durationMs: Math.max(0, Date.now() - startedAt),
       ...(detail === undefined ? {} : { detail }),
       ...(error === undefined ? {} : { errorKind: error instanceof DomainError ? error.code : 'database/internal' }),
     }
@@ -129,41 +132,69 @@ export abstract class DatabaseRemoteBase extends TypertRemoteService {
   }
 
   protected async unaryRoute<K extends ApiKey>(key: K, args: readonly unknown[]): Promise<unknown> {
-    const spec = SPECS.get(key)
-    const startedAt = Date.now()
-    let caller: OwnerRef | undefined
-    let parsed: unknown[] = []
-    try {
-      if (spec === undefined || ('stream' in spec && spec.stream === true)) throw new DomainError('database/internal', `Unknown unary route: ${key}`)
-      if (args.length !== spec.params.length) {
-        throw new DomainError('database/bad-request', `${key} expects ${spec.params.length} argument(s), got ${args.length}.`)
-      }
-      for (let index = 0; index < args.length; index += 1) {
-        const param = spec.params[index]!
-        const result = param.schema.safeParse(args[index])
-        if (!result.success) {
-          throw new DomainError('database/bad-request', `${key}: parameter "${param.name}" is invalid: ${result.error.issues.map((issue) => issue.message).join('; ')}`, { parameter: param.name })
+    const traceId = newTraceId()
+    return runWithTraceId(traceId, async () => {
+      const spec = SPECS.get(key)
+      const startedAt = Date.now()
+      let caller: OwnerRef | undefined
+      let parsed: unknown[] = []
+      try {
+        if (spec === undefined || ('stream' in spec && spec.stream === true)) throw new DomainError('database/internal', `Unknown unary route: ${key}`)
+        if (args.length !== spec.params.length) {
+          throw new DomainError('database/bad-request', `${key} expects ${spec.params.length} argument(s), got ${args.length}.`)
         }
-        parsed.push(result.data)
+        for (let index = 0; index < args.length; index += 1) {
+          const param = spec.params[index]!
+          const result = param.schema.safeParse(args[index])
+          if (!result.success) {
+            throw new DomainError('database/bad-request', `${key}: parameter "${param.name}" is invalid: ${result.error.issues.map((issue) => issue.message).join('; ')}`, { parameter: param.name })
+          }
+          parsed.push(result.data)
+        }
+        caller = this.caller()
+        const routes = await this.routes
+        const handler = (routes as unknown as Record<string, (...values: unknown[]) => Promise<unknown>>)[key]
+        if (typeof handler !== 'function') throw new DomainError('database/internal', `Route "${key}" is not implemented.`)
+        const value = await handler(caller, ...parsed)
+        const checked = spec.result.safeParse(value)
+        if (!checked.success) {
+          throw new DomainError('database/internal', `Route "${key}" returned an invalid value: ${checked.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ')}`)
+        }
+        await this.audit(spec, caller, 'ok', startedAt, parsed, traceId)
+        return checked.data
+      } catch (error) {
+        if (caller !== undefined && spec?.audit !== undefined) await this.audit(spec, caller, this.outcomeOf(error), startedAt, parsed, traceId, error)
+        throw this.toRemoteError(error, traceId)
       }
-      caller = this.caller()
-      const routes = await this.routes
-      const handler = (routes as unknown as Record<string, (...values: unknown[]) => Promise<unknown>>)[key]
-      if (typeof handler !== 'function') throw new DomainError('database/internal', `Route "${key}" is not implemented.`)
-      const value = await handler(caller, ...parsed)
-      const checked = spec.result.safeParse(value)
-      if (!checked.success) {
-        throw new DomainError('database/internal', `Route "${key}" returned an invalid value: ${checked.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ')}`)
-      }
-      await this.audit(spec, caller, 'ok', startedAt, parsed)
-      return checked.data
-    } catch (error) {
-      if (caller !== undefined && spec?.audit !== undefined) await this.audit(spec, caller, this.outcomeOf(error), startedAt, parsed, error)
-      throw this.toRemoteError(error)
+    })
+  }
+
+  protected streamRoute<K extends ApiKey>(key: K, args: readonly unknown[], signal: AbortSignal): AsyncIterable<unknown> {
+    const traceId = newTraceId()
+    // An async generator body runs under the context of whoever calls `.next()`, not the context
+    // in which it was created. Wrap each iterator step so the trace stays bound even though DSH's
+    // gateway drives the stream from outside our scope.
+    return {
+      [Symbol.asyncIterator]: (): AsyncIterator<unknown> => {
+        const inner = this.streamRouteWithTrace(key, args, signal, traceId)[Symbol.asyncIterator]()
+        const step = <T>(work: () => Promise<T>): Promise<T> => runWithTraceId(traceId, work)
+        return {
+          next: (...nextArgs: [] | [unknown]) => step(() =>
+            (inner.next as (...values: [] | [unknown]) => Promise<IteratorResult<unknown>>).apply(inner, nextArgs)),
+          return: (value?: unknown) => step(async () =>
+            (inner.return === undefined
+              ? { done: true as const, value }
+              : await (inner.return as (input: unknown) => Promise<IteratorResult<unknown>>).call(inner, value))),
+          throw: (error?: unknown) => step(async () =>
+            (inner.throw === undefined
+              ? Promise.reject(error)
+              : await (inner.throw as (input: unknown) => Promise<IteratorResult<unknown>>).call(inner, error))),
+        }
+      },
     }
   }
 
-  protected async *streamRoute<K extends ApiKey>(key: K, args: readonly unknown[], signal: AbortSignal): AsyncIterable<unknown> {
+  private async *streamRouteWithTrace<K extends ApiKey>(key: K, args: readonly unknown[], signal: AbortSignal, traceId: string): AsyncIterable<unknown> {
     const found = SPECS.get(key)
     let routes: RemoteRoutes
     let checkedArgs: unknown[] = []
@@ -183,8 +214,8 @@ export abstract class DatabaseRemoteBase extends TypertRemoteService {
       routes = await this.routes
       caller = this.caller()
     } catch (error) {
-      if (caller !== undefined && found?.audit !== undefined) await this.audit(found, caller, this.outcomeOf(error), startedAt, args, error)
-      throw this.toRemoteError(error)
+      if (caller !== undefined && found?.audit !== undefined) await this.audit(found, caller, this.outcomeOf(error), startedAt, args, traceId, error)
+      throw this.toRemoteError(error, traceId)
     }
     // The try block above threw unless `found` is a stream route.
     const spec = found as RouteSpec
@@ -199,11 +230,11 @@ export abstract class DatabaseRemoteBase extends TypertRemoteService {
         yield checked.data
       }
     } catch (error) {
-      await this.audit(spec, caller, this.outcomeOf(error), startedAt, checkedArgs, error)
+      await this.audit(spec, caller, this.outcomeOf(error), startedAt, checkedArgs, traceId, error)
       audited = true
-      throw this.toRemoteError(error)
+      throw this.toRemoteError(error, traceId)
     } finally {
-      if (!audited) { await this.audit(spec, caller, signal.aborted ? 'cancelled' : 'ok', startedAt, checkedArgs); audited = true }
+      if (!audited) { await this.audit(spec, caller, signal.aborted ? 'cancelled' : 'ok', startedAt, checkedArgs, traceId); audited = true }
     }
   }
 }

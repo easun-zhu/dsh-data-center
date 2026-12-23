@@ -44,6 +44,7 @@ import type { RunSnapshot, TaskView } from '../shared/types.ts'
 import { FileAuditSink } from './application/audit.ts'
 import { DomainError, errorMessage } from './errors.ts'
 import { DEFAULT_TERMINAL_PUBLICATION_POLICY, TerminalProcessor } from './terminal-processor.ts'
+import { traceAwareLogger } from './observability/trace.ts'
 
 function loggerOf(ctx: Context): RuntimeLogger {
   const logger = (ctx as unknown as { logger?: Record<string, (message: string) => void> }).logger
@@ -117,7 +118,8 @@ export class RuntimeKernel {
 
   private constructor(ctx: Context, config: Config, catalog: DriverCatalog, stores: DataCenterStores, credentials: CredentialStorePort) {
     const runtimeConfig = (): RuntimeConfig => runtimeOf(config)
-    const logger = loggerOf(ctx)
+    // Every log line emitted while serving a traced invocation ends with `trace=<id>`.
+    const logger = traceAwareLogger(loggerOf(ctx))
     this.config = runtimeConfig
     this.#logger = logger
     this.environment = createRuntimeEnvironment({ logger })
@@ -282,7 +284,7 @@ export class RuntimeKernel {
   async #auditRun(snapshot: RunSnapshot): Promise<void> {
     const { rows, bytes } = this.queryRuntime.resultStats(snapshot.resultIds)
     await this.audit.append({
-      at: snapshot.finishedAt ?? this.environment.clock.now(), actor: snapshot.owner,
+      at: snapshot.finishedAt ?? this.environment.clock.now(), traceId: snapshot.traceId, actor: snapshot.owner,
       action: snapshot.owner.kind === 'agent' ? 'run.agent-execute' : 'run.execute', scope: snapshot.target,
       ...(snapshot.approvalDigest === undefined ? {} : { approvalDigest: snapshot.approvalDigest }),
       outcome: snapshot.state === 'completed' ? 'ok' : snapshot.state === 'cancelled' ? 'cancelled' : 'failed',
@@ -293,7 +295,7 @@ export class RuntimeKernel {
 
   async #auditTask(task: TaskView): Promise<void> {
     await this.audit.append({
-      at: task.finishedAt ?? this.environment.clock.now(), actor: task.owner, action: `task.${task.kind}`, scope: task.scope,
+      at: task.finishedAt ?? this.environment.clock.now(), traceId: task.traceId, actor: task.owner, action: `task.${task.kind}`, scope: task.scope,
       outcome: task.state === 'succeeded' ? 'ok' : task.state === 'cancelled' ? 'cancelled' : 'failed',
       durationMs: task.finishedAt === undefined ? undefined : task.finishedAt - task.createdAt, rows: task.counters.rows, bytes: task.counters.bytes,
       ...(task.error?.code === undefined ? {} : { errorKind: task.error.code }),
