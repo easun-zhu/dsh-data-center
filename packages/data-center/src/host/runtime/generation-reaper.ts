@@ -65,14 +65,17 @@ export class GenerationReaper {
       createdAt: this.#environment.clock.now(), state: 'active',
     }
     this.#generations.set(id, generation)
-    // A newer definition for the same connection (namespace/access included) fences older
-    // generations only when their identity differs. Different namespaces can coexist.
+    // Only a changed connection definition (edit, credential rotation, driver swap) fences the
+    // connection's older generations. Namespace and access are per-target axes of one unchanged
+    // definition: the default-namespace browse pin, a SQL tab pinned to one database and a
+    // read-only comparison binding each own their own physical session and must coexist —
+    // draining them in turn fenced the browse pin on every snapshot and made the next probe of it
+    // fail as `target-stale` although the connection was perfectly alive.
     for (const candidate of this.#generations.values()) {
       if (candidate === generation || candidate.connectionId !== definition.connectionId || candidate.state !== 'active') continue
       const sameDefinition = candidate.scope.connectionRevision === definition.scope.connectionRevision
         && candidate.scope.driverId === definition.scope.driverId && candidate.scope.productId === definition.scope.productId
         && candidate.definition.secretFingerprint === definition.secretFingerprint && candidate.scope.driverVersion === definition.scope.driverVersion
-        && JSON.stringify(candidate.scope.namespace) === JSON.stringify(definition.scope.namespace) && candidate.scope.access === definition.scope.access
       if (!sameDefinition) {
         void this.drainGeneration(candidate, 'target-invalidated')
           .catch((error) => { this.#logger.warn?.(`db.generation.drain-failed: ${errorMessage(error)}`) })

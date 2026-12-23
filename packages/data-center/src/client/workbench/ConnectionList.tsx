@@ -1,13 +1,14 @@
 /** Connection rows: state dot, environment tag, address summary and inline edit / delete, with roving focus and the shared context menu. */
 import { useMemo, useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import type { ConnectionView, DriverCatalogView } from '../../shared/types.ts'
+import type { UiError } from '../api.ts'
 import { t } from '../i18n.ts'
 import { connectionStateOf } from '../store/connectionsStore.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { connectionTarget } from './context-menu.ts'
-import { connectionAddress, productLabelOf, targetFromConnection, targetKey } from './helpers.ts'
-import { EnvTag } from './ui.tsx'
+import { catalogProblemOf as catalogProblemOfConnection, connectionAddress, productLabelOf } from './helpers.ts'
+import { EnvTag, errorText } from './ui.tsx'
 
 export type ConnectionState = 'connected' | 'connecting' | 'error' | 'disconnected'
 
@@ -45,10 +46,10 @@ export function ConnectionList({ query, cursorId, onCursor, onEdit, onDelete }: 
   }, [connectionList, query, drivers])
   const rovingId = rows.some((row) => row.id === cursorId) ? cursorId
     : rows.some((row) => row.id === selectedConnectionId) ? selectedConnectionId : rows[0]?.id
-  const stateOf = (item: ConnectionView): ConnectionState => {
-    const state = connectionStateOf(item, { sessions, connecting, errors })
-    return state === 'connected' && snapshotErrors[targetKey(targetFromConnection(item, drivers))] !== undefined ? 'error' : state
-  }
+  // The dot is the connection's own state (session / dial / dial error). A failed read of the
+  // default target is a catalog problem shown as a warning beside the name, never as "连接失败".
+  const stateOf = (item: ConnectionView): ConnectionState => connectionStateOf(item, { sessions, connecting, errors })
+  const catalogProblemOf = (item: ConnectionView): UiError | undefined => catalogProblemOfConnection(item, { sessions, connecting, errors }, snapshotErrors, drivers)
   const select = (item: ConnectionView): void => { editor.selectConnection(item.id); onCursor(item.id) }
 
   const rowKeyDown = (event: ReactKeyboardEvent<HTMLElement>, item: ConnectionView, index: number): void => {
@@ -68,10 +69,11 @@ export function ConnectionList({ query, cursorId, onCursor, onEdit, onDelete }: 
     <div ref={listRef} role="listbox" aria-label={t('连接列表')} data-dc-connection-list="">
       {rows.map((item, index) => {
         const status = stateOf(item); const selected = item.id === selectedConnectionId
+        const catalogProblem = catalogProblemOf(item)
         const missing = item.secretStatus.some((statusEntry) => !statusEntry.configured)
         const env = item.environment ?? ''
         const address = connectionAddress(item, drivers)
-        const label = `${item.name} · ${address} · ${stateWord(status)}${env === '' ? '' : ` · ${env}`}`
+        const label = `${item.name} · ${address} · ${stateWord(status)}${catalogProblem === undefined ? '' : ` · ${t('目标读取失败：{message}', { message: errorText(catalogProblem) })}`}${env === '' ? '' : ` · ${env}`}`
         const trigger = contextMenu.getTriggerProps(connectionTarget(item.id, item.name), {
           onContextMenu: () => select(item),
           onKeyDown: (event) => rowKeyDown(event, item, index),
@@ -91,6 +93,7 @@ export function ConnectionList({ query, cursorId, onCursor, onEdit, onDelete }: 
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.name}</span>
                 <EnvTag environment={env} color={item.color} />
                 {missing && <span className="dc-error" title={t('凭据未配置：编辑该连接填写凭据，或显式改用环境变量')}><span className="dc-vh">{t('凭据未配置')}</span>●</span>}
+                {catalogProblem !== undefined && <span className="dc-warn" data-dc-connection-catalog-error="" title={t('已连接，但读取该连接的默认目标失败：{message}', { message: errorText(catalogProblem) })}>⚠</span>}
                 {item.readOnly && <span className="dc-muted"> · {t('只读')}</span>}
                 {!item.driverInstalled && <span className="dc-error" title={t('需安装驱动 {driverId}', { driverId: item.driverId })}> · {t('需安装驱动')}</span>}
               </div>

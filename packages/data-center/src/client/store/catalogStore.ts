@@ -54,7 +54,7 @@ export interface CatalogStore {
   objects(target: TargetRequest, namespace: string): Promise<CatalogObjects>
   describe(target: TargetRequest, ref: ObjectRef): Promise<CatalogDescription>
   completion(target: TargetRequest): Promise<CompletionSchema>
-  /** Drops every cached entry of a connection (after disconnect, deletion or an explicit refresh). */
+  /** Drops every cached entry and snapshot error of a connection (after disconnect, deletion or an explicit refresh); cached snapshots stay. */
   invalidate(connectionId: string): void
   invalidateTarget(target: TargetRequest): void
 }
@@ -101,6 +101,19 @@ export function createCatalogStore(deps: CatalogStoreDependencies): CatalogStore
     const key = targetKey(target)
     snapshots.invalidate(key)
     state.update((current) => ({ ...current, snapshots: withoutKey(current.snapshots, key), snapshotErrors: withoutKey(current.snapshotErrors, key), snapshotLoading: withoutKey(current.snapshotLoading, key) }))
+  }
+  /** `targetKey` is `JSON.stringify([connectionId, revision, namespace])`; a key that is not ours never matches. */
+  const keyBelongsTo = (key: string, connectionId: string): boolean => {
+    try { return (JSON.parse(key) as unknown[])[0] === connectionId } catch { return false }
+  }
+  /**
+   * Forgets every snapshot error of a connection (the snapshots themselves stay: hooks only
+   * refetch on a new generation / key, so dropping them would leave the toolbar on "正在读取能力…"
+   * forever). A stale "target read failed" must not outlive a reconnect, a disconnect or a
+   * control-plane invalidation; the next read retries on its own.
+   */
+  const dropConnectionSnapshotProblems = (connectionId: string): void => {
+    state.update((current) => ({ ...current, snapshotErrors: withoutKeys(current.snapshotErrors, (key) => keyBelongsTo(key, connectionId)) }))
   }
 
   /** Runs `task` once per key: concurrent callers share the in-flight promise and the result. */
@@ -206,7 +219,8 @@ export function createCatalogStore(deps: CatalogStoreDependencies): CatalogStore
     objects,
     describe,
     completion,
-    invalidate: (connectionId) => dropEntries((key) => key.startsWith(`${connectionId}|`)),
+    /** Drops every cached entry and snapshot error of a connection (after disconnect, deletion or an explicit refresh); cached snapshots stay. */
+    invalidate: (connectionId) => { dropEntries((key) => key.startsWith(`${connectionId}|`)); dropConnectionSnapshotProblems(connectionId) },
     invalidateTarget: (target) => {
       const connectionId = target.connectionId
       dropEntries((key) => key.startsWith(`${connectionId}|`))

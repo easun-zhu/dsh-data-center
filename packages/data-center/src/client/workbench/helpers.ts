@@ -6,7 +6,9 @@ import type {
 } from '@dsh-data-center/driver-sdk/wire'
 import type { ConnectionView, DriverCatalogView as CatalogView, SecretBinding, SecretStatus, TargetRequest, TransactionView } from '../../shared/types.ts'
 import type { CoreFeatureId } from '../../shared/features.ts'
+import type { UiError } from '../api.ts'
 import { t } from '../i18n.ts'
+import { connectionStateOf, type ConnectionsState } from '../store/connectionsStore.ts'
 import { addressSummary } from './connection-address.ts'
 
 /** Tab title from the first non-empty SQL line; keeps the current (or a numbered) fallback when empty. */
@@ -77,6 +79,19 @@ export function targetFromConnection(connection: ConnectionView, drivers: Catalo
     expectedRevision: connection.revision,
     ...(namespace.length > 0 ? { namespace } : {}),
   }
+}
+
+/**
+ * The error of the connection's default-target snapshot, but only while the connection itself is
+ * connected. A failed catalog read is a warning about the target, never a "connection failed":
+ * the row dot keeps the session state and this error is shown beside it.
+ */
+export function catalogProblemOf(
+  connection: ConnectionView, state: Pick<ConnectionsState, 'sessions' | 'connecting' | 'errors'>,
+  snapshotErrors: Readonly<Record<string, UiError>>, drivers: CatalogView,
+): UiError | undefined {
+  if (connectionStateOf(connection, state) !== 'connected') return undefined
+  return snapshotErrors[targetKey(targetFromConnection(connection, drivers))]
 }
 
 /** One address line for a connection (sidebar rows, status bar, detail headers): manifest roles first, product label last. */

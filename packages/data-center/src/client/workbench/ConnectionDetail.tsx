@@ -291,13 +291,18 @@ export function ConnectionDetail({ tab }: { readonly tab: DetailTab }): ReactNod
         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={`${connection.name} · ${address}`}>{connection.name} · {address}</span>
         {snapshot !== undefined && <span className="dc-muted">{snapshot.capabilities.serverVersion}</span>}
         <span style={{ flex: 1 }} />
-        <span className={shownError !== undefined ? 'dc-error' : 'dc-muted'} data-dc-connection-state-label="">{shownError !== undefined ? t('连接失败') : connecting ? t('连接中…') : session !== undefined ? t('已连接') : t('未连接')}</span>
+        {/* The label is the connection's own state; a failed default-target read is reported in the box below, not as "连接失败". */}
+        <span className={sessionError !== undefined ? 'dc-error' : 'dc-muted'} data-dc-connection-state-label="">{connecting ? t('连接中…') : session !== undefined ? t('已连接') : sessionError !== undefined ? t('连接失败') : t('未连接')}</span>
         {session !== undefined
           ? <button type="button" className="dc-btn" onClick={() => { void connections.disconnect(connection.id) }} data-dc-connection-disconnect="">{t('断开')}</button>
           : <button type="button" className="dc-btn" onClick={() => { void connections.connect(connection.id) }} disabled={connecting} data-dc-connection-connect="">{connecting ? t('连接中…') : t('连接')}</button>}
         <button type="button" className="dc-btn" onClick={refresh} disabled={loadingSnapshot || connecting} title={t('刷新连接状态与对象目录')} aria-label={t('刷新对象目录')} data-dc-connection-refresh="">⟳</button>
       </div>
-      {shownError !== undefined && <div className="dc-error" role="alert" style={{ padding: '4px 10px' }} data-dc-connection-error="">{errorText(shownError)}</div>}
+      {shownError !== undefined && (
+        <div className={session !== undefined && sessionError === undefined ? 'dc-warn' : 'dc-error'} role={session !== undefined && sessionError === undefined ? 'status' : 'alert'} style={{ padding: '4px 10px' }} data-dc-connection-error="">
+          {session !== undefined && sessionError === undefined ? t('已连接，但读取该连接的默认目标失败：{message}', { message: errorText(shownError) }) : errorText(shownError)}
+        </div>
+      )}
       {session === undefined && !connecting && <div className="dc-muted" style={{ padding: '6px 10px', flex: 'none' }} data-dc-connection-disconnected="">{t('当前未连接。空闲保留的浏览会话会自动释放；点「连接」或运行 SQL 时再按需建立新连接。')}</div>}
       {loadingSnapshot && snapshot === undefined && <div style={{ ...ui.scroll, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--dsw-alias-label-tertiary)' }}>{t('正在读取连接能力…')}</div>}
       {snapshot !== undefined && !supported && <div className="dc-muted" style={{ padding: 12 }}>{t('当前驱动不提供对象目录：{reason}', { reason: featureReason(snapshot.capabilities.features[FEATURE_SLICES.catalog.browse]) ?? t('未声明 catalog.browse') })}</div>}

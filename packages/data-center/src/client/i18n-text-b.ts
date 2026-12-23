@@ -180,6 +180,8 @@ export const EN_TEXT_B: Record<string, string> = {
   "已确认": "Confirmed",
   "已跳过": "Skipped",
   "已连接": "Connected",
+  "已连接，但读取该连接的默认目标失败：{message}": "Connected, but reading the connection's default target failed: {message}",
+  "目标读取失败：{message}": "Target read failed: {message}",
   "已配置（{source}）": "Configured ({source})",
   "已释放": "Released",
   "已销毁": "Disposed",
