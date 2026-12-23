@@ -27,12 +27,29 @@ interface SlotsLike {
 interface ScopeLike {
   get(name: string): unknown
   effect(register: () => unknown, label?: string): void
-  logger?: { error?(message: string): void }
+  logger?: { error?(message: string): void; warn?(message: string): void }
 }
 interface RemoteAccessLike { whenAccess(action: string, install: () => Iterator<unknown>): unknown }
+/** DSH's own directory-picker namespace on the `remote` service, mounted by its host/client packages. */
+interface DirectoryPickerRemote { pick(signal: AbortSignal): Promise<unknown> }
+/** What a Remote method returns before a generated client unwraps it. */
+interface RemoteEnvelope { readonly ok?: boolean; readonly value?: unknown; readonly error?: { readonly message?: string } }
 
 const CONVERSATION_SLOT = 'database.ai.conversation'
 const EMPTY_WORKSPACE = { schemaVersion: 1 as const, tabs: [], activeTabId: null }
+
+/**
+ * Unwraps the directory picker's answer: the Desktop preload bridge resolves the path directly, a
+ * Host Remote method resolves `{ ok, value }` or `{ ok: false, error }`.
+ */
+function unwrapPick(result: unknown): string | null {
+  if (result !== null && typeof result === 'object' && 'ok' in (result as RemoteEnvelope)) {
+    const envelope = result as RemoteEnvelope
+    if (envelope.ok !== true) throw new Error(envelope.error?.message ?? 'directoryPicker.pick failed.')
+    return typeof envelope.value === 'string' ? envelope.value : null
+  }
+  return typeof result === 'string' ? result : null
+}
 
 /** DSH session / workspace services, when mounted: the embedded AI pane needs sessions, uiWorkspace and the Workspace list. */
 function sessionServicesOf(ctx: Context): AiSessionServices | undefined {
@@ -173,6 +190,25 @@ export async function apply(ctx: Context): Promise<void> {
     child.effect(() => shell.mountContextMenus(service), 'database: context menu service')
   })
 
+  // The OS folder chooser for the SQL script tree. The Desktop preload bridge opens the local dialog
+  // when present; otherwise DSH's `remote.directoryPicker` namespace does. Optional: the workbench
+  // mounts without it and the sidebar reports the chooser as unavailable.
+  ctx.inject(['remote.directoryPicker'], (pickerCtx: Context) => {
+    const child = pickerCtx as unknown as ScopeLike
+    const desktop = (globalThis as typeof globalThis & { __DSH_DIRECTORY_PICKER__?: { pick(): Promise<string | null> } }).__DSH_DIRECTORY_PICKER__
+    if (desktop !== undefined) {
+      child.effect(() => shell.mountDirectoryPicker(() => desktop.pick()), 'database: desktop directory picker')
+      return
+    }
+    const remote = child.get('remote') as RemoteLike & { directoryPicker?: Partial<DirectoryPickerRemote> }
+    const picker = remote.directoryPicker
+    // Optional integration: real cordis only runs an inject scope once the key resolves, so this is
+    // a diagnostic for an unexpected composition, not a failure of the workbench.
+    if (picker?.pick === undefined) { child.logger?.warn?.('database: remote.directoryPicker injected but unavailable'); return }
+    const pick: (signal: AbortSignal) => Promise<unknown> = picker.pick.bind(picker)
+    child.effect(() => shell.mountDirectoryPicker(async () => unwrapPick(await pick(new AbortController().signal))), 'database: directory picker')
+  })
+
   // The old page's embedded conversation needs three services to be mounted together: the Remote
   // namespace plus DSH's sessions and uiWorkspace. On a fresh Web start these appear asynchronously;
   // waiting for all three avoids capturing an undefined session service during the first render.
@@ -188,6 +224,8 @@ export async function apply(ctx: Context): Promise<void> {
     const entry = (): EntryProps => ({
       api, report, ...(sessionServices === undefined ? {} : { sessionServices }), shell, locale,
     })
+    // The workbench's store bundle outlives panel switches (the shell holds it); it dies with this scope.
+    childCtx.effect(() => () => shell.disposeWorkbenchStores(), 'database: workbench stores')
     childCtx.inject(['inputTriggers'], (triggersCtx: Context) => {
       const triggers = (triggersCtx as unknown as ScopeLike).get('inputTriggers') as { registerSource(source: unknown): () => void } | undefined
       if (triggers === undefined) return

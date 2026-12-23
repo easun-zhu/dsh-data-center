@@ -14,6 +14,7 @@ import { createEditorStore, type EditorStore } from './editorStore.ts'
 import { createPreferencesStore, type PreferencesStore } from './preferencesStore.ts'
 import { createResultStore, type ResultStore } from './resultStore.ts'
 import { createRunStore, type RunStore } from './runStore.ts'
+import { createScriptsStore, type ScriptsStore } from './scriptsStore.ts'
 import { createTaskStore, type TaskStore } from './taskStore.ts'
 import { createTransactionStore, type TransactionStore } from './transactionStore.ts'
 import { createUiStore, type UiStore } from './uiStore.ts'
@@ -38,12 +39,20 @@ export interface WorkbenchStores {
   readonly runs: RunStore
   readonly transactions: TransactionStore
   readonly tasks: TaskStore
+  /** SQL script files: tree of the configured folder, open into a tab, save a tab back. */
+  readonly scripts: ScriptsStore
   /** Command layer: the single writer for connection/table-edit/catalog/binding/history flows. */
   readonly commands: WorkbenchCommands
   /** Connects the connection when needed and re-reads its default target snapshot; cached catalog entries are dropped first. */
   refreshConnection(connectionId: string): Promise<void>
+  /**
+   * Bootstraps once and starts the Host watches; later calls are no-ops. The shell holds the bundle
+   * across panel switches, so a remounting Workbench calls this without re-bootstrapping.
+   */
+  open(): void
   /** 10 s Host session poll; starts once. */
   start(): void
+  /** Stops the watches, drops every tab's run and flushes pending workspace/layout writes. */
   dispose(): void
 }
 
@@ -94,6 +103,7 @@ export function createWorkbenchStores(deps: WorkbenchStoreDependencies): Workben
     exportTarget: (tabId) => { const tab = editor.tabOf(tabId); return tab?.targetRef === undefined ? undefined : { target: tab.targetRef, sql: tab.text } },
     onError: (tabId, error) => runs.setTabError(tabId, error),
   })
+  const scripts = createScriptsStore({ api, editor, preferences, ui })
   const commands = createWorkbenchCommands({
     api, ui,
     reloadConnections: () => connections.reload(),
@@ -158,10 +168,20 @@ export function createWorkbenchStores(deps: WorkbenchStoreDependencies): Workben
   const controlWatch = createControlWatch({ api, onInvalidation: handleControlEvent, onResync: refreshAll })
 
   let started = false
+  let opened = false
+  let generation = 0
   let transactionWatch: AbortController | undefined
   const pageHide = (): void => { preferences.flush() }
+  const start = (): void => {
+    if (started) return
+    started = true
+    controlWatch.start()
+    transactionWatch = new AbortController()
+    void transactions.watch(transactionWatch.signal)
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('pagehide', pageHide)
+  }
   return {
-    api, ui, preferences, connections, editor, catalog, results, runs, transactions, tasks, commands,
+    api, ui, preferences, connections, editor, catalog, results, runs, transactions, tasks, scripts, commands,
     refreshConnection: async (connectionId) => {
       const connection = connections.connectionOf(connectionId)
       if (connection === undefined) return
@@ -169,21 +189,25 @@ export function createWorkbenchStores(deps: WorkbenchStoreDependencies): Workben
       if (!(await connections.connect(connectionId, connection.revision))) return
       await catalog.ensureSnapshot(targetFromConnection(connection, connections.store.get().drivers), { refresh: true }).catch(() => undefined)
     },
-    start: () => {
-      if (started) return
-      started = true
-      controlWatch.start()
-      transactionWatch = new AbortController()
-      void transactions.watch(transactionWatch.signal)
-      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('pagehide', pageHide)
+    open: () => {
+      if (opened) return
+      opened = true
+      const mine = generation
+      void connections.bootstrap().then(() => { if (generation === mine) start() })
     },
+    start,
     dispose: () => {
+      // A bootstrap still in flight must not start the watches of a disposed bundle.
+      generation += 1
+      opened = false
       started = false
       controlWatch.stop()
       for (const timer of pendingRefreshes.values()) clearTimeout(timer)
       pendingRefreshes.clear()
       transactionWatch?.abort(); transactionWatch = undefined
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') window.removeEventListener('pagehide', pageHide)
+      // Pending debounced writes must reach the Host before their timers go away.
+      preferences.flush()
       preferences.dispose()
       for (const tabId of Object.keys(runs.store.get().runs)) runs.dropTab(tabId)
     },

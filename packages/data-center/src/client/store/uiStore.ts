@@ -1,10 +1,20 @@
 /**
- * Workbench-level UI state: the transient notice line, the result-area overlay (history / tasks)
- * and the shared confirm dialog host. Every destructive action asks through `confirm()` so the UI
- * shows one consistent `ConfirmDialog` instead of blocking `window.confirm` prompts.
+ * Workbench-level UI state: the transient notice line, the result-area overlay (history / tasks),
+ * the connection sidebar's filter and the shared confirm dialog host. A notice fades on its own after a few seconds so success
+ * confirmations do not pile up; failures opt out with `sticky` and stay until dismissed. Every
+ * destructive action asks through `confirm()` so the UI shows one consistent `ConfirmDialog`
+ * instead of blocking `window.confirm` prompts.
  */
 import type { ResultOverlay } from '../workbench/view-model.ts'
 import { createStateStore, type StateStore } from './store.ts'
+
+/** How long a non-sticky notice stays up before it fades. */
+export const NOTICE_TTL_MS = 6000
+
+export interface NotifyOptions {
+  /** Keeps the notice up until the user dismisses it; for failures and blockers that must be read. */
+  readonly sticky?: boolean
+}
 
 export interface ConfirmRequest {
   readonly title: string
@@ -23,12 +33,16 @@ export interface UiState {
   readonly notice: string
   readonly overlay: ResultOverlay
   readonly confirm: ConfirmDialogState | undefined
+  /** The connection sidebar's filter; kept here so a panel switch (which unmounts the views) does not clear it. */
+  readonly sidebarQuery: string
 }
 
 export interface UiStore {
   readonly store: StateStore<UiState>
-  notify(message: string): void
+  /** Shows `message` in the notice line; it fades after `NOTICE_TTL_MS` unless `options.sticky`. */
+  notify(message: string, options?: NotifyOptions): void
   dismissNotice(): void
+  setSidebarQuery(query: string): void
   setOverlay(overlay: ResultOverlay): void
   toggleOverlay(overlay: Exclude<ResultOverlay, undefined>): void
   /** Resolves true when the user confirms; a superseded request resolves false. */
@@ -36,12 +50,18 @@ export interface UiStore {
   settle(id: number, accepted: boolean): void
 }
 
-const INITIAL: UiState = { notice: '', overlay: undefined, confirm: undefined }
+const INITIAL: UiState = { notice: '', overlay: undefined, confirm: undefined, sidebarQuery: '' }
 
 export function createUiStore(): UiStore {
   const state = createStateStore<UiState>(INITIAL)
   let nextId = 1
   let pending: { readonly id: number; readonly resolve: (accepted: boolean) => void } | undefined
+  let fadeTimer: ReturnType<typeof setTimeout> | undefined
+  const clearFade = (): void => {
+    if (fadeTimer === undefined) return
+    clearTimeout(fadeTimer)
+    fadeTimer = undefined
+  }
   const settle = (id: number, accepted: boolean): void => {
     if (pending === undefined || pending.id !== id) return
     const resolve = pending.resolve
@@ -51,8 +71,21 @@ export function createUiStore(): UiStore {
   }
   return {
     store: state,
-    notify: (message) => { state.update((current) => ({ ...current, notice: message })) },
-    dismissNotice: () => { state.update((current) => (current.notice === '' ? current : { ...current, notice: '' })) },
+    notify: (message, options) => {
+      clearFade()
+      state.update((current) => ({ ...current, notice: message }))
+      if (options?.sticky === true) return
+      fadeTimer = setTimeout(() => {
+        fadeTimer = undefined
+        // A newer notice re-armed its own timer; only the notice this one was armed for fades.
+        state.update((current) => (current.notice === message ? { ...current, notice: '' } : current))
+      }, NOTICE_TTL_MS)
+    },
+    dismissNotice: () => {
+      clearFade()
+      state.update((current) => (current.notice === '' ? current : { ...current, notice: '' }))
+    },
+    setSidebarQuery: (query) => { state.update((current) => (current.sidebarQuery === query ? current : { ...current, sidebarQuery: query })) },
     setOverlay: (overlay) => { state.update((current) => (current.overlay === overlay ? current : { ...current, overlay })) },
     toggleOverlay: (overlay) => { state.update((current) => ({ ...current, overlay: current.overlay === overlay ? undefined : overlay })) },
     confirm: (request) => {

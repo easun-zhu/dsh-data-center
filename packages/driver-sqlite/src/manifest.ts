@@ -7,6 +7,7 @@ import type {
   DeclaredFeature, DriverContribution, DriverId, DriverManifest, ProductId, ProductManifest,
   SqlAuthoringProfile, StatementCategory,
 } from '@dsh-data-center/driver-sdk/wire'
+import { productBadgeIcon } from '@dsh-data-center/driver-sdk/wire'
 
 export const DRIVER_ID = 'sqlite'
 export const DRIVER_VERSION = '1.0.0'
@@ -111,6 +112,7 @@ export const featureDeclarations: Readonly<Record<string, DeclaredFeature>> = Ob
 export const productManifest: ProductManifest = {
   id: PRODUCT_ID as ProductId,
   label: productLabel,
+  icon: productBadgeIcon('SQ', '#0F80CC'),
   description: {
     zh: '嵌入式关系数据库；每个连接打开一个 SQLite 数据库文件，或一个仅当前会话可见的内存数据库。',
     en: 'Embedded relational database: each connection opens one SQLite file or a session-local in-memory database.',

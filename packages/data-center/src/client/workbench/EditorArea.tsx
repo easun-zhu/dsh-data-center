@@ -3,7 +3,7 @@
  * connection-browser tabs. Schema completion comes from the catalog store's de-duplicated
  * `useCompletion`, so switching tabs never repeats the namespace/object/describe burst.
  */
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import type { SQLNamespace } from '@codemirror/lang-sql'
 import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
@@ -27,6 +27,7 @@ export function EditorArea(): ReactNode {
   const editorChunk = useChunk('editor', activeDetail === undefined && activeSqlTab !== undefined)
   const transactionList = useStoreSelector(transactions.store, (state) => state.transactions)
   const tabErrors = useStoreSelector(runs.store, (state) => state.errors)
+  const savingScript = useStoreSelector(stores.scripts.store, (state) => state.saving)
   const connectionList = useStoreSelector(connections.store, (state) => state.connections)
   const drivers = useStoreSelector(connections.store, (state) => state.drivers)
   const target = activeDetail === undefined ? activeSqlTab?.targetRef : undefined
@@ -38,6 +39,22 @@ export function EditorArea(): ReactNode {
   const [closingBusy, setClosingBusy] = useState(false)
   const closingError = closing === undefined ? undefined : tabErrors[closing.id]
   const activeId = activeDetail?.id ?? activeSqlTab?.id
+
+  // Ctrl/Cmd+S saves the active SQL tab as a script from anywhere in the workbench and suppresses
+  // the browser's own "save page"; while a dialog is open the shortcut stays with the dialog.
+  useEffect(() => {
+    const key = (event: KeyboardEvent): void => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.isComposing) return
+      if (event.key.toLowerCase() !== 's') return
+      event.preventDefault()
+      if (document.querySelector('[data-dc-modal-card]') !== null) return
+      const state = editor.store.get()
+      const tab = state.activeDetailId === undefined ? selectActiveSqlTab(state) : undefined
+      if (tab !== undefined) void stores.scripts.requestSave(tab.id)
+    }
+    window.addEventListener('keydown', key)
+    return () => window.removeEventListener('keydown', key)
+  }, [editor, stores])
 
   const onClose = (id: string): void => {
     if (detailTabs.some((tab) => tab.id === id)) editor.closeDetail(id)
@@ -67,7 +84,9 @@ export function EditorArea(): ReactNode {
         <TabList label={t('编辑器标签')} activeId={activeId} onSelect={(id) => { if (detailTabs.some((tab) => tab.id === id)) editor.activateDetail(id); else editor.activateTab(id) }} onClose={onClose}
           style={{ display: 'flex', alignItems: 'center', gap: 2, flexWrap: 'wrap' }} tabs={tabItems} />
         <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { editor.createTab(connections.connectionOf(editor.store.get().selectedConnectionId)) }} title={t('新建 SQL 标签')} aria-label={t('新建 SQL 标签')} data-dc-editor-add="">+</button>
-        <span className="dc-muted" style={{ marginLeft: 'auto', padding: '0 6px' }}>{t('Ctrl+Enter / Alt+Enter 执行当前语句')}</span>
+        <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { if (activeSqlTab !== undefined) void stores.scripts.requestSave(activeSqlTab.id) }}
+          disabled={activeSqlTab === undefined || savingScript} title={t('保存当前标签到脚本文件夹（Ctrl+S）')} aria-label={t('保存当前标签')} data-dc-editor-save="">{t('保存')}</button>
+        <span className="dc-muted" style={{ marginLeft: 'auto', padding: '0 6px' }}>{t('Ctrl+Enter / Alt+Enter 执行当前语句 · Ctrl+S 保存脚本')}</span>
       </div>
       {activeDetail === undefined && activeSqlTab === undefined ? (
         <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 8 }} data-dc-editor-empty="">
@@ -83,6 +102,8 @@ export function EditorArea(): ReactNode {
                 placeholder={t('在此输入 SQL；多条语句以分号分隔，逐条执行')}
                 onChange={(text) => editor.setText(activeSqlTab.id, text)}
                 onSelection={(from, to) => editor.updateSelection(activeSqlTab.id, from, to)}
+                restoredState={editor.viewStateOf(activeSqlTab.id)}
+                onSaveState={(state) => editor.saveViewState(activeSqlTab.id, state)}
                 onRun={() => { void runs.execute(activeSqlTab.id, 'current') }} />
             ) : editorChunk.error !== undefined ? (
               <div className="dc-panel" style={{ padding: 16, gap: 8 }} role="alert" data-dc-editor-error="">

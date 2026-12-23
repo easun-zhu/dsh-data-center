@@ -248,6 +248,21 @@ export class DatabaseController extends DatabaseRemoteBase {
   }
 
   @Remote
+  listScripts(): ReturnType<ApiFunctions['listScripts']> {
+    return this.unaryRoute('listScripts', []) as ReturnType<ApiFunctions['listScripts']>
+  }
+
+  @Remote
+  readScript(path: Parameters<ApiFunctions['readScript']>[0]): ReturnType<ApiFunctions['readScript']> {
+    return this.unaryRoute('readScript', [path]) as ReturnType<ApiFunctions['readScript']>
+  }
+
+  @Remote
+  writeScript(path: Parameters<ApiFunctions['writeScript']>[0], content: Parameters<ApiFunctions['writeScript']>[1]): ReturnType<ApiFunctions['writeScript']> {
+    return this.unaryRoute('writeScript', [path, content]) as ReturnType<ApiFunctions['writeScript']>
+  }
+
+  @Remote
   aiPolicy(): ReturnType<ApiFunctions['aiPolicy']> {
     return this.unaryRoute('aiPolicy', []) as ReturnType<ApiFunctions['aiPolicy']>
   }

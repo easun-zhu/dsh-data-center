@@ -26,6 +26,13 @@ export interface EditorState {
   readonly hydrated: boolean
 }
 
+/** Non-persisted CodeMirror view of a tab: document, selection and undo history as JSON, plus the scroll offset. */
+export interface EditorViewState {
+  readonly json: unknown
+  readonly scrollTop: number
+  readonly scrollLeft: number
+}
+
 export interface EditorStoreDependencies {
   readonly drivers: () => DriverCatalogView
   readonly connections: () => readonly ConnectionView[]
@@ -37,6 +44,9 @@ export interface EditorStoreDependencies {
 
 export interface EditorStore {
   readonly store: StateStore<EditorState>
+  /** Makes `id` the connection new tabs inherit and highlights it; does not dial it. */
+  pickConnection(id: string): void
+  /** `pickConnection` plus an on-demand dial, for explicit actions (menu "连接", tab / detail switches). */
   selectConnection(id: string): void
   activateTab(id: string): void
   activateDetail(id: string | undefined): void
@@ -45,6 +55,8 @@ export interface EditorStore {
   openSqlInTab(sql: string, title?: string, connectionId?: string): string
   closeTab(id: string): void
   bindTarget(tabId: string, connection: ConnectionView | undefined): void
+  /** Binds a tab to a saved script (folder-rooted path) and, given `title`, renames it after the file. */
+  setScriptPath(tabId: string, path: string | undefined, title?: string): void
   setText(tabId: string, text: string): void
   patchTarget(tabId: string, target: TargetRequest): void
   openDetail(connectionId: string): void
@@ -56,6 +68,9 @@ export interface EditorStore {
   removeConnections(removed: readonly ConnectionView[]): readonly string[]
   updateSelection(tabId: string, from: number, to: number): void
   selectionOf(tabId: string): EditorSelection
+  /** Remembers a tab's editor view (caret, undo history, scroll) so it resumes where it left off after a tab or panel switch. */
+  saveViewState(tabId: string, state: EditorViewState): void
+  viewStateOf(tabId: string): EditorViewState | undefined
   tabOf(tabId: string): EditorTabRecord | undefined
   bindingOf(tabId: string): TargetBinding
   document(): WorkspaceDocument
@@ -93,6 +108,7 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
   const state = createStateStore<EditorState>(INITIAL)
   const onTabClosed = createEmitter<string>()
   const selection: MutableSelection = { tabId: '', from: 0, to: 0 }
+  const viewStates = new Map<string, EditorViewState>()
   let focusNonce = 0
   const tabOf = (id: string): EditorTabRecord | undefined => state.get().tabs.find((tab) => tab.id === id)
 
@@ -115,14 +131,18 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
     return id
   }
 
-  const selectConnection = (id: string): void => {
+  const pickConnection = (id: string): void => {
     state.update((current) => (current.selectedConnectionId === id ? current : { ...current, selectedConnectionId: id }))
+  }
+  const selectConnection = (id: string): void => {
+    pickConnection(id)
     void deps.connect(id)
   }
 
   return {
     store: state,
     onTabClosed,
+    pickConnection,
     selectConnection,
     activateTab: (id) => {
       const tab = tabOf(id)
@@ -157,6 +177,7 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
         activeTabId: current.activeTabId === id ? rest[rest.length - 1]?.id ?? null : current.activeTabId,
       }))
       onTabClosed.emit(id)
+      viewStates.delete(id)
       deps.persist()
     },
     bindTarget: (tabId, connection) => {
@@ -168,6 +189,13 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
       state.update((current) => ({ ...current, tabs: current.tabs.map((tab) => tab.id === tabId ? { ...tab, targetRef: targetFromConnection(connection, deps.drivers()) } : tab) }))
       deps.ui.notify(t('标签已显式重绑到「{name}」rev {revision}。', { name: connection.name, revision: connection.revision }))
       void deps.connect(connection.id, connection.revision)
+      deps.persist()
+    },
+    setScriptPath: (tabId, path, title) => {
+      state.update((current) => ({
+        ...current,
+        tabs: current.tabs.map((tab) => tab.id !== tabId ? tab : { ...tab, scriptPath: path, ...(title === undefined ? {} : { title }) }),
+      }))
       deps.persist()
     },
     setText: (tabId, text) => {
@@ -273,11 +301,14 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
         return { ...next, selectedConnectionId: gone.has(current.selectedConnectionId) ? connectionOfActiveEditor(next, live) : current.selectedConnectionId }
       })
       for (const id of doomed) onTabClosed.emit(id)
+      for (const id of doomed) viewStates.delete(id)
       deps.persist()
       return doomed
     },
     updateSelection: (tabId, from, to) => { selection.tabId = tabId; selection.from = from; selection.to = to },
     selectionOf: (tabId) => (selection.tabId === tabId ? { from: selection.from, to: selection.to } : { from: 0, to: 0 }),
+    saveViewState: (tabId, state) => { viewStates.set(tabId, state) },
+    viewStateOf: (tabId) => viewStates.get(tabId),
     tabOf,
     bindingOf: (tabId) => targetBinding(tabOf(tabId)?.targetRef, deps.connections()),
     document: () => {

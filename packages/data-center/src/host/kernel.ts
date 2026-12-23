@@ -30,6 +30,7 @@ import { SessionAdminService } from './application/sessions.ts'
 import { ExplainService } from './application/explain.ts'
 import { EditService } from './application/edit.ts'
 import { PreferencesService } from './application/preferences.ts'
+import { ScriptsService } from './application/scripts.ts'
 import { PolicyService } from './application/policy.ts'
 import { BindingService } from './application/bindings.ts'
 import { TaskService } from './application/tasks.ts'
@@ -96,6 +97,7 @@ export class RuntimeKernel {
   readonly explain: ExplainService
   readonly edit: EditService
   readonly preferences: PreferencesService
+  readonly scripts: ScriptsService
   readonly policy: PolicyService
   readonly bindings: BindingService
   readonly taskCenter: TaskCenter
@@ -226,6 +228,7 @@ export class RuntimeKernel {
       config: runtimeConfig, environment: this.environment, logger,
     })
     this.preferences = new PreferencesService(this.workspaceRepo, this.historyRepo, runtimeConfig)
+    this.scripts = new ScriptsService(() => this.preferences.get().preferences.scriptsFolder)
     this.policy = new PolicyService(this.policyRepo)
     this.bindings = new BindingService(this.bindingsRepo, this.records, this.environment)
     this.tasks = new TaskService(this.resolver, this.capabilities, this.taskCenter)

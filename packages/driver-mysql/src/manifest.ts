@@ -1,5 +1,5 @@
 /** Static DriverPack manifest: one pack, two products sharing SQL authoring facts and features. */
-import { driverId, productId, type DeclaredFeature, type DriverManifest, type FieldSpec, type JsonObject, type ProductManifest, type SqlAuthoringProfile, type StatementCategory } from '@dsh-data-center/driver-sdk/wire'
+import { driverId, productBadgeIcon, productId, type DeclaredFeature, type DriverManifest, type FieldSpec, type JsonObject, type ProductManifest, type SqlAuthoringProfile, type StatementCategory } from '@dsh-data-center/driver-sdk/wire'
 import { MYSQL_PRODUCT_IDS, MYSQL_PROFILES } from './profiles.ts'
 
 export const MYSQL_DRIVER_ID = 'mysql2'
@@ -105,6 +105,7 @@ function productManifest(id: 'mysql' | 'oceanbase-mysql'): ProductManifest {
     id: productId(id),
     label: profile.label,
     description: profile.description,
+    icon: id === 'mysql' ? productBadgeIcon('MY', '#00758F') : productBadgeIcon('OB', '#0A6EBD'),
     // The database field is optional: without a configured database the user has to pick one in
     // the toolbar before a SQL tab may run (otherwise MySQL answers ER_NO_DB_ERROR).
     namespaces: [{ key: 'database', label: '数据库', required: true }],

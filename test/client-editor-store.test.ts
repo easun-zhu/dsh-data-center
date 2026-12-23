@@ -71,3 +71,37 @@ test('removeConnections: deleting the picked connection falls back to the active
   assert.deepEqual(doomed, [tab])
   assert.equal(store.store.get().selectedConnectionId, '')
 })
+
+test('pickConnection: selecting a row only highlights it; the dial waits for an explicit action', () => {
+  const live = [connection('a'), connection('b')]
+  const { store, connected } = harness(live)
+  store.pickConnection('a')
+  assert.equal(store.store.get().selectedConnectionId, 'a')
+  assert.deepEqual(connected, [], 'picking a connection must not dial it')
+  // The explicit select still dials, as the context menu's "连接" relies on.
+  store.selectConnection('a')
+  assert.deepEqual(connected, ['a'])
+})
+
+test('setScriptPath: binds the tab to its file and renames it; the binding reaches the persisted document', () => {
+  const { store } = harness([connection('a')])
+  const tab = store.createTab(connection('a'))
+  store.setScriptPath(tab, 'reports/daily.sql', 'daily.sql')
+  assert.equal(store.tabOf(tab)?.scriptPath, 'reports/daily.sql')
+  assert.equal(store.tabOf(tab)?.title, 'daily.sql')
+  assert.equal(store.document().tabs[0]?.scriptPath, 'reports/daily.sql')
+  store.setScriptPath(tab, undefined)
+  assert.equal(store.tabOf(tab)?.scriptPath, undefined)
+  assert.equal(store.tabOf(tab)?.title, 'daily.sql', 'clearing the binding keeps the name')
+})
+
+test('saveViewState: a tab resumes its editor view after a switch and the view is dropped with the tab', () => {
+  const { store } = harness([connection('a')])
+  const tab = store.createTab(connection('a'))
+  assert.equal(store.viewStateOf(tab), undefined)
+  const view = { json: { doc: 'SELECT 1', selection: { anchor: 8 } }, scrollTop: 120, scrollLeft: 0 }
+  store.saveViewState(tab, view)
+  assert.equal(store.viewStateOf(tab), view, 'handed back by identity so the editor restores it on mount')
+  store.closeTab(tab)
+  assert.equal(store.viewStateOf(tab), undefined, 'a closed tab takes its view with it')
+})

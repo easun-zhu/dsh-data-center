@@ -10,6 +10,7 @@
  * Workbench by reference; chunks import the types only.
  */
 import type { ContextMenusLike, OpenContextMenu } from './workbench/context-menu.ts'
+import type { WorkbenchStores } from './store/workbenchStores.ts'
 
 export interface ContextMenuBridge {
   /** The DSH `contextMenus` service once the plugin's `inject(['contextMenus'])` scope mounted; `undefined` until then or without the service. */
@@ -27,9 +28,35 @@ export interface WorkbenchRuntimeBridge {
   provide(runtime: { openSqlInTab(sql: string): void }): () => void
 }
 
+/** The OS folder chooser as far as the workbench is concerned: the picked absolute path, or `null` on cancel. */
+export type DirectoryPick = () => Promise<string | null>
+
+export interface DirectoryPickerBridge {
+  /** DSH's directory picker once its `remote.directoryPicker` namespace mounted; `undefined` until then or without the service. */
+  readonly get: () => DirectoryPick | undefined
+  /** Notified when `get()` changes value. */
+  readonly subscribe: (listener: () => void) => () => void
+}
+
+/**
+ * Keeps the workbench's store bundle alive across panel switches. DSH's `main` slot mounts only the
+ * selected panel, so switching away unmounts the Workbench component; the bundle it published stays
+ * here and the next mount reuses it instead of re-bootstrapping, which keeps result grids, running
+ * queries and view state exactly as they were. The shell disposes it only when the plugin scope
+ * itself goes away.
+ */
+export interface WorkbenchStoresBridge {
+  /** The bundle the mounted workbench published; `undefined` before the first mount or after teardown. */
+  readonly get: () => WorkbenchStores | undefined
+  /** Workbench side: publishes `stores` so a remount reuses it (idempotent for the same bundle). */
+  provide(stores: WorkbenchStores): void
+}
+
 export interface ShellBindings {
   readonly contextMenus: ContextMenuBridge
   readonly workbenchRuntime: WorkbenchRuntimeBridge
+  readonly directoryPicker: DirectoryPickerBridge
+  readonly workbenchStores: WorkbenchStoresBridge
 }
 
 /** The service holder behind `ContextMenuBridge`; `mount` is what the shell's inject scope calls. */
@@ -60,6 +87,49 @@ export function createContextMenuBridge(): ContextMenuBridgeHandle {
   }
 }
 
+/** Same holder shape for the directory picker: the shell's inject scope publishes the chooser it found. */
+export interface DirectoryPickerBridgeHandle {
+  readonly bridge: DirectoryPickerBridge
+  mount(pick: DirectoryPick): () => void
+}
+
+export function createDirectoryPickerBridge(): DirectoryPickerBridgeHandle {
+  let pick: DirectoryPick | undefined
+  const listeners = new Set<() => void>()
+  const notify = (): void => { for (const listener of [...listeners]) listener() }
+  const get = (): DirectoryPick | undefined => pick
+  const subscribe = (listener: () => void): () => void => { listeners.add(listener); return () => { listeners.delete(listener) } }
+  return {
+    bridge: { get, subscribe },
+    mount: (next) => {
+      pick = next
+      notify()
+      return () => { if (pick === next) { pick = undefined; notify() } }
+    },
+  }
+}
+
+export interface WorkbenchStoresBridgeHandle {
+  readonly bridge: WorkbenchStoresBridge
+  /** Plugin teardown: disposes the held bundle (which flushes pending writes) and forgets it. */
+  dispose(): void
+}
+
+export function createWorkbenchStoresBridge(): WorkbenchStoresBridgeHandle {
+  let held: WorkbenchStores | undefined
+  return {
+    bridge: {
+      get: () => held,
+      provide: (stores) => { held = stores },
+    },
+    dispose: () => {
+      const current = held
+      held = undefined
+      current?.dispose()
+    },
+  }
+}
+
 export function createWorkbenchRuntimeBridge(): WorkbenchRuntimeBridge {
   let runtime: { openSqlInTab(sql: string): void } | undefined
   let pending: string | undefined
@@ -79,11 +149,21 @@ export function createWorkbenchRuntimeBridge(): WorkbenchRuntimeBridge {
   }
 }
 
-export function createShellBindings(): ShellBindings & { readonly mountContextMenus: ContextMenuBridgeHandle['mount'] } {
+export function createShellBindings(): ShellBindings & {
+  readonly mountContextMenus: ContextMenuBridgeHandle['mount']
+  readonly mountDirectoryPicker: DirectoryPickerBridgeHandle['mount']
+  readonly disposeWorkbenchStores: WorkbenchStoresBridgeHandle['dispose']
+} {
   const menus = createContextMenuBridge()
+  const picker = createDirectoryPickerBridge()
+  const stores = createWorkbenchStoresBridge()
   return {
     contextMenus: menus.bridge,
     workbenchRuntime: createWorkbenchRuntimeBridge(),
+    directoryPicker: picker.bridge,
+    workbenchStores: stores.bridge,
     mountContextMenus: menus.mount,
+    mountDirectoryPicker: picker.mount,
+    disposeWorkbenchStores: stores.dispose,
   }
 }

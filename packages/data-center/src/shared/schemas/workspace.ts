@@ -16,6 +16,7 @@ export const formatPreferencesSchema = formatPreferencesObjectSchema as unknown 
 export const resultsPreferencesSchema = resultsPreferencesObjectSchema as unknown as z.ZodType<T.ResultsPreferences>
 export const editorTabRecordSchema = z.object({
   id: z.string().min(1).max(64), title: z.string().max(200), text: z.string().max(1_000_000), targetRef: targetRequestSchema.optional(), createdAt: z.number(),
+  scriptPath: z.string().min(1).max(1024).optional(),
 }) as unknown as z.ZodType<T.EditorTabRecord>
 export const workspaceDocumentSchema = z.object({
   schemaVersion: z.literal(1), tabs: z.array(editorTabRecordSchema).max(100), activeTabId: z.string().nullable(),
@@ -25,12 +26,21 @@ export const workspaceDocumentSchema = z.object({
 export const workspacePreferencesSchema = z.object({
   schemaVersion: z.literal(1), format: formatPreferencesSchema, results: resultsPreferencesSchema, historyEnabled: z.boolean(),
   language: z.enum(['zh', 'en']), layout: z.record(z.string(), z.string()),
+  scriptsFolder: z.string().min(1).optional(),
 }) as unknown as z.ZodType<T.WorkspacePreferences>
 export const preferencesPatchSchema = z.object({
   workspace: workspaceDocumentSchema.optional(), format: formatPreferencesObjectSchema.partial().optional(),
   results: resultsPreferencesObjectSchema.partial().optional(), historyEnabled: z.boolean().optional(),
   language: z.enum(['zh', 'en']).optional(), layout: z.record(z.string(), z.string()).optional(),
+  scriptsFolder: z.string().min(1).nullable().optional(),
 }) as unknown as z.ZodType<T.PreferencesPatch>
+/* scripts: the SQL files under the configured folder; every path is folder-rooted with `/` separators. */
+export const scriptNodeSchema = z.object({
+  name: z.string().min(1).max(255), path: z.string().min(1).max(1024), kind: z.enum(['file', 'folder']),
+  children: z.array(z.lazy(() => scriptNodeSchema)).optional(),
+}) as unknown as z.ZodType<T.ScriptNode>
+export const scriptTreeSchema = z.object({ folder: z.string().min(1).optional(), entries: z.array(scriptNodeSchema) }) as unknown as z.ZodType<T.ScriptTree>
+export const scriptFileSchema = z.object({ path: z.string().min(1).max(1024), name: z.string().min(1).max(255), content: z.string().max(2_000_000) }) as unknown as z.ZodType<T.ScriptFile>
 export const runtimeLimitsViewSchemaTyped = runtimeLimitsViewSchema as unknown as z.ZodType<T.RuntimeLimitsView>
 export const preferencesViewSchema = z.object({ workspace: workspaceDocumentSchema, preferences: workspacePreferencesSchema, runtime: runtimeLimitsViewSchema }) as unknown as z.ZodType<T.PreferencesView>
 

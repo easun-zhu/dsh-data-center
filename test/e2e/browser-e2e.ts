@@ -198,6 +198,8 @@ test('browser E2E: built shell loads versioned lazy chunks and the control watch
       assert.equal(snapshot.checks.resyncRefreshed, true, 'a resync should refresh tasks as well as connections')
       assert.equal(snapshot.checks.watchResumedAtMinSeq, true, 'an events-resync-required gap should resume at minSeq-1')
       assert.deepEqual(snapshot.watchCursors.slice(0, 2), [0, 4])
+      assert.equal(snapshot.checks.remountKeptTab, true, 'a panel switch unmounts the workbench; the shell-held bundle must bring the SQL tab back')
+      assert.equal(snapshot.checks.remountSkippedBootstrap, true, 'a remount must reuse the open bundle instead of bootstrapping the Host again')
 
       assert.ok(requests.includes(SHELL_URL), `the versioned shell URL should be requested: ${requests.join(', ')}`)
       for (const name of ['i18n-en', 'workbench', 'editor']) {
@@ -213,7 +215,8 @@ test('browser E2E: built shell loads versioned lazy chunks and the control watch
       assert.ok((snapshot.calls.listTasks ?? 0) >= 1, 'resync should reload tasks')
       // The shell only bridges DSH's contextMenus service; the mounted workbench chunk registers the
       // contributions (a module shared by both bundles would exist twice with separate state).
-      const menus = snapshot.logs.filter((line) => line.startsWith('menu:')).map((line) => line.slice(5)).sort()
+      // Each mount owns its contributions (and withdraws them on unmount), so the remount registers them once more.
+      const menus = [...new Set(snapshot.logs.filter((line) => line.startsWith('menu:')).map((line) => line.slice(5)))].sort()
       assert.deepEqual(menus, [
         'dcConnection/dsh-data-center.connection', 'dcGridCell/dsh-data-center.gridCell',
         'dcGridColumn/dsh-data-center.gridColumn', 'dcGridRow/dsh-data-center.gridRow',

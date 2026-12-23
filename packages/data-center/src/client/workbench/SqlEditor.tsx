@@ -11,7 +11,9 @@ import { sql, type SQLNamespace } from '@codemirror/lang-sql'
 import { dialectFor } from './editor-dialects.ts'
 import { tags } from '@lezer/highlight'
 import { basicSetup } from 'codemirror'
+import { historyField } from '@codemirror/commands'
 import type { SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
+import type { EditorViewState } from '../store/editorStore.ts'
 import { statementAtCaret, statementRanges, type StatementRange } from './sql.ts'
 
 export interface SqlEditorProps {
@@ -24,6 +26,25 @@ export interface SqlEditorProps {
   readonly namespace?: SQLNamespace
   readonly defaultSchema?: string
   readonly ariaLabel: string
+  /** The view this tab left behind (caret, undo history, scroll); restored on mount when present. */
+  readonly restoredState?: EditorViewState
+  /** Receives the view's state when the editor unmounts (a tab or panel switch). */
+  readonly onSaveState?: (state: EditorViewState) => void
+}
+
+/**
+ * EditorState serializes custom fields only through an explicit name mapping; `historyField` is the
+ * one the undo stack lives in, so passing it is what makes the history survive a remount.
+ */
+const SERIALIZED_FIELDS = { history: historyField }
+
+/** A restored view (document, selection, undo history) when its JSON is usable; a fresh document otherwise. */
+function initialEditorState(doc: string, extensions: Extension[], restored: EditorViewState | undefined): EditorState {
+  if (restored !== undefined && restored.json !== null && typeof restored.json === 'object') {
+    try { return EditorState.fromJSON(restored.json as Record<string, unknown>, { extensions }, SERIALIZED_FIELDS) }
+    catch { /* JSON from another build or extension set: fall back to the document */ }
+  }
+  return EditorState.create({ doc, extensions })
 }
 
 const theme = EditorView.theme({
@@ -133,41 +154,55 @@ export function SqlEditor(props: SqlEditorProps): ReactNode {
 
   useEffect(() => {
     if (host.current === null || view.current !== undefined) return
-    const created = new EditorView({
-      state: EditorState.create({
-        doc: latest.current.value,
-        extensions: [
-          basicSetup,
-          theme,
-          syntaxHighlighting(highlight),
-          language.current.of(languageExtension(latest.current.profile, latest.current.namespace, latest.current.defaultSchema)),
-          currentStatement(config),
-          placeholderExtension(latest.current.placeholder),
-          EditorView.lineWrapping,
-          EditorView.contentAttributes.of({ 'aria-label': latest.current.ariaLabel, spellcheck: 'false' }),
-          Prec.high(keymap.of([
-            { key: 'Mod-Enter', run: () => { latest.current.onRun(); return true } },
-            { key: 'Alt-Enter', run: () => { latest.current.onRun(); return true } },
-          ])),
-          EditorView.updateListener.of((update) => {
-            if (update.docChanged) latest.current.onChange(update.state.doc.toString())
-            if (update.docChanged || update.selectionSet) {
-              const selection = update.state.selection.main
-              latest.current.onSelection(selection.from, selection.to)
-            }
-          }),
-        ],
+    const extensions: Extension[] = [
+      basicSetup,
+      theme,
+      syntaxHighlighting(highlight),
+      language.current.of(languageExtension(latest.current.profile, latest.current.namespace, latest.current.defaultSchema)),
+      currentStatement(config),
+      placeholderExtension(latest.current.placeholder),
+      EditorView.lineWrapping,
+      EditorView.contentAttributes.of({ 'aria-label': latest.current.ariaLabel, spellcheck: 'false' }),
+      Prec.high(keymap.of([
+        { key: 'Mod-Enter', run: () => { latest.current.onRun(); return true } },
+        { key: 'Alt-Enter', run: () => { latest.current.onRun(); return true } },
+      ])),
+      EditorView.updateListener.of((update) => {
+        if (update.docChanged) latest.current.onChange(update.state.doc.toString())
+        if (update.docChanged || update.selectionSet) {
+          const selection = update.state.selection.main
+          latest.current.onSelection(selection.from, selection.to)
+        }
       }),
+    ]
+    const restored = latest.current.restoredState
+    const created = new EditorView({
+      state: initialEditorState(latest.current.value, extensions, restored),
       parent: host.current,
     })
     view.current = created
     const measure = (): void => { view.current?.requestMeasure() }
     const fonts = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(measure)
     fonts?.observe(created.contentDOM)
+    if (restored !== undefined) {
+      // `MeasureRequest` is a structural `{ read, write? }`: the scroll offset is a DOM write, so it belongs in the write phase.
+      created.requestMeasure({
+        read: () => undefined,
+        write: (_measure, view) => {
+        view.scrollDOM.scrollTop = restored.scrollTop
+        view.scrollDOM.scrollLeft = restored.scrollLeft
+        },
+      })
+    }
     created.dispatch(syncStatement(created.state, config.current))
     const selection = created.state.selection.main
     latest.current.onSelection(selection.from, selection.to)
-    return () => { fonts?.disconnect(); created.destroy(); view.current = undefined }
+    return () => {
+      fonts?.disconnect()
+      latest.current.onSaveState?.({ json: created.state.toJSON(SERIALIZED_FIELDS), scrollTop: created.scrollDOM.scrollTop, scrollLeft: created.scrollDOM.scrollLeft })
+      created.destroy()
+      view.current = undefined
+    }
   }, [])
 
   useEffect(() => {

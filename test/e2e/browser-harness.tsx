@@ -246,9 +246,9 @@ async function main(): Promise<void> {
   const mainSlot = registered.find((entry) => entry.def.name === 'main')
   if (mainSlot === undefined) throw new Error('apply() did not register the main workbench slot')
   const props = typeof mainSlot.def.inject === 'function' ? (mainSlot.def.inject as () => Record<string, unknown>)() : {}
-  createRoot(document.getElementById('root')!).render(
-    React.createElement(mainSlot.component as React.ComponentType<Record<string, unknown>>, props),
-  )
+  const root = createRoot(document.getElementById('root')!)
+  const mount = (): void => { root.render(React.createElement(mainSlot.component as React.ComponentType<Record<string, unknown>>, props)) }
+  mount()
 
   await waitFor(() => document.querySelector('[data-dc-page]') !== null, 20_000, 'workbench page')
   state.checks.workbenchRendered = true
@@ -270,6 +270,20 @@ async function main(): Promise<void> {
   await waitFor(() => (state.calls.listTasks ?? 0) >= 1, 10_000, 'resync task refresh')
   state.checks.resyncRefreshed = true
   state.checks.watchStarted = state.watchCursors[0] === 0
+  state.checks.dom = document.querySelector('[data-dc-page]') !== null && document.querySelector('.cm-editor') !== null
+
+  // A panel switch: DSH's main slot mounts only the selected panel, so switching away unmounts the
+  // workbench. The bundle the shell holds must survive it — the SQL tab comes back and the Host is
+  // not bootstrapped again — instead of the old dispose-and-rebootstrap round trip.
+  const bootstrapsBefore = state.calls.bootstrap ?? 0
+  const tabBefore = document.querySelector('[data-dc-tab-id]')?.getAttribute('data-dc-tab-id') ?? null
+  root.render(null)
+  await waitFor(() => document.querySelector('[data-dc-page]') === null, 10_000, 'workbench unmounted')
+  mount()
+  await waitFor(() => document.querySelector('.cm-editor') !== null, 20_000, 'workbench remounted')
+  const tabAfter = document.querySelector('[data-dc-tab-id]')?.getAttribute('data-dc-tab-id') ?? null
+  state.checks.remountKeptTab = tabBefore !== null && tabBefore === tabAfter
+  state.checks.remountSkippedBootstrap = (state.calls.bootstrap ?? 0) === bootstrapsBefore
   state.checks.dom = document.querySelector('[data-dc-page]') !== null && document.querySelector('.cm-editor') !== null
 
   state.result = {

@@ -517,6 +517,12 @@ export interface ProductManifest {
   readonly id: ProductId
   readonly label: LocalizedText
   readonly description?: LocalizedText
+  /**
+   * Inline SVG shown beside connections of this product. One `<svg>` element drawn with its own
+   * colours; scripts, event handlers and foreign content are refused at registration. The Client
+   * renders it as data and falls back to a generic glyph when absent.
+   */
+  readonly icon?: string
   readonly namespaces: readonly NamespaceLevel[]
   readonly fields: readonly FieldSpec[]
   readonly secretSlots: readonly SecretSlotSpec[]
@@ -531,8 +537,14 @@ export interface DriverManifest {
   readonly label: LocalizedText
   readonly products: readonly ProductManifest[]
 }
+/** One inline `<svg>` element and nothing active: the icon is rendered as data, never as code. */
+export const iconSvgSchema = z.string().min(26).max(4096)
+  .regex(/^\s*<svg[\s>][\s\S]*<\/svg>\s*$/, { message: 'icon must be a single inline <svg> element' })
+  .refine((svg) => !/<script|\son[a-z]+\s*=|javascript:|<foreignObject|<iframe|<link\b/i.test(svg), { message: 'icon must not contain scripts, event handlers or foreign content' })
+
 export const productManifestSchema = z.object({
   id: z.string().min(1), label: localizedTextSchema, description: localizedTextSchema.optional(),
+  icon: iconSvgSchema.optional(),
   namespaces: z.array(namespaceLevelSchema), fields: z.array(fieldSpecSchema), secretSlots: z.array(secretSlotSchema),
   authoring: sqlAuthoringProfileSchema, features: z.record(z.string(), declaredFeatureSchema), defaultOptions: jsonObjectSchema.optional(),
 }) as unknown as z.ZodType<ProductManifest>
@@ -540,6 +552,19 @@ export const driverManifestSchema = z.object({
   apiVersion: z.literal(2), id: z.string().min(1), version: z.string().min(1),
   label: localizedTextSchema, products: z.array(productManifestSchema),
 }) as unknown as z.ZodType<DriverManifest>
+
+/**
+ * A product icon as a rounded badge in the product's brand colour carrying a short code: legible
+ * at 16 px, consistent across packs, and free of trademarked artwork. DriverPacks call this from
+ * their manifests; `ring` draws an inner outline to tell compatibility modes of one family apart.
+ */
+export function productBadgeIcon(code: string, color: string, options: { readonly ring?: boolean } = {}): string {
+  if (!/^[A-Z0-9]{1,3}$/.test(code)) throw new Error(`product badge code must be 1-3 upper-case letters or digits: ${JSON.stringify(code)}`)
+  if (!/^#[0-9a-fA-F]{6}$/.test(color)) throw new Error(`product badge colour must be a #rrggbb hex value: ${JSON.stringify(color)}`)
+  const fontSize = code.length >= 3 ? 6.5 : code.length === 2 ? 8 : 10
+  const ring = options.ring === true ? '<rect x="2.5" y="4" width="11" height="8" rx="1.8" fill="none" stroke="#fff" stroke-opacity=".6" stroke-width="1"/>' : ''
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="1" y="2.5" width="14" height="11" rx="3" fill="${color}"/>${ring}<text x="8" y="8" text-anchor="middle" dominant-baseline="central" font-family="system-ui,Segoe UI,sans-serif" font-size="${fontSize}" font-weight="700" fill="#fff" letter-spacing="-.2">${code}</text></svg>`
+}
 
 /** The only registry channel a DriverPack sees. Supplied by core as `ctx.dataCenterDrivers`. */
 export interface DriverContribution {

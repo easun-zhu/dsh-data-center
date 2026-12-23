@@ -52,19 +52,19 @@ export function createAiIntegration(deps: AiIntegrationDependencies): AiIntegrat
     const tab = editor.tabOf(tabId)
     if (tab?.targetRef === undefined) return false
     const sessionServices = deps.sessionServices
-    if (sessionServices === undefined) { ui.notify(t('DSH 的会话服务尚未挂载，无法发送到 AI。')); return false }
+    if (sessionServices === undefined) { ui.notify(t('DSH 的会话服务尚未挂载，无法发送到 AI。'), { sticky: true }); return false }
     const sessionId = preferences.store.get().layout[aiSessionLayoutKey(tab.targetRef.connectionId)]
-    if (sessionId === undefined || sessionId === '') { ui.notify(t('这个连接还没有绑定的对话：先在右侧 AI 面板新建一个对话。')); return false }
+    if (sessionId === undefined || sessionId === '') { ui.notify(t('这个连接还没有绑定的对话：先在右侧 AI 面板新建一个对话。'), { sticky: true }); return false }
     try {
       const scope = sessionServices.sessions.scope?.(sessionId)
       const conversation = scope?.get('conversation') as DraftConversation | undefined
-      if (scope === undefined || conversation === undefined) { ui.notify(t('找不到这个对话的可写草稿。')); return false }
-      if (!conversation.input.for(scope).insertQuote(text.replace(/\r\n?/g, '\n'))) { ui.notify(t('对话草稿当前不可写入（可能正在发送）。')); return false }
+      if (scope === undefined || conversation === undefined) { ui.notify(t('找不到这个对话的可写草稿。'), { sticky: true }); return false }
+      if (!conversation.input.for(scope).insertQuote(text.replace(/\r\n?/g, '\n'))) { ui.notify(t('对话草稿当前不可写入（可能正在发送）。'), { sticky: true }); return false }
       preferences.setLayoutValue('aiCollapsed', '0')
       ui.notify(note)
       return true
     } catch (cause) {
-      ui.notify(t('发送到 AI 失败：{message}', { message: toUiError(cause).message }))
+      ui.notify(t('发送到 AI 失败：{message}', { message: toUiError(cause).message }), { sticky: true })
       return false
     }
   }

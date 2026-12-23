@@ -426,6 +426,8 @@ export interface EditorTabRecord {
   readonly title: string
   readonly text: string
   readonly targetRef?: TargetRequest
+  /** Folder-rooted `/`-separated path of the saved script; set by the first save or when opened from the script tree. */
+  readonly scriptPath?: string
   readonly createdAt: number
 }
 export interface DetailTabRecord {
@@ -447,6 +449,8 @@ export interface WorkspacePreferences {
   readonly historyEnabled: boolean
   readonly language: 'zh' | 'en'
   readonly layout: Readonly<Record<string, string>>
+  /** Absolute folder the script tree lists and Ctrl+S saves into; absent until the user picks one. */
+  readonly scriptsFolder?: string
 }
 export interface PreferencesView {
   readonly workspace: WorkspaceDocument
@@ -460,6 +464,30 @@ export interface PreferencesPatch {
   readonly historyEnabled?: boolean
   readonly language?: 'zh' | 'en'
   readonly layout?: Readonly<Record<string, string>>
+  /** Picks the scripts folder; `null` clears it. */
+  readonly scriptsFolder?: string | null
+}
+
+/* --------------------------------- scripts -------------------------------- */
+
+/** One node of the scripts folder tree: folders carry their children, files are the `.sql` entries. */
+export interface ScriptNode {
+  readonly name: string
+  /** Folder-rooted with `/` separators; never absolute. */
+  readonly path: string
+  readonly kind: 'file' | 'folder'
+  readonly children?: readonly ScriptNode[]
+}
+export interface ScriptTree {
+  /** The configured folder; absent (with no entries) when the user has not picked one. */
+  readonly folder?: string
+  readonly entries: readonly ScriptNode[]
+}
+export interface ScriptFile {
+  /** Folder-rooted with `/` separators. */
+  readonly path: string
+  readonly name: string
+  readonly content: string
 }
 export interface RuntimeLimitsView {
   readonly limits: Readonly<Record<string, number>>

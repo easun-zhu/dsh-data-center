@@ -86,7 +86,7 @@ export function createTransactionStore(deps: TransactionStoreDependencies): Tran
       const items = await deps.api.listTransactions()
       if (sequence.isCurrent('list', token)) state.update((current) => ({ ...current, transactions: retainArray(current.transactions, items) }))
     } catch (cause) {
-      if (sequence.isCurrent('list', token)) deps.ui.notify(t('事务对账失败：{message}', { message: toUiError(cause).message }))
+      if (sequence.isCurrent('list', token)) deps.ui.notify(t('事务对账失败：{message}', { message: toUiError(cause).message }), { sticky: true })
     }
   }
   const settle = async (tabId: string, run: (transactionId: TransactionView['id']) => Promise<TransactionView>, done: string): Promise<boolean> => {
@@ -110,7 +110,7 @@ export function createTransactionStore(deps: TransactionStoreDependencies): Tran
     activeForTab,
     isManual: (tabId) => state.get().manualTabs[tabId] === true,
     toggleManual: (tabId) => {
-      if (activeForTab(tabId) !== undefined) { deps.ui.notify(t('当前标签有未结束的事务，请先提交或回滚。')); return }
+      if (activeForTab(tabId) !== undefined) { deps.ui.notify(t('当前标签有未结束的事务，请先提交或回滚。'), { sticky: true }); return }
       const manual = !state.get().manualTabs[tabId]
       state.update((current) => ({ ...current, manualTabs: manual ? { ...current.manualTabs, [tabId]: true } : withoutKey(current.manualTabs, tabId) }))
       deps.ui.notify(manual ? t('手动提交：下一次执行将开启事务。') : t('已切换为自动提交。'))

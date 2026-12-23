@@ -2,7 +2,7 @@
 import type {
   DeclaredFeature, DriverManifest, FieldSpec, ProductManifest, SqlAuthoringProfile, StatementCategory,
 } from '@dsh-data-center/driver-sdk/wire'
-import { driverId, productId } from '@dsh-data-center/driver-sdk/wire'
+import { driverId, productBadgeIcon, productId } from '@dsh-data-center/driver-sdk/wire'
 
 export const DRIVER_ID = 'postgres'
 export const PRODUCT_ID = 'postgres'
@@ -95,6 +95,7 @@ export const postgresProduct: ProductManifest = {
   id: productId(PRODUCT_ID),
   label: { zh: 'PostgreSQL', en: 'PostgreSQL' },
   description: { zh: 'PostgreSQL 关系数据库（最低支持 12 版）。', en: 'PostgreSQL relational database (version 12 or newer).' },
+  icon: productBadgeIcon('PG', '#336791'),
   namespaces: [{ key: 'schema', label: { zh: '模式', en: 'Schema' } }],
   fields,
   secretSlots: [{ key: 'password', label: { zh: '密码', en: 'Password' }, required: false }],

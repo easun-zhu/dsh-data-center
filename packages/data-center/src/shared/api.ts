@@ -73,6 +73,11 @@ export interface ApiFunctions {
   listHistory(req: T.HistoryListRequest): Promise<T.HistoryList>
   deleteHistory(id: T.HistoryRecord['id']): Promise<void>
   clearHistory(): Promise<void>
+  /** Lists the `.sql` files under the configured scripts folder; no entries when no folder is set. */
+  listScripts(): Promise<T.ScriptTree>
+  readScript(path: string): Promise<T.ScriptFile>
+  /** Writes one `.sql` file inside the scripts folder (missing parent folders are created); `path` is folder-rooted. */
+  writeScript(path: string, content: string): Promise<T.ScriptFile>
   aiPolicy(): Promise<T.AiPolicy>
   updateAiPolicy(patch: Partial<T.AiPolicySettings>, expectedRevision: number): Promise<T.AiPolicy>
 
@@ -171,6 +176,9 @@ export const ROUTES = [
   { key: 'listHistory', method: 'listHistory', params: [{ name: 'req', schema: s.historyListRequestSchema }], result: s.historyListSchema },
   { key: 'deleteHistory', method: 'deleteHistory', params: [{ name: 'id', schema: idSchema() }], result: z.undefined() },
   { key: 'clearHistory', method: 'clearHistory', params: [], result: z.undefined() },
+  { key: 'listScripts', method: 'listScripts', params: [], result: s.scriptTreeSchema },
+  { key: 'readScript', method: 'readScript', params: [{ name: 'path', schema: idSchema() }], result: s.scriptFileSchema },
+  { key: 'writeScript', method: 'writeScript', audit: 'script.write', params: [{ name: 'path', schema: idSchema() }, { name: 'content', schema: z.string().max(2_000_000) }], result: s.scriptFileSchema },
   { key: 'aiPolicy', method: 'aiPolicy', params: [], result: s.aiPolicySchema },
   { key: 'updateAiPolicy', method: 'updateAiPolicy', audit: 'policy.update', params: [{ name: 'patch', schema: s.aiPolicyPatchSchema }, { name: 'expectedRevision', schema: z.number().int().nonnegative() }], result: s.aiPolicySchema },
 

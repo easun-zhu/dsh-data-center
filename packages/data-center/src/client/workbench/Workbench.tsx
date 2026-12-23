@@ -1,8 +1,10 @@
 /**
- * Workbench shell. It constructs the feature store bundle once, bootstraps it in one effect and
- * composes the restored layout (connection pane · two-row toolbar · editor tabs · results · status
- * bar · AI pane). Every piece of state lives in the stores; children read their own slices through
- * `WorkbenchContext`, and the shell only subscribes to what it renders itself.
+ * Workbench shell. It opens the feature store bundle in one effect and composes the restored layout
+ * (connection pane · two-row toolbar · editor tabs · results · status bar · AI pane). Every piece of
+ * state lives in the stores; children read their own slices through `WorkbenchContext`, and the shell
+ * only subscribes to what it renders itself. DSH mounts only the selected main panel, so a panel
+ * switch unmounts this component: the bundle is published to the shell and the next mount reuses
+ * it, keeping results, running queries and view state. Without a shell the bundle is this mount's own.
  */
 import { useEffect, useMemo, useRef, type ReactNode } from 'react'
 import type { DatabaseApi } from '../generated-api.ts'
@@ -50,15 +52,15 @@ export function Workbench(props: WorkbenchProps): ReactNode {
   // Bind this chunk's translator before the first render so an English UI never flashes the bundled Chinese fallback.
   if (props.locale !== undefined) installLocale(props.locale.translator, props.locale.service)
   const storesRef = useRef<WorkbenchStores | undefined>(undefined)
-  const stores = storesRef.current ?? createWorkbenchStores({ api })
+  const stores = shell?.workbenchStores.get() ?? storesRef.current ?? createWorkbenchStores({ api })
   storesRef.current = stores
 
-  // One lifecycle effect: bootstrap (then poll Host sessions) and tear everything down on unmount.
-  useEffect(() => {
-    let disposed = false
-    void stores.connections.bootstrap().then(() => { if (!disposed) stores.start() })
-    return () => { disposed = true; stores.dispose() }
-  }, [stores])
+  // One lifecycle effect per bundle: open it once; a remount after a panel switch finds it already open.
+  useEffect(() => { stores.open() }, [stores])
+  // Publish the bundle so the shell can hand it back to the next mount (idempotent).
+  useEffect(() => { shell?.workbenchStores.provide(stores) }, [shell, stores])
+  // Without a shell (tests, the E2E harness) the bundle is this mount's own and dies with it.
+  useEffect(() => (shell === undefined ? () => stores.dispose() : undefined), [shell, stores])
 
   const booting = useStoreSelector(stores.connections.store, (state) => state.booting)
   const fatal = useStoreSelector(stores.connections.store, (state) => state.fatal)
@@ -83,6 +85,13 @@ export function Workbench(props: WorkbenchProps): ReactNode {
   const context = useMemo<WorkbenchContextValue>(() => ({ api, stores, contextMenu, ai, resultViews, commands: stores.commands }), [api, stores, contextMenu, ai, resultViews])
   useConnectionMenu(stores, shell?.contextMenus, report)
   useWorkbenchRuntime(stores, shell?.workbenchRuntime)
+  // The script tree's OS folder chooser is published by the shell once DSH mounts its picker.
+  useEffect(() => {
+    if (shell === undefined) return
+    const sync = (): void => stores.scripts.setFolderPicker(shell.directoryPicker.get())
+    sync()
+    return shell.directoryPicker.subscribe(sync)
+  }, [shell, stores])
 
   if (booting) return <div className="dc-panel dc-muted" style={{ padding: 16, flex: 1 }} data-dc-loading="">{t('数据库工作台正在装载…')}</div>
   if (fatal !== undefined || !prefsReady) {

@@ -354,7 +354,7 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
   }
 
   const rerun = (connectionId: string, sql: string): void => {
-      if (!deps.connections().some((connection) => connection.id === connectionId)) { deps.ui.notify(t('这条历史所属的连接已经不存在。')); return }
+      if (!deps.connections().some((connection) => connection.id === connectionId)) { deps.ui.notify(t('这条历史所属的连接已经不存在。'), { sticky: true }); return }
     void execute(deps.editor.openSqlInTab(sql, undefined, connectionId), 'all')
   }
 

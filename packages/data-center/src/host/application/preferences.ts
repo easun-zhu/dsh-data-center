@@ -15,7 +15,8 @@ export class PreferencesService {
   async save(patch: PreferencesPatch): Promise<PreferencesView> {
     const state = this.#workspace.state()
     const current = state.preferences.value
-    const changesPreferences = patch.format !== undefined || patch.results !== undefined || patch.historyEnabled !== undefined || patch.language !== undefined || patch.layout !== undefined
+    const changesPreferences = patch.format !== undefined || patch.results !== undefined || patch.historyEnabled !== undefined
+      || patch.language !== undefined || patch.layout !== undefined || patch.scriptsFolder !== undefined
     await this.#workspace.update({
       ...(patch.workspace === undefined ? {} : {
         document: { expectedRevision: state.document.revision, value: patch.workspace },
@@ -30,6 +31,8 @@ export class PreferencesService {
             historyEnabled: patch.historyEnabled ?? current.historyEnabled,
             language: patch.language ?? current.language,
             layout: patch.layout ?? current.layout,
+            // An absent key keeps the current folder; `null` clears it (undefined drops out of the persisted JSON).
+            scriptsFolder: patch.scriptsFolder === undefined ? current.scriptsFolder : patch.scriptsFolder ?? undefined,
           },
         },
       }),

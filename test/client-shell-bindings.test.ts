@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createShellBindings } from '../packages/data-center/src/client/shell-bindings.ts'
 import { connectionTarget, type ContextMenusLike } from '../packages/data-center/src/client/workbench/context-menu.ts'
+import type { WorkbenchStores } from '../packages/data-center/src/client/store/workbenchStores.ts'
 
 test('workbench runtime bridge: SQL queued before the workbench mounts is drained when it provides its handler', () => {
   const { workbenchRuntime } = createShellBindings()
@@ -39,4 +40,19 @@ test('context menu bridge: the opener keeps the native menu until the service is
   assert.equal(notifications, 2)
   assert.equal(contextMenus.open(connectionTarget('c', 'n'), { x: 1, y: 2 }), false)
   unsubscribe()
+})
+
+test('workbench stores bridge: a published bundle is handed back to the next mount and disposed once at teardown', () => {
+  const { workbenchStores, disposeWorkbenchStores } = createShellBindings()
+  assert.equal(workbenchStores.get(), undefined, 'nothing is held before the first mount')
+  let disposed = 0
+  const bundle = { dispose: () => { disposed += 1 } } as unknown as WorkbenchStores
+  workbenchStores.provide(bundle)
+  workbenchStores.provide(bundle)
+  assert.equal(workbenchStores.get(), bundle, 'idempotent publish keeps the same bundle')
+  disposeWorkbenchStores()
+  assert.equal(disposed, 1, 'the held bundle is disposed exactly once')
+  assert.equal(workbenchStores.get(), undefined, 'and forgotten, so the next mount starts fresh')
+  disposeWorkbenchStores()
+  assert.equal(disposed, 1, 'a second teardown has nothing left to dispose')
 })

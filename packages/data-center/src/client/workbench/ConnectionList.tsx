@@ -1,4 +1,4 @@
-/** Connection rows: state dot, environment tag, address summary and inline edit / delete, with roving focus and the shared context menu. */
+/** Connection rows: state dot, environment tag and address summary, with roving focus and the shared context menu (edit / delete live there). */
 import { useMemo, useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import type { ConnectionView, DriverCatalogView } from '../../shared/types.ts'
 import type { UiError } from '../api.ts'
@@ -7,7 +7,8 @@ import { connectionStateOf } from '../store/connectionsStore.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { connectionTarget } from './context-menu.ts'
-import { catalogProblemOf as catalogProblemOfConnection, connectionAddress, productLabelOf } from './helpers.ts'
+import { catalogProblemOf as catalogProblemOfConnection, connectionAddress, productIconOf, productLabelOf } from './helpers.ts'
+import { ProductIcon } from './icons.tsx'
 import { EnvTag, errorText } from './ui.tsx'
 
 export type ConnectionState = 'connected' | 'connecting' | 'error' | 'disconnected'
@@ -21,12 +22,10 @@ export function matchesConnection(item: ConnectionView, needle: string, drivers:
   return [item.name, item.environment ?? '', productLabelOf(drivers, item.driverId, item.productId), connectionAddress(item, drivers), item.id].some((text) => text.toLowerCase().includes(needle))
 }
 
-export function ConnectionList({ query, cursorId, onCursor, onEdit, onDelete }: {
+export function ConnectionList({ query, cursorId, onCursor }: {
   readonly query: string
   readonly cursorId: string
   readonly onCursor: (id: string) => void
-  readonly onEdit: (connection: ConnectionView) => void
-  readonly onDelete: (connection: ConnectionView) => void
 }): ReactNode {
   const { stores, contextMenu } = useWorkbench()
   const { connections, editor, catalog } = stores
@@ -50,7 +49,9 @@ export function ConnectionList({ query, cursorId, onCursor, onEdit, onDelete }: 
   // default target is a catalog problem shown as a warning beside the name, never as "连接失败".
   const stateOf = (item: ConnectionView): ConnectionState => connectionStateOf(item, { sessions, connecting, errors })
   const catalogProblemOf = (item: ConnectionView): UiError | undefined => catalogProblemOfConnection(item, { sessions, connecting, errors }, snapshotErrors, drivers)
-  const select = (item: ConnectionView): void => { editor.selectConnection(item.id); onCursor(item.id) }
+  // Click, keyboard and right-click only pick the row (new tabs inherit it); the dial waits for an explicit
+  // action — the menu's "连接", opening the object browser, or running SQL.
+  const select = (item: ConnectionView): void => { editor.pickConnection(item.id); onCursor(item.id) }
 
   const rowKeyDown = (event: ReactKeyboardEvent<HTMLElement>, item: ConnectionView, index: number): void => {
     if (event.ctrlKey || event.altKey || event.metaKey || event.nativeEvent.isComposing) return
@@ -90,6 +91,7 @@ export function ConnectionList({ query, cursorId, onCursor, onEdit, onDelete }: 
             <span data-dc-connection-dot="" className="dc-dot" title={stateWord(status)} style={{ ...(status === 'connected' ? { background: 'var(--dsw-alias-state-success-primary)' } : status === 'connecting' ? { background: 'var(--dsw-alias-label-tertiary)' } : status === 'error' ? { background: 'var(--dsw-alias-state-error-primary)' } : { border: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' }), alignSelf: 'flex-start' }} />
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', gap: 4 }}>
+                <ProductIcon svg={productIconOf(drivers, item.driverId, item.productId)} />
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.name}</span>
                 <EnvTag environment={env} color={item.color} />
                 {missing && <span className="dc-error" title={t('凭据未配置：编辑该连接填写凭据，或显式改用环境变量')}><span className="dc-vh">{t('凭据未配置')}</span>●</span>}
@@ -99,12 +101,6 @@ export function ConnectionList({ query, cursorId, onCursor, onEdit, onDelete }: 
               </div>
               <div className="dc-muted" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{address}</div>
             </div>
-            <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 1, flex: 'none' }}>
-              <button type="button" className="dc-btn dc-btn-ghost" style={{ height: 22, padding: '0 5px' }} title={t('编辑连接「{name}」', { name: item.name })} aria-label={t('编辑连接 {name}', { name: item.name })}
-                onMouseDown={(event) => { event.stopPropagation() }} onClick={(event) => { event.stopPropagation(); onEdit(item) }} data-dc-connection-edit="">{t('编辑')}</button>
-              <button type="button" className="dc-btn dc-btn-ghost" style={{ height: 22, padding: '0 5px', color: 'var(--dsw-alias-state-error-primary)' }} title={t('删除连接「{name}」', { name: item.name })} aria-label={t('删除连接 {name}', { name: item.name })}
-                onMouseDown={(event) => { event.stopPropagation() }} onClick={(event) => { event.stopPropagation(); onDelete(item) }} data-dc-connection-delete="">{t('删除')}</button>
-            </span>
           </div>
         )
       })}

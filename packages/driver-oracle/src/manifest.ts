@@ -1,6 +1,7 @@
 import type {
   DeclaredFeature, DriverManifest, FieldSpec, ProductId, ProductManifest, SqlAuthoringProfile, StatementCategory,
 } from '@dsh-data-center/driver-sdk/wire'
+import { productBadgeIcon } from '@dsh-data-center/driver-sdk/wire'
 import type { OracleProductId } from './profile.ts'
 
 const zh = (text: string) => ({ zh: text, en: text })
@@ -105,6 +106,8 @@ function product(id: OracleProductId, label: ProductManifest['label'], descripti
     id: id as ProductId,
     label,
     ...(description === undefined ? {} : { description }),
+    // Oracle's own red; the OceanBase compatibility mode reuses the OceanBase badge with an inner ring.
+    icon: id === 'oracle' ? productBadgeIcon('OR', '#C74634') : productBadgeIcon('OB', '#0A6EBD', { ring: true }),
     namespaces: [{ key: 'schema', label: zh('模式') }],
     fields: sharedFields,
     secretSlots: [{ key: 'password', label: zh('密码'), required: false }],

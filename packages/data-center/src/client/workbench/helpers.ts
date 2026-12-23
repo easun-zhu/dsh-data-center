@@ -36,6 +36,27 @@ export function productLabelOf(drivers: CatalogView, driverId: string, productId
   return `${driverId} / ${productId}`
 }
 
+/** The product's manifest icon (inline SVG), when its DriverPack declares one. */
+export function productIconOf(drivers: CatalogView, driverId: string, productId: string): string | undefined {
+  return manifestFor(drivers, driverId, productId)?.icon
+}
+
+/** Mirrors the SDK's registration-time rule, so a stray manifest icon can never become active content in the Client either. */
+const UNSAFE_SVG = /<script|\son[a-z]+\s*=|javascript:|<foreignObject|<iframe|<link\b/i
+
+/**
+ * The `viewBox` and inner markup of a manifest icon, for the Client to rebuild in its own `<svg>`
+ * element (the manifest never sets the size). `undefined` when the markup is unsafe, cannot be
+ * parsed, or there is no DOM (tests): the generic database glyph is drawn then.
+ */
+export function parseIconSvg(svg: string): { readonly viewBox: string; readonly body: string } | undefined {
+  if (UNSAFE_SVG.test(svg) || typeof DOMParser === 'undefined') return undefined
+  const parsed = new DOMParser().parseFromString(svg, 'image/svg+xml')
+  const root = parsed.documentElement
+  if (root === null || root.nodeName.toLowerCase() !== 'svg' || parsed.getElementsByTagName('parsererror').length > 0) return undefined
+  return { viewBox: root.getAttribute('viewBox') ?? '0 0 16 16', body: root.innerHTML }
+}
+
 export function defaultOptions(manifest: ProductManifest | undefined): JsonObject {
   if (manifest === undefined) return {}
   const out: JsonObject = { ...(manifest.defaultOptions ?? {}) }
@@ -561,4 +582,21 @@ export function errorSummary(name: string, message: string, stack: string | unde
 export function errorReportText(summary: string, componentStack: string | undefined, max = 1500): string {
   const stack = componentStack ?? ''
   return `${summary}\n${stack.length > max ? `${stack.slice(0, max)}\n…` : stack}`.trimEnd()
+}
+
+/** Keyboard step of the sidebar's horizontal splitter: ArrowDown moves the splitter down one notch. */
+export const SCRIPTS_RATIO_STEP = 0.05
+
+/**
+ * Scripts-area share after dragging the sidebar's horizontal splitter. The script tree sits *below*
+ * the splitter, so dragging down (`dy > 0`) must shrink it and dragging up grow it — the ratio follows
+ * the connection list, not the pointer.
+ */
+export function scriptsRatioAfterDrag(start: number, dy: number, bodyHeight: number): number {
+  return start - dy / Math.max(1, bodyHeight)
+}
+
+/** Scripts-area share after one keyboard step: ArrowDown (`1`) moves the splitter down and shrinks the area below it. */
+export function scriptsRatioAfterStep(ratio: number, direction: 1 | -1): number {
+  return ratio - direction * SCRIPTS_RATIO_STEP
 }
