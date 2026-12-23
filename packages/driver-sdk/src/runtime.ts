@@ -10,10 +10,10 @@
  * new subpath (which would also need a build entry).
  */
 import type {
-  BuiltStatement, CellValue, ColumnMetadata, ConnectionIssue, ContinueRequest,
-  DriverContribution, DriverError, DriverId, DriverManifest, EditBuildRequest, EditPlan, EffectiveCapabilities, ExecuteRequest,
-  IndexInfo, JsonObject, JsonValue, NamespaceInfo, ObjectDescription, ObjectInfo, ObjectRef, PlanOutcome, ProbeResult, ProductId,
-  ProductManifest, RoutineInfo, RoutineSource, RowIdentity, RowsChunk, ServerSession, StatementOutcome, DriverRegistrar,
+  CellValue, ColumnMetadata, ConnectionIssue, ContinueRequest,
+  DriverError, DriverId, DriverManifest, EditBuildRequest, EditPlan, EffectiveCapabilities, ExecuteRequest,
+  JsonObject, JsonValue, NamespaceInfo, ObjectDescription, ObjectInfo, ObjectRef, PlanOutcome, ProbeResult, ProductId,
+  ProductManifest, RoutineInfo, RoutineSource, RowsChunk, ServerSession, StatementOutcome,
 } from './wire.ts'
 import { driverManifestSchema } from './wire.ts'
 export type {

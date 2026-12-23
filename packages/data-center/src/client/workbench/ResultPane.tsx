@@ -29,7 +29,7 @@ interface Choice { readonly runId: RunId | undefined; readonly key: string | und
 
 export function ResultPane(): ReactNode {
   const { stores, resultViews } = useWorkbench()
-  const { editor, runs, results, ui, preferences, tasks, connections, catalog } = stores
+  const { editor, runs, results, ui, preferences, tasks, connections } = stores
   const [insertTable, setInsertTable] = useState<string | undefined>(undefined)
   const [insertTableName, setInsertTableName] = useState('')
   const [rowsPerInsertText, setRowsPerInsertText] = useState(String(ROWS_PER_INSERT_DEFAULT))

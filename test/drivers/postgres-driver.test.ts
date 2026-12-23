@@ -2,13 +2,13 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { unsupportedFeature, validateManifest } from '@dsh-data-center/driver-sdk/runtime'
-import type { CellValue, ColumnMetadata, DriverError, EditBuildRequest, LogicalType } from '@dsh-data-center/driver-sdk/wire'
+import type { CellValue, ColumnMetadata, DriverError, LogicalType } from '@dsh-data-center/driver-sdk/wire'
 import type { PostgresQueryResult, QueryRunner } from '../../packages/driver-postgres/src/client.ts'
 import { createSessionAdminFacet } from '../../packages/driver-postgres/src/admin.ts'
 import { createCatalogFacet } from '../../packages/driver-postgres/src/catalog.ts'
 import {
   columnFromField, columnsFromFields, decodeCell, encodeCell, logicalTypeForUdtName, parsePgArrayLiteral, pgTypeInfo,
-  postgresQueryTypes, postgresValueCodec,
+  postgresQueryTypes,
 } from '../../packages/driver-postgres/src/codec.ts'
 import {
   firstKeyword, isWrappableRead, literal, paginateRead, pgArrayLiteralFromCells, postgresComparable, postgresDialect, quoteIdentifier,

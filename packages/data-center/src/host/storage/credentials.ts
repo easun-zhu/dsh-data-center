@@ -4,7 +4,6 @@
  */
 import { createHash, createHmac, randomBytes } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
-import type { JsonObject } from '@dsh-data-center/driver-sdk/wire'
 import type { SecretBinding, SecretStatus } from '../../shared/types.ts'
 import { DomainError } from '../errors.ts'
 
@@ -127,14 +126,12 @@ export async function resolveSecrets(
   for (const slot of slots) {
     const binding = connection.secretBindings[slot.key]
     let value: string | undefined
-    let source = 'missing'
     if (binding?.kind === 'record') {
       const record = await port.readRecord(credentialRecordKey(connection.id, slot.key))
-      if (record?.kind === 'api-key' && typeof record.key === 'string' && record.key.length > 0) { value = record.key; source = 'record' }
+      if (record?.kind === 'api-key' && typeof record.key === 'string' && record.key.length > 0) value = record.key
     } else if (binding?.kind === 'env') {
       value = await port.readReference(binding.ref)
-      if (value !== undefined && value.length > 0) source = `env:${binding.ref}`
-      else value = undefined
+      if (value !== undefined && value.length === 0) value = undefined
     }
     if (value === undefined) {
       if (slot.required && options.allowMissing !== true) {

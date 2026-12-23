@@ -9,8 +9,6 @@ import {
 import { ERROR_CODES } from '../error-codes.ts'
 import type * as T from '../types.ts'
 
-const nonEmpty = z.string().min(1)
-const id = <X>() => nonEmpty as unknown as z.ZodType<X>
 export const recordString = z.record(z.string(), z.string())
 
 /** Actor vocabulary shared by runs, transactions, tasks and bindings. */

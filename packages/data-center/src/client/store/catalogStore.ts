@@ -5,7 +5,7 @@
  * change drops that connection's keys outright. In-flight requests are de-duplicated per key, and
  * snapshot writes carry a `Sequence` token so a late response never overwrites a newer one.
  */
-import type { ObjectDescription, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
+import type { ObjectRef } from '@dsh-data-center/driver-sdk/wire'
 import type { CatalogDescription, CatalogObjects, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
 import type { DatabaseApi } from '../generated-api.ts'

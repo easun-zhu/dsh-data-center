@@ -2,7 +2,7 @@
  * Catalog use cases over a short-lived browse lease. Results are cached per connection generation
  * for a bounded TTL and dropped on connection invalidation or successful DDL.
  */
-import type { ObjectRef, ObjectInfo, RoutineSource } from '@dsh-data-center/driver-sdk/wire'
+import type { ObjectRef, RoutineSource } from '@dsh-data-center/driver-sdk/wire'
 import type {
   CatalogDescription, CatalogDdl, CatalogList, CatalogListRequest, CatalogObjects, CatalogObjectsRequest,
   CatalogDescribeRequest, CatalogRoutineSourceRequest, CatalogRoutines, CatalogSearchHits, CatalogSearchRequest, RunSnapshot,

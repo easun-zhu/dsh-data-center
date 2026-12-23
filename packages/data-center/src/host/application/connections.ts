@@ -4,14 +4,13 @@
  */
 import { randomBytes } from 'node:crypto'
 import type { ConnectionDraft, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
-import { localized, type FieldSpec, type JsonObject, type JsonValue, type ProductManifest } from '@dsh-data-center/driver-sdk/wire'
+import { localized, type FieldSpec, type JsonObject, type ProductManifest } from '@dsh-data-center/driver-sdk/wire'
 import type {
   ConnectionExportItem, ConnectionImportSkip, ConnectionRecord, ConnectionSaveInput, ConnectionTestInput, ConnectionTestResult,
-  ConnectionView, ConnectionsExport, ConnectionsImportOptions, ConnectionsImportResult, DriverCatalogView, EffectiveCapabilities,
+  ConnectionView, ConnectionsExport, ConnectionsImportOptions, ConnectionsImportResult, DriverCatalogView,
   SecretBinding, TargetRequest, TargetScope,
 } from '../../shared/types.ts'
 import { DomainError, errorMessage } from '../errors.ts'
-import type { RuntimeConfig } from '../config.ts'
 import type { ConnectionRepository } from '../storage/repositories.ts'
 import {
   deleteSecretRecord, resolveSecrets, secretFingerprint, secretStatuses, setSecretRecord, type CredentialStorePort,
@@ -164,7 +163,7 @@ export class ConnectionResolver {
   }
 }
 
-// Imported late to keep the resolver's public surface compact; credential keys never derive from a name.
+// Credential keys never derive from a name.
 import { credentialRecordKey as credentialKey } from '../storage/credentials.ts'
 
 export class ConnectionService {
@@ -173,14 +172,13 @@ export class ConnectionService {
   readonly #catalog: DriverCatalog
   readonly #resolver: ConnectionResolver
   readonly #capabilities: CapabilityService
-  readonly #config: () => RuntimeConfig
   readonly #logger: RuntimeLogger
   readonly #terminals: TerminalBarrier
   readonly #connectionWrites = new Map<string, Promise<void>>()
 
-  constructor(records: ConnectionRepository, credentials: CredentialStorePort, catalog: DriverCatalog, resolver: ConnectionResolver, capabilities: CapabilityService, config: () => RuntimeConfig, terminals: TerminalBarrier, logger: RuntimeLogger = {}) {
+  constructor(records: ConnectionRepository, credentials: CredentialStorePort, catalog: DriverCatalog, resolver: ConnectionResolver, capabilities: CapabilityService, terminals: TerminalBarrier, logger: RuntimeLogger = {}) {
     this.#records = records; this.#credentials = credentials; this.#catalog = catalog; this.#resolver = resolver
-    this.#capabilities = capabilities; this.#config = config; this.#terminals = terminals; this.#logger = logger
+    this.#capabilities = capabilities; this.#terminals = terminals; this.#logger = logger
   }
 
   catalogView(): DriverCatalogView { return this.#catalog.list() }

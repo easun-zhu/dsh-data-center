@@ -1,7 +1,6 @@
 import type {
-  ConnectionId, RunCancelResult, RunEvent, RunId, RunSnapshot, RunStart, RunStatusView, ResultPage, ResultPageRequest,
+  RunCancelResult, RunEvent, RunId, RunSnapshot, RunStart, RunStatusView, ResultPage, ResultPageRequest,
   ResultFetchRequest, ResultReleaseRequest, QueryRunRequest, TargetRequest, TargetSnapshot, EffectiveCapabilities,
-  ResultId,
 } from '../../shared/types.ts'
 import { DomainError, errorMessage } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'

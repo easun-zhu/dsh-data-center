@@ -3,7 +3,6 @@
  * autocommit, continuable result. A result has at most one in-flight fetch; its idle TTL closes
  * only the source and releases the session, while already-buffered rows stay until the result TTL.
  */
-import type { CellValue } from '@dsh-data-center/driver-sdk/wire'
 import type { ResultId, ResultPage, ResultSetInfo, TruncatedReason } from '../../shared/types.ts'
 import { DomainError, driverFailure, errorMessage } from '../errors.ts'
 import type { RuntimeConfig } from '../config.ts'

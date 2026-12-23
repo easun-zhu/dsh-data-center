@@ -1,7 +1,7 @@
 /** v2 connection-file import: strict local validation, a preview of what will be written (skip or overwrite same-named records), then per-item Host results. */
 import type { ReactNode } from 'react'
 import type { ConnectionImportSkip, ConnectionsExport, ConnectionsImportResult } from '../../shared/types.ts'
-import { toUiError, type UiError } from '../api.ts'
+import type { UiError } from '../api.ts'
 import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'

@@ -1,5 +1,4 @@
 import type { OwnerRef, TargetRequest, TransactionEvent, TransactionId, TransactionView } from '../../shared/types.ts'
-import { DomainError } from '../errors.ts'
 import type { ConnectionResolver } from './connections.ts'
 import type { CapabilityService } from './capabilities.ts'
 import type { TransactionRuntimePort } from '../runtime/transaction-runtime-port.ts'

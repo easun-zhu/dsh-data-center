@@ -30,19 +30,19 @@ Host generated controller → validation → audit of declared routes → applic
    │
 ExecutionSupervisor(stream runs for queries and export tasks) ─ ResultStore / ResultSourceManager / TransactionManager / TaskCenter
    │
-ConnectionManager ─ LeaseTable (single ledger) / DeadlineScheduler (every timer) / generation / quota / target invalidation
+SessionRuntime / GenerationReaper ─ LeaseTable (single ledger) / RuntimeScheduler (every timer) / capacity / target invalidation
    │
 DriverCatalog ── DriverContribution.manifest + lazy ProductRuntime
-   │  Driver SDK apiVersion 1
+   │  Driver SDK apiVersion 2
 driver-{mysql,postgres,sqlite,oracle}  (independent bundles)
 ```
 
-- **DriverPack → Product → ProductRuntime → DriverSession**：manifest 是连接表单、方言词法、能力声明的唯一来源；`load(productId)` 延迟加载；会话只暴露 `probe/execute/cancel/close` 和可选 facets。
+- **DriverPack → Product → ProductRuntime → DriverSession**：manifest 是连接表单、方言词法、能力声明的唯一来源；`load(productId)` 延迟加载；会话只暴露 `probe/execute/cancel/close` 和显式 `facets` map（`continuation/transaction/catalog/planner/sessions/edit`）。原始会话和 facet 不离开 `SessionRuntime`，应用层只拿到受控的 `SessionOperations` 或窄端口。
 - **能力开放注册**：`FeatureRegistry` 由功能切片注册 id，驱动 manifest 只能声明已注册的能力；只注册核心有消费者的 id；`EffectiveCapabilities` = 声明 + probe，Client 只做展示，Host 在每个入口再次校验。
 - **Client 按 feature 拆 store**：`connections/editor/catalog/run/result/transaction/task/preferences/ui` 九个 store（`useSyncExternalStore` + 不可变快照 + 单调序列令牌）由 `createWorkbenchStores()` 显式组合；`Workbench.tsx` 只做组合（98 行、0 个 `useState`），每个组件用 `useStoreSelector` 只订阅自己的切片；迟到响应一律按令牌丢弃；SQL 标签的目标失效时执行/计划/导出按钮禁用并提示重绑，绝不回退到默认连接；`catalogStore` 按 `generation|catalogEpoch|kind|key` 缓存并合并并发请求，切标签不再触发 RPC 风暴；快照读取默认复用已缓存对象（不置 loading、不通知订阅者），只有新 generation、语句结束或刷新连接才显式 `refresh: true` 重取，避免 hook 反复重取导致「就绪 / 正在读取能力…」闪烁；结果视图经内部 `resultViewRegistry` 登记；破坏性操作统一走 `ui.confirm` 对话框；品牌 id 经 `ids.ts` 构造，无 `as never`。
 - **规范值**：结果/编辑/导出统一使用 `CellValue` 判别联合和 SDK `CellValues`；二进制、精度整数、decimal、时间、JSON、数组、opaque 不再靠字符串前缀猜。
 - **权威目标**：Client 只发 `TargetRequest`。Host 由当前连接记录、凭据和绑定重建 `TargetScope` 与 generation；改连接/凭据/驱动/策略会 fence 旧 generation，使审批、表编辑预览和结果续取失效。
-- **受管运行时**：一次租约对应一条专用物理会话；v2 不做通用连接池。`LeaseTable` 是租约的唯一账本（容量预留即入账，所有计数都是派生视图）；对会话与 facet 的每一次调用都经 `ConnectionManager.use()`——busy 相位、可用性守卫与错误分类只在这一处。执行 worker 与 RPC 流、工具调用解耦，事件有 seq 的有界 journal；取消必须等驱动确认或超过宽限后销毁会话才终态。`session.close()`、游标关闭、事务控制与 shutdown 全部有 deadline（`connections.closeTimeoutMs`）：挂起的驱动被放弃到 zombie 列表，永远钉不住 run、槽位或卸载。所有定时器归 `DeadlineScheduler` 一处，卸载时统一清理。
+- **受管运行时**：一次租约对应一条专用物理会话；v2 不做通用连接池。`LeaseTable` 是租约的唯一账本（容量预留即入账，所有计数都是派生视图）；对会话与 facet 的每一次调用都经 `SessionRuntime.use()` / `SessionRuntime.execute()`——busy 相位、可用性守卫、驱动输出 schema 校验（违规即 `protocol` 并销毁会话）、错误分类只在这一处。执行 worker 与 RPC 流、工具调用解耦，事件有 seq 的有界 journal；取消必须等驱动确认或超过宽限后销毁会话才终态。`session.close()`、游标关闭、事务控制、探测与 shutdown 全部有 deadline（`RuntimeScheduler` / `connections.closeTimeoutMs`）：挂起的驱动被放弃到 zombie 列表，永远钉不住 run、槽位或卸载。所有定时器经注入的 `RuntimeEnvironment.scheduler`（生产 `DeadlineScheduler`，测试可用虚拟时间），卸载时统一清理。
 - **任务只有一条执行路径**：导出任务的 SQL 作为 supervisor 的 stream run（`sink` 逐批写入产物文件）执行，`TaskCenter` 只管准入、状态、事件与产物，不再自己持有租约、取消或 grace 逻辑。
 - **namespace 作用于运行连接**：`target.namespace` 不只是目录过滤——MySQL 以该库打开物理连接（`packages/driver-mysql/src/config.ts`），PostgreSQL 连接后 `SET search_path`（`driver-postgres/src/runtime.ts`），Oracle `ALTER SESSION SET CURRENT_SCHEMA`（`driver-oracle/src/runtime.ts`）；未限定的表名在目录、SQL 标签与 Agent 绑定三处解析到同一位置。MySQL 的 `database` 连接字段可留空；此时 SQL 标签必须先在工具栏数据库下拉选择库（manifest 的 `NamespaceLevel.required`），否则下拉显示「选择库…」并标红、状态栏同显「选择库…」，执行 / 计划 / 导出被拦截并提示，不会把 SQL 发到无默认库的会话去撞 `ER_NO_DB_ERROR`。
 - **语句切分只有一份**：`packages/data-center/src/shared/sql-boundaries.ts` 由 Host（`host/application/query-rules.ts`）与 Client（当前语句高亮、格式化词法）共用；按括号深度切分，Oracle 匿名块与 `q'[…]'`、`CREATE <例程>` 体的 `BEGIN…END` 嵌套（manifest `routineObjectKeywords`）整体为一条，未闭合注释/字面量与全角 `；` fail-closed 为 `database/bad-request`。`WITH` 按每个 DML 语句头列出 `categories`（每个 CTE 体、嵌套 WITH、外层主语句；`MERGE`→update）逐类过 AI 策略，`noWhere` 也按各 DML 子句的 WHERE 判（子查询 / CTE 里的 WHERE 不能给外层免责）。边角：Oracle `DECLARE` 段内嵌子程序、MySQL `REPEAT()` 函数与长 `CREATE … FUNCTION` 头、Oracle `nq'…'` 均能正确切分。
@@ -51,10 +51,10 @@ driver-{mysql,postgres,sqlite,oracle}  (independent bundles)
 - **AI 工具预算**：四工具各自声明 `required` 与参数白名单（`host/agent-tools.ts`）；`db_read.maxRows`（1–500，默认 200）冻结进 `PreparedManifest` 并同时作为 run 与 fetch 预算；结果单元格超过 2048 字裁剪（`cellsClipped`），`hasMore` 含预算截断。
 - **可保留的浏览会话**：显式连接只保留一条 `pinned-browse` 给短元数据读取，默认空闲 15 分钟释放、全局上限 4 条，计入现有会话配额；运行、事务、游标、导出仍各自按需开关。断开是连接级取消，不删除保存的连接，也不改变它的 generation id。
 - **结果所有权**：只有自动提交 run 的最后一条语句可以保留游标；终态前把租约交给 `ResultSourceManager`，事件标 `held-for-result-feed`。结果 TTL 固定，读缓冲页不续期；结果源空闲只关闭源并释放连接。
-- **持久化**：`dsh_data_center_control`、`_workspace`、`_history`、`_tasks` 四个新域；域 version 1，每条记录 `schemaVersion: 1`，用户导入导出格式 version 2。旧 `dsh_data_center` 域不被打开或读取。
+- **持久化**：`dsh_data_center_control`、`_workspace`、`_history`、`_tasks` 四个新域；每条记录声明 `schemaVersion`，控制面/工作区聚合与 outbox 同一次原子写提交（revision + CAS），由 `TerminalProcessor` 顺序消费并写入可重放的失效日志；用户导入导出格式 version 3（只声明 slot）。旧 `dsh_data_center` 域不被打开或读取。
 - **凭据**：只通过 `CredentialStorePort` 访问 DSH rc.4 record API；记录键由稳定连接 id + slot 派生（如 `dsh-data-center/c<sha256>-password`），不按连接名。记录能力缺失 fail closed；显式 env 引用才读环境。
-- **长任务**：导出由 `TaskCenter` 的 worker 执行，产物是 `TaskArtifact`；重开页面按 task id 继续看，终态产物可重新下载，取消/失败删除半成品；重启把非终态任务标为 `interrupted` 而不重放 SQL。
-- **审计/历史/日志/指标分离**：用户历史可清空/关闭；日志使用 `ctx.logger` 字段；指标为快照（含 zombie 会话与各计数器）；审计是 append-only JSONL，三类来源都会落盘——run/任务终态、凭据变更元事件，以及 `ROUTES` 里声明了 `audit` 的安全相关 RPC（连接增删测/导入导出、kill 会话、事务提交回滚、explain、表编辑应用、AI 策略、会话绑定、导出任务、产物下载/删除）由 Remote 层统一记录 actor/outcome/时长/错误码，应用服务无法遗漏。无旧诊断域写入和 `clientTrace` 写入口。
+- **长任务**：导出的 SQL 作为 supervisor 的 stream run 执行，`TaskCenter` 只管准入、状态、事件与产物（`ArtifactStore` 负责 tmp→final 原子发布、同步字节预留、TTL、启动恢复与引用计数删除）；重开页面按 task id 继续看，终态产物可重新下载，取消/失败删除半成品；重启把非终态任务标为 `interrupted` 而不重放 SQL。终态发布先持久化 outbox 再解除等待者，瞬态存储失败按调度器退避重试，关停有界收敛。
+- **审计/历史/日志/指标分离**：用户历史可清空/关闭；日志使用 `ctx.logger` 字段；指标为快照（含 zombie 会话与各计数器）；审计是 append-only JSONL，三类来源都会落盘——run/任务终态、凭据变更元事件，以及 `ROUTES` 里声明了 `audit` 的安全相关 RPC（连接增删测/导入导出、kill 会话、事务提交回滚、explain、表编辑应用、AI 策略、会话绑定、导出任务、产物下载/删除）由 Remote 层统一记录 actor/outcome/时长/错误码，应用服务无法遗漏。每次 RPC 在网关生成结构化 `traceId`（Agent 工具执行同理），经 `AsyncLocalStorage` 透传到 run/task/transaction 的 view 与全部事件、控制失效日志、历史、审计、日志行（`trace=<id>`）和返回给 Client 的错误 `details.traceId`；Client `UiError` 提取同一 `traceId`。无旧诊断域写入和 `clientTrace` 写入口。
 
 更详细的契约、默认值和阶段划分见 [架构改造方案](<docs/dsh-data-center-架构改造方案.md>)；每产品 × 能力的支持情况、Client 能力清单、Config 默认值与 RPC 方法表见 [支持矩阵 v2](<docs/数据库管理插件-支持矩阵-v2.md>)。
 
@@ -72,7 +72,7 @@ npm run check         # 架构规则 + manifest/loader 契约/体积预算
 npm run stage         # 输出可安装 folder：stage/dsh-data-center 及四个驱动
 ```
 
-`npm run verify` 依次运行 build、typecheck、test、check。构建报告写入 `build-report.json`。核心 Client bundle 预算仍是 warning 850 KiB / hard 900 KiB；Host 与四个驱动分账计量。
+`npm run verify` 依次运行 build、typecheck、test、check。构建报告写入 `build-report.json`。Client 按入口拆包并分别设置硬预算：主入口 `lib/client.js`（shell + chunk runtime，128 KiB）、`lib/client-chunks/workbench.js`（340 KiB）、`editor.js`（512 KiB）、`i18n-en.js`（96 KiB）、`exporters.js`（32 KiB）；Host 与四个驱动分账计量。
 
 ### 包边界（检查器强制）
 

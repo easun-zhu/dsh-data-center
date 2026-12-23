@@ -1,5 +1,5 @@
 import type {
-  ArtifactChunk, DownloadArtifactRequest, ExportTaskRequest, OwnerRef, TaskArtifact, TaskId, TaskList, TaskState,
+  ArtifactChunk, DownloadArtifactRequest, ExportTaskRequest, OwnerRef, TaskArtifact, TaskId, TaskList,
   TaskStatusView, TaskView,
 } from '../../shared/types.ts'
 import { DomainError } from '../errors.ts'

@@ -8,7 +8,7 @@ import type { ToolDefinition, ToolRunContext, PreToolDecision } from '@deepseek-
 import type { CellValue } from '@dsh-data-center/driver-sdk/wire'
 import { DomainError, errorMessage } from './errors.ts'
 import type { RuntimeKernel } from './kernel.ts'
-import type { ConnectionView, OwnerRef, RunSnapshot, SessionBindingRecord, StatementCategory, TargetRequest } from '../shared/types.ts'
+import type { ConnectionView, OwnerRef, RunSnapshot, SessionBindingRecord, TargetRequest } from '../shared/types.ts'
 import type { ResolvedConnection } from './runtime/lease-table.ts'
 import { policyDecision, splitSql, summarizeSql, type SqlSlice } from './application/query-rules.ts'
 import { presentationMetaFor, type CanonicalExplainResult, type CanonicalRunResult } from './tool-presentation.ts'

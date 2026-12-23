@@ -1,5 +1,5 @@
 /** Structural shape of the pg.Client calls this DriverPack relies on (tests inject a fake). */
-import type { PostgresQueryConfig, PostgresQueryTypes } from './client-config.ts'
+import type { PostgresQueryConfig } from './client-config.ts'
 
 export type { PostgresQueryConfig, PostgresQueryTypes } from './client-config.ts'
 

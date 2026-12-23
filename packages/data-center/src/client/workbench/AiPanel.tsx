@@ -87,7 +87,7 @@ export function RefAiPanel({ bridge }: { readonly bridge: AiPanelBridge }): Reac
 
 function Conversation({ bridge, services, connectionId, connectionName }: { readonly bridge: AiPanelBridge; readonly services: AiSessionServices; readonly connectionId: string; readonly connectionName: string }): ReactNode {
   const { commands, stores } = useWorkbench()
-  const { connections, preferences } = stores
+  const { preferences } = stores
   const layout = useStoreSelector(preferences.store, (state) => state.layout)
   const drivers = useStoreSelector(stores.connections.store, (state) => state.drivers)
   const connectionList = useStoreSelector(stores.connections.store, (state) => state.connections)

@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
 import { t } from '../i18n.ts'
-import { Modal, copyText, cx, ui } from './ui.tsx'
+import { Modal, copyText, cx } from './ui.tsx'
 import { buildJsonTree, clipForView, copyPayload, hexDump, initialMode, prettyJson, previewValue, type JsonNode, type ValueMode } from './value-format.ts'
 
 const HEX_ROWS_SHOWN = 512

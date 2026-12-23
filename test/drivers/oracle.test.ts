@@ -8,12 +8,12 @@ import { apply, contribution, inject, name } from '../../packages/driver-oracle/
 import { createOracleRuntime } from '../../packages/driver-oracle/src/runtime.ts'
 import { classifyOracleError, fault, isDriverError } from '../../packages/driver-oracle/src/errors.ts'
 import { oracleComparable, oracleDialect } from '../../packages/driver-oracle/src/dialect.ts'
-import { oracleValueCodec, logicalTypeForNativeType, columnMetadataFromOracleMeta } from '../../packages/driver-oracle/src/values.ts'
+import { oracleValueCodec, logicalTypeForNativeType } from '../../packages/driver-oracle/src/values.ts'
 import { OracleSession, type OracleSessionEnvironment } from '../../packages/driver-oracle/src/session.ts'
 import { ORACLE_PROFILES, profileOf } from '../../packages/driver-oracle/src/profile.ts'
 import { readOracleConfig } from '../../packages/driver-oracle/src/config.ts'
 import { oracle } from '../../packages/driver-oracle/src/oracledb.ts'
-import type { OraConnection, OraExecuteOptions, OraMetaData, OraResult, OraResultSet } from '../../packages/driver-oracle/src/oracledb-types.ts'
+import type { OraConnection, OraExecuteOptions, OraResult, OraResultSet } from '../../packages/driver-oracle/src/oracledb-types.ts'
 
 const text = (value: string): CellValue => ({ kind: 'text', value })
 const int64 = (value: string): CellValue => ({ kind: 'int64', value })

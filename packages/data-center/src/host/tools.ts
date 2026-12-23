@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { AgentToolSet, toolExecOf, type ToolExecLike } from './agent-tools.ts'
+import { AgentToolSet, toolExecOf } from './agent-tools.ts'
 import type { RuntimeKernel } from './kernel.ts'
 
 export const name = 'dsh-data-center/tools'

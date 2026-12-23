@@ -15,7 +15,7 @@ import {
   BindingRepository, ConnectionRepository, HistoryRepository, PolicyRepository, TaskRepository, WorkspaceRepository,
   createControlOutbox, createControlUnitOfWork, createWorkspaceOutbox, createWorkspaceUnitOfWork,
 } from './storage/repositories.ts'
-import { DshCredentialStoreAdapter, credentialRecordKey, type CredentialStorePort } from './storage/credentials.ts'
+import { DshCredentialStoreAdapter, type CredentialStorePort } from './storage/credentials.ts'
 import { SessionRuntime } from './runtime/session-runtime.ts'
 import type { RuntimeLogger } from './runtime/environment.ts'
 import { ConnectionSessions } from './runtime/connection-sessions.ts'
@@ -180,7 +180,7 @@ export class RuntimeKernel {
     this.capabilities = new CapabilityService(this.sessionRuntime, runtimeConfig)
     this.resolver = new ConnectionResolver(this.records, credentials, catalog)
     this.connectionSessions = new ConnectionSessions(this.resolver, this.sessionRuntime, runtimeConfig, this.environment)
-    this.connectionService = new ConnectionService(this.records, credentials, catalog, this.resolver, this.capabilities, runtimeConfig, this.terminalProcessor, logger)
+    this.connectionService = new ConnectionService(this.records, credentials, catalog, this.resolver, this.capabilities, this.terminalProcessor, logger)
     this.resultStore = new ResultStore(runtimeConfig, this.environment)
     this.sources = new ResultSourceManager(this.sessionRuntime, this.resultStore, runtimeConfig, this.environment)
     this.transactionsManager = new TransactionManager(this.sessionRuntime, runtimeConfig, this.environment, this.terminalProcessor)

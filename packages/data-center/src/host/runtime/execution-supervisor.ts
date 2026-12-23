@@ -11,7 +11,7 @@ import type {
   RunFailure, RunId, RunSnapshot, RunStart, RunState, RunStatusView, StatementCategory, StatementSummary,
   TargetScope, TransactionId, TruncatedReason,
 } from '../../shared/types.ts'
-import { DomainError, driverFailure, errorMessage } from '../errors.ts'
+import { DomainError, errorMessage } from '../errors.ts'
 import { assertOwner } from '../ownership.ts'
 import type { RuntimeConfig } from '../config.ts'
 import { MAX_TIMER_MS, type DeadlineHandle } from './deadline.ts'

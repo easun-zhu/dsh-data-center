@@ -9,7 +9,7 @@ import { SettingsView } from './workbench/SettingsView.tsx'
 import { ensureEnglishDictionary, registerLocale, t, type LocaleLike } from './i18n.ts'
 import { useUiLocaleRevision } from './i18n-react.ts'
 import { useChunk } from './use-chunk.ts'
-import { EmbeddedConversationEntry, type AiSessionServices, type RenderConversationSlot, type SessionProviderLike, type SessionReferenceLike, type WorkspaceItem } from './workbench/AiPanel.tsx'
+import { EmbeddedConversationEntry, type AiSessionServices, type RenderConversationSlot, type SessionProviderLike, type WorkspaceItem } from './workbench/AiPanel.tsx'
 import {
   COLUMN_COPY_FORMATS, ROW_COPY_FORMATS, connectionMenuActions, gridMenuActionsFor, type ContextMenusLike, type ContextMenuTargetMap, type MenuAction, type OpenContextMenu,
   type UseContextMenuLike,
