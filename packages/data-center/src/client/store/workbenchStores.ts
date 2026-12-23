@@ -15,11 +15,12 @@ import { createRunStore, type RunStore } from './runStore.ts'
 import { createTaskStore, type TaskStore } from './taskStore.ts'
 import { createTransactionStore, type TransactionStore } from './transactionStore.ts'
 import { createUiStore, type UiStore } from './uiStore.ts'
+import { createBrowserFileSinkFactory, type FileSinkFactory } from './file-sink.ts'
 
 export interface WorkbenchStoreDependencies {
   readonly api: DatabaseApi
-  /** Persists a downloaded artifact; defaults to the browser Blob + anchor download. */
-  readonly saveFile?: (bytes: Uint8Array, mime: string, filename: string) => void
+  /** Destination for downloaded artifacts; defaults to the browser FileSink (streaming when available). */
+  readonly fileSink?: FileSinkFactory
 }
 
 export interface WorkbenchStores {
@@ -42,21 +43,11 @@ export interface WorkbenchStores {
 
 const SESSION_POLL_MS = 10_000
 
-/** Browser download of an in-memory file (the only DOM use in the store layer, injected by the shell). */
-export function saveFileInBrowser(bytes: Uint8Array, mime: string, filename: string): void {
-  const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mime }))
-  const anchor = document.createElement('a')
-  anchor.href = url
-  anchor.download = filename
-  anchor.click()
-  setTimeout(() => URL.revokeObjectURL(url), 1000)
-}
-
 const EMPTY_SAVE = (): void => undefined
 
 export function createWorkbenchStores(deps: WorkbenchStoreDependencies): WorkbenchStores {
   const { api } = deps
-  const saveFile = deps.saveFile ?? saveFileInBrowser
+  const fileSink = deps.fileSink ?? createBrowserFileSinkFactory()
   // Late-bound hook: the editor store persists through the preferences writer, which is created after it.
   const hooks: { persist: () => void } = { persist: EMPTY_SAVE }
   const ui = createUiStore()
@@ -95,7 +86,7 @@ export function createWorkbenchStores(deps: WorkbenchStoreDependencies): Workben
     },
   })
   const tasks = createTaskStore({
-    api, ui, saveFile,
+    api, ui, fileSink,
     exportTarget: (tabId) => { const tab = editor.tabOf(tabId); return tab?.targetRef === undefined ? undefined : { target: tab.targetRef, sql: tab.text } },
     onError: (tabId, error) => runs.setTabError(tabId, error),
   })

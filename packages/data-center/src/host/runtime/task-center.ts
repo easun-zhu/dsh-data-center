@@ -1,11 +1,11 @@
 /**
- * TaskCenter owns long-running exports: admission by the task quota, state, bounded events,
- * artifact files and restart reconciliation. The SQL itself runs as a supervisor run with a
+ * TaskCenter owns long-running exports: admission by the task quota, state, bounded events and
+ * restart reconciliation. Artifact bytes live in the independent ArtifactStore (tmp/final,
+ * quota reservation, TTL, reference-counted deletion); TaskCenter only decides which artifacts
+ * belong to which task and who may read them. The SQL itself runs as a supervisor run with a
  * streaming sink, so leases, cancellation, grace and destruction follow exactly one discipline.
  * UI and tools only observe; closing a stream never cancels a task.
  */
-import { existsSync, mkdirSync, promises as fs } from 'node:fs'
-import { join, resolve } from 'node:path'
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
 import type {
   ArtifactChunk, DownloadArtifactRequest, ExportTaskRequest, OwnerRef, PersistedTaskRecord, RunFailure,
@@ -22,9 +22,8 @@ import type { TerminalSink } from '../terminal-processor.ts'
 import type { ExecutionSupervisor } from './execution-supervisor.ts'
 import { createExportWriter } from './export-writer.ts'
 import type { WorkHandle, WorkScheduler } from './work-scheduler.ts'
+import type { ArtifactStore, ArtifactWrite } from './artifact-store.ts'
 
-const MB = 1024 * 1024
-const CHUNK = 64 * 1024
 /** Export tasks have no run deadline of their own; per-statement timeouts and cancellation still apply. */
 const NO_RUN_DEADLINE = Number.MAX_SAFE_INTEGER
 
@@ -68,12 +67,11 @@ export class TaskCenter {
   readonly #ids: RuntimeEnvironment['ids']
   readonly #work: WorkScheduler
   readonly #terminals: TerminalSink
-  readonly #artifactDir: string
+  readonly #artifacts: ArtifactStore
   readonly #now: () => number
   readonly #logger: RuntimeEnvironment['logger']
   readonly #tasks = new Map<TaskId, TaskEntry>()
   readonly #plans = new Map<TaskId, ExportPlan>()
-  readonly #artifacts = new Map<string, { readonly taskId: TaskId; readonly artifact: TaskArtifact; readonly path: string }>()
   readonly #workers = new Set<Promise<void>>()
   #active = 0
   #closed = false
@@ -84,7 +82,7 @@ export class TaskCenter {
     config: () => RuntimeConfig,
     environment: RuntimeEnvironment,
     work: WorkScheduler,
-    artifactDir: string,
+    artifacts: ArtifactStore,
     terminals: TerminalSink,
   ) {
     this.#repo = repo
@@ -94,24 +92,21 @@ export class TaskCenter {
     this.#ids = environment.ids
     this.#work = work
     this.#terminals = terminals
-    this.#artifactDir = resolve(artifactDir)
+    this.#artifacts = artifacts
     this.#logger = environment.logger
     this.#now = () => environment.clock.now()
-    mkdirSync(this.#artifactDir, { recursive: true })
   }
 
   async restore(): Promise<void> {
     const now = this.#now()
-    for (const record of this.#repo.list()) {
+    const records = this.#repo.list()
+    const references = records.flatMap((record) => record.artifacts.map((artifact) => ({ taskId: record.id, artifact })))
+    const recovered = await this.#artifacts.restore(references)
+    const removed = new Set(recovered.removed)
+    for (const record of records) {
       const { schemaVersion: _version, ...view } = record
       const active = view.state === 'queued' || view.state === 'running' || view.state === 'stopping'
-      let next: TaskView = { ...view, artifacts: [] }
-      for (const artifact of view.artifacts) {
-        const path = this.#pathFor(artifact.id)
-        if (artifact.expiresAt <= now || !existsSync(path)) { await fs.rm(path, { force: true }).catch(() => undefined); continue }
-        next = { ...next, artifacts: [...next.artifacts, artifact] }
-        this.#artifacts.set(artifact.id, { taskId: view.id, artifact, path })
-      }
+      let next: TaskView = { ...view, artifacts: view.artifacts.filter((artifact) => !removed.has(artifact.id)) }
       if (active) {
         next = { ...next, state: 'interrupted', message: 'Interrupted by a host restart; no SQL was resumed.', finishedAt: now }
         this.#counters.interrupted += 1
@@ -120,14 +115,11 @@ export class TaskCenter {
       this.#tasks.set(next.id, entry)
       if (active) await this.#persist(entry)
     }
-    await this.#cleanupExpiredArtifacts(now)
   }
 
   #newEntry(view: TaskView): TaskEntry {
     return { view, journal: new EventJournal(() => this.#now()), cancelRequested: false, launched: false, persist: Promise.resolve() }
   }
-
-  #pathFor(artifactId: string): string { return join(this.#artifactDir, `${artifactId}.artifact`) }
 
   #require(taskId: TaskId): TaskEntry {
     const entry = this.#tasks.get(taskId)
@@ -217,14 +209,11 @@ export class TaskCenter {
     }
   }
 
-  /** The export body: one supervisor run streams every batch into the artifact file; this method only owns the file and the task view. */
+  /** The export body: one supervisor run streams every batch into an ArtifactStore write; this method only owns the task view. */
   async #run(entry: TaskEntry, plan: ExportPlan): Promise<void> {
     let finalState: 'succeeded' | 'failed' | 'cancelled' = 'succeeded'
     let failure: RunFailure | undefined
-    let file: Awaited<ReturnType<typeof fs.open>> | undefined
-    let tempPath: string | undefined
-    let finalPath: string | undefined
-    const artifactId = this.#ids.next('art')
+    let output: ArtifactWrite | undefined
     const writer = createExportWriter(plan.format, plan.definition.runtime.dialect, { ...(plan.table === undefined ? {} : { table: plan.table }), ...(plan.rowsPerInsert === undefined ? {} : { rowsPerInsert: plan.rowsPerInsert }) })
     const safeName = sanitizeFilename(plan.filename ?? `export-${entry.view.id}.${writer.extension}`)
     const taskId = entry.view.id
@@ -236,16 +225,8 @@ export class TaskCenter {
       const cfg = this.#config()
       const maxRows = plan.maxRows ?? Number.MAX_SAFE_INTEGER
       let rowsWritten = 0
-      let bytes = 0
-      tempPath = `${this.#pathFor(artifactId)}.tmp`
-      finalPath = this.#pathFor(artifactId)
-      file = await fs.open(tempPath, 'w')
-      const write = async (text: string | Buffer): Promise<void> => {
-        const buffer = typeof text === 'string' ? Buffer.from(text, 'utf8') : text
-        bytes += buffer.length
-        if (bytes > cfg.tasks.artifactMaxMb * MB) throw new DomainError('database/artifact-quota', 'The export exceeded the per-artifact size limit.')
-        await file!.write(buffer)
-      }
+      output = await this.#artifacts.beginWrite({ taskId, filename: safeName, mime: writer.mime })
+      const write = async (text: string): Promise<void> => { await output!.write(text) }
       let headerWritten = false
       const sink = {
         kind: 'stream' as const,
@@ -259,7 +240,7 @@ export class TaskCenter {
             wrote += 1
           }
           if (wrote > 0) {
-            this.#update(entry, { progress: 0.5, counters: { rows: rowsWritten, bytes }, message: `Exporting ${rowsWritten} rows` })
+            this.#update(entry, { progress: 0.5, counters: { rows: rowsWritten, bytes: output!.bytes }, message: `Exporting ${rowsWritten} rows` })
             await this.#persist(entry)
           }
           return rowsWritten < maxRows
@@ -285,20 +266,9 @@ export class TaskCenter {
         throw new DomainError('database/bad-request', 'An export needs a statement that returns rows.')
       } else {
         await write(writer.tail(rowsWritten))
-        await file.close(); file = undefined
-        if (bytes > cfg.tasks.artifactMaxMb * MB) throw new DomainError('database/artifact-quota', 'The export exceeded the per-artifact size limit.')
-        if (this.#artifactBytes() + bytes > cfg.tasks.artifactTotalMb * MB) throw new DomainError('database/artifact-quota', 'The artifact storage quota is full.')
-        await fs.rename(tempPath, finalPath)
-        tempPath = undefined
-        const now = this.#now()
-        const artifact: TaskArtifact = {
-          id: artifactId as TaskArtifact['id'], taskId, kind: 'export', filename: safeName,
-          mime: writer.mime,
-          bytes, createdAt: now, expiresAt: now + cfg.tasks.artifactTtlMs, state: 'ready',
-        }
-        this.#artifacts.set(artifact.id, { taskId, artifact, path: finalPath })
-        finalPath = undefined
-        this.#update(entry, { artifacts: [artifact], counters: { rows: rowsWritten, bytes }, progress: 1 })
+        const artifact = await output.commit()
+        output = undefined
+        this.#update(entry, { artifacts: [artifact], counters: { rows: rowsWritten, bytes: artifact.bytes }, progress: 1 })
         this.#emit(entry, { type: 'task/artifact', artifact })
         this.#update(entry, { message: `Exported ${rowsWritten} rows` })
       }
@@ -307,13 +277,10 @@ export class TaskCenter {
       finalState = cancelled ? 'cancelled' : 'failed'
       failure = cancelled ? undefined : taskFailure(error)
     }
-    // Cancelled or failed: no artifact, no half-written file. (A task cancelled through its run ends
-    // here with state 'cancelled' rather than through the catch above.)
-    if (finalState !== 'succeeded') {
-      if (file !== undefined) { await file.close().catch(() => undefined); file = undefined }
-      if (tempPath !== undefined) await fs.rm(tempPath, { force: true }).catch(() => undefined)
-      if (finalPath !== undefined) await fs.rm(finalPath, { force: true }).catch(() => undefined)
-    }
+    // Cancelled or failed: abort the write, which closes and deletes the temp file and releases its
+    // reservation. A task cancelled through its run ends here with state 'cancelled' rather than
+    // through the catch above.
+    if (output !== undefined) await output.abort().catch(() => undefined)
     try {
       if (finalState === 'succeeded') this.#counters.succeeded += 1
       else if (finalState === 'cancelled') this.#counters.cancelled += 1
@@ -323,12 +290,6 @@ export class TaskCenter {
     } catch (error) {
       this.#logger.error?.(`db.task.finish-failed: ${errorMessage(error)}`)
     }
-  }
-
-  #artifactBytes(): number {
-    let total = 0
-    for (const { artifact } of this.#artifacts.values()) total += artifact.bytes
-    return total
   }
 
   async #complete(entry: TaskEntry, state: 'succeeded' | 'failed' | 'cancelled' | 'interrupted', failure?: RunFailure): Promise<void> {
@@ -440,12 +401,12 @@ export class TaskCenter {
       if (entry === undefined) throw new DomainError('database/permission-denied', 'The artifact owner cannot be verified.', { artifactId })
       assertOwner(entry.view.owner, requester, 'artifact', artifactId)
     }
+    const removed = await this.#artifacts.remove(artifactId)
+    if (removed === undefined) throw new DomainError('database/artifact-not-found', `Artifact "${artifactId}" was not found or has expired.`, { artifactId })
     if (entry !== undefined) {
       this.#update(entry, { artifacts: entry.view.artifacts.filter((artifact) => artifact.id !== artifactId) })
       await this.#persist(entry)
     }
-    this.#artifacts.delete(artifactId)
-    await fs.rm(hit.path, { force: true }).catch(() => undefined)
     this.#counters.artifactsDeleted += 1
   }
 
@@ -458,46 +419,31 @@ export class TaskCenter {
       throw new DomainError('database/permission-denied', 'Artifact access requires a verified owner.', { artifactId: request.artifactId })
     }
     assertOwner(owner, request.requester, 'artifact', request.artifactId)
-    if (hit.artifact.expiresAt <= this.#now()) {
-      await this.#removeExpiredArtifact(hit.artifact.id, hit.path)
-      throw new DomainError('database/artifact-expired', 'The artifact has expired.', { artifactId: request.artifactId })
-    }
-    const size = hit.artifact.bytes
-    let offset = Math.max(0, Math.min(request.offset ?? 0, size))
-    const handle = await fs.open(hit.path, 'r')
     try {
-      while (offset < size) {
-        if (signal.aborted) return
-        const length = Math.min(CHUNK, size - offset)
-        const buffer = Buffer.alloc(length)
-        const { bytesRead } = await handle.read(buffer, 0, length, offset)
-        if (bytesRead <= 0) break
-        offset += bytesRead
-        yield { artifact: hit.artifact, offset: offset - bytesRead, nextOffset: offset, done: offset >= size, base64: buffer.subarray(0, bytesRead).toString('base64') }
-      }
-      if (size === 0) yield { artifact: hit.artifact, offset: 0, nextOffset: 0, done: true, base64: '' }
-    } finally { await handle.close() }
+      yield* this.#artifacts.download(request.artifactId, {
+        ...(request.offset === undefined ? {} : { offset: request.offset }), signal,
+      })
+    } catch (error) {
+      if (error instanceof DomainError && error.code === 'database/artifact-expired') await this.#dropArtifactReference(request.artifactId)
+      throw error
+    }
   }
 
-  async #removeExpiredArtifact(artifactId: string, path: string): Promise<void> {
-    if (!this.#artifacts.delete(artifactId)) return
-    await fs.rm(path, { force: true }).catch(() => undefined)
+  /** Drops an artifact the store already removed (expiry discovered on access or sweep) from its task view. */
+  async #dropArtifactReference(artifactId: string): Promise<void> {
+    let matched = false
     for (const entry of this.#tasks.values()) {
-      if (entry.view.artifacts.some((artifact) => artifact.id === artifactId)) {
-        this.#update(entry, { artifacts: entry.view.artifacts.filter((artifact) => artifact.id !== artifactId) })
-        await this.#persist(entry)
-      }
+      if (!entry.view.artifacts.some((artifact) => artifact.id === artifactId)) continue
+      matched = true
+      this.#update(entry, { artifacts: entry.view.artifacts.filter((artifact) => artifact.id !== artifactId) })
+      await this.#persist(entry)
     }
-    this.#counters.artifactsDeleted += 1
+    if (matched) this.#counters.artifactsDeleted += 1
   }
 
-  async #cleanupExpiredArtifacts(now: number): Promise<void> {
-    for (const [id, hit] of [...this.#artifacts]) {
-      if (hit.artifact.expiresAt <= now) await this.#removeExpiredArtifact(id, hit.path)
-    }
+  async sweep(now = this.#now()): Promise<void> {
+    for (const artifact of await this.#artifacts.removeExpired(now)) await this.#dropArtifactReference(artifact.id)
   }
-
-  async sweep(now = this.#now()): Promise<void> { await this.#cleanupExpiredArtifacts(now) }
 
   /** Bounded: queued tasks are cancelled, running ones through the supervisor; never throws. */
   async shutdown(): Promise<void> {

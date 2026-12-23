@@ -52,6 +52,7 @@ export const EN_TEXT_B: Record<string, string> = {
   "、": ", ",
   "下载": "Download",
   "下载字节数 {actual} 与产物登记 {expected} 不一致。": "Downloaded byte count {actual} does not match the registered artifact size {expected}.",
+  "产物大小 {size} 超过当前浏览器可缓冲下载上限 {limit}，请使用支持流式保存文件的浏览器。": "Artifact size {size} exceeds this browser's buffered download limit {limit}; use a browser that supports streaming file saves.",
   "不保存凭据（密码为空）": "Do not store credentials (empty password)",
   "不支持": "Not supported",
   "主连接": "Primary connection",

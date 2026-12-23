@@ -73,12 +73,12 @@ generation 与目标身份的退休、排队取消、fence、drain barrier 已�
 
 验收：核心不依赖具体驱动；第三方只安装发布 tarball 即可实现并注册驱动；新增功能不修改巨型 service/store/union。
 
-### 步骤 F：产物与客户端彻底迁移
+### 步骤 F：产物与客户端彻底迁移（进行中）
 
-- `ArtifactStore` 独立于任务执行，负责 tmp/final、原子配额预留、TTL、启动恢复、引用计数删除和下载句柄生命周期。
-- Client 通过 `FileSink` 边收边写；没有流式落盘能力时在开始前拒绝大产物，不再把全部 chunk 合并进内存。
-- Views 只展示和派发命令；Commands 是一个流程的唯一写入者，并协调跨 store 更新。删除组件直连 RPC。
-- Host revision 推动控制面 watch，取消常驻轮询。按 shell、workbench、editor/CodeMirror、英文词典和大导出器拆包并分别设置硬预算。
+- [x] `ArtifactStore` 独立于任务执行，负责 tmp/final、原子配额预留、TTL、启动恢复、引用计数删除和下载句柄生命周期；TaskCenter 只保留任务视图与所有权校验，Kernel 注入独立 `ArtifactStore`。
+- [x] Client 通过 `FileSink` 边收边写；没有流式落盘能力时在开始前拒绝大产物（> 64 MiB），不再把全部 chunk 合并进内存；流式环境经 File System Access API 直接写文件。
+- [ ] Views 只展示和派发命令；Commands 是一个流程的唯一写入者，并协调跨 store 更新。删除组件直连 RPC。
+- [ ] Host revision 推动控制面 watch，取消常驻轮询。按 shell、workbench、editor/CodeMirror、英文词典和大导出器拆包并分别设置硬预算。
 
 验收：并发产物不能超卖配额；崩溃遗留 tmp 可恢复；1 GiB 下载不随体积增加堆内存；核心入口和按需入口分别低于预算。
 
@@ -102,5 +102,5 @@ generation 与目标身份的退休、排队取消、fence、drain barrier 已�
 | C 统一运行时底座 | 已完成 | `RuntimeEnvironment` 统一注入 clock/id/random/timer/logger/capacity；唯一 `CapacityLedger + WorkScheduler` 同时调度交互运行、导出任务和多池物理会话，旧 Supervisor/TaskCenter 队列及 SessionRuntime waiter 全删；导出一次原子预留 task+run 池；`ConnectionManager` 拆为 `SessionRuntime + GenerationReaper`，应用只依赖 `SessionRuntimePort`，每次调用仅获受控 `SessionOperations`，原始 DriverSession/facet 不再越界；rollback/commit/cursor.close 均受硬 deadline；Query 与 Agent 查询路径统一经 `QueryRuntimePort`，`RuntimeKernel` 改用 `sessionRuntime`；新增 R12/R13 架构门禁 | 293 测试中 287 通过、6 真库跳过；verify 全通过；新增共享容量原子性、queueMax=0、round-robin 防饥饿、task 与 interactive 竞争同 run 池、注入时钟/ID、打开中被失效的 generation drain、Query 运行时边界回归；client bundle 895,200 B（超预警线、仍低于 900 KiB 硬线） |
 | D 控制面与事件终态 | 已完成 | control/workspace 域升级为单记录原子状态；Connection/Policy/BindingSet/Workspace 全部 revision + CAS；聚合与 outbox 同一次原子写；删除连接原子级联清理 binding；Connection/Policy 写 RPC 透传 `expectedRevision`；新增 `StateUnitOfWork`、`DurableOutbox`、有序重试 `TerminalProcessor` 与 UI invalidation journal；Run/Task/Transaction 全部改用通用 `EventJournal<T>`；删除 `onChanged`/`onTerminal` fire-and-forget hook，终态历史使用幂等 run key；新增 R14 架构门禁 | 301 测试中 295 通过、6 真库跳过；verify 全通过；新增 Connection/Policy/BindingSet/Workspace 并发 CAS、失败凭据编辑不得覆盖胜者、连接删除级联 binding、聚合+outbox 原子重启恢复、失败头阻塞保序与重试、EventJournal 边界/waiter 回归；client bundle 895,378 B（超预警线、低于 900 KiB 硬线） |
 | E Driver SDK v2 与 FeatureModule | 已完成 | API v2（manifest/视图/四驱动/夹具）；`DriverSession.facets` 显式 facet map；SQL 词法/切分引擎迁至 SDK `./sql`（Core 只留分类与策略）；SDK 产出 JS + `.d.ts` + map，exports types 指向 `lib/`，移除源码 type 入口与 data-center paths；SDK 包元数据与信任模型 README（DriverPack 是可信进程内代码，非沙箱）；`test/sdk-package.test.ts` 完成 tarball 空目录安装/注册/类型检查/最小调用；`shared/schemas.ts` 拆为 `shared/schemas/{base,query,result,transaction,catalog,planner,edit,sessions,tasks,workspace,durable}.ts` + barrel，各切片 schema 挂到 `FeatureModule.schema`；Host `features/` 按切片拆出 query/result/transaction/catalog/planner/sessions/edit 模块并由组合根注入 `FeatureRegistry`（`requiredIds` 取代目录硬编码），每个切片声明所拥有的 RPC 路由；sessions 从 `CatalogService` 独立为 `SessionAdminService`；新增 `shared/features.ts` 为 feature id 唯一目录，Host 门禁与 Client 视图全部引用 `FEATURE_SLICES` 常量，`assertSupported`/`isSupported` 参数收窄为 `CoreFeatureId`；新增 R15 门禁禁止裸 feature id 字面量；删除 `resultViewRegistry` 模块级单例改为 Workbench 实例注入；`test/feature-modules.test.ts` 校验共享目录、切片定义、切片 schema、SDK 契约路径与 RPC 路由所有权一致及注册表注入隔离 | 305 测试中 299 通过、6 真库跳过；verify 全通过；tarball 测试通过（含严格 tsc 与契约套件）；client bundle 895,865 B（超预警线、低于 900 KiB 硬线） |
-| F 产物与客户端彻底迁移 | 未开始 | — | — |
+| F 产物与客户端彻底迁移 | 进行中 | F1 独立 `ArtifactStore`：tmp→final 原子发布、写入前同步字节预留（committed + reserved 不超总配额）、abort 释放预留并删除 tmp、启动恢复清理 `*.tmp`/无主文件并剔除缺失/过期/损坏产物、TTL 过期清理、下载句柄引用计数（删除立即拒绝新下载、最后一个句柄关闭后 unlink）；TaskCenter 改为经 ArtifactStore 写入/下载/删除/恢复，Kernel 注入 `artifacts`。F2 Client `FileSink`：流式 sink 逐 chunk 落盘（File System Access API）；无流式能力且产物超过 64 MiB 时在下载 RPC 开始前拒绝；字节数不一致或异常时 abort sink；Workbench 默认注入浏览器 FileSink 工厂 | 316 测试中 310 通过、6 真库跳过；verify 全通过；`test/artifact-store.test.ts` 覆盖并发配额不超卖/abort 释放/启动恢复/下载中删除延迟 unlink/TTL 过期；`test/client-file-sink.test.ts` 覆盖逐块流式写、大产物前置拒绝、小产物缓冲回退、字节数不一致 abort 与 picker 检测；client bundle 897,426 B（超预警线、低于 900 KiB 硬线）。剩余：F3 Views/Commands 分离与去组件直连 RPC；F4 Host revision watch 取代轮询；F5 拆包与硬预算 |
 | G 数据能力、工程门禁与交付 | 未开始 | — | — |

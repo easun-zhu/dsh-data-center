@@ -39,6 +39,7 @@ import { TransactionManager } from './runtime/transactions.ts'
 import { ExecutionSupervisor } from './runtime/execution-supervisor.ts'
 import { QueryRuntime } from './runtime/query-runtime.ts'
 import { TaskCenter } from './runtime/task-center.ts'
+import { ArtifactStore } from './runtime/artifact-store.ts'
 import type { RunSnapshot, TaskView } from '../shared/types.ts'
 import { FileAuditSink } from './application/audit.ts'
 import { DomainError, errorMessage } from './errors.ts'
@@ -97,6 +98,7 @@ export class RuntimeKernel {
   readonly bindings: BindingService
   readonly taskCenter: TaskCenter
   readonly tasks: TaskService
+  readonly artifacts: ArtifactStore
   readonly audit: FileAuditSink
   readonly config: () => RuntimeConfig
   readonly environment: RuntimeEnvironment
@@ -183,8 +185,9 @@ export class RuntimeKernel {
     this.queryRuntime = new QueryRuntime({
       supervisor: this.supervisor, store: this.resultStore, sources: this.sources, transactions: this.transactionsManager,
     })
+    this.artifacts = new ArtifactStore(artifactRoot(ctx), runtimeConfig, this.environment)
     this.taskCenter = new TaskCenter(
-      this.tasksRepo, this.supervisor, runtimeConfig, this.environment, this.workScheduler, artifactRoot(ctx),
+      this.tasksRepo, this.supervisor, runtimeConfig, this.environment, this.workScheduler, this.artifacts,
       this.terminalProcessor,
     )
     this.catalogService = new CatalogService(this.resolver, this.capabilities, this.sessionRuntime, this.connectionSessions, runtimeConfig)

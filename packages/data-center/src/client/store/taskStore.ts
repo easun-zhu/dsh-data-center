@@ -2,7 +2,8 @@
  * Background tasks (export streams) and their artifacts. The tasks overlay polls the Host every
  * second while it is open; polls are sequence-guarded and a `cancelTask` invalidates the in-flight
  * poll so its stale list cannot undo the "stopping" state the cancel just confirmed. Destructive
- * actions ask through the shared confirm dialog; downloads go through the injected `saveFile`.
+ * actions ask through the shared confirm dialog; downloads stream through the injected FileSink
+ * (never merging every chunk in memory when the environment can write directly to a file).
  */
 import type { ExportTaskRequest, TaskArtifact, TaskView } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
@@ -12,6 +13,7 @@ import { base64ToBytes } from '@dsh-data-center/driver-sdk/cells'
 import type { DatabaseApi } from '../generated-api.ts'
 import { createStateStore, retainArray, Sequence, type StateStore } from './store.ts'
 import type { UiStore } from './uiStore.ts'
+import { MAX_BUFFERED_DOWNLOAD_BYTES, type FileSinkFactory } from './file-sink.ts'
 
 export interface TaskState {
   readonly tasks: readonly TaskView[]
@@ -25,8 +27,8 @@ export interface TaskStoreDependencies {
   /** The target of the SQL tab that starts an export; undefined when the tab is gone. */
   readonly exportTarget: (tabId: string) => { readonly target: ExportTaskRequest['target']; readonly sql: string } | undefined
   readonly onError: (tabId: string, error: UiError) => void
-  /** Persists a downloaded artifact (browser: Blob + anchor); injected so the store stays DOM-free. */
-  readonly saveFile: (bytes: Uint8Array, mime: string, filename: string) => void
+  /** Destination factory for downloaded artifacts; injected so the store stays DOM-free. */
+  readonly fileSink: FileSinkFactory
 }
 
 export interface TaskStore {
@@ -114,20 +116,42 @@ export function createTaskStore(deps: TaskStoreDependencies): TaskStore {
       } catch (cause) { state.update((current) => ({ ...current, error: toUiError(cause) })) }
     },
     downloadArtifact: async (artifact) => {
+      const megabytes = (bytes: number): string => `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+      if (!deps.fileSink.streaming && artifact.bytes > MAX_BUFFERED_DOWNLOAD_BYTES) {
+        state.update((current) => ({
+          ...current,
+          error: {
+            code: 'client/download-too-large',
+            message: t('产物大小 {size} 超过当前浏览器可缓冲下载上限 {limit}，请使用支持流式保存文件的浏览器。', {
+              size: megabytes(artifact.bytes), limit: megabytes(MAX_BUFFERED_DOWNLOAD_BYTES),
+            }),
+          },
+        }))
+        return
+      }
       try {
-        const controller = new AbortController()
-        const parts: Uint8Array[] = []
-        let total = 0
-        for await (const chunk of deps.api.downloadArtifact({ artifactId: artifact.id }, controller.signal)) {
-          const bytes = base64ToBytes(chunk.base64)
-          parts.push(bytes)
-          total += bytes.length
+        let sink
+        try {
+          sink = await deps.fileSink.open({ filename: artifact.filename, mime: artifact.mime, bytes: artifact.bytes })
+        } catch (cause) {
+          // Closing the OS save dialog is a user choice, not a failed download.
+          if (cause instanceof Error && cause.name === 'AbortError') return
+          throw cause
         }
-        if (total !== artifact.bytes) throw new Error(t('下载字节数 {actual} 与产物登记 {expected} 不一致。', { actual: total, expected: artifact.bytes }))
-        const merged = new Uint8Array(total)
-        let offset = 0
-        for (const part of parts) { merged.set(part, offset); offset += part.length }
-        deps.saveFile(merged, artifact.mime, artifact.filename)
+        const controller = new AbortController()
+        let total = 0
+        try {
+          for await (const chunk of deps.api.downloadArtifact({ artifactId: artifact.id }, controller.signal)) {
+            const bytes = base64ToBytes(chunk.base64)
+            total += bytes.length
+            await sink.write(bytes)
+          }
+          if (total !== artifact.bytes) throw new Error(t('下载字节数 {actual} 与产物登记 {expected} 不一致。', { actual: total, expected: artifact.bytes }))
+          await sink.close()
+        } catch (cause) {
+          await sink.abort().catch(() => undefined)
+          throw cause
+        }
       } catch (cause) { state.update((current) => ({ ...current, error: toUiError(cause) })) }
     },
     startExport: async (tabId, format, sqlOverride, options) => {

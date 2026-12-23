@@ -31,7 +31,7 @@ function taskHarness() {
     ui: { confirm: async () => true, notify: (message) => { notices.push(message) }, setOverlay: () => undefined },
     exportTarget: () => (calls >= 0 ? { target: { connectionId: 'a' }, sql: 'SELECT 1' } : undefined),
     onError: (_tabId, error) => { errors.push(error) },
-    saveFile: () => undefined,
+    fileSink: { streaming: true, open: async () => ({ write: async () => undefined, close: async () => undefined, abort: async () => undefined }) },
   }
   return { store: createTaskStore(deps), started, errors, notices }
 }
