@@ -48,18 +48,34 @@ for (const locale of ['zh', 'en']) {
 if (!existsSync('packages/data-center/docs/DETAIL.md')) problems.push('missing packages/data-center/docs/DETAIL.md')
 
 const clientFile = 'packages/data-center/lib/client.js'
+const CHUNK_NAMES = ['workbench', 'editor', 'i18n-en', 'exporters']
 if (!existsSync(clientFile)) problems.push('missing core Client bundle (packages/data-center/lib/client.js)')
 else {
   const text = readFileSync(clientFile, 'utf8')
-  if (!text.startsWith('window.__ModuleLoader__.load({ id: "dsh-data-center", factory: (require) => {')) problems.push('core Client loader banner mismatch')
+  if (!text.includes('window.__ModuleLoader__.load({ id: "dsh-data-center", factory: (require) => {')) problems.push('core Client loader banner mismatch')
   if (!text.trimEnd().endsWith('return module.exports; } });')) problems.push('core Client loader footer mismatch')
+  if (!text.includes('__dshDcRuntime') || !text.includes('document.currentScript')) problems.push('core Client shell does not initialise the chunk runtime / capture its script URL')
   if (/require\("(?:node:|mysql2|pg|oracledb|@deepseek-ai\/dsh-(?:typert|storage|tools|credentials|storage-domain))/.test(text)) problems.push('core Client references Host-only or Node packages')
+}
+for (const name of CHUNK_NAMES) {
+  const file = `packages/data-center/lib/client-chunks/${name}.js`
+  if (!existsSync(file)) { problems.push(`missing client chunk ${file} (run npm run build)`); continue }
+  const text = readFileSync(file, 'utf8')
+  if (!text.startsWith('(function(){var h=globalThis.__dshDcRuntime=')) problems.push(`client chunk ${name}: registration banner mismatch`)
+  if (!text.includes(`h.factories[${JSON.stringify(name)}]=function(require){`)) problems.push(`client chunk ${name}: factory registration mismatch`)
+  if (!text.trimEnd().endsWith('return module.exports;};})();')) problems.push(`client chunk ${name}: footer mismatch`)
+  if (/require\("(?:node:|mysql2|pg|oracledb|@deepseek-ai\/dsh-(?:typert|storage|tools|credentials|storage-domain))/.test(text)) problems.push(`client chunk ${name} references Host-only or Node packages`)
 }
 for (const file of ['packages/data-center/lib/index.js', 'packages/data-center/lib/tools.js']) if (!existsSync(file)) problems.push(`missing core Host bundle ${file}`)
 
 // Core budgets live here; each DriverPack declares its own under package.json "dshDataCenter".budgetBytes.
 const budgets = [
-  ['packages/data-center/lib/client.js', kib(900), kib(850)],
+  // Client entry budgets: the shell stays tiny; each lazy chunk has its own hard cap.
+  ['packages/data-center/lib/client.js', kib(128), kib(112)],
+  ['packages/data-center/lib/client-chunks/workbench.js', kib(340), kib(320)],
+  ['packages/data-center/lib/client-chunks/editor.js', kib(512), kib(480)],
+  ['packages/data-center/lib/client-chunks/i18n-en.js', kib(96), kib(88)],
+  ['packages/data-center/lib/client-chunks/exporters.js', kib(32), kib(28)],
   ['packages/data-center/lib/index.js', kib(3_200), kib(3_000)],
   ['packages/data-center/lib/tools.js', kib(160), kib(128)],
 ]
@@ -78,7 +94,7 @@ for (const [file, hard, warn] of budgets) {
   if (size > hard) problems.push(`${file} is ${size} bytes, over the hard budget ${hard}`)
   else if (size > warn) console.warn(`check-manifest: ${file} is ${size} bytes (warning line ${warn})`)
 }
-if (existsSync(clientFile)) console.log(`check-manifest: core client ${statSync(clientFile).size} bytes`)
+if (existsSync(clientFile)) console.log(`check-manifest: core client shell ${statSync(clientFile).size} bytes`)
 
 if (problems.length > 0) {
   console.error(`check-manifest: ${problems.length} problem(s)`)

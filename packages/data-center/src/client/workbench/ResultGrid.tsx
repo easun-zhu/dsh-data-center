@@ -13,7 +13,8 @@ import { manifestFor } from './helpers.ts'
 import { gridViewCache, type FilterRule, type SortKey } from './grid-views.ts'
 import { bindGridMenu, gridCellTarget, gridColumnTarget, gridRowTarget, type CopyFormat } from './context-menu.ts'
 import { copyTextOf, toInsert } from './copy-format.ts'
-import { EXPORT_FORMATS, exportRows, type ExportFile, type ExportFormat } from './exporters.ts'
+import { EXPORT_FORMATS, type ExportFile, type ExportFormat } from './export-formats.ts'
+import { loadChunk } from '../chunk-loader.ts'
 import { ValueViewer } from './ValueViewer.tsx'
 
 type FilterOperator = 'contains' | 'notContains' | 'equals' | 'notEquals' | 'startsWith' | 'endsWith' | 'isEmpty' | 'notEmpty' | 'eq' | 'ne' | 'lt' | 'le' | 'gt' | 'ge'
@@ -264,15 +265,18 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
     if (format === 'insert') { setInsertTable(''); setInsertExportScope(scope); return }
     const columns = scope === 'view' ? visibleColumns.map(({ column }) => column) : result.columns
     const source = scope === 'view' ? displayed.map((rowIndex) => rows[rowIndex] ?? []) : rows
-    try {
-      const file = exportRows(format, columns, source, {
-        ...(profile === undefined ? {} : { dialect: profile }),
-        ...(connection === undefined ? {} : { connection: connection.name }), ...(activeSqlTab === undefined ? {} : { statement: activeSqlTab.text }),
-      })
-      downloadExport(file)
-      setNotice(t('已导出 {rows} 行（{columns} 列）为 {format}。', { rows: source.length, columns: columns.length, format: format.toUpperCase() }))
-      setTimeout(() => setNotice(''), 2200)
-    } catch (cause) { setNotice(t('导出失败：{message}', { message: cause instanceof Error ? cause.message : String(cause) })) }
+    void (async () => {
+      try {
+        const { exportRows } = await loadChunk('exporters')
+        const file = exportRows(format, columns, source, {
+          ...(profile === undefined ? {} : { dialect: profile }),
+          ...(connection === undefined ? {} : { connection: connection.name }), ...(activeSqlTab === undefined ? {} : { statement: activeSqlTab.text }),
+        })
+        downloadExport(file)
+        setNotice(t('已导出 {rows} 行（{columns} 列）为 {format}。', { rows: source.length, columns: columns.length, format: format.toUpperCase() }))
+        setTimeout(() => setNotice(''), 2200)
+      } catch (cause) { setNotice(t('导出失败：{message}', { message: cause instanceof Error ? cause.message : String(cause) })) }
+    })()
   }
   const confirmInsert = (): void => {
     if (insertTable.trim() === '') return
@@ -290,10 +294,13 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
     if (insertExportScope === undefined) return
     const columns = insertExportScope === 'view' ? visibleColumns.map(({ column }) => column) : result.columns
     const source = insertExportScope === 'view' ? displayed.map((rowIndex) => rows[rowIndex] ?? []) : rows
-    try {
-      const file = exportRows('insert', columns, source, { ...(dialect === undefined ? {} : { dialect }), table: insertTable.trim() })
-      downloadExport(file); setNotice(t('已导出 {rows} 行 INSERT 脚本。', { rows: source.length })); setTimeout(() => setNotice(''), 2200)
-    } catch (cause) { setNotice(t('导出失败：{message}', { message: cause instanceof Error ? cause.message : String(cause) })) }
+    void (async () => {
+      try {
+        const { exportRows } = await loadChunk('exporters')
+        const file = exportRows('insert', columns, source, { ...(dialect === undefined ? {} : { dialect }), table: insertTable.trim() })
+        downloadExport(file); setNotice(t('已导出 {rows} 行 INSERT 脚本。', { rows: source.length })); setTimeout(() => setNotice(''), 2200)
+      } catch (cause) { setNotice(t('导出失败：{message}', { message: cause instanceof Error ? cause.message : String(cause) })) }
+    })()
     setInsertExportScope(undefined)
   }
   const cellKeyDown = (event: React.KeyboardEvent<HTMLElement>, rowIndex: number, col: number, cell: CellValue | undefined, column: ColumnMetadata | undefined): void => {

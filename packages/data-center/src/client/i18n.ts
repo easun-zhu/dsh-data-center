@@ -14,8 +14,7 @@
  */
 import zh from '../../locale/zh.json' with { type: 'json' }
 import en from '../../locale/en.json' with { type: 'json' }
-import { EN_TEXT_A } from './i18n-text-a.ts'
-import { EN_TEXT_B } from './i18n-text-b.ts'
+import { loadChunk } from './chunk-loader.ts'
 
 export const LOCALE_NS = 'dsh-data-center'
 
@@ -31,13 +30,34 @@ function flatten(value: NestedDictionary, prefix = '', out: Dictionary = {}): Di
   return out
 }
 
-const enText: Dictionary = { ...EN_TEXT_A, ...EN_TEXT_B }
-/** The Chinese dictionary must contain every source key or DSH's zh→en fallback returns English. */
-const zhText: Dictionary = Object.fromEntries(Object.keys(enText).map((key) => [key, key]))
+const zhDictionary: Dictionary = { ...flatten(zh as NestedDictionary) }
+const enDictionary: Dictionary = { ...flatten(en as NestedDictionary) }
 
 export const dictionaries: Readonly<Record<'zh' | 'en', Dictionary>> = {
-  zh: { ...flatten(zh as NestedDictionary), ...zhText },
-  en: { ...flatten(en as NestedDictionary), ...enText },
+  zh: zhDictionary,
+  en: enDictionary,
+}
+
+let englishDictionaryLoad: Promise<void> | undefined
+
+/**
+ * Loads the English source-key dictionary chunk (built separately from the shell) and merges it
+ * into the live dictionaries. The zh dictionary mirrors every key back to itself so DSH's zh→en
+ * fallback chain stays Chinese. Idempotent; a failed load can be retried.
+ */
+export function ensureEnglishDictionary(): Promise<void> {
+  if (englishDictionaryLoad !== undefined) return englishDictionaryLoad
+  englishDictionaryLoad = loadChunk('i18n-en').then((chunk) => {
+    const text: Dictionary = { ...chunk.EN_TEXT_A, ...chunk.EN_TEXT_B }
+    for (const [key, value] of Object.entries(text)) {
+      enDictionary[key] = value
+      zhDictionary[key] = key
+    }
+  }).catch((cause: unknown) => {
+    englishDictionaryLoad = undefined
+    throw cause
+  })
+  return englishDictionaryLoad
 }
 
 /** Parameters for `{name}` placeholders in a dictionary value. */

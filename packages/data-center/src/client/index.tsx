@@ -4,11 +4,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import { createDatabaseApi, databaseContribution, type DatabaseApi, type RemoteLike } from './generated-api.ts'
 import { createPreferencesStore } from './store/preferencesStore.ts'
 import { WORKBENCH_STYLES, WORKBENCH_STYLE_ID } from './styles.ts'
-import { Workbench } from './workbench/Workbench.tsx'
 import { ErrorBoundary } from './workbench/ErrorBoundary.tsx'
 import { SettingsView } from './workbench/SettingsView.tsx'
-import { registerLocale, type LocaleLike } from './i18n.ts'
+import { ensureEnglishDictionary, registerLocale, t, type LocaleLike } from './i18n.ts'
 import { useUiLocaleRevision } from './i18n-react.ts'
+import { useChunk } from './use-chunk.ts'
 import { EmbeddedConversationEntry, type AiSessionServices, type RenderConversationSlot, type SessionProviderLike, type SessionReferenceLike, type WorkspaceItem } from './workbench/AiPanel.tsx'
 import {
   COLUMN_COPY_FORMATS, ROW_COPY_FORMATS, connectionMenuActions, gridMenuActionsFor, type ContextMenusLike, type ContextMenuTargetMap, type MenuAction, type OpenContextMenu,
@@ -85,7 +85,20 @@ interface EntryProps {
 
 function MainEntry(props: EntryProps): ReactNode {
   useUiLocaleRevision()
-  return createElement(ErrorBoundary, { report: props.report }, createElement(Workbench, {
+  const chunk = useChunk('workbench')
+  if (chunk.module === undefined) {
+    if (chunk.error !== undefined) {
+      return (
+        <div className="dc-panel" style={{ padding: 16, gap: 8 }} data-dc-fatal="">
+          <strong>{t('数据库工作台无法打开')}</strong>
+          <div className="dc-error">{t('工作台资源加载失败：{message}', { message: chunk.error })}</div>
+          <div><button type="button" className="dc-btn" onClick={chunk.retry}>{t('重试')}</button></div>
+        </div>
+      )
+    }
+    return <div className="dc-panel dc-muted" style={{ padding: 16, flex: 1 }} data-dc-loading="">{t('数据库工作台正在装载…')}</div>
+  }
+  return createElement(ErrorBoundary, { report: props.report }, createElement(chunk.module.Workbench, {
     api: props.api, ...(props.sessionServices === undefined ? {} : { sessionServices: props.sessionServices }),
     ...(props.report === undefined ? {} : { report: props.report }), ...(props.renderSlot === undefined ? {} : { renderSlot: props.renderSlot }),
     ...(props.SessionProvider === undefined ? {} : { SessionProvider: props.SessionProvider }),
@@ -127,6 +140,9 @@ export async function apply(ctx: Context): Promise<void> {
   const slots = scope.get('slots') as SlotsLike
   const remote = scope.get('remote') as RemoteLike
   const remoteAccess = scope.get('remoteAccess') as RemoteAccessLike
+  // The English source-key dictionary is a separate chunk; load it before the locale service
+  // binds the dictionaries so an English UI never flashes Chinese source keys.
+  await ensureEnglishDictionary().catch(() => undefined)
   let t!: ReturnType<typeof registerLocale>
   scope.effect(() => {
     const registered = registerLocale(scope.get('locale') as LocaleLike | undefined)

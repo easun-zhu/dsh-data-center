@@ -7,12 +7,10 @@ import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire
 import type { CopyDialect } from './copy-format.ts'
 import { clipboardValue } from '@dsh-data-center/driver-sdk/cells'
 import { jsonValueOf, toCsv, toInsert, toJson, toMarkdown } from './copy-format.ts'
+import type { ExportFile, ExportFormat } from './export-formats.ts'
 
-export type ExportFormat = 'csv' | 'json' | 'markdown' | 'insert' | 'html' | 'xml' | 'xlsx'
-export const EXPORT_FORMATS: readonly ExportFormat[] = Object.freeze(['csv', 'json', 'markdown', 'insert', 'html', 'xml', 'xlsx'])
-export interface ExportTextFile { readonly text: string; readonly filename: string; readonly mime: string }
-export interface ExportBinaryFile { readonly bytes: Uint8Array; readonly filename: string; readonly mime: string }
-export type ExportFile = ExportTextFile | ExportBinaryFile
+export { EXPORT_FORMATS } from './export-formats.ts'
+export type { ExportBinaryFile, ExportFile, ExportFormat, ExportTextFile } from './export-formats.ts'
 export interface ExportOptions {
   readonly dialect?: CopyDialect
   readonly table?: string

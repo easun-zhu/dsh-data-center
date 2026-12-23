@@ -1,6 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { currentUiLocale, dictionaries, getUiLocaleRevision, registerLocale, setUiLocale, subscribeUiLocale, t as tr, translate } from '../packages/data-center/src/client/i18n.ts'
+import { currentUiLocale, dictionaries, ensureEnglishDictionary, getUiLocaleRevision, registerLocale, setUiLocale, subscribeUiLocale, t as tr, translate } from '../packages/data-center/src/client/i18n.ts'
+import { EN_TEXT_A } from '../packages/data-center/src/client/i18n-text-a.ts'
+import { EN_TEXT_B } from '../packages/data-center/src/client/i18n-text-b.ts'
+import { registerChunk } from '../packages/data-center/src/client/chunk-loader.ts'
+
+// The English source-key dictionary is a separate chunk in the browser build; tests register it in-process.
+registerChunk('i18n-en', () => ({ EN_TEXT_A, EN_TEXT_B }))
+await ensureEnglishDictionary()
 
 test('i18n: locale JSON is flattened to dotted keys and both languages carry the same ui keys', () => {
   assert.ok(dictionaries.zh['meta.title'])

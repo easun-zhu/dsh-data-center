@@ -12,9 +12,9 @@ import { selectActiveForTab } from '../store/transactionStore.ts'
 import { useWorkbench } from './bridge.ts'
 import { useCompletion } from './catalog-hooks.ts'
 import { ConnectionDetail } from './ConnectionDetail.tsx'
-import { SqlEditor } from './SqlEditor.tsx'
 import { manifestFor } from './helpers.ts'
 import { errorText, Modal, panelProps, TabList, ui } from './ui.tsx'
+import { useChunk } from '../use-chunk.ts'
 
 export function EditorArea(): ReactNode {
   const { stores } = useWorkbench()
@@ -23,6 +23,8 @@ export function EditorArea(): ReactNode {
   const detailTabs = useStoreSelector(editor.store, (state) => state.detailTabs)
   const activeSqlTab = useStoreSelector(editor.store, selectActiveSqlTab)
   const activeDetail = useStoreSelector(editor.store, selectActiveDetail)
+  // CodeMirror + language packages live in a separate chunk loaded on first SQL tab.
+  const editorChunk = useChunk('editor', activeDetail === undefined && activeSqlTab !== undefined)
   const transactionList = useStoreSelector(transactions.store, (state) => state.transactions)
   const tabErrors = useStoreSelector(runs.store, (state) => state.errors)
   const connectionList = useStoreSelector(connections.store, (state) => state.connections)
@@ -75,12 +77,19 @@ export function EditorArea(): ReactNode {
       ) : (
         <div {...panelProps(activeId ?? 'none')} style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }} data-dc-tab-panel={activeId}>
           {activeDetail !== undefined ? <ConnectionDetail tab={activeDetail} /> : activeSqlTab !== undefined ? (
-            <SqlEditor key={activeSqlTab.id} value={activeSqlTab.text} ariaLabel={t('SQL 编辑器：{title}', { title: activeSqlTab.title })}
-              profile={profile} namespace={completion.value?.namespace as SQLNamespace | undefined} defaultSchema={completion.value?.defaultSchema}
-              placeholder={t('在此输入 SQL；多条语句以分号分隔，逐条执行')}
-              onChange={(text) => editor.setText(activeSqlTab.id, text)}
-              onSelection={(from, to) => editor.updateSelection(activeSqlTab.id, from, to)}
-              onRun={() => { void runs.execute(activeSqlTab.id, 'current') }} />
+            editorChunk.module !== undefined ? (
+              <editorChunk.module.SqlEditor key={activeSqlTab.id} value={activeSqlTab.text} ariaLabel={t('SQL 编辑器：{title}', { title: activeSqlTab.title })}
+                profile={profile} namespace={completion.value?.namespace as SQLNamespace | undefined} defaultSchema={completion.value?.defaultSchema}
+                placeholder={t('在此输入 SQL；多条语句以分号分隔，逐条执行')}
+                onChange={(text) => editor.setText(activeSqlTab.id, text)}
+                onSelection={(from, to) => editor.updateSelection(activeSqlTab.id, from, to)}
+                onRun={() => { void runs.execute(activeSqlTab.id, 'current') }} />
+            ) : editorChunk.error !== undefined ? (
+              <div className="dc-panel" style={{ padding: 16, gap: 8 }} role="alert" data-dc-editor-error="">
+                <div className="dc-error">{t('SQL 编辑器加载失败：{message}', { message: editorChunk.error })}</div>
+                <div><button type="button" className="dc-btn" onClick={editorChunk.retry}>{t('重试')}</button></div>
+              </div>
+            ) : <div className="dc-muted" style={{ padding: 16 }} role="status" data-dc-editor-loading="">{t('正在加载 SQL 编辑器…')}</div>
           ) : null}
         </div>
       )}
