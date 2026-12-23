@@ -102,9 +102,9 @@ export class TaskCenter implements TaskRuntimePort {
       const entry = this.#newEntry(next)
       this.#tasks.set(next.id, entry)
       if (active) {
-        await this.#persist(entry)
-        // The interrupted terminal is as real as any other; record it in the audit/invalidation
-        // outbox so a restart cannot silently drop the task's terminal side effects.
+        this.#emit(entry, { type: 'task/terminal', state: 'interrupted', artifacts: next.artifacts })
+        // The durable outbox owns both terminal task persistence and audit. A crash or storage
+        // outage between the append and those handlers is recovered by TerminalProcessor.
         await this.#terminals.publishTaskTerminal(entry.view)
       }
     }
@@ -162,11 +162,12 @@ export class TaskCenter implements TaskRuntimePort {
       state: 'queued', progress: 0, message: 'Queued', counters: {}, artifacts: [],
     }
     const entry = this.#newEntry(view)
+    // Do not expose an uncommitted task in memory: a failed initial write must be a clean rejection.
+    await this.#repo.put({ schemaVersion: 1, ...view })
     this.#tasks.set(id, entry)
     this.#plans.set(id, plan)
     this.#counters.created += 1
     this.#emit(entry, { type: 'task/state', state: 'queued', message: 'Queued', progress: 0 })
-    await this.#persist(entry)
     try {
       entry.work = this.#work.submit({
         id, queueGroup: 'tasks', queueMax: cfg.tasks.queueMax, waitTimeoutMs: cfg.tasks.queueWaitTimeoutMs,
@@ -302,11 +303,24 @@ export class TaskCenter implements TaskRuntimePort {
     const artifacts = state === 'succeeded' ? entry.view.artifacts : []
     this.#update(entry, { state, finishedAt: this.#now(), ...(failure === undefined ? {} : { error: failure }), artifacts, message: state === 'succeeded' ? entry.view.message : (failure?.message ?? entry.view.message) })
     this.#emit(entry, { type: 'task/terminal', state, ...(failure === undefined ? {} : { error: failure }), artifacts })
-    await this.#persist(entry)
     this.#plans.delete(entry.view.id)
-    // Resolves once the task terminal is durable; TerminalProcessor retries storage failures and
-    // rejects only when shutdown abandons the wait, which surfaces as finish-failed above.
+    // The control outbox stores the complete terminal TaskView first. Its ordered handler persists
+    // the tasks-domain snapshot and writes audit, retrying both without a split-write failure window.
     await this.#terminals.publishTaskTerminal(entry.view)
+  }
+
+  /** Called by TerminalProcessor after a task terminal is durable in the control outbox. */
+  async applyTerminal(task: TaskView): Promise<void> {
+    if (!isTerminal(task.state)) throw new DomainError('database/internal', `Task "${task.id}" is not terminal.`, { taskId: task.id })
+    const snapshot: PersistedTaskRecord = { schemaVersion: 1, ...task }
+    const entry = this.#tasks.get(task.id)
+    if (entry === undefined) {
+      await this.#repo.put(snapshot)
+      return
+    }
+    entry.view = task
+    entry.persist = entry.persist.catch(() => undefined).then(() => this.#repo.put(snapshot))
+    await entry.persist
   }
 
   #update(entry: TaskEntry, patch: Partial<TaskView>): void { entry.view = { ...entry.view, ...patch } }

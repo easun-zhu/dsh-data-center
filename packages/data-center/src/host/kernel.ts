@@ -167,7 +167,10 @@ export class RuntimeKernel {
           await this.#auditRun(snapshot)
           this.catalogService.onRunTerminal(snapshot)
         },
-        taskTerminal: async (task) => { await this.#auditTask(task) },
+        taskTerminal: async (task) => {
+          await this.taskCenter.applyTerminal(task)
+          await this.#auditTask(task)
+        },
       },
     })
     this.records = new ConnectionRepository(controlUow, now)
