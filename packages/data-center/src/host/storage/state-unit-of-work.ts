@@ -20,6 +20,7 @@ export class StateUnitOfWork<S> {
   readonly #initial: S
   readonly #schema: ZodType<S>
   #tail: Promise<void> = Promise.resolve()
+  readonly #listeners = new Set<() => void>()
 
   constructor(table: KvTableLike<S>, key: string, initial: S, schema: ZodType<S>) {
     this.#table = table
@@ -48,6 +49,7 @@ export class StateUnitOfWork<S> {
           return this.#schema.parse(change.state)
         })
       }
+      this.#notify()
       return result
     }
     const next = this.#tail.then(run, run)
@@ -57,5 +59,15 @@ export class StateUnitOfWork<S> {
 
   async flush(): Promise<void> {
     await this.#tail
+  }
+
+  /** Notified after every successful commit, so outbox readers can wake without polling. */
+  subscribe(listener: () => void): () => void {
+    this.#listeners.add(listener)
+    return () => { this.#listeners.delete(listener) }
+  }
+
+  #notify(): void {
+    for (const listener of [...this.#listeners]) listener()
   }
 }

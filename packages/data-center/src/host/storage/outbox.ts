@@ -23,6 +23,12 @@ export class DurableOutbox<S, E extends OutboxRecordBase & { readonly event: unk
     this.#uow = uow
     this.#adapter = adapter
     this.#now = now
+    // Aggregate transactions append outbox rows inside the same state record without going
+    // through append(); subscribe to the unit of work so those rows wake listeners immediately.
+    uow.subscribe(() => {
+      const head = this.peek()
+      if (head !== undefined) for (const listener of [...this.#listeners]) listener(head)
+    })
   }
 
   peek(): E | undefined {
@@ -43,10 +49,7 @@ export class DurableOutbox<S, E extends OutboxRecordBase & { readonly event: unk
       return { state: next, result: record }
     })
     this.#track(write)
-    return write.then((record) => {
-      for (const listener of [...this.#listeners]) listener(record)
-      return record
-    })
+    return write
   }
 
   ack(seq: number): Promise<void> {

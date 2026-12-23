@@ -7,7 +7,7 @@
  * deliveries also advance a replayable control invalidation journal for future UI subscriptions.
  */
 import type {
-  ControlOutboxEvent, ControlOutboxRecord, ControlStateRecord, RunSnapshot, TaskView, WorkspaceOutboxEvent,
+  ControlInvalidationEvent, ControlOutboxEvent, ControlOutboxRecord, ControlStateRecord, RunSnapshot, TaskView, WorkspaceOutboxEvent,
   WorkspaceOutboxRecord, WorkspaceStateRecord,
 } from '../shared/types.ts'
 import { DomainError, errorMessage } from './errors.ts'
@@ -38,14 +38,6 @@ export interface TerminalSink {
 /** Explicit commit barrier for control-plane commands whose RPC must not return before invalidation. */
 export interface TerminalBarrier {
   drain(): Promise<void>
-}
-
-export interface ControlInvalidationEvent {
-  readonly seq: number
-  readonly at: number
-  readonly kind: 'connection' | 'credential' | 'binding' | 'policy' | 'catalog' | 'workspace' | 'run' | 'task'
-  readonly id?: string
-  readonly revision?: number
 }
 
 export interface TerminalProcessorMetrics {
@@ -150,6 +142,42 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
     readonly resyncRequired: boolean
   } {
     return this.#journal.read(afterSeq)
+  }
+
+  /**
+   * Replayable invalidation stream: yields delivered control-plane side effects after `afterSeq`
+   * and waits for new ones. Evicted positions surface as `database/events-resync-required`
+   * with `{ minSeq }` so the caller can refresh its snapshot and resume from `minSeq - 1`.
+   * The stream ends when the processor shuts down.
+   */
+  async *watch(afterSeq = 0, signal: AbortSignal): AsyncIterable<ControlInvalidationEvent> {
+    let cursor = afterSeq
+    let cleanup: (() => void) | undefined
+    try {
+      while (!signal.aborted) {
+        const waiter = this.#journal.wait(signal)
+        cleanup = waiter.cancel
+        try {
+          const snapshot = this.#journal.read(cursor)
+          if (snapshot.resyncRequired) {
+            throw new DomainError('database/events-resync-required', 'Some control invalidation events were evicted; refresh the current state and resume from minSeq - 1.', { minSeq: snapshot.minSeq })
+          }
+          if (snapshot.events.length > 0) {
+            for (const event of snapshot.events) {
+              cursor = event.seq
+              yield event
+              if (signal.aborted) return
+            }
+            continue
+          }
+          if (this.#closed || this.#closing) return
+          await waiter.promise
+        } finally {
+          waiter.cancel()
+          cleanup = undefined
+        }
+      }
+    } finally { cleanup?.() }
   }
 
   metrics(): TerminalProcessorMetrics {

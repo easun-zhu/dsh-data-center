@@ -61,6 +61,8 @@ export interface ApiFunctions {
   listTransactions(): Promise<readonly T.TransactionView[]>
   /** Ordered transaction state changes (settled, lost, idle-rolled-back, disposed), replayable from `afterSeq`. */
   watchTransactions(afterSeq: number, signal: AbortSignal): AsyncIterable<T.TransactionEvent>
+  /** Delivered control-plane side effects (connection/credential/catalog/task/...), replayable from afterSeq. */
+  watchControl(afterSeq: number, signal: AbortSignal): AsyncIterable<T.ControlInvalidationEvent>
   explain(req: T.ExplainRequest): Promise<T.ExplainResult>
   previewEdit(req: T.TableEditRequest): Promise<T.TableEditPreview>
   previewEditBatch(req: T.TableEditBatchRequest): Promise<T.TableEditPreview>
@@ -158,6 +160,7 @@ export const ROUTES = [
   { key: 'rollbackTransaction', method: 'rollbackTransaction', audit: 'transaction.rollback', params: [{ name: 'ref', schema: s.transactionRefSchema }], result: s.transactionViewSchema },
   { key: 'listTransactions', method: 'listTransactions', params: [], result: z.array(s.transactionViewSchema) },
   { key: 'watchTransactions', method: 'watchTransactions', stream: true, params: [{ name: 'afterSeq', schema: afterSeqSchema() }], result: s.transactionEventSchema },
+  { key: 'watchControl', method: 'watchControl', stream: true, params: [{ name: 'afterSeq', schema: afterSeqSchema() }], result: s.controlInvalidationEventSchema },
   { key: 'explain', method: 'explain', audit: 'explain', params: [{ name: 'req', schema: s.explainRequestSchema }], result: s.explainResultSchema },
   { key: 'previewEdit', method: 'previewEdit', params: [{ name: 'req', schema: s.tableEditRequestSchema }], result: s.tableEditPreviewSchema },
   { key: 'previewEditBatch', method: 'previewEditBatch', params: [{ name: 'req', schema: s.tableEditBatchRequestSchema }], result: s.tableEditPreviewSchema },

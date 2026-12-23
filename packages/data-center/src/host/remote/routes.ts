@@ -32,7 +32,7 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
   const kernel = await RuntimeKernel.open(ctx, config, catalog)
   const {
     connectionService, query, transactions, catalogService, sessionAdmin, explain, edit, preferences, policy, bindings, tasks,
-    supervisor, resultStore, sources, transactionsManager, taskCenter, sessionRuntime, connectionSessions,
+    supervisor, resultStore, sources, transactionsManager, taskCenter, sessionRuntime, connectionSessions, terminalProcessor,
   } = kernel
 
   const diagnostics = async () => {
@@ -101,6 +101,7 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
     rollbackTransaction(caller, ref) { return transactions.rollback(ref.transactionId, actor(caller)) },
     async listTransactions(caller) { return transactions.list(actor(caller)) },
     watchTransactions(caller, afterSeq, signal) { return transactions.watch(afterSeq, signal, actor(caller)) },
+    watchControl(_caller, afterSeq, signal) { return terminalProcessor.watch(afterSeq, signal) },
     explain(_caller, request) { return explain.explain(request) },
     previewEdit(caller, request) { return edit.preview(request, actor(caller)) },
     previewEditBatch(caller, request) { return edit.previewBatch(request, actor(caller)) },

@@ -2,9 +2,11 @@
  * Composes the feature stores with explicit dependency injection only: every cross-store call is a
  * closure over the stores created here, and every store-to-store notification goes through the
  * emitters each store exposes. Nothing is a module singleton. The shell constructs this once per
- * mount, calls `bootstrap()`, then `start()`; `dispose()` stops polling and aborts runs.
+ * mount, calls `bootstrap()`, then `start()` (which opens the Host control watch); `dispose()`
+ * closes the watch and aborts runs.
  */
 import type { DatabaseApi } from '../generated-api.ts'
+import type { ControlInvalidationEvent } from '../../shared/types.ts'
 import { targetFromConnection } from '../workbench/helpers.ts'
 import { createCatalogStore, type CatalogStore } from './catalogStore.ts'
 import { createConnectionsStore, type ConnectionsStore } from './connectionsStore.ts'
@@ -17,6 +19,7 @@ import { createTransactionStore, type TransactionStore } from './transactionStor
 import { createUiStore, type UiStore } from './uiStore.ts'
 import { createBrowserFileSinkFactory, type FileSinkFactory } from './file-sink.ts'
 import { createWorkbenchCommands, type WorkbenchCommands } from '../commands/index.ts'
+import { createControlWatch } from './control-watch.ts'
 
 export interface WorkbenchStoreDependencies {
   readonly api: DatabaseApi
@@ -43,8 +46,6 @@ export interface WorkbenchStores {
   start(): void
   dispose(): void
 }
-
-const SESSION_POLL_MS = 10_000
 
 const EMPTY_SAVE = (): void => undefined
 
@@ -105,15 +106,58 @@ export function createWorkbenchStores(deps: WorkbenchStoreDependencies): Workben
   })
   connections.onDisconnected.listen((connectionId) => catalog.invalidate(connectionId))
   editor.onTabClosed.listen((tabId) => { runs.dropTab(tabId); transactions.forgetTab(tabId) })
-  let tasksPolling = false
+  let tasksVisible = false
   ui.store.store.subscribe(() => {
     const open = ui.store.get().overlay === 'tasks'
-    if (open === tasksPolling) return
-    tasksPolling = open
-    if (open) tasks.startPolling(); else tasks.stopPolling()
+    if (open === tasksVisible) return
+    tasksVisible = open
+    if (open) void tasks.reload()
   })
 
-  let sessionTimer: ReturnType<typeof setInterval> | undefined
+  // Control-plane invalidation drives refreshes (no per-feature polling timers). Bursts of events
+  // for one area coalesce into a single refresh task.
+  const pendingRefreshes = new Map<string, ReturnType<typeof setTimeout>>()
+  const scheduleRefresh = (key: string, work: () => void): void => {
+    if (pendingRefreshes.has(key)) return
+    pendingRefreshes.set(key, setTimeout(() => { pendingRefreshes.delete(key); work() }, 50))
+  }
+  const invalidateAllCatalog = (): void => { for (const connection of connections.store.get().connections) catalog.invalidate(connection.id) }
+  const refreshConnections = (): void => {
+    void connections.reload().catch(() => undefined)
+    void connections.refreshSessions()
+  }
+  const handleControlEvent = (event: ControlInvalidationEvent): void => {
+    switch (event.kind) {
+      case 'connection':
+        scheduleRefresh('connections', () => {
+          refreshConnections()
+          if (event.id === undefined) invalidateAllCatalog()
+          else catalog.invalidate(event.id)
+        })
+        break
+      case 'credential':
+        scheduleRefresh('connections', () => { refreshConnections(); invalidateAllCatalog() })
+        break
+      case 'catalog':
+        scheduleRefresh(`catalog:${event.id ?? '*'}`, () => {
+          if (event.id === undefined) invalidateAllCatalog()
+          else catalog.invalidate(event.id)
+        })
+        break
+      case 'task':
+        if (tasksVisible) scheduleRefresh('tasks', () => { void tasks.reload() })
+        break
+      default:
+        break
+    }
+  }
+  const refreshAll = async (): Promise<void> => {
+    invalidateAllCatalog()
+    await Promise.allSettled([connections.reload(), connections.refreshSessions(), tasks.reload()])
+  }
+  const controlWatch = createControlWatch({ api, onInvalidation: handleControlEvent, onResync: refreshAll })
+
+  let started = false
   let transactionWatch: AbortController | undefined
   const pageHide = (): void => { preferences.flush() }
   return {
@@ -126,17 +170,20 @@ export function createWorkbenchStores(deps: WorkbenchStoreDependencies): Workben
       await catalog.ensureSnapshot(targetFromConnection(connection, connections.store.get().drivers), { refresh: true }).catch(() => undefined)
     },
     start: () => {
-      if (sessionTimer !== undefined) return
-      sessionTimer = setInterval(() => { void connections.refreshSessions() }, SESSION_POLL_MS)
+      if (started) return
+      started = true
+      controlWatch.start()
       transactionWatch = new AbortController()
       void transactions.watch(transactionWatch.signal)
       if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('pagehide', pageHide)
     },
     dispose: () => {
-      if (sessionTimer !== undefined) { clearInterval(sessionTimer); sessionTimer = undefined }
+      started = false
+      controlWatch.stop()
+      for (const timer of pendingRefreshes.values()) clearTimeout(timer)
+      pendingRefreshes.clear()
       transactionWatch?.abort(); transactionWatch = undefined
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') window.removeEventListener('pagehide', pageHide)
-      tasks.stopPolling()
       preferences.dispose()
       for (const tabId of Object.keys(runs.store.get().runs)) runs.dropTab(tabId)
     },

@@ -2,8 +2,8 @@
  * Connections, driver catalog and the Host's connection sessions. Every async writer carries a
  * per-connection `Sequence` token: a `connect` response that lands after `disconnect` (or after a
  * newer connect for the same connection) is dropped instead of resurrecting a session the user
- * already closed. Session polls keep object identity while the Host view is unchanged, so the idle
- * 10 s poll re-renders nobody.
+ * already closed. Session refreshes (bootstrap, control invalidation) keep object identity while
+ * the Host view is unchanged, so a refresh re-renders nobody.
  */
 import type { BootstrapView, ConnectionSessionView, ConnectionView, DriverCatalogView } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
@@ -22,7 +22,7 @@ export interface ConnectionsState {
   readonly connecting: Readonly<Record<string, boolean>>
   readonly errors: Readonly<Record<string, UiError>>
   readonly booting: boolean
-  /** A bootstrap completed; the shell may start polling and persist the workspace. */
+  /** A bootstrap completed; the shell may start the control watch and persist the workspace. */
   readonly ready: boolean
   readonly fatal: UiError | undefined
 }

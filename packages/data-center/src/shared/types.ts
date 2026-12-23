@@ -645,6 +645,22 @@ export interface WorkspaceStateRecord {
   readonly nextOutboxSeq: number
 }
 
+/* --------------------------- control invalidation ------------------------ */
+
+export type ControlInvalidationKind = 'connection' | 'credential' | 'binding' | 'policy' | 'catalog' | 'workspace' | 'run' | 'task'
+
+/**
+ * One delivered control-plane side effect, replayable from the Host's invalidation journal.
+ * `id` carries the affected entity (connection id, session id, task id, …) when there is one.
+ */
+export interface ControlInvalidationEvent {
+  readonly seq: number
+  readonly at: number
+  readonly kind: ControlInvalidationKind
+  readonly id?: string
+  readonly revision?: number
+}
+
 /* ------------------------------- observability --------------------------- */
 
 export interface MetricsSnapshot {

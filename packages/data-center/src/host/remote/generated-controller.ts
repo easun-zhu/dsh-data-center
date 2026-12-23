@@ -197,6 +197,11 @@ export class DatabaseController extends DatabaseRemoteBase {
     return this.streamRoute('watchTransactions', [afterSeq], signal) as ReturnType<ApiFunctions['watchTransactions']>
   }
 
+  @Remote({ mode: 'stream' })
+  watchControl(afterSeq: Parameters<ApiFunctions['watchControl']>[0], signal: AbortSignal): ReturnType<ApiFunctions['watchControl']> {
+    return this.streamRoute('watchControl', [afterSeq], signal) as ReturnType<ApiFunctions['watchControl']>
+  }
+
   @Remote
   explain(req: Parameters<ApiFunctions['explain']>[0]): ReturnType<ApiFunctions['explain']> {
     return this.unaryRoute('explain', [req]) as ReturnType<ApiFunctions['explain']>

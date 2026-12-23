@@ -71,3 +71,10 @@ export const bootstrapViewSchema = z.object({
   preferences: preferencesViewSchema, policy: aiPolicySchema, diagnostics: diagnosticsViewSchema,
 }) as unknown as z.ZodType<T.BootstrapView>
 export const emptyRequestSchema = z.object({})
+
+/* control invalidation watch */
+export const controlInvalidationEventSchema = z.object({
+  seq: z.number().int().positive(), at: z.number(),
+  kind: z.enum(['connection', 'credential', 'binding', 'policy', 'catalog', 'workspace', 'run', 'task']),
+  id: z.string().optional(), revision: z.number().optional(),
+}) as unknown as z.ZodType<T.ControlInvalidationEvent>

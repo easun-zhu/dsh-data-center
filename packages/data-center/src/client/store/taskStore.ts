@@ -1,7 +1,8 @@
 /**
- * Background tasks (export streams) and their artifacts. The tasks overlay polls the Host every
- * second while it is open; polls are sequence-guarded and a `cancelTask` invalidates the in-flight
- * poll so its stale list cannot undo the "stopping" state the cancel just confirmed. Destructive
+ * Background tasks (export streams) and their artifacts. The tasks overlay refreshes through the
+ * workbench control watch (task invalidation events) instead of a timer; refreshes are
+ * sequence-guarded and a `cancelTask` invalidates the in-flight list so its stale result cannot
+ * undo the "stopping" state the cancel just confirmed. Destructive
  * actions ask through the shared confirm dialog; downloads stream through the injected FileSink
  * (never merging every chunk in memory when the environment can write directly to a file).
  */
@@ -36,17 +37,11 @@ export interface TaskStore {
   reload(): Promise<void>
   /** One task's current view plus its bounded event log, for the task log overlay. */
   getTask(taskId: string): Promise<TaskStatusView>
-  /** 1 s poll while the tasks overlay is open; starting twice is a no-op. */
-  startPolling(): void
-  stopPolling(): void
-  polling(): boolean
   cancelTask(taskId: string): Promise<void>
   deleteArtifact(artifact: TaskArtifact): Promise<void>
   downloadArtifact(artifact: TaskArtifact): Promise<void>
   startExport(tabId: string, format: ExportTaskRequest['format'], sqlOverride?: string, options?: { readonly table?: string; readonly rowsPerInsert?: number }): Promise<void>
 }
-
-const POLL_MS = 1000
 
 export const ROWS_PER_INSERT_DEFAULT = 100
 export const ROWS_PER_INSERT_MIN = 1
@@ -68,7 +63,6 @@ export function parseRowsPerInsert(raw: string): number | undefined {
 export function createTaskStore(deps: TaskStoreDependencies): TaskStore {
   const state = createStateStore<TaskState>({ tasks: [], error: undefined, loading: false })
   const sequence = new Sequence()
-  let timer: ReturnType<typeof setInterval> | undefined
 
   const reload = async (): Promise<void> => {
     const token = sequence.begin('list')
@@ -90,18 +84,6 @@ export function createTaskStore(deps: TaskStoreDependencies): TaskStore {
     store: state,
     reload,
     getTask: (taskId) => deps.api.getTask({ taskId: taskIdOf(taskId) }),
-    startPolling: () => {
-      if (timer !== undefined) return
-      void reload()
-      timer = setInterval(() => { void reload() }, POLL_MS)
-    },
-    stopPolling: () => {
-      if (timer === undefined) return
-      clearInterval(timer)
-      timer = undefined
-      sequence.invalidate('list')
-    },
-    polling: () => timer !== undefined,
     cancelTask: async (taskId) => {
       try {
         await deps.api.cancelTask({ taskId: taskIdOf(taskId) })
