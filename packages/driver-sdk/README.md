@@ -3,6 +3,11 @@
 Public SDK for `dsh-data-center` DriverPacks. The current Driver API is **apiVersion 2**; manifests
 declaring any other version are rejected at registration.
 
+**Adding a new database?** Read the integration guide first (Chinese): [docs/DRIVER-PACK-GUIDE.md](./docs/DRIVER-PACK-GUIDE.md)
+— package skeleton, every manifest field, the 13 feature ids, the session / facet contracts, the
+error table, the contract-test kit and the build / install steps. A minimal compiling DriverPack lives in
+[examples/minimal-driver.ts](./examples/minimal-driver.ts) (ships with the package; type-checked with the workspace).
+
 ## Entry points
 
 | Subpath | Contents |

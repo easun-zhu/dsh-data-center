@@ -31,7 +31,9 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "lib"
+    "lib",
+    "docs",
+    "examples"
   ],
   "scripts": {
     "build": "node ../../scripts/build-sdk.mjs"

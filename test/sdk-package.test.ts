@@ -5,7 +5,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -135,6 +135,13 @@ test('packed SDK: empty-directory install registers a DriverPack, typechecks and
       assert.ok(files.includes(name), `published lib is missing ${name}`)
     }
     assert.equal(existsSync(join(consumer, 'node_modules', '@dsh-data-center', 'driver-sdk', 'src')), false, 'published tarball must not carry repository sources')
+
+    // The integration guide and its compiling example ship with the package: a consumer adds a database
+    // without this repository. The guide must keep naming the contract kit it documents.
+    const published = join(consumer, 'node_modules', '@dsh-data-center', 'driver-sdk')
+    assert.ok(existsSync(join(published, 'docs', 'DRIVER-PACK-GUIDE.md')), 'published tarball is missing docs/DRIVER-PACK-GUIDE.md')
+    assert.match(readFileSync(join(published, 'docs', 'DRIVER-PACK-GUIDE.md'), 'utf8'), /runContractSuite/)
+    assert.ok(existsSync(join(published, 'examples', 'minimal-driver.ts')), 'published tarball is missing examples/minimal-driver.ts')
 
     writeFileSync(join(consumer, 'consumer.ts'), CONSUMER_SOURCE)
     writeFileSync(join(consumer, 'run.mjs'), RUNNER_SOURCE)
