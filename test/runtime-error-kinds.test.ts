@@ -20,7 +20,7 @@ test('a not-found error is an ordinary failure: the session stays usable and not
       (error: { code?: string; details?: { kind?: string } }) => error.code === 'database/not-found' && error.details?.kind === 'not-found',
     )
     const outcome = await env.kernel.sessionRuntime.execute(lease, request('SELECT ONE'))
-    assert.ok(outcome.rows.length >= 1, 'the same physical session served the next statement')
+    assert.ok(outcome.results[0]!.kind === 'rows' && outcome.results[0]!.rows.length >= 1, 'the same physical session served the next statement')
     await env.kernel.sessionRuntime.release(lease, 'released')
   } finally { await env.close() }
 })

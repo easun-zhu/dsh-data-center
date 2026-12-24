@@ -1,6 +1,6 @@
 /** SQLite error factories and the classifier shared by the session, facets and ProductRuntime. */
 import type { DriverError } from '@dsh-data-center/driver-sdk/wire'
-import { DriverFault, asDriverError, defaultRetryable, isDriverErrorKind } from '@dsh-data-center/driver-sdk/runtime'
+import { DriverFault, asDriverError, isDriverErrorKind, retryableByKind } from '@dsh-data-center/driver-sdk/runtime'
 
 export { DriverFault }
 
@@ -131,7 +131,7 @@ export function classifyError(error: unknown): DriverError {
   const code = stringCode(shape.code)
   const name = stringCode(shape.name)
   if (isDriverErrorKind(shape.kind)) {
-    return result(shape.kind, message, typeof shape.retryable === 'boolean' ? shape.retryable : defaultRetryable(shape.kind),
+    return result(shape.kind, message, typeof shape.retryable === 'boolean' ? shape.retryable : retryableByKind(shape.kind),
       stringCode(shape.driverCode) ?? code, stringCode(shape.sqlState))
   }
 

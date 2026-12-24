@@ -30,7 +30,7 @@ function literal(value: CellValue): string | undefined {
       if (value.subtype === 'timestamp' || value.subtype === 'timestamptz') return `TIMESTAMP '${text}'`
       return `'${text}'`
     }
-    case 'json': return `'${JSON.stringify(value.value).replaceAll("'", "''")}'`
+    case 'json': return `'${value.raw.replaceAll("'", "''")}'`
     // No faithful literal for arrays, opaque native values or the IEEE specials: the exporter skips them.
     case 'float-special': case 'array': case 'opaque': return undefined
   }

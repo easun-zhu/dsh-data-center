@@ -7,6 +7,7 @@
  * UI and tools only observe; closing a stream never cancels a task.
  */
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
+import type { DialectRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import type {
   ArtifactChunk, DownloadArtifactRequest, OwnerRef, PersistedTaskRecord, RunFailure,
   RunId, TaskArtifact, TaskEvent, TaskId, TaskList, TaskState, TaskStatusView, TaskView,
@@ -221,7 +222,13 @@ export class TaskCenter implements TaskRuntimePort {
     let finalState: 'succeeded' | 'failed' | 'cancelled' = 'succeeded'
     let failure: RunFailure | undefined
     let output: ArtifactWrite | undefined
-    const writer = createExportWriter(plan.format, plan.definition.runtime.dialect, {
+    // Literal rendering depends on session state (sql_mode, NLS), so the writer takes the dialect of
+    // the run's own session; the supervisor hands it over through the sink before the first batch.
+    let boundDialect: DialectRuntime | undefined
+    const writer = createExportWriter(plan.format, () => {
+      if (boundDialect === undefined) throw new DomainError('database/internal', 'The export sink was not bound to a session dialect.')
+      return boundDialect
+    }, {
       ...(plan.table === undefined ? {} : { table: plan.table }), ...(plan.rowsPerInsert === undefined ? {} : { rowsPerInsert: plan.rowsPerInsert }), statement: plan.sql,
     })
     const safeName = sanitizeFilename(plan.filename ?? `export-${entry.view.id}.${writer.extension}`)
@@ -239,6 +246,7 @@ export class TaskCenter implements TaskRuntimePort {
       let headerWritten = false
       const sink = {
         kind: 'stream' as const,
+        bind: (context: { readonly dialect: DialectRuntime }): void => { boundDialect = context.dialect },
         write: async (rows: readonly (readonly CellValue[])[], columns: readonly ColumnMetadata[]): Promise<boolean> => {
           if (!headerWritten) { await write(writer.head(columns)); headerWritten = true }
           let wrote = 0

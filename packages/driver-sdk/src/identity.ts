@@ -1,7 +1,7 @@
 /**
  * Row identity and catalog-row folding rules shared by every driver's `describe`.
  */
-import type { ColumnMetadata, IndexInfo, RowIdentity, UniqueKeyCandidate } from './wire.ts'
+import { columnsOf, type ColumnMetadata, type IndexInfo, type RowIdentity, type UniqueKeyCandidate } from './wire.ts'
 
 export interface RowIdentityOptions {
   /**
@@ -21,16 +21,17 @@ export interface DerivedRowIdentity {
 
 /** `true` when every index column is a real, NOT NULL column (expression and partial indexes are not locators). */
 export function isCompleteNotNullIndex(index: IndexInfo, columns: readonly ColumnMetadata[]): boolean {
-  if (index.columns.length === 0 || index.partial === true) return false
+  const names = columnsOf(index)
+  if (names.length === 0 || index.partial === true) return false
   const nullable = new Map(columns.map((column) => [column.name, column.nullable]))
-  return index.columns.every((name) => nullable.get(name) === false)
+  return names.every((name) => nullable.get(name) === false)
 }
 
 export function uniqueKeyCandidates(indexes: readonly IndexInfo[], columns: readonly ColumnMetadata[]): UniqueKeyCandidate[] {
   const out: UniqueKeyCandidate[] = []
   for (const index of indexes) {
     if (index.kind !== 'unique' || !isCompleteNotNullIndex(index, columns)) continue
-    out.push({ index: index.name, columns: [...index.columns] })
+    out.push({ index: index.name, columns: columnsOf(index) })
   }
   return out
 }
@@ -45,7 +46,7 @@ export function deriveRowIdentity(
   const primary = indexes.find((index) => index.kind === 'primary' && index.columns.length > 0)
   const rowIdentityCandidates = uniqueKeyCandidates(indexes, columns)
   let rowIdentity: RowIdentity
-  if (primary !== undefined) rowIdentity = { columns: [...primary.columns], kind: 'primary-key' }
+  if (primary !== undefined) rowIdentity = { columns: columnsOf(primary), kind: 'primary-key' }
   else if (options.uniqueKeyFallback !== false && rowIdentityCandidates[0] !== undefined) {
     rowIdentity = { columns: [...rowIdentityCandidates[0].columns], kind: 'unique-key' }
   } else {

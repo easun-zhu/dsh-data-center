@@ -40,7 +40,7 @@ test('cursor.close that ignores the runtime is bounded by the cancel grace and d
     const outcome = await env.kernel.sessionRuntime.execute(lease, {
       sql: 'SELECT MANY', maxRows: 1, fetchSize: 1, offset: 0, continuable: true, signal: new AbortController().signal,
     })
-    assert.equal(outcome.continuation, true)
+    assert.equal(outcome.results[0]!.kind === 'rows' && outcome.results[0]!.hasMore, true)
     const started = Date.now()
     await assert.rejects(() => env.kernel.sessionRuntime.closeContinuation(lease), (error: { code?: string }) => error.code === 'database/timeout')
     assert.ok(Date.now() - started < 500)

@@ -17,11 +17,11 @@ test('restored grid copy keeps typed JSON values and spreadsheet-safe TSV/CSV bl
 })
 
 test('INSERT copy quotes dotted identifiers and spells literals from the manifest, never from a product name', () => {
-  const integers = { identifierQuote: '`' as const, stringEscape: 'standard' as const, literals: { booleanLiteral: 'integers' as const, bytesLiteral: { kind: 'hex-string' as const }, arrayLiteral: 'json-text' as const } }
+  const integers = { identifierQuote: '`' as const, stringEscape: 'standard' as const, literals: { booleanLiteral: 'integers' as const, bytesLiteral: { kind: 'hex-string' as const }, arrayLiteral: 'json-text' as const, timestampLiteral: 'bare' as const, timestamptzLiteral: 'bare' as const, intervalLiteral: 'unit-text' as const, jsonLiteral: 'text' as const } }
   assert.equal(toInsert([{ name: 'id' }, { name: 'name' }, { name: 'nil' }], rows[0]!, 'shop.users', integers),
     "INSERT INTO `shop`.`users` (`id`, `name`, `nil`) VALUES\n  (9007199254740993, 'a\tb\n\"c\"', NULL);\n")
   assert.equal(sqlLiteralOf({ kind: 'bool', value: true }, integers), '1')
-  const bytea = { identifierQuote: '"' as const, stringEscape: 'standard' as const, literals: { booleanLiteral: 'keywords' as const, bytesLiteral: { kind: 'backslash-hex' as const, cast: 'bytea' }, arrayLiteral: 'brace-list' as const } }
+  const bytea = { identifierQuote: '"' as const, stringEscape: 'standard' as const, literals: { booleanLiteral: 'keywords' as const, bytesLiteral: { kind: 'backslash-hex' as const, cast: 'bytea' }, arrayLiteral: 'brace-list' as const, timestampLiteral: 'bare' as const, timestamptzLiteral: 'bare' as const, intervalLiteral: 'unit-text' as const, jsonLiteral: 'text' as const } }
   assert.equal(sqlLiteralOf({ kind: 'bytes', base64: 'AP8=', length: 2 }, bytea), "'\\x00ff'::bytea")
   assert.equal(sqlLiteralOf({ kind: 'bool', value: true }, bytea), 'TRUE')
   assert.equal(sqlLiteralOf({ kind: 'array', elementType: 'integer', value: [{ kind: 'number', value: 1 }, { kind: 'null' }, { kind: 'text', value: 'x,y' }] }, bytea), "'{1,NULL,\"x,y\"}'")

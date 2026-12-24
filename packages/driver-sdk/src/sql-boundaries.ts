@@ -67,13 +67,9 @@ function atLineStart(sql: string, at: number): boolean {
 
 interface BatchTerminator { readonly text: string; readonly upper: string; readonly alphabetic: boolean }
 function batchTerminators(profile: SqlAuthoringProfile): readonly BatchTerminator[] {
-  const out: BatchTerminator[] = []
-  for (const text of [profile.batchTerminator, profile.batchSeparator]) {
-    if (text === undefined || text === '') continue
-    if (out.some((entry) => entry.text === text)) continue
-    out.push({ text, upper: text.toUpperCase(), alphabetic: /^[A-Za-z]+$/.test(text) })
-  }
-  return out
+  const text = profile.batchTerminator
+  if (text === '') return []
+  return [{ text, upper: text.toUpperCase(), alphabetic: /^[A-Za-z]+$/.test(text) }]
 }
 
 /**
@@ -294,12 +290,12 @@ export function tokenizeSql(profile: SqlAuthoringProfile, sql: string): SqlToken
 }
 
 /**
- * Statement text with its leading whitespace and batch-separator lines removed, plus the offset
+ * Statement text with its leading whitespace and batch-terminator lines removed, plus the offset
  * where the text starts; `undefined` for whitespace-only text.
  */
-function trimStatement(raw: string, batchSeparator: string | undefined): { readonly text: string; readonly start: number } | undefined {
+function trimStatement(raw: string, terminator: string | undefined): { readonly text: string; readonly start: number } | undefined {
   let at = 0
-  const separator = batchSeparator?.toUpperCase()
+  const separator = terminator?.toUpperCase()
   for (;;) {
     while (at < raw.length && /\s/.test(raw[at]!)) at += 1
     if (separator === undefined) break
@@ -322,7 +318,7 @@ export function splitSqlBoundaries(sql: string, profile: SqlAuthoringProfile): S
   const endKinds = endKindsOf(profile)
   const ranges: SqlStatementRange[] = []
   const push = (from: number, to: number): void => {
-    const trimmed = trimStatement(sql.slice(from, to), profile.batchTerminator ?? profile.batchSeparator)
+    const trimmed = trimStatement(sql.slice(from, to), profile.batchTerminator === '' ? undefined : profile.batchTerminator)
     if (trimmed === undefined) return
     const start = from + trimmed.start
     ranges.push({ sql: trimmed.text, start, end: start + trimmed.text.length })

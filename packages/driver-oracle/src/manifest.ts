@@ -7,23 +7,41 @@ import type { OracleProductId } from './profile.ts'
 const zh = (text: string) => ({ zh: text, en: text })
 
 /**
- * Oracle lexical facts. Oracle uses standard '' string escaping and has no dollar quoting.
- * PL/SQL blocks are a known limitation of the shared splitter: BEGIN/DECLARE are classified as
- * maintain (never as a harmless read), and `/` is deliberately not a batch separator.
+ * Leading keywords of statements that implicitly commit an open transaction: Oracle DDL commits
+ * before and after itself, and ANALYZE, AUDIT / NOAUDIT, COMMENT and the DCL statements belong to
+ * that family too (Oracle SQL Reference, "Types of SQL Statements"). The session's transaction
+ * mirror reads this same list.
+ */
+export const IMPLICIT_COMMIT_KEYWORDS: readonly string[] = Object.freeze([
+  'CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'GRANT', 'REVOKE', 'COMMENT', 'RENAME', 'PURGE', 'AUDIT', 'NOAUDIT', 'ANALYZE',
+])
+
+/**
+ * Oracle lexical facts. Oracle uses standard '' string escaping, has no dollar quoting, no
+ * executable comments and no extra string quotes (`q'[…]'` literals are covered by
+ * `supportsQQuote`). A `/` alone on its line ends the statement before it (the SQL*Plus convention
+ * for PL/SQL blocks) and is part of no statement. `BEGIN` / `CASE` / `LOOP` / `IF` open a level
+ * closed by a named or bare `END`, so the inner `;` of a PL/SQL block never ends the statement.
  */
 export const oracleAuthoring: SqlAuthoringProfile = {
-  version: 1,
+  version: 2,
   editorLanguageId: 'oracle',
   identifierQuote: '"',
   stringQuote: "'",
+  extraStringQuotes: [],
   stringEscape: 'standard',
+  escapeStringPrefixes: [],
   lineComments: ['--'],
+  lineCommentRequiresWhitespace: false,
   // Oracle block comments nest (`/* a /* b */ c */` is one comment).
   blockComments: [{ start: '/*', end: '*/', nested: true }],
+  executableComments: [],
   supportsDollarQuote: false,
+  batchTerminator: '/',
   supportsQQuote: true,
   anonymousBlock: true,
   routineObjectKeywords: ['PROCEDURE', 'FUNCTION', 'PACKAGE', 'TRIGGER', 'TYPE', 'LIBRARY'],
+  blockOpeners: ['BEGIN', 'CASE', 'LOOP', 'IF'],
   statementCategories: {
     SELECT: 'read', SHOW: 'read', DESCRIBE: 'read', DESC: 'read', TABLE: 'read', VALUES: 'read',
     EXPLAIN: 'explain',
@@ -39,6 +57,9 @@ export const oracleAuthoring: SqlAuthoringProfile = {
     // A CTE is a read unless its body contains a data-modifying statement; core scans the CTE body.
     WITH: 'read',
   } satisfies Record<string, StatementCategory>,
+  lockingReadPatterns: ['\\bFOR\\s+UPDATE\\b'],
+  writingReadPatterns: [],
+  implicitCommitKeywords: IMPLICIT_COMMIT_KEYWORDS,
   keywords: [
     'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'FROM', 'WHERE', 'GROUP', 'BY', 'HAVING', 'ORDER',
     'JOIN', 'LEFT', 'RIGHT', 'FULL', 'OUTER', 'INNER', 'CROSS', 'ON', 'UNION', 'ALL', 'DISTINCT', 'AS',
@@ -51,7 +72,12 @@ export const oracleAuthoring: SqlAuthoringProfile = {
     'EXECUTE', 'IMMEDIATE', 'CALL', 'RENAME', 'TRUNCATE', 'ANALYZE', 'AUDIT', 'COMMENT', 'LOCK', 'PURGE',
     'FLASHBACK', 'REFRESH', 'PARTITION', 'OVER', 'WINDOW', 'LATERAL', 'PIVOT', 'DESCRIBE', 'SHOW', 'TABLE',
   ],
-  literals: { booleanLiteral: 'keywords', bytesLiteral: { kind: 'function', name: 'HEXTORAW' }, arrayLiteral: 'json-text' },
+  literals: {
+    booleanLiteral: 'keywords', bytesLiteral: { kind: 'function', name: 'HEXTORAW' }, arrayLiteral: 'json-text',
+    // `TIMESTAMP '…'` / `TIMESTAMP '… TZH:TZM'` typed literals; intervals are ISO 8601 (`INTERVAL 'P1DT2H3M4S'`)
+    // and a JSON column takes a plain string literal.
+    timestampLiteral: 'typed', timestamptzLiteral: 'typed', intervalLiteral: 'iso-8601', jsonLiteral: 'text',
+  },
 }
 
 const sharedFields: readonly FieldSpec[] = [
@@ -84,14 +110,22 @@ const sharedFields: readonly FieldSpec[] = [
 const sharedFeatures: Readonly<Record<string, DeclaredFeature>> = {
   'query.execute': { available: true },
   'query.cancel': { available: true, limits: { mode: 'protocol' } },
+  // A real node-oracledb resultSet cursor; no multi-result `next()`.
   'result.continue': { available: true, limits: { mode: 'cursor' } },
-  'transaction.managed': { available: true },
+  // `SET TRANSACTION ISOLATION LEVEL` knows READ COMMITTED and SERIALIZABLE only; no savepoint
+  // facet. READ ONLY is the connection's access mode (the session honours the `readOnly` option
+  // too, but the workbench does not offer it as a begin choice: readOnlyBegin false).
+  'transaction.managed': {
+    available: true,
+    limits: { isolations: ['read-committed', 'serializable'], savepoints: false, readOnlyBegin: false },
+  },
   'catalog.browse': { available: true },
   'catalog.ddl': { available: true },
   'catalog.routines': { available: true },
   'catalog.search': { available: true },
   'session.list': { available: true },
-  'session.kill': { available: true },
+  // `ALTER SYSTEM KILL SESSION … IMMEDIATE` only; statement-level `cancel()` has its own path.
+  'session.kill': { available: true, limits: { modes: ['terminate'] } },
   'data.edit': { available: true },
 }
 
@@ -125,7 +159,7 @@ function product(id: OracleProductId, label: ProductManifest['label'], descripti
 }
 
 export const oracleManifest: DriverManifest = {
-  apiVersion: 2,
+  apiVersion: 3,
   id: 'oracledb' as DriverManifest['id'],
   version: '1.0.0',
   label: zh('Oracle Thin / OceanBase Oracle'),

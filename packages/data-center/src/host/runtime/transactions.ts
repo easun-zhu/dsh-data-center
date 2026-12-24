@@ -236,7 +236,7 @@ export class TransactionManager implements TransactionRuntimePort {
           const transaction = session.transaction
           if (transaction === undefined) throw new DomainError('database/feature-unavailable', 'This product does not support managed transactions.', { featureId: FEATURE_SLICES.transaction.managed })
           await transaction.begin(abort.signal)
-          if (!await transaction.inTransaction()) throw new DomainError('database/driver', 'The driver did not confirm BEGIN.', {})
+          if (!(await transaction.status()).open) throw new DomainError('database/driver', 'The driver did not confirm BEGIN.', {})
         })
       } finally { timer.clear() }
       const now = this.#now()
@@ -349,7 +349,7 @@ export class TransactionManager implements TransactionRuntimePort {
         if (transaction === undefined) throw new DomainError('database/feature-unavailable', 'This product does not support managed transactions.', { featureId: FEATURE_SLICES.transaction.managed })
         if (action === 'commit') await transaction.commit(abort.signal)
         else await transaction.rollback(abort.signal)
-        if (await transaction.inTransaction()) throw new Error(`The driver still reports a transaction after ${action === 'commit' ? 'COMMIT' : 'ROLLBACK'}.`)
+        if ((await transaction.status()).open) throw new Error(`The driver still reports a transaction after ${action === 'commit' ? 'COMMIT' : 'ROLLBACK'}.`)
       })
       entry.state = 'disposed'
       await this.#sessionRuntime.release(entry.lease, action === 'commit' ? 'released' : 'rolled-back')

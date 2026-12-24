@@ -1,8 +1,8 @@
 /** PostgreSQL OID mapping and the strict CellValue codec. */
 import { types as pgTypes } from 'pg'
-import type { CellValue, ColumnMetadata, JsonValue, LogicalType } from '@dsh-data-center/driver-sdk/wire'
+import type { CellValue, ColumnMetadata, FloatSpecial, LogicalType } from '@dsh-data-center/driver-sdk/wire'
 import type { ValueCodec } from '@dsh-data-center/driver-sdk/runtime'
-import { bytesFromBase64Cell } from '@dsh-data-center/driver-sdk/cells'
+import { bytesFromBase64Cell, numberCell } from '@dsh-data-center/driver-sdk/cells'
 import { pgArrayLiteralFromCells } from './dialect.ts'
 
 export interface PgTypeInfo {
@@ -142,15 +142,20 @@ function rawInt32(raw: unknown): CellValue | undefined {
   return undefined
 }
 
+/** How float4 / float8 spell the IEEE specials in text output. */
+const FLOAT_SPECIAL_TEXT: Readonly<Record<string, FloatSpecial>> = { nan: 'NaN', infinity: 'Infinity', '-infinity': '-Infinity' }
+
+/** A finite float is a `number`; the IEEE specials arrive as `float-special` so NULL never masquerades as NaN. */
 function rawFloat(raw: unknown): CellValue | undefined {
-  if (typeof raw === 'number' && Number.isFinite(raw)) return { kind: 'number', value: raw }
+  if (typeof raw === 'number') return numberCell(raw)
   if (typeof raw === 'string' && raw.trim() !== '') {
+    const special = FLOAT_SPECIAL_TEXT[raw.trim().toLowerCase()]
+    if (special !== undefined) return { kind: 'float-special', value: special }
     const value = Number(raw.trim())
     if (Number.isFinite(value)) return { kind: 'number', value }
   }
   return undefined
 }
-
 const DECIMAL_RE = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
 
 function rawNumeric(raw: unknown): CellValue | undefined {
@@ -188,12 +193,21 @@ function rawTemporal(raw: unknown, subtype: 'date' | 'time' | 'timestamp' | 'tim
   return { kind: 'temporal', subtype, value: raw }
 }
 
+/**
+ * JSON keeps the server's own text so a large integer never rounds through a JS number. Text
+ * arrives verbatim (after a validity check); a value pg already parsed is re-serialised.
+ */
 function rawJson(raw: unknown): CellValue | undefined {
   if (typeof raw === 'string') {
-    try { return { kind: 'json', value: JSON.parse(raw) as JsonValue } } catch { return undefined }
+    try { JSON.parse(raw); return { kind: 'json', raw } } catch { return undefined }
   }
-  if (typeof raw === 'number' || typeof raw === 'boolean') return { kind: 'json', value: raw }
-  if (raw !== null && typeof raw === 'object') return { kind: 'json', value: raw as JsonValue }
+  if (typeof raw === 'number' && !Number.isFinite(raw)) return undefined
+  if (typeof raw === 'number' || typeof raw === 'boolean' || (raw !== null && typeof raw === 'object')) {
+    try {
+      const text = JSON.stringify(raw)
+      return typeof text === 'string' ? { kind: 'json', raw: text } : undefined
+    } catch { return undefined }
+  }
   return undefined
 }
 
@@ -303,7 +317,7 @@ function decodeUnknownArray(items: readonly unknown[]): CellValue {
       if (item === null) return { kind: 'null' }
       if (Array.isArray(item)) return decodeUnknownArray(item)
       if (typeof item === 'boolean') return { kind: 'bool', value: item }
-      if (typeof item === 'number' && Number.isFinite(item)) return { kind: 'number', value: item }
+      if (typeof item === 'number') return numberCell(item)
       if (typeof item === 'bigint') return { kind: 'int64', value: item.toString() }
       if (typeof item === 'string') return { kind: 'text', value: item }
       if (item instanceof Uint8Array) return rawBytes(item)!
@@ -352,6 +366,8 @@ export function encodeCell(value: CellValue, column?: ColumnMetadata): unknown {
     case 'number':
       if (!Number.isFinite(value.value)) throw new TypeError('Cannot bind a non-finite number.')
       return value.value
+    // PostgreSQL reads the float8 spellings `NaN` / `Infinity` / `-Infinity` as text input.
+    case 'float-special': return value.value
     case 'int64':
       if (!/^-?\d+$/.test(value.value)) throw new TypeError(`Invalid int64 value: ${value.value}`)
       return value.value
@@ -361,7 +377,7 @@ export function encodeCell(value: CellValue, column?: ColumnMetadata): unknown {
     case 'text': return value.value
     case 'bytes': return Buffer.from(bytesFromBase64Cell(value))
     case 'temporal': return value.value
-    case 'json': return JSON.stringify(value.value)
+    case 'json': return value.raw
     case 'array': return pgArrayLiteralFromCells(value.value)
     case 'opaque': throw new TypeError(`Opaque values cannot be bound as parameters (${value.typeName}).`)
   }

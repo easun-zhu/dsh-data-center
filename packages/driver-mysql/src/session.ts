@@ -2,17 +2,17 @@
 import mysql from 'mysql2/promise'
 import type { Connection as MysqlConnection, ConnectionOptions } from 'mysql2/promise'
 import type {
-  ColumnMetadata, ContinueRequest, FeatureState, ForeignKeyInfo, IndexInfo,
-  NamespaceInfo, ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, ProbeResult, RowsChunk,
-  RoutineInfo, RoutineSource, RowIdentity, ServerSession, StatementOutcome, UniqueKeyCandidate,
+  CellValue, ColumnMetadata, ContinueRequest, FeatureState, ForeignKeyInfo, IndexColumn, IndexInfo, IsolationLevel,
+  NamespaceInfo, ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, ProbeResult, ResultSet, RoutineKind,
+  RowsChunk, RoutineInfo, RoutineSource, RowIdentity, ServerSession, StatementOutcome, UniqueKeyCandidate,
 } from '@dsh-data-center/driver-sdk/wire'
 import type {
-  CatalogFacet, ContinuationFacet, DriverSessionFacets, EditFacet, ExecuteRequest, PlannerFacet, SessionAdminFacet,
-  TransactionFacet,
+  CatalogFacet, CatalogObjectsOptions, CatalogRoutinesOptions, ContinuationFacet, DialectRuntime, DriverSessionFacets, EditFacet,
+  ExplainOptions, ExecuteRequest, PlannerFacet, SessionAdminFacet, SessionKillOptions, TransactionBeginOptions, TransactionFacet,
 } from '@dsh-data-center/driver-sdk/runtime'
 import { closeWithGrace, compareVersions, deriveFeatureStates, deriveRowIdentity, groupRows, raceAbort, sameStatement } from '@dsh-data-center/driver-sdk/runtime'
 import { columnsFromFields, decodeRows, isGeneratedExtra, logicalTypeForDataType, valueCodec, type FieldLike } from './codec.ts'
-import { buildEdit, quoteIdentifier } from './dialect.ts'
+import { buildEdit, dialectRuntime, quoteIdentifier } from './dialect.ts'
 import {
   DriverFault, cancelledFault, classifyMysqlError, errorCode, errorMessage, isConnectionFatal, isDriverError,
   isIntrospectionUnavailable, isUnsupportedPreparedError, isWrapRefusal,
@@ -20,7 +20,7 @@ import {
 import type { MysqlConnectConfig } from './config.ts'
 import { declaredFeatures } from './manifest.ts'
 import type { MysqlProductProfile } from './profiles.ts'
-import { isPaginateCandidate, isTruthyFlag, mysqlTransactionEffect, paginateRead } from './sql.ts'
+import { isPaginateCandidate, isTruthyFlag, leadingKeyword, mysqlTransactionEffect, paginateRead } from './sql.ts'
 import { planOutcomeFromAnalyzeText, planOutcomeFromText } from './planner.ts'
 
 type ObjectRow = Record<string, unknown>
@@ -33,7 +33,7 @@ interface CursorState {
   offset: number
 }
 
-interface HeaderLike { readonly affectedRows?: unknown; readonly insertId?: unknown }
+interface HeaderLike { readonly affectedRows?: unknown; readonly insertId?: unknown; readonly changedRows?: unknown }
 
 function plainRecord(value: unknown): ObjectRow | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as ObjectRow : undefined
@@ -65,6 +65,20 @@ export function stringEscapesFromSqlMode(sqlMode: string): 'backslash' | 'standa
   return modes.includes('NO_BACKSLASH_ESCAPES') ? 'standard' : 'backslash'
 }
 
+/** The leading keyword of a statement, upper-cased, as the synthesised server command tag. */
+function commandTagOf(sql: string): string {
+  return leadingKeyword(sql) ?? 'SELECT'
+}
+
+/** `SET TRANSACTION ISOLATION LEVEL` spellings of the canonical isolation levels MySQL supports. */
+const ISOLATION_SQL: Readonly<Partial<Record<IsolationLevel, string>>> = Object.freeze({
+  'read-uncommitted': 'READ UNCOMMITTED',
+  'read-committed': 'READ COMMITTED',
+  'repeatable-read': 'REPEATABLE READ',
+  'serializable': 'SERIALIZABLE',
+})
+
+/** `information_schema.STATISTICS` rows → indexes; `SEQ_IN_INDEX` is the column position (1-based). */
 export function foldIndexes(rows: readonly ObjectRow[]): IndexInfo[] {
   const indexes: IndexInfo[] = []
   for (const [name, parts] of groupRows(rows, (row) => String(row.name ?? ''))) {
@@ -76,9 +90,14 @@ export function foldIndexes(rows: readonly ObjectRow[]): IndexInfo[] {
     else if (upper.includes('SPATIAL') || upper.includes('RTREE')) kind = 'spatial'
     else if (Number(parts[0]?.nonUnique) === 0) kind = 'unique'
     else kind = 'nonUnique'
+    const columns: IndexColumn[] = []
+    parts.forEach((row, index) => {
+      const column = textField(row.expression) ?? textField(row.columnName)
+      // MySQL's STATISTICS declares no sort direction, so `direction` stays absent.
+      if (column !== undefined) columns.push({ name: column, position: numberOf(row.seq) ?? index + 1 })
+    })
     indexes.push({
-      name, kind,
-      columns: parts.flatMap((row) => textField(row.expression) ?? textField(row.columnName) ?? []),
+      name, kind, columns,
       ...(parts.some((row) => row.subPart !== null && row.subPart !== undefined) ? { partial: true } : {}),
       ...(method === '' ? {} : { method }),
     })
@@ -218,6 +237,8 @@ export class MysqlSession {
   readonly sessions: SessionAdminFacet
   readonly edit: EditFacet
   readonly facets: DriverSessionFacets
+  /** Session-bound dialect; MySQL's literal escaping is static, so every session shares one runtime. */
+  readonly dialect: DialectRuntime = dialectRuntime
 
   constructor(conn: MysqlConnection, config: MysqlConnectConfig, profile: MysqlProductProfile, connectionOptions: ConnectionOptions, deps: MysqlSessionDeps = {}) {
     this.#conn = conn
@@ -238,35 +259,37 @@ export class MysqlSession {
       close: async (): Promise<void> => { this.#cursor = undefined },
     }
     this.transaction = {
-      begin: async (signal: AbortSignal): Promise<void> => {
-        await this.#command('BEGIN', undefined, signal)
-        this.#manualInTransaction = true
+      begin: async (signal: AbortSignal, options?: TransactionBeginOptions): Promise<void> => {
+        await this.#begin(signal, options)
       },
-      commit: async (signal: AbortSignal): Promise<void> => {
+      commit: async (signal: AbortSignal): Promise<{ readonly commandTag: 'COMMIT' | 'ROLLBACK' }> => {
         await this.#command('COMMIT', undefined, signal)
         this.#manualInTransaction = false
+        return { commandTag: 'COMMIT' as const }
       },
       rollback: async (signal: AbortSignal): Promise<void> => {
         await this.#command('ROLLBACK', undefined, signal)
         this.#manualInTransaction = false
       },
-      inTransaction: async (): Promise<boolean> => this.#readInTransaction(),
+      status: async (): Promise<{ readonly open: boolean; readonly aborted: boolean }> => ({
+        open: await this.#readInTransaction(), aborted: false,
+      }),
     }
     this.catalog = {
       namespaces: async (signal) => this.#namespaces(signal),
-      objects: async (namespace, signal) => this.#objects(namespace, signal),
+      objects: async (namespace, options, signal) => this.#objects(namespace, options, signal),
       describe: async (ref, signal) => this.#describe(ref, signal),
       ddl: async (ref, signal) => this.#ddl(ref, signal),
-      routines: async (namespace, signal) => this.#routines(namespace, signal),
+      routines: async (namespace, options, signal) => this.#routines(namespace, options, signal),
       routineSource: async (ref, signal) => this.#routineSource(ref, signal),
-      search: async (text, namespace, limit, signal) => this.#search(text, namespace, limit, signal),
+      search: async (text, namespace, limit, options, signal) => this.#search(text, namespace, limit, options, signal),
     }
     this.planner = {
-      explain: async (sql, options) => this.#explain(sql, options.analyze, options.signal),
+      explain: async (sql, options) => this.#explain(sql, options),
     }
     this.sessions = {
       list: async (signal) => this.#listSessions(signal),
-      kill: async (id, signal) => this.#killSession(id, signal),
+      kill: async (id, options, signal) => this.#killSession(id, options, signal),
     }
     this.edit = {
       build: async (request) => buildEdit(request),
@@ -359,14 +382,46 @@ export class MysqlSession {
     else if (effect === 'end') this.#manualInTransaction = false
   }
 
-  #headerOutcome(result: unknown): StatementOutcome {
-    const header = (plainRecord(result) ?? {}) as HeaderLike
-    return {
-      columns: [], rows: [],
-      affectedRows: numberOf(header.affectedRows) ?? 0,
-      insertId: String(header.insertId ?? '0'),
-      hasMore: false, continuation: false,
+  /**
+   * Opens a transaction. An isolation level is set for the next transaction only (`SET TRANSACTION ISOLATION
+   * LEVEL`), which is exactly the one `BEGIN` starts; `readOnly` uses `START TRANSACTION READ ONLY`. The
+   * levels are the manifest's declared ones; anything else is refused as unsupported.
+   */
+  async #begin(signal: AbortSignal, options: TransactionBeginOptions | undefined): Promise<void> {
+    const isolation = options?.isolation
+    if (isolation !== undefined) {
+      const level = ISOLATION_SQL[isolation]
+      if (level === undefined) {
+        throw new DriverFault('unsupported', `MySQL has no isolation level "${isolation}".`, { driverCode: 'DC_ISOLATION_UNSUPPORTED', featureId: 'transaction.managed' })
+      }
+      await this.#command(`SET TRANSACTION ISOLATION LEVEL ${level}`, undefined, signal)
     }
+    if (options?.readOnly === true) await this.#command('START TRANSACTION READ ONLY', undefined, signal)
+    else await this.#command('BEGIN', undefined, signal)
+    this.#manualInTransaction = true
+  }
+
+  /** A statement without a result set: the synthesised command tag and the server's counters. */
+  #statusOutcome(sql: string, result: unknown): ResultSet {
+    const header = (plainRecord(result) ?? {}) as HeaderLike
+    const affectedRows = Math.max(0, Math.trunc(numberOf(header.affectedRows) ?? 0))
+    const changedRows = numberOf(header.changedRows)
+    const insertId = header.insertId
+    const insertIdText = insertId === undefined || insertId === null ? undefined : String(insertId)
+    return {
+      kind: 'status',
+      commandTag: commandTagOf(sql),
+      affectedRows,
+      ...(changedRows === undefined || changedRows < 0 ? {} : { changedRows: Math.trunc(changedRows) }),
+      // Only an AUTO_INCREMENT insert reports one; `0` means none.
+      ...(insertIdText === undefined || insertIdText === '0' ? {} : { insertId: insertIdText }),
+      warnings: [],
+    }
+  }
+
+  /** A read's page. `hasMore` is the data fact that the server has unfetched rows (the cursor is a separate, continuable-only concern). */
+  #rowsOutcome(sql: string, columns: readonly ColumnMetadata[], rows: readonly (readonly CellValue[])[], hasMore: boolean): ResultSet {
+    return { kind: 'rows', columns, rows, hasMore, commandTag: commandTagOf(sql), warnings: [] }
   }
 
   /**
@@ -415,28 +470,26 @@ export class MysqlSession {
         const [raw, fields] = result
         if (!Array.isArray(raw)) {
           this.#applyManualTransaction(request.sql)
-          return this.#headerOutcome(raw)
+          return { results: [this.#statusOutcome(request.sql, raw)] }
         }
         const columns = columnsFromFields(fields)
         const rawRows = raw as unknown[]
+        // The LIMIT+1 probe: a row beyond the page means the server still has rows. `hasMore` reports that
+        // data fact whatever the caller asked for; only a continuable run keeps the offset cursor for `fetch`.
         const hasMore = rawRows.length > maxRows
         const pageRows = hasMore ? rawRows.slice(0, maxRows) : rawRows
         const rows = decodeRows(pageRows, columns)
-        let continuation = false
-        if (hasMore && request.continuable) {
-          this.#cursor = { sql: request.sql, columns, offset: offset + rows.length }
-          continuation = true
-        }
+        if (hasMore && request.continuable) this.#cursor = { sql: request.sql, columns, offset: offset + rows.length }
         this.#applyManualTransaction(request.sql)
-        return { columns, rows, hasMore, continuation }
+        return { results: [this.#rowsOutcome(request.sql, columns, rows, hasMore)] }
       }
     }
 
     const [raw, fields] = await this.#invoke(request.sql, values, true, request.signal)
     this.#applyManualTransaction(request.sql)
-    if (!Array.isArray(raw)) return this.#headerOutcome(raw)
+    if (!Array.isArray(raw)) return { results: [this.#statusOutcome(request.sql, raw)] }
     const columns = columnsFromFields(fields)
-    return { columns, rows: decodeRows(raw as unknown[], columns), hasMore: false, continuation: false }
+    return { results: [this.#rowsOutcome(request.sql, columns, decodeRows(raw as unknown[], columns), false)] }
   }
 
   async #fetch(request: ContinueRequest): Promise<RowsChunk> {
@@ -675,25 +728,28 @@ export class MysqlSession {
     const rows = await this.#rows('SELECT SCHEMA_NAME AS name FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME', undefined, signal)
     return rows.map((row) => {
       const name = String(row.name)
-      return this.#defaultDatabase === name ? { name, isDefault: true } : { name }
+      return this.#defaultDatabase === name ? { path: [name], isDefault: true } : { path: [name] }
     })
   }
 
-  async #objects(namespace: readonly string[], signal: AbortSignal): Promise<ObjectInfo[]> {
+  async #objects(namespace: readonly string[], options: CatalogObjectsOptions, signal: AbortSignal): Promise<ObjectInfo[]> {
     const database = this.#databaseFor(namespace)
     const rows = await this.#rows(
       'SELECT TABLE_NAME AS name, TABLE_TYPE AS type, TABLE_ROWS AS rowsEstimate, TABLE_COMMENT AS comment '
       + 'FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME',
       [database], signal,
     )
-    return rows.map((row) => {
+    return rows.flatMap((row) => {
       const comment = row.comment === null || row.comment === undefined ? '' : String(row.comment)
       const estimate = row.rowsEstimate === null || row.rowsEstimate === undefined ? undefined : Number(row.rowsEstimate)
-      return {
-        name: String(row.name), kind: objectKindOf(String(row.type ?? '')), schema: database,
+      const kind = objectKindOf(String(row.type ?? ''))
+      // MySQL's catalog has tables and views only; a `kinds` filter that names neither yields nothing.
+      if (options.kinds !== undefined && !options.kinds.includes(kind)) return []
+      return [{
+        name: String(row.name), kind, schema: database,
         ...(comment === '' ? {} : { comment }),
         ...(estimate !== undefined && Number.isFinite(estimate) && estimate >= 0 ? { rowsEstimate: estimate } : {}),
-      }
+      }]
     })
   }
 
@@ -758,6 +814,8 @@ export class MysqlSession {
       ref: { namespace: [database], name, kind },
       kind, columns, indexes, foreignKeys, rowIdentity,
       ...(rowIdentityCandidates.length === 0 ? {} : { rowIdentityCandidates }),
+      // CHECK constraints (8.0.16+ CHECK_CONSTRAINTS) and triggers are not read yet; empty when none or unqueried.
+      checkConstraints: [], triggers: [],
       ...(comment === undefined ? {} : { comment }),
     }
   }
@@ -779,17 +837,18 @@ export class MysqlSession {
     return ddl
   }
 
-  async #routines(namespace: readonly string[], signal: AbortSignal): Promise<RoutineInfo[]> {
+  async #routines(namespace: readonly string[], options: CatalogRoutinesOptions, signal: AbortSignal): Promise<RoutineInfo[]> {
     const database = this.#databaseFor(namespace)
     const rows = await this.#rows(
       'SELECT ROUTINE_NAME AS name, ROUTINE_TYPE AS type FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? ORDER BY ROUTINE_TYPE, ROUTINE_NAME',
       [database], signal,
     )
-    return rows.map((row) => ({
-      namespace: [database],
-      name: String(row.name),
-      kind: String(row.type ?? '').toUpperCase() === 'PROCEDURE' ? 'procedure' as const : 'function' as const,
-    }))
+    return rows.flatMap((row): RoutineInfo[] => {
+      const kind: RoutineKind = String(row.type ?? '').toUpperCase() === 'PROCEDURE' ? 'procedure' : 'function'
+      // MySQL has procedures and functions only; packages are refused by the filter, never invented.
+      if (options.kinds !== undefined && !options.kinds.includes(kind)) return []
+      return [{ namespace: [database], name: String(row.name), kind }]
+    })
   }
 
   async #routineSource(ref: ObjectRef, signal: AbortSignal): Promise<RoutineSource> {
@@ -815,10 +874,11 @@ export class MysqlSession {
     return { ref: { namespace: [database], name: ref.name, kind }, source }
   }
 
-  async #search(text: string, namespace: readonly string[] | undefined, limit: number, signal: AbortSignal): Promise<ObjectInfo[]> {
+  async #search(text: string, namespace: readonly string[] | undefined, limit: number, options: CatalogObjectsOptions, signal: AbortSignal): Promise<ObjectInfo[]> {
     this.#assertOpen()
     const max = intLimit(limit, 0)
     if (max === 0) return []
+    const kinds = options.kinds
     const pattern = likePattern(text)
     const database = namespace !== undefined && namespace.length > 0 ? this.#databaseFor(namespace) : undefined
     const predicate = (column: string): { sql: string; values: unknown[] } => database === undefined
@@ -839,7 +899,9 @@ export class MysqlSession {
       const values = withRoutines ? [...tableValues, ...routineValues, max] : [...tableValues, max]
       return await this.#rows(sql, values, signal)
     }
-    const includeRoutines = this.#routinesAvailable !== false
+    // Routines are only worth asking for when the filter admits them.
+    const routinesWanted = kinds === undefined || kinds.includes('procedure') || kinds.includes('function')
+    const includeRoutines = routinesWanted && this.#routinesAvailable !== false
     let rows: ObjectRow[]
     try {
       rows = await run(includeRoutines)
@@ -848,11 +910,11 @@ export class MysqlSession {
       this.#routinesAvailable = false
       rows = await run(false)
     }
-    return rows.map((row) => ({
-      name: String(row.name),
-      kind: searchKindOf(String(row.kind ?? '')),
-      schema: String(row.schemaName ?? ''),
-    }))
+    return rows.flatMap((row) => {
+      const kind = searchKindOf(String(row.kind ?? ''))
+      if (kinds !== undefined && !kinds.includes(kind)) return []
+      return [{ name: String(row.name), kind, schema: String(row.schemaName ?? '') }]
+    })
   }
 
   async #planText(sql: string, signal: AbortSignal): Promise<string> {
@@ -867,9 +929,20 @@ export class MysqlSession {
     return lines.join('\n')
   }
 
-  async #explain(sql: string, analyze: boolean, signal: AbortSignal): Promise<PlanOutcome> {
+  /**
+   * `EXPLAIN [FORMAT=JSON]` for the estimated plan and `EXPLAIN ANALYZE` for the measured one. MySQL has no
+   * EXPLAIN with binds and no planner flags, so `params`, `verbose`, `buffers`, `costs` and `timeoutMs` are
+   * not honoured here; the statement is explained as written.
+   */
+  async #explain(sql: string, options: ExplainOptions): Promise<PlanOutcome> {
     this.#assertOpen()
-    if (analyze) {
+    void options.params
+    void options.verbose
+    void options.buffers
+    void options.costs
+    void options.timeoutMs
+    const signal = options.signal
+    if (options.analyze) {
       const text = await this.#planText(`EXPLAIN ANALYZE ${sql}`, signal)
       return planOutcomeFromAnalyzeText(text)
     }
@@ -903,7 +976,15 @@ export class MysqlSession {
     })
   }
 
-  async #killSession(id: string | number, signal: AbortSignal): Promise<void> {
+  /**
+   * `terminate` ends the session from a second connection (`KILL <id>` is `KILL CONNECTION`). `cancel`
+   * (`KILL QUERY`) is not offered through session administration yet and refuses as `unsupported` with the
+   * feature id; statement-level `cancel()` has its own, statement-verified path.
+   */
+  async #killSession(id: string | number, options: SessionKillOptions, signal: AbortSignal): Promise<void> {
+    if (options.mode !== 'terminate') {
+      throw new DriverFault('unsupported', `MySQL session administration cannot "${options.mode}" a session; only "terminate" is available.`, { featureId: 'session.kill' })
+    }
     this.#assertOpen()
     const numericId = typeof id === 'number' ? id : (/^\d+$/.test(id.trim()) ? Number(id.trim()) : NaN)
     if (!Number.isSafeInteger(numericId) || numericId <= 0) {

@@ -8,7 +8,7 @@ const connection = (id: string): ConnectionView => ({
   id: id as ConnectionView['id'], name: `连接 ${id}`, driverId: 'drv', productId: 'prod', options: {}, secretStatus: [], readOnly: false, color: 'neutral',
   revision: 1, createdAt: 0, updatedAt: 0, driverInstalled: true,
 })
-const EMPTY_DRIVERS = { apiVersion: 2 as const, packs: [] }
+const EMPTY_DRIVERS = { apiVersion: 3 as const, packs: [] }
 
 test('catalogProblemOf: a snapshot error is a warning only while the connection is connected, and invalidate() forgets it', async () => {
   const a = connection('a')

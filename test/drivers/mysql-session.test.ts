@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { columnsOf } from '@dsh-data-center/driver-sdk/wire'
 import type { FieldLike } from '../../packages/driver-mysql/src/codec.ts'
 import type { MysqlConnectConfig } from '../../packages/driver-mysql/src/config.ts'
+import { dialectRuntime } from '../../packages/driver-mysql/src/dialect.ts'
 import { DriverFault } from '../../packages/driver-mysql/src/errors.ts'
 import { MYSQL_PROFILES } from '../../packages/driver-mysql/src/profiles.ts'
-import { MysqlSession } from '../../packages/driver-mysql/src/session.ts'
+import { createProductRuntime } from '../../packages/driver-mysql/src/runtime.ts'
+import { foldIndexes, MysqlSession } from '../../packages/driver-mysql/src/session.ts'
 import { isDriverError } from '@dsh-data-center/driver-sdk/runtime'
 
 interface ExecOptions { sql: string; values?: unknown[]; rowsAsArray?: boolean }
@@ -66,11 +69,17 @@ test('session execute: SELECT is wrapped with LIMIT+1, capped, and continues by 
   const fake = new FakeMysql(pagedResponder([1, 2, 3, 4, 5]))
   const session = sessionWith(fake)
   const signal = new AbortController().signal
-  const first = await session.execute({ sql: 'SELECT * FROM t', maxRows: 2, fetchSize: 2, offset: 0, continuable: true, signal })
+  const outcome = await session.execute({ sql: 'SELECT * FROM t', maxRows: 2, fetchSize: 2, offset: 0, continuable: true, signal })
+  assert.equal(outcome.results.length, 1)
+  const first = outcome.results[0]!
+  assert.equal(first.kind, 'rows')
+  if (first.kind !== 'rows') return
   assert.equal(first.columns.length, 1)
   assert.deepEqual(first.rows.map((row) => row[0]), [{ kind: 'int64', value: '1' }, { kind: 'int64', value: '2' }])
+  // `hasMore` is the data fact that the server has unfetched rows (here: the LIMIT+1 probe saw a third row).
   assert.equal(first.hasMore, true)
-  assert.equal(first.continuation, true)
+  assert.equal(first.commandTag, 'SELECT')
+  assert.deepEqual(first.warnings, [])
   assert.equal(fake.calls[0]?.sql, 'SELECT * FROM (SELECT * FROM t) AS `dc_page` LIMIT 3 OFFSET 0')
   assert.equal(fake.calls[0]?.rowsAsArray, true)
 
@@ -133,22 +142,32 @@ test('session catalog: a missing object is a data error (not-found), never a ses
   )
 })
 
-test('session execute: non-continuable reads cap rows but leave no cursor; non-SELECT and parameterised SQL run directly', async () => {
+test('session execute: a truncated non-continuable read reports hasMore as a data fact but keeps no cursor; non-SELECT and parameterised SQL run directly; DML is a status result', async () => {
   const fake = new FakeMysql(pagedResponder([1, 2, 3, 4, 5]))
   const session = sessionWith(fake)
   const signal = new AbortController().signal
   const capped = await session.execute({ sql: 'SELECT * FROM t', maxRows: 2, fetchSize: 2, offset: 0, continuable: false, signal })
-  assert.equal(capped.rows.length, 2)
-  assert.equal(capped.hasMore, true)
-  assert.equal(capped.continuation, false)
+  const cappedRows = capped.results[0]!
+  assert.equal(cappedRows.kind, 'rows')
+  if (cappedRows.kind === 'rows') {
+    assert.equal(cappedRows.rows.length, 2)
+    // The LIMIT+1 probe saw a third row: the server has more. That fact is reported regardless of
+    // `continuable`, so the Host can mark the run as truncated by the statement limit.
+    assert.equal(cappedRows.hasMore, true)
+  }
+  // But no cursor was opened for a non-continuable run, so there is nothing to continue.
   await assert.rejects(session.continuation!.fetch({ maxRows: 2, fetchSize: 2, signal }), (error: unknown) => error instanceof DriverFault && error.kind === 'unsupported')
 
   fake.calls = []
   const show = await session.execute({ sql: 'SHOW TABLES', maxRows: 1, fetchSize: 1, offset: 0, continuable: true, signal })
   assert.equal(fake.calls[0]?.sql, 'SHOW TABLES')
-  assert.equal(show.rows.length, 3)
-  assert.equal(show.hasMore, false)
-  assert.equal(show.continuation, false)
+  const showResult = show.results[0]!
+  assert.equal(showResult.kind, 'rows')
+  if (showResult.kind === 'rows') {
+    assert.equal(showResult.rows.length, 3)
+    assert.equal(showResult.hasMore, false)
+    assert.equal(showResult.commandTag, 'SHOW')
+  }
 
   fake.calls = []
   const parameterised = await session.execute({
@@ -156,18 +175,34 @@ test('session execute: non-continuable reads cap rows but leave no cursor; non-S
   })
   assert.equal(fake.calls[0]?.sql, 'SELECT ? AS x')
   assert.deepEqual(fake.calls[0]?.values, ['5'])
-  assert.equal(parameterised.rows.length, 1)
-  assert.equal(parameterised.hasMore, false)
-  assert.equal(parameterised.continuation, false)
+  const parameterisedResult = parameterised.results[0]!
+  assert.equal(parameterisedResult.kind, 'rows')
+  if (parameterisedResult.kind === 'rows') {
+    assert.equal(parameterisedResult.rows.length, 1)
+    assert.equal(parameterisedResult.hasMore, false)
+  }
 
   fake.calls = []
   const dml = await session.execute({ sql: 'UPDATE t SET x = 1', maxRows: 100, fetchSize: 100, offset: 0, continuable: true, signal })
   assert.equal(fake.calls[0]?.sql, 'UPDATE t SET x = 1')
-  assert.equal(dml.affectedRows, 3)
-  assert.equal(dml.insertId, '0')
-  assert.deepEqual(dml.columns, [])
-  assert.deepEqual(dml.rows, [])
-  assert.equal(dml.hasMore, false)
+  assert.equal(dml.results.length, 1)
+  // No columns: the statement's status with the synthesised tag and the server's matched-row count.
+  assert.deepEqual(dml.results[0], { kind: 'status', commandTag: 'UPDATE', affectedRows: 3, warnings: [] })
+  assert.equal('columns' in dml.results[0]!, false, 'a status result carries no columns or rows')
+})
+
+test('session execute: an insert reports the AUTO_INCREMENT id; an insert without one reports no id', async () => {
+  const fake = new FakeMysql((options) => {
+    if (options.sql === 'INSERT INTO t (a) VALUES (1)') return [{ affectedRows: 1, insertId: 42, changedRows: 1 }, undefined]
+    if (options.sql === 'INSERT INTO t (a) VALUES (NULL)') return [{ affectedRows: 1, insertId: 0, changedRows: 1 }, undefined]
+    return [[], []]
+  })
+  const session = sessionWith(fake)
+  const signal = new AbortController().signal
+  const withId = await session.execute({ sql: 'INSERT INTO t (a) VALUES (1)', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal })
+  assert.deepEqual(withId.results[0], { kind: 'status', commandTag: 'INSERT', affectedRows: 1, changedRows: 1, insertId: '42', warnings: [] })
+  const withoutId = await session.execute({ sql: 'INSERT INTO t (a) VALUES (NULL)', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal })
+  assert.deepEqual(withoutId.results[0], { kind: 'status', commandTag: 'INSERT', affectedRows: 1, changedRows: 1, warnings: [] })
 })
 
 test('session execute: a new statement discards the previous cursor; wrap refusals fall back to the original SQL', async () => {
@@ -184,18 +219,23 @@ test('session execute: a new statement discards the previous cursor; wrap refusa
   const session = sessionWith(fake)
   const signal = new AbortController().signal
   const first = await session.execute({ sql: 'SELECT * FROM t', maxRows: 2, fetchSize: 2, offset: 0, continuable: true, signal })
-  assert.equal(first.continuation, true)
+  const firstResult = first.results[0]!
+  assert.equal(firstResult.kind === 'rows' && firstResult.hasMore, true)
   await session.execute({ sql: 'SELECT 1', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal })
   await assert.rejects(session.continuation!.fetch({ maxRows: 2, fetchSize: 2, signal }), (error: unknown) => error instanceof DriverFault && error.kind === 'unsupported')
 
   refuseWrapped = true
   const fallback = await session.execute({ sql: 'SELECT * FROM t', maxRows: 2, fetchSize: 2, offset: 0, continuable: true, signal })
-  assert.equal(fallback.rows.length, 5)
-  assert.equal(fallback.hasMore, false)
-  assert.equal(fallback.continuation, false)
+  const fallbackResult = fallback.results[0]!
+  assert.equal(fallbackResult.kind, 'rows')
+  if (fallbackResult.kind === 'rows') {
+    // Uncapped by the wrapper's refusal: every row arrives and there is nothing left to continue.
+    assert.equal(fallbackResult.rows.length, 5)
+    assert.equal(fallbackResult.hasMore, false)
+  }
 })
 
-test('session transactions: in_transaction asks the server and falls back to maintained manual state', async () => {
+test('session transactions: status() asks the server and falls back to maintained manual state; MySQL never aborts', async () => {
   let serverState: number | undefined = 0
   const fake = new FakeMysql((options) => {
     const sql = options.sql
@@ -209,22 +249,52 @@ test('session transactions: in_transaction asks the server and falls back to mai
   })
   const session = sessionWith(fake)
   const signal = new AbortController().signal
-  assert.equal(await session.transaction!.inTransaction(), false)
+  assert.deepEqual(await session.transaction!.status(), { open: false, aborted: false })
   await session.transaction!.begin(signal)
-  assert.equal(await session.transaction!.inTransaction(), true)
-  await session.transaction!.commit(signal)
-  assert.equal(await session.transaction!.inTransaction(), false)
+  assert.deepEqual(await session.transaction!.status(), { open: true, aborted: false })
+  assert.deepEqual(await session.transaction!.commit(signal), { commandTag: 'COMMIT' })
+  assert.deepEqual(await session.transaction!.status(), { open: false, aborted: false })
 
   serverState = undefined
   // Force the manual fallback for a new statement on the same connection.
   await session.execute({ sql: 'SELECT 1', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal: new AbortController().signal })
   await session.transaction!.begin(signal)
-  assert.equal(await session.transaction!.inTransaction(), true)
+  assert.deepEqual(await session.transaction!.status(), { open: true, aborted: false })
   await session.execute({ sql: 'CREATE TABLE t2 (id int)', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal: new AbortController().signal })
-  assert.equal(await session.transaction!.inTransaction(), false)
+  assert.deepEqual(await session.transaction!.status(), { open: false, aborted: false })
   await session.transaction!.begin(signal)
   await session.transaction!.rollback(signal)
-  assert.equal(await session.transaction!.inTransaction(), false)
+  assert.deepEqual(await session.transaction!.status(), { open: false, aborted: false })
+})
+
+test('session transactions: begin honours the declared isolation levels and read-only; an undeclared level is unsupported', async () => {
+  const fake = new FakeMysql(() => [[], []])
+  const session = sessionWith(fake)
+  const signal = new AbortController().signal
+  const sqls = (): string[] => fake.calls.map((call) => call.sql)
+
+  await session.transaction!.begin(signal)
+  assert.deepEqual(sqls(), ['BEGIN'], 'no options: a plain BEGIN')
+
+  fake.calls = []
+  await session.transaction!.begin(signal, { isolation: 'serializable' })
+  // `SET TRANSACTION ISOLATION LEVEL` scopes to the next transaction, which is the BEGIN that follows.
+  assert.deepEqual(sqls(), ['SET TRANSACTION ISOLATION LEVEL SERIALIZABLE', 'BEGIN'])
+
+  fake.calls = []
+  await session.transaction!.begin(signal, { readOnly: true, immediate: true })
+  assert.deepEqual(sqls(), ['START TRANSACTION READ ONLY'], '`immediate` is not a MySQL concept and is ignored')
+
+  fake.calls = []
+  await session.transaction!.begin(signal, { isolation: 'read-committed', readOnly: true })
+  assert.deepEqual(sqls(), ['SET TRANSACTION ISOLATION LEVEL READ COMMITTED', 'START TRANSACTION READ ONLY'])
+
+  fake.calls = []
+  await assert.rejects(
+    session.transaction!.begin(signal, { isolation: 'snapshot' }),
+    (error: unknown) => isDriverError(error) && error.kind === 'unsupported' && error.featureId === 'transaction.managed',
+  )
+  assert.deepEqual(sqls(), [], 'an unsupported level starts nothing')
 })
 
 test('session catalog: describe builds columns, indexes, foreign keys and row identity from information_schema', async () => {
@@ -264,15 +334,85 @@ test('session catalog: describe builds columns, indexes, foreign keys and row id
     ['doc', 'json', true, true, false, false],
   ])
   assert.deepEqual(described.indexes.map((index) => [index.name, index.kind, index.columns]), [
-    ['PRIMARY', 'primary', ['id']],
-    ['idx_doc', 'nonUnique', ['doc']],
-    ['uq_code', 'unique', ['code']],
+    ['PRIMARY', 'primary', [{ name: 'id', position: 1 }]],
+    ['idx_doc', 'nonUnique', [{ name: 'doc', position: 1 }]],
+    ['uq_code', 'unique', [{ name: 'code', position: 1 }]],
   ])
+  // The plain names in key order, as the row-identity rules consume them.
+  assert.deepEqual(described.indexes.map((index) => columnsOf(index)), [['id'], ['doc'], ['code']])
   assert.deepEqual(described.foreignKeys, [{
     name: 'fk_parent', columns: ['id'], references: { namespace: ['shop'], table: 'parents', columns: ['id'] },
   }])
   assert.deepEqual(described.rowIdentity, { columns: ['id'], kind: 'primary-key' })
   assert.deepEqual(described.rowIdentityCandidates, [{ index: 'uq_code', columns: ['code'] }])
+  // CHECK constraints and triggers are not read yet; the arrays are present and empty.
+  assert.deepEqual(described.checkConstraints, [])
+  assert.deepEqual(described.triggers, [])
+  assert.deepEqual(described.ref, { namespace: ['shop'], name: 'items', kind: 'table' })
+})
+
+test('session catalog: a multi-column index keeps the server\'s SEQ_IN_INDEX order and a functional index uses its expression', () => {
+  // Rows arrive as information_schema orders them: by INDEX_NAME, then SEQ_IN_INDEX.
+  const indexes = foldIndexes([
+    { name: 'PRIMARY', nonUnique: 0, seq: 1, columnName: 'a', indexType: 'BTREE', subPart: null },
+    { name: 'PRIMARY', nonUnique: 0, seq: 2, columnName: 'b', indexType: 'BTREE', subPart: null },
+    { name: 'idx_expr', nonUnique: 1, seq: 1, columnName: null, expression: '(`x` + 1)', indexType: 'BTREE', subPart: null },
+    { name: 'idx_prefix', nonUnique: 1, seq: 1, columnName: 'code', indexType: 'BTREE', subPart: 8 },
+  ])
+  assert.deepEqual(indexes.map((index) => [index.name, index.columns, index.partial]), [
+    ['PRIMARY', [{ name: 'a', position: 1 }, { name: 'b', position: 2 }], undefined],
+    ['idx_expr', [{ name: '(`x` + 1)', position: 1 }], undefined],
+    ['idx_prefix', [{ name: 'code', position: 1 }], true],
+  ])
+})
+
+test('session catalog: namespaces are one-level paths with the default database marked', async () => {
+  const fake = new FakeMysql((options) => (options.sql.includes('information_schema.SCHEMATA') ? [[{ name: 'mysql' }, { name: 'shop' }], []] : [[], []]))
+  const signal = new AbortController().signal
+  assert.deepEqual(await sessionWith(fake).catalog!.namespaces(signal), [{ path: ['mysql'] }, { path: ['shop'] }])
+  const withDefault = sessionWith(fake, { ...CONFIG, database: 'shop' })
+  assert.deepEqual(await withDefault.catalog!.namespaces(signal), [{ path: ['mysql'] }, { path: ['shop'], isDefault: true }])
+})
+
+test('session catalog: objects, routines and search honour the kinds filter without inventing kinds', async () => {
+  const fake = new FakeMysql((options) => {
+    const sql = options.sql
+    // Search rows carry `kind`; the procedure row only exists when the ROUTINES half of the UNION ran.
+    if (sql.startsWith('SELECT TABLE_SCHEMA AS schemaName')) {
+      const found: Record<string, unknown>[] = [{ schemaName: 'shop', name: 'alpha', kind: 'table' }]
+      return [sql.includes('UNION ALL') ? [...found, { schemaName: 'shop', name: 'gamma', kind: 'procedure' }] : found, []]
+    }
+    if (sql.includes('FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?')) {
+      return [[
+        { name: 'alpha', type: 'BASE TABLE', rowsEstimate: '120', comment: 'a table' },
+        { name: 'beta', type: 'VIEW', rowsEstimate: null, comment: '' },
+      ], []]
+    }
+    if (sql.includes('FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ?')) {
+      return [[{ name: 'gamma', type: 'PROCEDURE' }, { name: 'delta', type: 'FUNCTION' }], []]
+    }
+    return [[], []]
+  })
+  const session = sessionWith(fake)
+  const signal = new AbortController().signal
+
+  const all = await session.catalog!.objects(['shop'], {}, signal)
+  assert.deepEqual(all.map((object) => [object.name, object.kind, object.schema]), [['alpha', 'table', 'shop'], ['beta', 'view', 'shop']])
+  assert.equal(all[0]?.rowsEstimate, 120)
+  assert.equal(all[0]?.comment, 'a table')
+  assert.deepEqual((await session.catalog!.objects(['shop'], { kinds: ['view'] }, signal)).map((object) => object.name), ['beta'])
+  assert.deepEqual(await session.catalog!.objects(['shop'], { kinds: ['sequence', 'trigger'] }, signal), [])
+
+  const routines = await session.catalog!.routines!(['shop'], {}, signal)
+  assert.deepEqual(routines, [{ namespace: ['shop'], name: 'gamma', kind: 'procedure' }, { namespace: ['shop'], name: 'delta', kind: 'function' }])
+  assert.deepEqual((await session.catalog!.routines!(['shop'], { kinds: ['function'] }, signal)).map((routine) => routine.name), ['delta'])
+  assert.deepEqual(await session.catalog!.routines!(['shop'], { kinds: ['package'] }, signal), [])
+
+  assert.deepEqual((await session.catalog!.search!('a', ['shop'], 10, {}, signal)).map((object) => [object.name, object.kind]), [['alpha', 'table'], ['gamma', 'procedure']])
+  fake.calls = []
+  const tablesOnly = await session.catalog!.search!('a', ['shop'], 10, { kinds: ['table'] }, signal)
+  assert.deepEqual(tablesOnly.map((object) => object.name), ['alpha'])
+  assert.ok(fake.calls.every((call) => !call.sql!.includes('UNION ALL')), 'a filter without routine kinds never asks information_schema.ROUTINES')
 })
 
 test('session sessions admin lists PROCESSLIST, marks self and refuses to kill its own thread', async () => {
@@ -289,7 +429,8 @@ test('session sessions admin lists PROCESSLIST, marks self and refuses to kill i
     return [[], []]
   })
   const session = sessionWith(fake)
-  const sessions = await session.sessions!.list(new AbortController().signal)
+  const signal = new AbortController().signal
+  const sessions = await session.sessions!.list(signal)
   assert.equal(sessions.length, 2)
   assert.equal(sessions[0]?.id, 77)
   assert.equal(sessions[0]?.self, true)
@@ -297,8 +438,13 @@ test('session sessions admin lists PROCESSLIST, marks self and refuses to kill i
   assert.equal(sessions[0]?.statement, null)
   assert.equal(sessions[1]?.self, undefined)
   assert.equal(sessions[1]?.namespace, null)
-  await assert.rejects(session.sessions!.kill(77, new AbortController().signal), (error: unknown) => error instanceof DriverFault && error.kind === 'permission')
-  await assert.rejects(session.sessions!.kill('not-an-id', new AbortController().signal), (error: unknown) => error instanceof DriverFault && error.kind === 'protocol')
+  await assert.rejects(session.sessions!.kill(77, { mode: 'terminate' }, signal), (error: unknown) => error instanceof DriverFault && error.kind === 'permission')
+  await assert.rejects(session.sessions!.kill('not-an-id', { mode: 'terminate' }, signal), (error: unknown) => error instanceof DriverFault && error.kind === 'protocol')
+  // The `cancel` mode is not declared (KILL QUERY through administration is a later step): unsupported, with the feature id.
+  await assert.rejects(
+    session.sessions!.kill(88, { mode: 'cancel' }, signal),
+    (error: unknown) => isDriverError(error) && error.kind === 'unsupported' && error.featureId === 'session.kill',
+  )
 })
 
 /** A killer connection whose PROCESSLIST answer is scripted; records every KILL it is asked for. */
@@ -322,6 +468,26 @@ function sessionWithKiller(fake: FakeMysql, killer: FakeKiller, beforeConnect?: 
     createSecondary: async () => { if (beforeConnect !== undefined) await beforeConnect; return killer as never },
   })
 }
+
+test('session: the dialect is session-bound (the runtime no longer carries one)', () => {
+  const session = sessionWith(new FakeMysql())
+  assert.equal(session.dialect, dialectRuntime)
+  assert.equal(typeof session.dialect.paginateRead, 'function')
+  assert.equal('dialect' in createProductRuntime(MYSQL_PROFILES.mysql), false)
+})
+
+test('session sessions admin: terminate ends another session through a secondary connection and closes it', async () => {
+  const signal = new AbortController().signal
+  const killer = new FakeKiller()
+  const session = sessionWithKiller(new FakeMysql(), killer)
+  await session.sessions!.kill(88, { mode: 'terminate' }, signal)
+  // `KILL <id>` is `KILL CONNECTION`; the killer connection is closed gracefully afterwards.
+  assert.deepEqual(killer.kills, ['KILL 88'])
+  assert.equal(killer.ended, 1)
+  assert.equal(killer.destroyed, 0)
+  await session.sessions!.kill('  88 ', { mode: 'terminate' }, signal)
+  assert.deepEqual(killer.kills, ['KILL 88', 'KILL 88'])
+})
 
 function slowSession(): { fake: FakeMysql; release: () => void } {
   let release!: () => void

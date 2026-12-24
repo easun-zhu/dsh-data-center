@@ -137,7 +137,6 @@ function createRuntime(profile: OracleProfile, deps: OracleRuntimeDeps): Product
         throw error
       }
     },
-    dialect: oracleDialect,
     valueCodec: oracleValueCodec,
     classifyError: classifyOracleError,
   }

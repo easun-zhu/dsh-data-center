@@ -29,8 +29,9 @@ test('阶段 F：a brand-new third-party DriverPack works through DriverCatalog.
       const probe = await session.probe(signal)
       assert.equal(typeof probe.serverVersion, 'string')
       const outcome = await session.execute({ sql: 'SELECT ONE', maxRows: 10, fetchSize: 10, offset: 0, continuable: false, signal })
-      assert.equal(outcome.rows.length, 1)
-      assert.equal(outcome.columns.length, 1)
+      const first = outcome.results[0]!
+      assert.equal(first.kind === 'rows' ? first.rows.length : 0, 1)
+      assert.equal(first.kind === 'rows' ? first.columns.length : 0, 1)
     } finally { await session.close() }
   } finally { await unregister() }
   assert.equal(catalog.list().packs.some((pack) => pack.id === 'proto-driver'), false, 'unregister removes it again')

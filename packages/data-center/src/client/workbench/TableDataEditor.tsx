@@ -25,7 +25,7 @@ function cellEq(left: CellValue | undefined, right: CellValue | undefined): bool
   return left === right || (left !== undefined && right !== undefined && compareCells(left, right) === 0)
 }
 function cellText(cell: CellValue | undefined): string { return cell === undefined ? '' : cell.kind === 'null' ? 'NULL' : displayValue(cell) }
-function inputText(cell: CellValue | undefined): string { return cell === undefined ? '' : cell.kind === 'null' ? 'NULL' : cell.kind === 'json' ? JSON.stringify(cell.value) : cell.kind === 'array' ? JSON.stringify(cell.value) : displayValue(cell) }
+function inputText(cell: CellValue | undefined): string { return cell === undefined ? '' : cell.kind === 'null' ? 'NULL' : cell.kind === 'json' ? cell.raw : cell.kind === 'array' ? JSON.stringify(cell.value) : displayValue(cell) }
 
 /**
  * The subset of a row that is safe in the optimistic `expected` map: only plain scalars from

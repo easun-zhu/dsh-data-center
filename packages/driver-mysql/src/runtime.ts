@@ -5,7 +5,6 @@ import type { ConnectRequest, DriverContribution, DriverSession, ProductRuntime 
 import { raceAbort } from '@dsh-data-center/driver-sdk/runtime'
 import { valueCodec } from './codec.ts'
 import { connectionOptionsFor, resolveConnectConfig, validateConnectionInput } from './config.ts'
-import { dialectRuntime } from './dialect.ts'
 import { DriverFault, cancelledFault, classifyMysqlError } from './errors.ts'
 import { manifest } from './manifest.ts'
 import { MYSQL_PROFILES, isMysqlProductId, type MysqlProductProfile } from './profiles.ts'
@@ -40,7 +39,6 @@ export function createProductRuntime(profile: MysqlProductProfile): ProductRunti
   return {
     validateConnection: async (input) => validateConnectionInput(input, profile),
     connect: async (request: ConnectRequest): Promise<DriverSession> => await connectWithSignal(request, profile),
-    dialect: dialectRuntime,
     valueCodec,
     classifyError: classifyMysqlError,
   }

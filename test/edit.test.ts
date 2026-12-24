@@ -155,7 +155,7 @@ test('a non-primary unique key needs explicit owner confirmation and is revalida
         { name: 'seq', ordinal: 0, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false },
         { name: 'name', ordinal: 1, nativeType: 'TEXT', logicalType: 'text', nullable: true, editable: true, generated: false, identity: false },
       ],
-      indexes: [{ name: 'ux_items_seq', kind: 'unique', columns: ['seq'] }],
+      indexes: [{ name: 'ux_items_seq', kind: 'unique', columns: [{ name: 'seq', position: 0 }] }],
       rowIdentity: { kind: 'unique-key', columns: ['seq'] },
       rowIdentityCandidates: [{ index: 'ux_items_seq', columns: ['seq'] }],
     },

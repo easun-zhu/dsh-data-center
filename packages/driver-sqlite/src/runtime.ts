@@ -57,7 +57,6 @@ export function createSqliteRuntime(): ProductRuntime {
       }
     },
 
-    dialect: sqliteDialect,
     valueCodec: sqliteValueCodec,
     classifyError,
   }

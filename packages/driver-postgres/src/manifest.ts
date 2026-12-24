@@ -29,7 +29,12 @@ const features: Readonly<Record<string, DeclaredFeature>> = {
   'query.execute': { available: true },
   'query.cancel': { available: true, limits: { mode: 'protocol' } },
   'result.continue': { available: true, limits: { mode: 'cursor' } },
-  'transaction.managed': { available: true },
+  // PostgreSQL has three isolation levels (there is no read uncommitted; snapshot is spelled
+  // repeatable read). No savepoint facet yet; `begin({ readOnly })` opens `BEGIN READ ONLY`.
+  'transaction.managed': {
+    available: true,
+    limits: { isolations: ['read-committed', 'repeatable-read', 'serializable'], savepoints: false, readOnlyBegin: true },
+  },
   'catalog.browse': { available: true, minServerVersion: MIN_SERVER_VERSION },
   'catalog.ddl': { available: true, minServerVersion: MIN_SERVER_VERSION },
   'catalog.routines': { available: true, minServerVersion: MIN_SERVER_VERSION },
@@ -37,7 +42,8 @@ const features: Readonly<Record<string, DeclaredFeature>> = {
   'planner.estimated': { available: true, minServerVersion: MIN_SERVER_VERSION },
   'planner.analyze': { available: true, minServerVersion: MIN_SERVER_VERSION },
   'session.list': { available: true, minServerVersion: MIN_SERVER_VERSION },
-  'session.kill': { available: true, minServerVersion: MIN_SERVER_VERSION },
+  // pg_terminate_backend only; the `cancel` mode (pg_cancel_backend of another session) is a later step.
+  'session.kill': { available: true, minServerVersion: MIN_SERVER_VERSION, limits: { modes: ['terminate'] } },
   'data.edit': { available: true, minServerVersion: MIN_SERVER_VERSION },
 }
 
@@ -76,20 +82,41 @@ const keywords: readonly string[] = [
 ]
 
 const authoring: SqlAuthoringProfile = {
-  version: 1,
+  version: 2,
   editorLanguageId: 'postgresql',
   identifierQuote: '"',
   stringQuote: "'",
+  // A double-quoted word is always an identifier under every PostgreSQL setting.
+  extraStringQuotes: [],
   stringEscape: 'standard',
+  // `E'…'` opens a backslash-escaped string regardless of standard_conforming_strings.
+  escapeStringPrefixes: ['E'],
   lineComments: ['--'],
+  // `5--3` is `5 - (-3)`: PostgreSQL needs no whitespace after the second dash.
+  lineCommentRequiresWhitespace: false,
   // PostgreSQL block comments nest (`/* a /* b */ c */` is one comment).
   blockComments: [{ start: '/*', end: '*/', nested: true }],
+  executableComments: [],
   supportsDollarQuote: true,
+  // No `GO` / `/` line: the semicolon ends a statement.
+  batchTerminator: '',
   // Most bodies live in dollar quotes; `BEGIN ATOMIC` (SQL-standard) bodies do not.
   routineObjectKeywords: ['PROCEDURE', 'FUNCTION', 'TRIGGER'],
+  // plpgsql closes every block with `END LOOP` / `END CASE` / `END IF` (or a bare `END`); there is no
+  // `END WHILE` / `END REPEAT`.
+  blockOpeners: ['BEGIN', 'CASE', 'LOOP', 'IF'],
   statementCategories,
   keywords,
-  literals: { booleanLiteral: 'keywords', bytesLiteral: { kind: 'backslash-hex', cast: 'bytea' }, arrayLiteral: 'brace-list' },
+  lockingReadPatterns: ['\\bFOR\\s+(?:NO\\s+KEY\\s+)?(?:UPDATE|SHARE)\\b'],
+  // `SELECT … INTO [TEMP] new_table` writes a table from a read statement.
+  writingReadPatterns: ['\\bINTO\\s+(?:TEMP(?:ORARY)?\\s+)?[A-Za-z_"\\[]'],
+  // Every DDL statement is transactional in PostgreSQL: nothing commits implicitly.
+  implicitCommitKeywords: [],
+  literals: {
+    booleanLiteral: 'keywords', bytesLiteral: { kind: 'backslash-hex', cast: 'bytea' }, arrayLiteral: 'brace-list',
+    // Timestamps are bare text; intervals are unit text (`interval '1 day'`); json takes a plain string.
+    timestampLiteral: 'bare', timestamptzLiteral: 'bare', intervalLiteral: 'unit-text', jsonLiteral: 'text',
+  },
 }
 
 export const postgresProduct: ProductManifest = {
@@ -105,7 +132,7 @@ export const postgresProduct: ProductManifest = {
 }
 
 export const manifest: DriverManifest = {
-  apiVersion: 2,
+  apiVersion: 3,
   id: driverId(DRIVER_ID),
   version: DRIVER_VERSION,
   label: { zh: 'PostgreSQL 驱动', en: 'PostgreSQL driver' },

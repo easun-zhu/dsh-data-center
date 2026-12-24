@@ -46,7 +46,8 @@ export function literal(value: CellValue, column?: ColumnMetadata): string | und
     case 'text': return quoteString(value.value)
     case 'bytes': return `X'${Buffer.from(bytesFromBase64Cell(value)).toString('hex').toUpperCase()}'`
     case 'temporal': return quoteString(value.value)
-    case 'json': return quoteString(JSON.stringify(value.value))
+    // The server's own JSON text, as a string literal (MySQL accepts a string for a JSON column).
+    case 'json': return quoteString(value.raw)
     case 'array': return quoteString(JSON.stringify(value.value.map(cellToPlainJson)))
     case 'opaque': return undefined
   }

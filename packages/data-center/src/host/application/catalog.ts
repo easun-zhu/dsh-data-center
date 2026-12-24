@@ -97,7 +97,8 @@ export class CatalogService {
     const key = `${this.#connections.generationId(definition)}|namespaces`
     return this.#cached(key, definition.connectionId, async () => {
       const items = await this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.browse, (facet) => this.#timed((signal) => facet.namespaces(signal)))
-      return { items: items.map((item) => item.name) }
+      // A namespace path renders as its dotted name; products with one level give a single part.
+      return { items: items.map((item) => item.path.join('.')) }
     })
   }
 
@@ -106,7 +107,7 @@ export class CatalogService {
     const namespace = request.namespace ?? definition.scope.namespace
     const key = `${this.#connections.generationId(definition)}|objects|${JSON.stringify(namespace)}`
     return this.#cached(key, definition.connectionId, async () => {
-      const items = await this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.browse, (facet) => this.#timed((signal) => facet.objects(namespace, signal)))
+      const items = await this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.browse, (facet) => this.#timed((signal) => facet.objects(namespace, {}, signal)))
       const limit = Math.max(1, Math.min(request.limit ?? 5_000, 10_000))
       return { items: items.slice(0, limit), ...(items.length > limit ? { truncated: true } : {}) }
     })
@@ -135,7 +136,7 @@ export class CatalogService {
     const namespace = definition.scope.namespace
     return this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.routines, async (facet) => {
       if (typeof facet.routines !== 'function') throw new DomainError('database/feature-unavailable', 'The driver does not list routines.', { featureId: FEATURE_SLICES.catalog.routines, reason: 'unsupported' })
-      return { items: await this.#timed((signal) => facet.routines!(namespace, signal)) }
+      return { items: await this.#timed((signal) => facet.routines!(namespace, {}, signal)) }
     })
   }
 
@@ -153,7 +154,7 @@ export class CatalogService {
     const limit = Math.max(1, Math.min(request.limit ?? 50, 200))
     return this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.search, async (facet) => {
       if (typeof facet.search !== 'function') throw new DomainError('database/feature-unavailable', 'The driver does not support object search.', { featureId: FEATURE_SLICES.catalog.search, reason: 'unsupported' })
-      const items = await this.#timed((signal) => facet.search!(request.text.trim(), request.namespace ?? definition.scope.namespace, limit + 1, signal))
+      const items = await this.#timed((signal) => facet.search!(request.text.trim(), request.namespace ?? definition.scope.namespace, limit + 1, {}, signal))
       return { items: items.slice(0, limit), maybeMore: items.length > limit }
     })
   }

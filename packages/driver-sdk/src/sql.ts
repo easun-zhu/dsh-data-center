@@ -127,3 +127,9 @@ export function transactionEffect(sql: string, rules: TransactionRules): Transac
       return rules.implicitCommit(keyword, statement) ? 'end' : 'unchanged'
   }
 }
+
+/** The `implicitCommit` predicate derived from a profile's `implicitCommitKeywords` (upper-case, matched on the leading keyword). */
+export function implicitCommitFromProfile(profile: Pick<SqlAuthoringProfile, 'implicitCommitKeywords'>): (keyword: string, _statement: string) => boolean {
+  const words = new Set(profile.implicitCommitKeywords.map((word) => word.toUpperCase()))
+  return (keyword) => words.has(keyword)
+}

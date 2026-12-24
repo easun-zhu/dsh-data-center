@@ -1,13 +1,12 @@
 /** The single-connection PostgreSQL session: execute, server-side cursor continuation, cancel, transactions, probe. */
 import type {
-  CatalogFacet, ContinuationFacet, ContinueRequest, DriverSession, DriverSessionFacets, EditFacet, ExecuteRequest, PlannerFacet, ProbeResult,
-  RowsChunk, SessionAdminFacet, StatementOutcome, TransactionFacet,
+  CatalogFacet, ContinuationFacet, ContinueRequest, DialectRuntime, DriverSession, DriverSessionFacets, EditFacet, ExecuteRequest, PlannerFacet, ProbeResult,
+  RowsChunk, SessionAdminFacet, StatementOutcome, TransactionBeginOptions, TransactionFacet, TransactionStatus,
 } from '@dsh-data-center/driver-sdk/runtime'
-import { deriveFeatureStates, isDriverError, raceAbort, sameStatement, transactionEffect } from '@dsh-data-center/driver-sdk/runtime'
-import type { CellValue, ColumnMetadata, EffectiveCapabilities, FeatureState } from '@dsh-data-center/driver-sdk/wire'
-import { leadingStatement } from '@dsh-data-center/driver-sdk/runtime'
+import { deriveFeatureStates, isDriverError, leadingKeyword, leadingStatement, raceAbort, sameStatement, transactionEffect } from '@dsh-data-center/driver-sdk/runtime'
+import type { CellValue, ColumnMetadata, EffectiveCapabilities, FeatureState, IsolationLevel, ResultSet } from '@dsh-data-center/driver-sdk/wire'
 import { closeClientQuietly, destroyClientStream } from './async-util.ts'
-import { firstKeyword, isCursorRead, postgresDialect } from './dialect.ts'
+import { firstKeyword, isCursorRead, postgresDialect, POSTGRES_TRIVIA } from './dialect.ts'
 import { postgresProduct, MIN_SERVER_VERSION } from './manifest.ts'
 import { createSessionAdminFacet } from './admin.ts'
 import { createCatalogFacet } from './catalog.ts'
@@ -58,10 +57,35 @@ function textOf(value: unknown): string | undefined {
   return String(value)
 }
 
+/** The server's command tag (`SELECT 3`, `INSERT 0 1`, `CREATE TABLE`); the leading keyword when the driver has none. */
+function commandTagOf(command: string | null | undefined, sql: string): string {
+  const tag = typeof command === 'string' ? command.trim() : ''
+  if (tag !== '') return tag.toUpperCase()
+  return leadingKeyword(sql, POSTGRES_TRIVIA) ?? ''
+}
+
+/** `TransactionBeginOptions.isolation` → the PostgreSQL `ISOLATION LEVEL` words. */
+const ISOLATION_SQL: Readonly<Partial<Record<IsolationLevel, string>>> = {
+  'read-committed': 'READ COMMITTED', 'repeatable-read': 'REPEATABLE READ', 'serializable': 'SERIALIZABLE',
+}
+
+function beginStatement(options: TransactionBeginOptions | undefined): string {
+  const parts: string[] = []
+  if (options?.isolation !== undefined) {
+    const level = ISOLATION_SQL[options.isolation]
+    if (level === undefined) {
+      throw makeDriverError('unsupported', `PostgreSQL has no "${options.isolation}" isolation level.`, { driverCode: 'DC_ISOLATION_UNSUPPORTED', featureId: 'transaction.managed', retryable: false })
+    }
+    parts.push(`ISOLATION LEVEL ${level}`)
+  }
+  if (options?.readOnly === true) parts.push('READ ONLY')
+  return ['BEGIN', ...parts].join(' ')
+}
+
 /** Fallback transaction flag when the pg client has no getTransactionStatus(): PostgreSQL has no implicit-commit DDL. */
 const TRANSACTION_RULES = {
   keyword: firstKeyword,
-  statement: (sql: string): string => leadingStatement(sql, { lineComments: postgresProduct.authoring.lineComments, blockComments: postgresProduct.authoring.blockComments }, { skipParentheses: true }),
+  statement: (sql: string): string => leadingStatement(sql, POSTGRES_TRIVIA, { skipParentheses: true }),
   implicitCommit: (): boolean => false,
 }
 
@@ -73,6 +97,7 @@ const PROBE_SQL = 'SELECT current_setting(\'server_version\') AS server_version,
   + 'current_database() AS current_database, current_schema() AS current_schema, pg_is_in_recovery() AS in_recovery'
 
 export class PostgresSession implements DriverSession {
+  readonly dialect: DialectRuntime
   readonly continuation: ContinuationFacet
   readonly transaction: TransactionFacet
   readonly catalog: CatalogFacet
@@ -111,14 +136,15 @@ export class PostgresSession implements DriverSession {
     this.#cancelTimeoutMs = options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS
     this.#statementTimeoutMs = options.statementTimeoutMs
     this.#createCursor = options.createCursor ?? createPgCursor
+    this.dialect = postgresDialect
     this.continuation = {
       fetch: (request) => this.#fetchContinuation(request),
       close: () => this.#closeCursor(),
     }
     this.transaction = {
-      begin: async (signal) => {
+      begin: async (signal, options) => {
         await this.#closeCursor()
-        await this.#rawQuery('BEGIN', [], signal)
+        await this.#rawQuery(beginStatement(options), [], signal)
         this.#inTransaction = true
       },
       commit: async (signal) => {
@@ -126,6 +152,7 @@ export class PostgresSession implements DriverSession {
         try {
           await this.#rawQuery('COMMIT', [], signal)
           this.#inTransaction = false
+          return { commandTag: 'COMMIT' as const }
         } catch (error) {
           this.#refreshTransaction()
           throw error
@@ -141,7 +168,7 @@ export class PostgresSession implements DriverSession {
           throw error
         }
       },
-      inTransaction: async () => this.#readInTransaction(),
+      status: async (): Promise<TransactionStatus> => ({ open: this.#readInTransaction(), aborted: this.#readAborted() }),
     }
     const runner: QueryRunner = { query: (sql, values = [], signal) => this.#rawQuery(sql, values, signal) }
     this.catalog = createCatalogFacet(runner, postgresDialect, { defaultNamespace: this.#defaultNamespace })
@@ -168,6 +195,11 @@ export class PostgresSession implements DriverSession {
     if (status === 'I') return false
     if (status === 'T' || status === 'E') return true
     return this.#inTransaction
+  }
+
+  /** Only ReadyForQuery says `in_failed_sql_transaction`; without protocol state nothing is known to be aborted. */
+  #readAborted(): boolean {
+    return this.#client.getTransactionStatus?.() === 'E'
   }
 
   #refreshTransaction(): void {
@@ -284,20 +316,20 @@ export class PostgresSession implements DriverSession {
     const maxRows = nonNegativeInt(request.maxRows)
     const values = (request.params ?? []).map((cell) => encodeCell(cell))
     if (isCursorRead(request.sql)) {
-      return await this.#executeCursor(request.sql, values, maxRows, request.continuable, request.signal)
+      const result = await this.#executeCursor(request.sql, values, maxRows, request.continuable, request.signal)
+      return { results: [result] }
     }
     const result = await this.#rawQuery(request.sql, values, request.signal)
     const columns = columnsFromFields(result.fields)
-    const rows = this.#decodeRows(result.rows, columns)
+    const commandTag = commandTagOf(result.command, request.sql)
     if (columns.length === 0) {
-      return { columns: [], rows: [], affectedRows: result.rowCount ?? 0, hasMore: false, continuation: false }
+      const status: Extract<ResultSet, { kind: 'status' }> = { kind: 'status', commandTag, affectedRows: result.rowCount ?? 0, warnings: [] }
+      return { results: [status] }
     }
-    const command = String(result.command ?? '').toUpperCase()
-    const dml = command === 'INSERT' || command === 'UPDATE' || command === 'DELETE' || command === 'MERGE'
-    return {
-      columns, rows, hasMore: false, continuation: false,
-      ...(dml && result.rowCount !== null ? { affectedRows: result.rowCount } : {}),
+    const rows: Extract<ResultSet, { kind: 'rows' }> = {
+      kind: 'rows', columns, rows: this.#decodeRows(result.rows, columns), hasMore: false, commandTag, warnings: [],
     }
+    return { results: [rows] }
   }
 
   /**
@@ -305,7 +337,7 @@ export class PostgresSession implements DriverSession {
    * server keeps its snapshot and cursor position, so later batches neither re-execute the query nor
    * skip/duplicate rows when the data changes. maxRows+1 is the look-ahead that detects hasMore.
    */
-  async #executeCursor(sql: string, values: readonly unknown[], maxRows: number, continuable: boolean, signal: AbortSignal): Promise<StatementOutcome> {
+  async #executeCursor(sql: string, values: readonly unknown[], maxRows: number, continuable: boolean, signal: AbortSignal): Promise<Extract<ResultSet, { kind: 'rows' }>> {
     if (continuable) await this.#liftStatementTimeout(signal)
     const cursor = this.#createCursor(this.#client, sql, values)
     let rawRows: unknown[][]
@@ -319,15 +351,19 @@ export class PostgresSession implements DriverSession {
     }
     this.#settleTransaction(sql, true)
     const columns = columnsFromFields(cursor.fields)
+    // The portal's own command tag is only known once it completes; a read is reported by its leading keyword.
+    const commandTag = commandTagOf(undefined, sql)
+    // `hasMore` is a data fact: the look-ahead row says the server has more, whether or not the
+    // caller asked for a continuable result. Only a continuable request keeps the portal open.
     const hasMore = rawRows.length > maxRows
     const rows = this.#decodeRows(rawRows.slice(0, maxRows), columns)
     if (!hasMore || !continuable) {
-      // A single page (or a non-continuable request) must not leave the portal open on the wire.
+      // An exhausted page (or a non-continuable request) must not leave the portal open on the wire.
       try { await cursor.close() } finally { this.#refreshTransaction(); await this.#restoreStatementTimeout() }
-      return { columns, rows, hasMore, continuation: false }
+      return { kind: 'rows', columns, rows, hasMore, commandTag, warnings: [] }
     }
     this.#cursor = { sql, limit: maxRows, columns, cursor, pending: rawRows[maxRows]! }
-    return { columns, rows, hasMore: true, continuation: true }
+    return { kind: 'rows', columns, rows, hasMore, commandTag, warnings: [] }
   }
 
   async #fetchContinuation(request: ContinueRequest): Promise<RowsChunk> {

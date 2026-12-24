@@ -19,6 +19,11 @@ export function notFoundFault(code: string, message: string): DriverFault {
   return fault('not-found', code, message)
 }
 
+/** The structured "this feature / mode does not exist on this product" failure of an unavailable feature path. */
+export function featureFault(featureId: string, code: string, message: string): DriverFault {
+  return new DriverFault('unsupported', message, { driverCode: code, retryable: false, featureId })
+}
+
 export function oraNumber(error: unknown): number | undefined {
   const shape = (error ?? {}) as OracleErrorShape
   if (typeof shape.errorNum === 'number') return shape.errorNum

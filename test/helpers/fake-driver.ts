@@ -1,15 +1,15 @@
 /**
  * A deterministic DriverPack used by Host/runtime tests. Its SQL surface is intentionally tiny:
- * SELECT yields generated rows, commands yield affectedRows, and special markers simulate slow,
+ * SELECT yields generated rows, commands yield a status result, and special markers simulate slow,
  * hanging, failing and cancellable drivers.
  */
-import { buildSimpleEdit, type EditDialectHooks } from '@dsh-data-center/driver-sdk/runtime'
+import { buildSimpleEdit } from '@dsh-data-center/driver-sdk/runtime'
 import type {
   CatalogFacet, ConnectionDraft, ConnectRequest, ContinueRequest, DialectRuntime, DriverContribution, DriverError,
   DriverManifest, DriverSession, DriverSessionFacets, EditBuildRequest, EditPlan, ExecuteRequest, PlanOutcome, ProbeResult, ProductRuntime,
   RowsChunk, ServerSession, SessionAdminFacet, StatementOutcome, TransactionFacet, ValueCodec,
 } from '@dsh-data-center/driver-sdk/runtime'
-import type { CellValue, ColumnMetadata, ObjectDescription, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
+import type { CellValue, ColumnMetadata, IndexInfo, ObjectDescription, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
 
 export interface FakeBehavior {
   readonly slowMs?: number
@@ -47,16 +47,22 @@ export interface FakeBehavior {
 }
 
 const AUTHORING = {
-  version: 1 as const, editorLanguageId: 'sql', identifierQuote: '"' as const, stringQuote: "'" as const,
-  stringEscape: 'standard' as const, lineComments: ['--'], blockComments: [{ start: '/*', end: '*/' }],
-  supportsDollarQuote: false,
+  version: 2 as const, editorLanguageId: 'sql', identifierQuote: '"' as const, stringQuote: "'" as const,
+  extraStringQuotes: [] as readonly string[], stringEscape: 'standard' as const, escapeStringPrefixes: [] as readonly string[],
+  lineComments: ['--'], lineCommentRequiresWhitespace: false, blockComments: [{ start: '/*', end: '*/', nested: false }],
+  executableComments: [] as readonly string[], supportsDollarQuote: false, batchTerminator: '',
+  blockOpeners: ['BEGIN', 'CASE', 'LOOP', 'IF'],
   statementCategories: {
     SELECT: 'read' as const, VALUES: 'read' as const, SHOW: 'read' as const, WITH: 'read' as const, EXPLAIN: 'explain' as const,
     INSERT: 'insert' as const, UPDATE: 'update' as const, DELETE: 'delete' as const, CREATE: 'create' as const,
     ALTER: 'alter' as const, DROP: 'drop' as const, BEGIN: 'transaction' as const, COMMIT: 'transaction' as const, ROLLBACK: 'transaction' as const,
   },
+  lockingReadPatterns: [] as readonly string[], writingReadPatterns: [] as readonly string[], implicitCommitKeywords: [] as readonly string[],
   keywords: ['SELECT', 'FROM', 'WHERE', 'INSERT', 'UPDATE', 'DELETE', 'BEGIN', 'COMMIT', 'ROLLBACK'],
-  literals: { booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text' } as const,
+  literals: {
+    booleanLiteral: 'keywords' as const, bytesLiteral: { kind: 'hex-string' as const }, arrayLiteral: 'json-text' as const,
+    timestampLiteral: 'bare' as const, timestamptzLiteral: 'bare' as const, intervalLiteral: 'unit-text' as const, jsonLiteral: 'text' as const,
+  },
 }
 
 export interface FakeDriverState {
@@ -67,7 +73,7 @@ export interface FakeDriverState {
 export function createFakeDriver(productId = 'fake', behavior: FakeBehavior = {}): FakeDriverState {
   const runtime = new FakeRuntime(productId, behavior)
   const manifest: DriverManifest = {
-    apiVersion: 2, id: 'fake' as never, version: '1.0.0', label: { zh: '测试驱动', en: 'Fake driver' },
+    apiVersion: 3, id: 'fake' as never, version: '1.0.0', label: { zh: '测试驱动', en: 'Fake driver' },
     products: [{
       id: productId as never, label: { zh: '测试产品', en: 'Fake product' }, namespaces: [{ key: 'database', label: '数据库' }],
       fields: [
@@ -77,10 +83,11 @@ export function createFakeDriver(productId = 'fake', behavior: FakeBehavior = {}
       secretSlots: [{ key: 'password', label: 'Password', required: false }], authoring: AUTHORING,
       features: {
         'query.execute': { available: true }, 'query.cancel': { available: true, limits: { mode: 'protocol' } },
-        'result.continue': { available: true, limits: { mode: 'cursor' } }, 'transaction.managed': { available: true },
+        'result.continue': { available: true, limits: { mode: 'cursor' } },
+        'transaction.managed': { available: true, limits: { isolations: ['read-committed'], savepoints: false, readOnlyBegin: false } },
         'catalog.browse': { available: true }, 'catalog.ddl': { available: true }, 'catalog.search': { available: true },
         'planner.estimated': { available: true }, 'planner.analyze': { available: true }, 'data.edit': { available: true },
-        'session.list': { available: true }, 'session.kill': { available: true },
+        'session.list': { available: true }, 'session.kill': { available: true, limits: { modes: ['cancel', 'terminate'] } },
       },
     }],
   }
@@ -88,18 +95,19 @@ export function createFakeDriver(productId = 'fake', behavior: FakeBehavior = {}
   return { runtime, contribution }
 }
 
+export const FAKE_DIALECT: DialectRuntime = {
+  quoteIdentifier: (name) => `"${name.replaceAll('"', '""')}"`,
+  qualify: (ref: ObjectRef) => [...ref.namespace, ref.name].map((part) => `"${part.replaceAll('"', '""')}"`).join('.'),
+  placeholder: (index) => `$${index}`,
+  paginateRead: (sql, limit, offset) => `SELECT * FROM (${sql}) AS "dc_page" LIMIT ${limit + 1} OFFSET ${offset}`,
+  literal: (value: CellValue) => value.kind === 'null' ? 'NULL' : value.kind === 'text' ? `'${value.value.replaceAll("'", "''")}'` : value.kind === 'number' || value.kind === 'int64' || value.kind === 'decimal' ? (value as { value: string | number }).value.toString() : `'${value.kind}'`,
+}
+
 export class FakeRuntime implements ProductRuntime {
   readonly #productId: string
   readonly #behavior: FakeBehavior
   readonly opened: FakeSession[] = []
   readonly killedSessionIds: (string | number)[] = []
-  readonly dialect: DialectRuntime = {
-    quoteIdentifier: (name) => `"${name.replaceAll('"', '""')}"`,
-    qualify: (ref: ObjectRef) => [...ref.namespace, ref.name].map((part) => `"${part.replaceAll('"', '""')}"`).join('.'),
-    placeholder: (index) => `$${index + 1}`,
-    paginateRead: (sql, limit, offset) => `SELECT * FROM (${sql}) AS "dc_page" LIMIT ${limit + 1} OFFSET ${offset}`,
-    literal: (value: CellValue) => value.kind === 'null' ? 'NULL' : value.kind === 'text' ? `'${value.value.replaceAll("'", "''")}'` : value.kind === 'number' || value.kind === 'int64' || value.kind === 'decimal' ? (value as { value: string | number }).value.toString() : `'${value.kind}'`,
-  }
   readonly valueCodec: ValueCodec = {
     decode(raw, column) {
       if (raw === null || raw === undefined) return { kind: 'null' }
@@ -109,6 +117,7 @@ export class FakeRuntime implements ProductRuntime {
       if (typeof raw === 'string') {
         if (column.logicalType === 'integer') return { kind: 'int64', value: raw }
         if (column.logicalType === 'decimal') return { kind: 'decimal', value: raw }
+        if (column.logicalType === 'json') return { kind: 'json', raw }
         return { kind: 'text', value: raw }
       }
       if (raw instanceof Uint8Array) return { kind: 'bytes', base64: Buffer.from(raw).toString('base64'), length: raw.length }
@@ -123,9 +132,9 @@ export class FakeRuntime implements ProductRuntime {
         case 'decimal': return value.value
         case 'text': case 'temporal': return value.value
         case 'bytes': return Buffer.from(value.base64, 'base64')
-        case 'json': return JSON.stringify(value.value)
+        case 'json': return value.raw
         case 'array': return value.value
-        case 'opaque': throw new Error('opaque values are read-only')
+        default: throw new Error('opaque and special values are read-only')
       }
     },
   }
@@ -157,12 +166,14 @@ export class FakeSession implements DriverSession {
   readonly productId: string
   readonly behavior: FakeBehavior
   readonly executed: ExecuteRequest[] = []
+  readonly dialect = FAKE_DIALECT
   closed = false
   cancelCalls = 0
   executeCalls = 0
   commitCalls = 0
   rollbackCalls = 0
   inTransaction = false
+  aborted = false
   #cursor: { readonly total: number; columns: readonly ColumnMetadata[]; offset: number } | undefined
   #cancelRejectors: ((error?: unknown) => void)[] = []
   readonly continuation
@@ -173,30 +184,35 @@ export class FakeSession implements DriverSession {
   readonly sessions: SessionAdminFacet
   readonly facets: DriverSessionFacets
   readonly killed: (string | number)[]
+  readonly killedModes: string[] = []
 
   constructor(request: ConnectRequest, productId: string, behavior: FakeBehavior, killed: (string | number)[] = []) {
     this.request = request; this.productId = productId; this.behavior = behavior
     this.killed = killed
     this.transaction = {
-      begin: async () => { this.inTransaction = true },
+      begin: async () => { this.inTransaction = true; this.aborted = false },
       commit: async () => {
         this.commitCalls += 1
-        if (this.behavior.commitHangs === true) return await new Promise<void>(() => undefined)
+        if (this.behavior.commitHangs === true) return await new Promise<never>(() => undefined)
+        const tag = this.aborted ? 'ROLLBACK' : 'COMMIT'
         this.inTransaction = false
+        this.aborted = false
+        return { commandTag: tag }
       },
       rollback: async () => {
         this.rollbackCalls += 1
         if (this.behavior.rollbackHangs === true) return await new Promise<void>(() => undefined)
         this.inTransaction = false
+        this.aborted = false
       },
-      inTransaction: async () => this.inTransaction,
+      status: async () => ({ open: this.inTransaction, aborted: this.aborted }),
     }
     this.catalog = {
-      namespaces: async () => (this.behavior.invalidCatalog === true ? [{} as never] : [{ name: 'main', isDefault: true }]),
-      objects: async (namespace) => [{ name: 'items', kind: 'table', schema: namespace[0] ?? 'main' }],
+      namespaces: async () => (this.behavior.invalidCatalog === true ? [{} as never] : [{ path: ['main'], isDefault: true }]),
+      objects: async (namespace, options) => [{ name: 'items', kind: options.kinds?.includes('view') ? 'view' : 'table', schema: namespace[0] ?? 'main' }],
       describe: async (ref) => ({ ...fakeDescription(ref), ...(this.behavior.describe ?? {}) }),
       ddl: async (ref) => `CREATE TABLE ${ref.namespace.join('.')}.${ref.name} (id INTEGER PRIMARY KEY, name TEXT)`,
-      search: async (text) => text.toLowerCase().includes('item') ? [{ name: 'items', kind: 'table' }] : [],
+      search: async (text, _namespace, _limit, options) => text.toLowerCase().includes('item') ? [{ name: 'items', kind: options.kinds?.includes('view') ? 'view' : 'table' }] : [],
     }
     this.continuation = {
       fetch: async (req: ContinueRequest): Promise<RowsChunk> => {
@@ -222,21 +238,20 @@ export class FakeSession implements DriverSession {
       },
     }
     this.edit = {
-      build: async (build: EditBuildRequest): Promise<EditPlan> => buildFakeEdit(build, this.dialectOf()),
+      build: async (build: EditBuildRequest): Promise<EditPlan> => buildFakeEdit(build, this.dialect),
     }
     this.sessions = {
       list: async () => [...(behavior.serverSessions ?? [
-        { id: 1, user: 'tester', host: 'localhost', namespace: 'main', command: 'Sleep', elapsedSeconds: 3, state: 'sleeping', self: true },
-        { id: 42, user: 'other', host: 'db.local', namespace: 'app', command: 'Query', elapsedSeconds: 12, state: 'running', statement: 'SELECT * FROM items', self: false },
+        { id: 1, user: 'tester', host: 'localhost', namespace: 'main', command: 'Sleep', elapsedSeconds: 3, state: 'sleeping', waitEvent: 'idle', self: true },
+        { id: 42, user: 'other', host: 'db.local', namespace: 'app', command: 'Query', elapsedSeconds: 12, state: 'running', statement: 'SELECT * FROM items', waitEvent: 'Lock', blockedBy: [1], self: false },
       ])],
-      kill: async (id) => { if (behavior.killSessionError !== undefined) throw behavior.killSessionError; this.killed.push(id) },
+      kill: async (id, options) => { if (behavior.killSessionError !== undefined) throw behavior.killSessionError; this.killed.push(id); this.killedModes.push(options.mode) },
     }
     this.facets = {
       continuation: this.continuation, transaction: this.transaction, catalog: this.catalog,
       planner: this.planner, sessions: this.sessions, edit: this.edit,
     }
   }
-  dialectOf() { return (this as unknown as { _dialect?: DialectRuntime })._dialect }
   value(index: number): CellValue { return { kind: 'int64', value: String(index) } }
   async probe(_signal: AbortSignal): Promise<ProbeResult> {
     if (this.behavior.invalidProbe === true) return {} as unknown as ProbeResult
@@ -244,10 +259,11 @@ export class FakeSession implements DriverSession {
     if (this.behavior.probeHangs === true) return await new Promise<ProbeResult>(() => undefined)
     const features = {
       'query.execute': { state: 'supported' as const }, 'query.cancel': { state: 'supported' as const, limits: { mode: 'protocol' } },
-      'result.continue': { state: 'supported' as const, limits: { mode: 'cursor' } }, 'transaction.managed': { state: 'supported' as const },
+      'result.continue': { state: 'supported' as const, limits: { mode: 'cursor' } },
+      'transaction.managed': { state: 'supported' as const, limits: { isolations: ['read-committed'], savepoints: false, readOnlyBegin: false } },
       'catalog.browse': { state: 'supported' as const }, 'catalog.ddl': { state: 'supported' as const }, 'catalog.search': { state: 'supported' as const },
       'planner.estimated': { state: 'supported' as const }, 'planner.analyze': { state: 'supported' as const }, 'data.edit': { state: 'supported' as const },
-      'session.list': { state: 'supported' as const }, 'session.kill': { state: 'supported' as const },
+      'session.list': { state: 'supported' as const }, 'session.kill': { state: 'supported' as const, limits: { modes: ['cancel', 'terminate'] } },
     }
     return { serverVersion: '1.0.0', features, facts: { readOnlyEnforcement: 'policy-only', stringEscapes: 'standard' } }
   }
@@ -257,7 +273,7 @@ export class FakeSession implements DriverSession {
     if (this.closed) throw new Error('The session is closed.')
     if (this.behavior.failOnExecuteCall === this.executeCalls) throw Object.assign(new Error('fake execute failed'), { code: this.behavior.failWithCode ?? '42601' })
     if (this.behavior.failWith !== undefined) throw this.behavior.failWith
-    if (this.behavior.invalidOutcome === true) return { columns: [], rows: 'not-an-array', hasMore: false, continuation: false } as unknown as StatementOutcome
+    if (this.behavior.invalidOutcome === true) return { results: [] } as unknown as StatementOutcome
     const sql = request.sql.trim()
     if (sql === 'HANG') return await new Promise<StatementOutcome>(() => undefined)
     if (sql === 'SLOW' || sql === 'SELECT SLOW') {
@@ -274,21 +290,23 @@ export class FakeSession implements DriverSession {
     if (upper.startsWith('SELECT')) {
       if (sql.includes('LONGCELL')) {
         const columns: ColumnMetadata[] = [{ name: 'body', ordinal: 0, nativeType: 'TEXT', logicalType: 'text', nullable: true, editable: false, generated: false, identity: false }]
-        return { columns, rows: [[{ kind: 'text', value: 'x'.repeat(5_000) }]], hasMore: false, continuation: false }
+        return { results: [{ kind: 'rows', columns, rows: [[{ kind: 'text', value: 'x'.repeat(5_000) }]], hasMore: false, commandTag: 'SELECT', warnings: [] }] }
       }
       const total = sql.includes('MANY') ? (this.behavior.rows ?? 10) : (sql.includes('ONE') ? 1 : 0)
       const columns: ColumnMetadata[] = [{ name: 'n', ordinal: 0, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false }]
       const rows = Array.from({ length: Math.min(total, request.maxRows) }, (_, index) => [this.value(index)])
+      // `hasMore` is a data fact (rows remain on the server); only a continuable request leaves a cursor open.
       const hasMore = total > request.maxRows
       if (hasMore && request.continuable) this.#cursor = { total, columns, offset: rows.length }
       else this.#cursor = undefined
-      return { columns, rows, hasMore, continuation: hasMore && request.continuable }
+      return { results: [{ kind: 'rows', columns, rows, hasMore, commandTag: `SELECT ${String(rows.length)}`, warnings: [] }] }
     }
     if (upper.startsWith('INSERT') || upper.startsWith('UPDATE') || upper.startsWith('DELETE')) {
       const affectedRows = this.behavior.editAffectsZero === true && !upper.startsWith('INSERT') ? 0 : 1
-      return { columns: [], rows: [], affectedRows, hasMore: false, continuation: false }
+      const kind = upper.startsWith('INSERT') ? 'INSERT' : upper.startsWith('UPDATE') ? 'UPDATE' : 'DELETE'
+      return { results: [{ kind: 'status', commandTag: `${kind} 0 ${String(affectedRows)}`, affectedRows, warnings: [] }] }
     }
-    return { columns: [], rows: [], hasMore: false, continuation: false }
+    return { results: [{ kind: 'status', commandTag: upper.split(/\s+/)[0] ?? 'OK', affectedRows: 0, warnings: [] }] }
   }
   async cancel(_reason: string): Promise<void> {
     this.cancelCalls += 1
@@ -302,6 +320,8 @@ export class FakeSession implements DriverSession {
   }
 }
 
+const PK_ITEMS: IndexInfo = { name: 'pk_items', kind: 'primary', columns: [{ name: 'id', position: 0 }] }
+
 function fakeDescription(ref: ObjectRef): ObjectDescription {
   return {
     ref: { namespace: [...ref.namespace], name: ref.name, kind: 'table' }, kind: 'table',
@@ -309,18 +329,12 @@ function fakeDescription(ref: ObjectRef): ObjectDescription {
       { name: 'id', ordinal: 0, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: true },
       { name: 'name', ordinal: 1, nativeType: 'TEXT', logicalType: 'text', nullable: true, editable: true, generated: false, identity: false },
     ],
-    indexes: [{ name: 'pk_items', kind: 'primary', columns: ['id'] }], foreignKeys: [],
+    indexes: [PK_ITEMS], foreignKeys: [], checkConstraints: [], triggers: [],
     rowIdentity: { columns: ['id'], kind: 'primary-key' },
   }
 }
 
 /** The fake edits exactly like a real driver: through the SDK's one parameterised builder. */
-function buildFakeEdit(build: EditBuildRequest, dialect: DialectRuntime | undefined): EditPlan {
-  const hooks: EditDialectHooks = dialect ?? {
-    quoteIdentifier: (name) => `"${name}"`,
-    qualify: (ref) => [...ref.namespace, ref.name].map((part) => `"${part}"`).join('.'),
-    placeholder: (index) => `$${index}`,
-    literal: (value) => value.kind === 'text' ? `'${value.value.replaceAll("'", "''")}'` : value.kind === 'int64' ? value.value : 'NULL',
-  }
-  return buildSimpleEdit(build, hooks)
+function buildFakeEdit(build: EditBuildRequest, dialect: DialectRuntime): EditPlan {
+  return buildSimpleEdit(build, dialect)
 }

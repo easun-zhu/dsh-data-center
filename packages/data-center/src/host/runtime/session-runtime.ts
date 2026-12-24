@@ -8,7 +8,7 @@
  * leases (reservations included); every count is a derived view of it.
  */
 import type {
-  DriverError, DriverSession, StatementOutcome, ExecuteRequest, ProbeResult, ConnectRequest,
+  DriverError, DriverSession, DialectRuntime, StatementOutcome, ExecuteRequest, ProbeResult, ConnectRequest,
 } from '@dsh-data-center/driver-sdk/runtime'
 import type { LeaseDisposition, TargetScope, OwnerRef } from '../../shared/types.ts'
 import { DomainError, driverFailure, errorMessage } from '../errors.ts'
@@ -422,7 +422,7 @@ export class SessionRuntime implements SessionRuntimePort {
   }
   hasContinuation(lease: Lease): boolean { return this.#state(lease).session.facets.continuation !== undefined }
   hasTransaction(lease: Lease): boolean { return this.#state(lease).session.facets.transaction !== undefined }
-  dialectOf(lease: Lease) { return this.#state(lease).generation.runtime.dialect }
+  dialectOf(lease: Lease): DialectRuntime { return this.#state(lease).session.dialect }
   valueCodecOf(lease: Lease) { return this.#state(lease).generation.runtime.valueCodec }
   /**
    * The single place a driver failure is read: it classifies with the product's table and, when the

@@ -75,7 +75,7 @@ test('a continuation chunk that violates the wire schema is a protocol failure a
   try {
     const lease = await h.sessions.acquire(h.definition, 'ephemeral-run', owner)
     const first = await h.sessions.execute(lease, executeRequest('SELECT MANY', { maxRows: 1, fetchSize: 1, continuable: true }))
-    assert.equal(first.continuation, true)
+    assert.equal(first.results[0]!.kind === 'rows' && first.results[0]!.hasMore, true)
     await assert.rejects(
       () => h.sessions.use(lease, async (session) => await session.continuation!.fetch({ maxRows: 2, fetchSize: 2, signal: abortSignal() })),
       isProtocolFailure,

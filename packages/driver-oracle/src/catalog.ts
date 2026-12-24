@@ -1,11 +1,11 @@
 import type {
-  CatalogFacet, ColumnMetadata, ObjectDescription, ObjectInfo, ObjectKind,
-  ObjectRef, RoutineInfo, RoutineSource, ServerSession, SessionAdminFacet,
+  CatalogFacet, CatalogObjectsOptions, CatalogRoutinesOptions, ColumnMetadata, ObjectDescription, ObjectInfo, ObjectKind,
+  ObjectRef, RoutineInfo, RoutineKind, RoutineSource, ServerSession, SessionAdminFacet, SessionKillOptions,
 } from '@dsh-data-center/driver-sdk/runtime'
-import type { ForeignKeyInfo, IndexInfo, NamespaceInfo } from '@dsh-data-center/driver-sdk/wire'
-import { deriveRowIdentity, groupRows, quoteIdentifier as quoteWith } from '@dsh-data-center/driver-sdk/runtime'
+import type { ForeignKeyInfo, IndexColumn, IndexInfo, NamespaceInfo } from '@dsh-data-center/driver-sdk/wire'
+import { columnsOf, deriveRowIdentity, groupRows, quoteIdentifier as quoteWith } from '@dsh-data-center/driver-sdk/runtime'
 import type { OracleProfile } from './profile.ts'
-import { fault, isUnknownIdentifierError, notFoundFault } from './errors.ts'
+import { fault, featureFault, isUnknownIdentifierError, notFoundFault } from './errors.ts'
 import { logicalTypeForNativeType } from './values.ts'
 
 export type OracleRow = Record<string, unknown>
@@ -53,6 +53,11 @@ function ownerOf(namespace: readonly string[], ctx: OracleQueryContext): string 
   return owner
 }
 
+/** Whether a listing filter (`options.kinds`) admits this kind; an absent filter admits everything. */
+function admitted(options: { readonly kinds?: readonly string[] }, kind: string): boolean {
+  return options.kinds === undefined || (options.kinds as readonly string[]).includes(kind)
+}
+
 export function kindOfObjectType(objectType: unknown): ObjectKind {
   switch (String(objectType ?? '').toUpperCase()) {
     case 'TABLE': return 'table'
@@ -95,19 +100,38 @@ function columnFromDictionary(row: OracleRow, ordinal: number): ColumnMetadata {
   }
 }
 
+/** `ALL_IND_COLUMNS.DESCEND` → the index column's sort direction; absent when the server reports none. */
+function directionOf(value: unknown): IndexColumn['direction'] {
+  switch (String(value ?? '').toUpperCase()) {
+    case 'ASC': return 'asc'
+    case 'DESC': return 'desc'
+    case 'NONE': return 'none'
+    default: return undefined
+  }
+}
+
 export function foldIndexes(rows: readonly OracleRow[], primaryKeyColumns: readonly string[]): IndexInfo[] {
-  const folded: { name: string; unique: boolean; type: string; columns: string[] }[] = []
+  const folded: { name: string; unique: boolean; type: string; columns: IndexColumn[] }[] = []
   for (const [name, parts] of groupRows(rows, (row) => String(rowValue(row, 'INDEX_NAME')))) {
+    const columns: IndexColumn[] = []
+    parts.forEach((row, index) => {
+      const column = textOf(rowValue(row, 'COLUMN_NAME'))
+      if (column === undefined) return
+      const position = countOf(rowValue(row, 'COLUMN_POSITION')) ?? index + 1
+      const direction = directionOf(rowValue(row, 'DESCEND'))
+      columns.push({ name: column, position, ...(direction === undefined ? {} : { direction }) })
+    })
     folded.push({
       name, unique: String(rowValue(parts[0] ?? {}, 'UNIQUENESS') ?? '').toUpperCase() === 'UNIQUE',
       type: String(rowValue(parts[0] ?? {}, 'INDEX_TYPE') ?? ''),
-      columns: parts.flatMap((row) => textOf(rowValue(row, 'COLUMN_NAME')) ?? []),
+      columns,
     })
   }
   const rank: Record<IndexInfo['kind'], number> = { primary: 0, unique: 1, nonUnique: 2, fulltext: 3, spatial: 4 }
   return folded.map((index) => {
+    const names = columnsOf(index)
     const isPrimary = index.unique && primaryKeyColumns.length > 0
-      && primaryKeyColumns.every((name, position) => index.columns[position] === name)
+      && primaryKeyColumns.every((name, position) => names[position] === name)
     const upperType = index.type.toUpperCase()
     const kind: IndexInfo['kind'] = isPrimary ? 'primary'
       : /SPATIAL/.test(upperType) ? 'spatial'
@@ -162,10 +186,10 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
       }
       if (!names.includes(ctx.defaultSchema)) names.push(ctx.defaultSchema)
       names.sort((a, b) => a.localeCompare(b))
-      return names.map((name) => ({ name, ...(name === ctx.defaultSchema ? { isDefault: true } : {}) }))
+      return names.map((name) => ({ path: [name], ...(name === ctx.defaultSchema ? { isDefault: true } : {}) }))
     },
 
-    async objects(namespace: readonly string[], signal: AbortSignal): Promise<ObjectInfo[]> {
+    async objects(namespace: readonly string[], options: CatalogObjectsOptions, signal: AbortSignal): Promise<ObjectInfo[]> {
       const owner = ownerOf(namespace, ctx)
       const base = 'SELECT o.object_name AS name, o.object_type AS object_type, t.num_rows AS num_rows, c.comments AS comments '
         + 'FROM all_objects o '
@@ -179,13 +203,15 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
         if (!isUnknownIdentifierError(error)) throw error
         rows = await ctx.query(`${base}ORDER BY o.object_name`, [owner], signal)
       }
-      return rows.map((row) => {
+      return rows.flatMap((row) => {
         const comment = rowValue(row, 'COMMENTS')
         const estimateRaw = rowValue(row, 'NUM_ROWS')
         const estimate = estimateRaw === null || estimateRaw === undefined ? undefined : Number(estimateRaw)
+        const kind = kindOfObjectType(rowValue(row, 'OBJECT_TYPE'))
+        if (!admitted(options, kind)) return []
         return {
           name: String(rowValue(row, 'NAME')),
-          kind: kindOfObjectType(rowValue(row, 'OBJECT_TYPE')),
+          kind,
           schema: owner,
           ...(comment === null || comment === undefined || String(comment) === '' ? {} : { comment: String(comment) }),
           ...(estimate !== undefined && Number.isFinite(estimate) && estimate >= 0 ? { rowsEstimate: estimate } : {}),
@@ -224,12 +250,18 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
         [owner, ref.name], signal,
       )
       const primaryKey = pkRows.map((row) => String(rowValue(row, 'COLUMN_NAME')))
-      const indexRows = await ctx.query(
-        'SELECT i.index_name, i.uniqueness, i.index_type, ic.column_name, ic.column_position '
-        + 'FROM all_indexes i JOIN all_ind_columns ic ON ic.index_owner = i.owner AND ic.index_name = i.index_name '
-        + 'WHERE i.table_owner = :1 AND i.table_name = :2 ORDER BY i.index_name, ic.column_position',
-        [owner, ref.name], signal,
-      )
+      const indexSql = (withDescend: boolean): string => 'SELECT i.index_name, i.uniqueness, i.index_type, ic.column_name, ic.column_position'
+        + (withDescend ? ', ic.descend' : '')
+        + ' FROM all_indexes i JOIN all_ind_columns ic ON ic.index_owner = i.owner AND ic.index_name = i.index_name '
+        + 'WHERE i.table_owner = :1 AND i.table_name = :2 ORDER BY i.index_name, ic.column_position'
+      let indexRows: OracleRow[]
+      try {
+        // DESCEND tells a descending index column apart; a dictionary without the column is read without it.
+        indexRows = await ctx.query(indexSql(true), [owner, ref.name], signal)
+      } catch (error) {
+        if (!isUnknownIdentifierError(error)) throw error
+        indexRows = await ctx.query(indexSql(false), [owner, ref.name], signal)
+      }
       const fkRows = await ctx.query(
         'SELECT c.constraint_name, cc.column_name, cc.position, rc.owner AS ref_owner, rc.table_name AS ref_table, rcc.column_name AS ref_column '
         + 'FROM all_constraints c '
@@ -251,7 +283,14 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
         ref: normalizedRef(ref, owner, kind), kind, columns,
         indexes: foldIndexes(indexRows, primaryKey), foreignKeys: foldForeignKeys(fkRows),
         // Only the constraint-derived primary key locates rows; a unique index is never suggested without one.
-        rowIdentity: deriveRowIdentity(primaryKey.length > 0 ? [{ name: 'PRIMARY', kind: 'primary', columns: primaryKey }] : [], columns, { uniqueKeyFallback: false }).rowIdentity,
+        rowIdentity: deriveRowIdentity(
+          primaryKey.length > 0
+            ? [{ name: 'PRIMARY', kind: 'primary', columns: primaryKey.map((name, position): IndexColumn => ({ name, position: position + 1 })) }]
+            : [],
+          columns, { uniqueKeyFallback: false },
+        ).rowIdentity,
+        // Table-level CHECK constraints and triggers are a later step; the arrays are part of the v3 shape.
+        checkConstraints: [], triggers: [],
         ...(comment === undefined ? {} : { comment }),
       }
     },
@@ -279,7 +318,7 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
       }
     },
 
-    async routines(namespace: readonly string[], signal: AbortSignal): Promise<RoutineInfo[]> {
+    async routines(namespace: readonly string[], options: CatalogRoutinesOptions, signal: AbortSignal): Promise<RoutineInfo[]> {
       const owner = ownerOf(namespace, ctx)
       const base = 'SELECT object_name AS name, object_type AS object_type FROM all_objects '
         + "WHERE owner = :1 AND object_type IN ('PROCEDURE', 'FUNCTION', 'PACKAGE') AND object_name NOT LIKE 'BIN$%' "
@@ -290,10 +329,11 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
         if (!isUnknownIdentifierError(error)) throw error
         rows = await ctx.query(`${base}ORDER BY object_type, object_name`, [owner], signal)
       }
-      return rows.map((row) => ({
-        namespace: [owner], name: String(rowValue(row, 'NAME')),
-        kind: String(rowValue(row, 'OBJECT_TYPE')).toUpperCase() === 'FUNCTION' ? 'function' : 'procedure',
-      }))
+      return rows.flatMap((row) => {
+        const kind: RoutineKind = String(rowValue(row, 'OBJECT_TYPE')).toUpperCase() === 'FUNCTION' ? 'function' : 'procedure'
+        if (!admitted(options, kind)) return []
+        return { namespace: [owner], name: String(rowValue(row, 'NAME')), kind }
+      })
     },
 
     async routineSource(ref: ObjectRef, signal: AbortSignal): Promise<RoutineSource> {
@@ -313,7 +353,7 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
       return { ref: normalizedRef(ref, owner, kind), source }
     },
 
-    async search(text: string, namespace: readonly string[] | undefined, limit: number, signal: AbortSignal): Promise<ObjectInfo[]> {
+    async search(text: string, namespace: readonly string[] | undefined, limit: number, options: CatalogObjectsOptions, signal: AbortSignal): Promise<ObjectInfo[]> {
       const cap = Math.max(0, Math.min(1000, Number.isFinite(limit) ? Math.trunc(limit) : 200))
       if (cap === 0) return []
       const pattern = `%${text.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`
@@ -346,10 +386,11 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
         const fallbackSql = `SELECT schema_name, name, kind FROM (SELECT o.owner AS schema_name, o.object_name AS name, ${kindCase} ${from}${fallbackFilter}ORDER BY o.object_name, o.owner) WHERE ROWNUM <= :2`
         rows = await ctx.query(fallbackSql, [pattern, cap], signal)
       }
-      return rows.map((row) => ({
-        name: String(rowValue(row, 'NAME')), kind: kindOfObjectType(rowValue(row, 'KIND')),
-        schema: String(rowValue(row, 'SCHEMA_NAME') ?? ''),
-      }))
+      return rows.flatMap((row) => {
+        const kind = kindOfObjectType(rowValue(row, 'KIND'))
+        if (!admitted(options, kind)) return []
+        return { name: String(rowValue(row, 'NAME')), kind, schema: String(rowValue(row, 'SCHEMA_NAME') ?? '') }
+      })
     },
   }
   return catalog
@@ -422,7 +463,10 @@ export function createSessionsFacet(ctx: OracleQueryContext): SessionAdminFacet 
       }
       return sessions
     },
-    async kill(id: string | number, signal: AbortSignal): Promise<void> {
+    async kill(id: string | number, options: SessionKillOptions, signal: AbortSignal): Promise<void> {
+      if (options.mode !== 'terminate') {
+        throw featureFault('session.kill', 'DC-SESSION-KILL-MODE', `Oracle session administration cannot "${options.mode}" a session; only "terminate" (ALTER SYSTEM KILL SESSION) is available.`)
+      }
       const sid = typeof id === 'number' ? id : (/^\d+$/.test(String(id).trim()) ? Number(String(id).trim()) : NaN)
       if (!Number.isInteger(sid) || sid < 0) throw fault('protocol', 'DC-SESSION-ID', 'A session id is a non-negative integer.')
       if (ctx.selfSid !== undefined && sid === ctx.selfSid) {

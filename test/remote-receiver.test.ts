@@ -28,7 +28,7 @@ class AuditProbe extends DatabaseRemoteBase {
 function serviceThroughShadow(principal: Record<string, string> = { kind: 'owner' }) {
   const audit: unknown[] = []
   const routes = {
-    listDrivers: async () => ({ apiVersion: 2, packs: [] }),
+    listDrivers: async () => ({ apiVersion: 3, packs: [] }),
     shutdown: async () => {},
     kernel: {
       environment: { clock: { now: () => 100 } },
@@ -43,13 +43,13 @@ function serviceThroughShadow(principal: Record<string, string> = { kind: 'owner
 test('a Remote route completes when cordis calls it with a shadow Proxy as `this`', async () => {
   const { shadow, audit } = serviceThroughShadow()
   const view = await shadow.listDrivers()
-  assert.deepEqual(view, { apiVersion: 2, packs: [] })
+  assert.deepEqual(view, { apiVersion: 3, packs: [] })
   assert.deepEqual(audit, [], 'listDrivers declares no audit record')
 })
 
 test('the same route still works on the raw service instance', async () => {
   const { service } = serviceThroughShadow()
-  assert.deepEqual(await service.listDrivers(), { apiVersion: 2, packs: [] })
+  assert.deepEqual(await service.listDrivers(), { apiVersion: 3, packs: [] })
 })
 
 test('only the owner peer may drive the Remote; any other principal is refused before a handler runs', async () => {

@@ -5,7 +5,7 @@ import { formatSqlText, lexTokens } from '../packages/data-center/src/client/wor
 const base = (await (async () => { const { createFakeDriver } = await import('./helpers/fake-driver.ts'); return createFakeDriver().contribution.manifest.products[0]!.authoring })())
 const profile = {
   ...base,
-  anonymousBlock: true, batchSeparator: '/',
+  anonymousBlock: true, batchTerminator: '/',
   keywords: [...new Set([...base.keywords, 'SELECT', 'FROM', 'WHERE', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'JOIN', 'LEFT', 'GROUP', 'BY', 'ORDER', 'INSERT', 'INTO', 'VALUES'])],
 }
 

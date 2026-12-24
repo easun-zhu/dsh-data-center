@@ -11,14 +11,34 @@ import { createSqliteRuntime } from '../../packages/driver-sqlite/src/runtime.ts
 import { sqliteDialect } from '../../packages/driver-sqlite/src/dialect.ts'
 import { sqliteValueCodec } from '../../packages/driver-sqlite/src/values.ts'
 import { checkOutcome, runContractSuite } from '@dsh-data-center/driver-sdk/contract'
-import { isDriverError, validateManifest, type ConnectRequest, type DriverSession, type ExecuteRequest, type ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
-import { driverId, driverManifestSchema, productId } from '@dsh-data-center/driver-sdk/wire'
+import {
+  columnsOf, isDriverError, validateManifest, type ConnectRequest, type DriverSession, type ExecuteRequest, type ProductRuntime,
+  type StatementOutcome,
+} from '@dsh-data-center/driver-sdk/runtime'
+import { driverId, driverManifestSchema, productId, type ResultSet } from '@dsh-data-center/driver-sdk/wire'
+import { splitSqlBoundaries } from '@dsh-data-center/driver-sdk/sql'
 import type { SqliteSession } from '../../packages/driver-sqlite/src/session.ts'
 import { resolveRunnerScript } from '../../packages/driver-sqlite/src/runner-client.ts'
 
 const SIGNAL = new AbortController().signal
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 const valueOf = (cell: unknown): unknown => (cell as { value?: unknown } | null | undefined)?.value
+type RowsResult = Extract<ResultSet, { kind: 'rows' }>
+type StatusResult = Extract<ResultSet, { kind: 'status' }>
+
+/** The one result of a statement, asserted to be a read. */
+function rowsOf(outcome: StatementOutcome): RowsResult {
+  const set = outcome.results[0]!
+  if (set.kind !== 'rows') throw new Error(`expected a rows result, got "${set.kind}"`)
+  return set
+}
+
+/** The one result of a statement, asserted to be a DML / DDL status. */
+function statusOf(outcome: StatementOutcome): StatusResult {
+  const set = outcome.results[0]!
+  if (set.kind !== 'status') throw new Error(`expected a status result, got "${set.kind}"`)
+  return set
+}
 
 function tempDatabase(setup: (db: DatabaseSync) => void): { dir: string; path: string } {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-sqlite-test-'))
@@ -47,7 +67,7 @@ function exec(sql: string, overrides: Partial<ExecuteRequest> = {}): ExecuteRequ
 test('manifest, contribution, plugin registration and connection validation', async () => {
   assert.equal(driverManifestSchema.safeParse(manifest).success, true)
   assert.deepEqual(validateManifest(manifest, new Set(Object.keys(featureDeclarations))), [])
-  assert.equal(manifest.apiVersion, 2)
+  assert.equal(manifest.apiVersion, 3)
   assert.equal(manifest.id, 'sqlite')
   assert.equal(manifest.version, '1.0.0')
   assert.ok(manifest.label && typeof manifest.label === 'object' && manifest.label.zh.length > 0)
@@ -62,12 +82,20 @@ test('manifest, contribution, plugin registration and connection validation', as
   assert.equal(product.fields[0]!.required, true)
   assert.equal(product.fields.some((field) => field.key === 'readOnly'), false)
   assert.deepEqual(product.secretSlots, [])
+  assert.equal(product.authoring.version, 2)
   assert.equal(product.authoring.identifierQuote, '"')
   assert.equal(product.authoring.stringQuote, "'")
+  assert.deepEqual(product.authoring.extraStringQuotes, [])
   assert.equal(product.authoring.stringEscape, 'standard')
+  assert.deepEqual(product.authoring.escapeStringPrefixes, [])
   assert.deepEqual(product.authoring.lineComments, ['--'])
-  assert.deepEqual(product.authoring.blockComments, [{ start: '/*', end: '*/' }])
+  assert.equal(product.authoring.lineCommentRequiresWhitespace, false)
+  assert.deepEqual(product.authoring.blockComments, [{ start: '/*', end: '*/', nested: false }])
+  assert.deepEqual(product.authoring.executableComments, [])
   assert.equal(product.authoring.supportsDollarQuote, false)
+  assert.equal(product.authoring.batchTerminator, '')
+  assert.deepEqual(product.authoring.routineObjectKeywords, ['TRIGGER'])
+  assert.deepEqual(product.authoring.blockOpeners, ['BEGIN', 'CASE', 'LOOP', 'IF', 'REPEAT'])
   assert.equal(product.authoring.editorLanguageId, 'sqlite')
   assert.equal(product.authoring.statementCategories['SELECT'], 'read')
   assert.equal(product.authoring.statementCategories['WITH'], 'read')
@@ -75,12 +103,31 @@ test('manifest, contribution, plugin registration and connection validation', as
   assert.equal(product.authoring.statementCategories['REPLACE'], 'insert')
   assert.equal(product.authoring.statementCategories['END'], 'transaction')
   assert.equal(product.authoring.statementCategories['EXPLAIN'], 'explain')
+  // No locking reads, no writing reads and no implicit commits: SQLite DDL is transactional.
+  assert.deepEqual(product.authoring.lockingReadPatterns, [])
+  assert.deepEqual(product.authoring.writingReadPatterns, [])
+  assert.deepEqual(product.authoring.implicitCommitKeywords, [])
+  assert.deepEqual(product.authoring.literals, {
+    booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text',
+    timestampLiteral: 'bare', timestamptzLiteral: 'bare', intervalLiteral: 'iso-8601', jsonLiteral: 'text',
+  })
+  // The v2 facts drive the shared splitter: a trigger body's inner `;` never ends the statement.
+  assert.deepEqual(
+    splitSqlBoundaries('CREATE TRIGGER t AFTER INSERT ON x BEGIN UPDATE y SET a = 1; SELECT CASE WHEN 1 THEN 2 END; END; SELECT 1;', product.authoring)
+      .map((range) => range.sql),
+    ['CREATE TRIGGER t AFTER INSERT ON x BEGIN UPDATE y SET a = 1; SELECT CASE WHEN 1 THEN 2 END; END', 'SELECT 1'],
+  )
 
   for (const id of ['query.execute', 'query.cancel', 'result.continue', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.search', 'data.edit']) {
     assert.equal(product.features[id]?.available, true, `${id} should be declared available`)
   }
   assert.deepEqual(product.features['query.cancel']?.limits, { mode: 'destroy-session' })
   assert.deepEqual(product.features['result.continue']?.limits, { mode: 'cursor' })
+  // SQLite is serializable by nature and the runner issues a plain BEGIN: no savepoints, no read-only begin.
+  assert.deepEqual(product.features['transaction.managed']?.limits, { isolations: ['serializable'], savepoints: false, readOnlyBegin: false })
+  for (const id of ['query.execute', 'catalog.browse', 'catalog.ddl', 'catalog.search', 'data.edit']) {
+    assert.equal(product.features[id]?.limits, undefined, `${id} declares no limits`)
+  }
   // An embedded file database gets no execution plans in this pack (neither estimated nor actual).
   for (const id of ['planner.estimated', 'planner.analyze', 'session.list', 'session.kill', 'catalog.routines']) {
     assert.equal(product.features[id], undefined, `${id} must not be declared`)
@@ -105,6 +152,8 @@ test('manifest, contribution, plugin registration and connection validation', as
   assert.equal(typeof runtime.connect, 'function')
   assert.equal(typeof runtime.validateConnection, 'function')
   assert.equal(typeof runtime.classifyError, 'function')
+  // The dialect is session-bound in apiVersion 3; the runtime no longer carries one.
+  assert.equal('dialect' in runtime, false)
   await assert.rejects(contribution.load('other'))
 
   const missing = join(tmpdir(), `dsh-sqlite-missing-${process.pid}-${Date.now()}.db`)
@@ -139,19 +188,30 @@ test('dialect, ValueCodec and error classification', () => {
   const bytes = Buffer.from([0, 255, 16])
   assert.equal(sqliteDialect.literal({ kind: 'bytes', base64: bytes.toString('base64'), length: bytes.length }), "X'00ff10'")
   assert.equal(sqliteDialect.literal({ kind: 'temporal', subtype: 'date', value: '2026-01-02' }), "'2026-01-02'")
+  // A JSON cell renders its server text as a string literal; it is never re-serialised.
+  assert.equal(sqliteDialect.literal({ kind: 'json', raw: '{"a": 1, "b": [2]}' }), "'{\"a\": 1, \"b\": [2]}'")
+  assert.equal(sqliteDialect.literal({ kind: 'json', raw: '{"a":"O\'Brien"}' }), "'{\"a\":\"O''Brien\"}'")
   assert.equal(sqliteDialect.literal({ kind: 'opaque', typeName: 'X', display: 'x' }), undefined)
   assert.equal(sqliteDialect.literal({ kind: 'float-special', value: 'NaN' }), undefined)
 
   // Runtime type, never a string prefix, decides the canonical value.
   assert.deepEqual(sqliteValueCodec.decode(9007199254740993n, { nativeType: 'INTEGER', logicalType: 'integer' }), { kind: 'int64', value: '9007199254740993' })
   assert.deepEqual(sqliteValueCodec.decode(3.5, { nativeType: 'REAL', logicalType: 'number' }), { kind: 'number', value: 3.5 })
+  // IEEE specials are their own kind; a finite number stays a number.
+  assert.deepEqual(sqliteValueCodec.decode(Infinity, { nativeType: 'REAL', logicalType: 'number' }), { kind: 'float-special', value: 'Infinity' })
+  assert.deepEqual(sqliteValueCodec.decode(NaN, { nativeType: 'REAL', logicalType: 'number' }), { kind: 'float-special', value: 'NaN' })
   assert.deepEqual(sqliteValueCodec.decode('hex:00ff', { nativeType: 'TEXT', logicalType: 'text' }), { kind: 'text', value: 'hex:00ff' })
+  // SQLite stores JSON as text: a JSON column keeps the server's own text, a TEXT column stays text.
+  assert.deepEqual(sqliteValueCodec.decode('{"a": 1}', { nativeType: 'JSON', logicalType: 'json' }), { kind: 'json', raw: '{"a": 1}' })
   assert.deepEqual(sqliteValueCodec.decode(null, { nativeType: 'TEXT', logicalType: 'text' }), { kind: 'null' })
+  assert.deepEqual(sqliteValueCodec.decode(null, { nativeType: 'JSON', logicalType: 'json' }), { kind: 'null' })
   assert.deepEqual(sqliteValueCodec.decode(new Uint8Array([1, 2, 3]), { nativeType: 'BLOB', logicalType: 'bytes' }), { kind: 'bytes', base64: 'AQID', length: 3 })
   assert.deepEqual(sqliteValueCodec.decode(42n, { nativeType: 'BOOLEAN', logicalType: 'bool' }), { kind: 'int64', value: '42' })
 
   const intCell = { kind: 'int64' as const, value: '9007199254740993' }
   assert.equal(sqliteValueCodec.encode(intCell), 9007199254740993n)
+  // The JSON cell binds its raw text exactly (whitespace and large integers preserved).
+  assert.equal(sqliteValueCodec.encode({ kind: 'json', raw: '{"a": 12345678901234567890,  "b": 2}' }), '{"a": 12345678901234567890,  "b": 2}')
   const encodedBytes = sqliteValueCodec.encode({ kind: 'bytes', base64: 'AQID', length: 3 })
   assert.ok(encodedBytes instanceof Uint8Array)
   assert.deepEqual([...encodedBytes], [1, 2, 3])
@@ -196,22 +256,28 @@ test('execute streams canonical cells, binds bytes/int64 and returns command cou
   const { dir, path } = tempDatabase((db) => {
     db.exec(`CREATE TABLE items (
       id INTEGER PRIMARY KEY AUTOINCREMENT, big INTEGER, realv REAL, txt TEXT, blob BLOB,
-      nil TEXT, flag BOOLEAN, amount DECIMAL(10,2)
+      nil TEXT, flag BOOLEAN, amount DECIMAL(10,2), doc JSON
     )`)
-    db.exec("INSERT INTO items (big, realv, txt, blob, nil, flag, amount) VALUES (9007199254740993, 1.5, 'hex:deadbeef', X'00ff10', NULL, 1, '12.34')")
+    db.exec("INSERT INTO items (big, realv, txt, blob, nil, flag, amount, doc) VALUES (9007199254740993, 1.5, 'hex:deadbeef', X'00ff10', NULL, 1, '12.34', '{\"k\": 12345678901234567890}')")
   })
   const runtime = createSqliteRuntime()
   let session: SqliteSession | undefined
   try {
     session = await connect(runtime, path)
-    const outcome = await session.execute(exec('SELECT id, big, realv, txt, blob, nil, flag, amount FROM items'))
+    assert.equal(session.dialect, sqliteDialect, 'the session carries the dialect the runtime was created with')
+    const outcome = await session.execute(exec('SELECT id, big, realv, txt, blob, nil, flag, amount, doc FROM items'))
     assert.deepEqual(checkOutcome(outcome), [])
-    assert.deepEqual(outcome.columns.map((column) => column.name), ['id', 'big', 'realv', 'txt', 'blob', 'nil', 'flag', 'amount'])
-    assert.deepEqual(outcome.columns.map((column) => column.logicalType), ['integer', 'integer', 'number', 'text', 'bytes', 'text', 'bool', 'decimal'])
-    assert.deepEqual(outcome.columns.map((column) => column.ordinal), [1, 2, 3, 4, 5, 6, 7, 8])
-    assert.equal(outcome.columns.every((column) => column.editable === false && column.generated === false && column.identity === false), true)
-    assert.equal(outcome.rows.length, 1)
-    assert.deepEqual(outcome.rows[0], [
+    assert.equal(outcome.results.length, 1)
+    const selected = rowsOf(outcome)
+    assert.equal(selected.kind, 'rows')
+    assert.equal(selected.commandTag, 'SELECT')
+    assert.deepEqual(selected.warnings, [])
+    assert.deepEqual(selected.columns.map((column) => column.name), ['id', 'big', 'realv', 'txt', 'blob', 'nil', 'flag', 'amount', 'doc'])
+    assert.deepEqual(selected.columns.map((column) => column.logicalType), ['integer', 'integer', 'number', 'text', 'bytes', 'text', 'bool', 'decimal', 'json'])
+    assert.deepEqual(selected.columns.map((column) => column.ordinal), [1, 2, 3, 4, 5, 6, 7, 8, 9])
+    assert.equal(selected.columns.every((column) => column.editable === false && column.generated === false && column.identity === false), true)
+    assert.equal(selected.rows.length, 1)
+    assert.deepEqual(selected.rows[0], [
       { kind: 'int64', value: '1' },
       { kind: 'int64', value: '9007199254740993' },
       { kind: 'number', value: 1.5 },
@@ -220,9 +286,10 @@ test('execute streams canonical cells, binds bytes/int64 and returns command cou
       { kind: 'null' },
       { kind: 'int64', value: '1' },
       { kind: 'number', value: 12.34 },
+      // The JSON text is the server's own: the large integer is never rounded through a JS number.
+      { kind: 'json', raw: '{"k": 12345678901234567890}' },
     ])
-    assert.equal(outcome.hasMore, false)
-    assert.equal(outcome.continuation, false)
+    assert.equal(selected.hasMore, false)
 
     const inserted = await session.execute(exec('INSERT INTO items (big, realv, txt, blob, flag) VALUES (?, ?, ?, ?, ?)', {
       params: [
@@ -231,18 +298,35 @@ test('execute streams canonical cells, binds bytes/int64 and returns command cou
       ],
     }))
     assert.deepEqual(checkOutcome(inserted), [])
-    assert.equal(inserted.affectedRows, 1)
-    assert.equal(inserted.insertId, '2')
-    assert.equal(inserted.hasMore, false)
-    const selected = await session.execute(exec('SELECT big, realv, txt, blob, flag FROM items WHERE id = ?', { params: [{ kind: 'int64', value: '2' }] }))
-    assert.deepEqual(selected.rows[0], [
+    assert.equal(inserted.results.length, 1)
+    const insertStatus = statusOf(inserted)
+    assert.equal(insertStatus.commandTag, 'INSERT')
+    assert.equal(insertStatus.affectedRows, 1)
+    assert.equal(insertStatus.insertId, '2')
+    assert.deepEqual(insertStatus.warnings, [])
+    const bound = rowsOf(await session.execute(exec('SELECT big, realv, txt, blob, flag FROM items WHERE id = ?', { params: [{ kind: 'int64', value: '2' }] })))
+    assert.deepEqual(bound.rows[0], [
       { kind: 'int64', value: '9007199254740995' }, { kind: 'number', value: 2.5 }, { kind: 'text', value: 'bound' },
       { kind: 'bytes', base64: 'AQID', length: 3 }, { kind: 'int64', value: '1' },
     ])
-    const updated = await session.execute(exec('UPDATE items SET txt = ? WHERE id = ?', { params: [{ kind: 'text', value: 'changed' }, { kind: 'int64', value: '2' }] }))
+    // A JSON parameter is bound as its raw text.
+    const jsonStatus = statusOf(await session.execute(exec('UPDATE items SET doc = ? WHERE id = ?', { params: [{ kind: 'json', raw: '{"k": 2}' }, { kind: 'int64', value: '2' }] })))
+    assert.equal(jsonStatus.commandTag, 'UPDATE')
+    assert.equal(jsonStatus.affectedRows, 1)
+    assert.deepEqual(rowsOf(await session.execute(exec('SELECT doc FROM items WHERE id = 2'))).rows[0], [{ kind: 'json', raw: '{"k": 2}' }])
+    const updated = statusOf(await session.execute(exec('UPDATE items SET txt = ? WHERE id = ?', { params: [{ kind: 'text', value: 'changed' }, { kind: 'int64', value: '2' }] })))
+    assert.equal(updated.commandTag, 'UPDATE')
     assert.equal(updated.affectedRows, 1)
-    const deleted = await session.execute(exec('DELETE FROM items WHERE id = ?', { params: [{ kind: 'int64', value: '2' }] }))
+    const deleted = statusOf(await session.execute(exec('DELETE FROM items WHERE id = ?', { params: [{ kind: 'int64', value: '2' }] })))
+    assert.equal(deleted.commandTag, 'DELETE')
     assert.equal(deleted.affectedRows, 1)
+    // DDL is a status too, with the leading keyword as its tag. SQLite's changes() counter is only
+    // advanced by row-changing statements, so a DDL status repeats the previous DML's count.
+    const created = statusOf(await session.execute(exec('CREATE TABLE spare (id INTEGER PRIMARY KEY)')))
+    assert.equal(created.commandTag, 'CREATE')
+    assert.equal(created.affectedRows, 1)
+    // A leading comment is trivia: the tag is the first keyword after it.
+    assert.equal(rowsOf(await session.execute(exec('/* lead */ -- note\n  SELECT 1 AS one'))).commandTag, 'SELECT')
 
     await assert.rejects(session.continuation.fetch({ maxRows: 1, fetchSize: 1, signal: SIGNAL }), (error: unknown) => runtime.classifyError(error).kind === 'unsupported')
     await session.continuation.close()
@@ -264,9 +348,10 @@ test('execute limits, exact hasMore peek, cursor continuation and close idempote
     }
     const first = await session.execute(exec('SELECT id, label FROM series ORDER BY id', { maxRows: 3, fetchSize: 10, continuable: true }))
     assert.deepEqual(checkOutcome(first), [])
-    assert.deepEqual(first.rows.map((row) => valueOf(row[0])), ['1', '2', '3'])
-    assert.equal(first.hasMore, true)
-    assert.equal(first.continuation, true)
+    const firstPage = rowsOf(first)
+    assert.deepEqual(firstPage.rows.map((row) => valueOf(row[0])), ['1', '2', '3'])
+    // `hasMore` is the server's data fact (rows left on the server); a continuable run also owns the cursor.
+    assert.equal(firstPage.hasMore, true)
 
     const second = await session.continuation.fetch({ maxRows: 2, fetchSize: 2, signal: SIGNAL })
     assert.deepEqual(second.rows.map((row) => valueOf(row[0])), ['4', '5'])
@@ -280,25 +365,24 @@ test('execute limits, exact hasMore peek, cursor continuation and close idempote
 
     // Exact multiple: the last batch must peek one row and report hasMore=false.
     const exactFirst = await session.execute(exec('SELECT id FROM series WHERE id <= 4 ORDER BY id', { maxRows: 2, fetchSize: 2, continuable: true }))
-    assert.equal(exactFirst.hasMore, true)
-    assert.equal(exactFirst.continuation, true)
+    assert.equal(rowsOf(exactFirst).hasMore, true)
     const exactLast = await session.continuation.fetch({ maxRows: 2, fetchSize: 2, signal: SIGNAL })
     assert.deepEqual(exactLast.rows.map((row) => valueOf(row[0])), ['3', '4'])
     assert.equal(exactLast.hasMore, false)
 
     // fetchSize is a preferred batch size; maxRows is the hard cap for one call.
     const smallBatch = await session.execute(exec('SELECT id FROM series ORDER BY id', { maxRows: 5, fetchSize: 2, continuable: true }))
-    assert.equal(smallBatch.rows.length, 2)
-    assert.equal(smallBatch.hasMore, true)
-    assert.equal(smallBatch.continuation, true)
+    const smallPage = rowsOf(smallBatch)
+    assert.equal(smallPage.rows.length, 2)
+    assert.equal(smallPage.hasMore, true)
     await session.continuation.close()
-    // A new execute invalidates the previous unpinned cursor; non-continuable reads leave none.
-    const notContinuable = await session.execute(exec('SELECT id FROM series ORDER BY id', { maxRows: 3, fetchSize: 3, continuable: false }))
+    // A new execute invalidates the previous unpinned cursor; a non-continuable read cut at maxRows
+    // still reports the data fact (rows left on the server) but owns no cursor, so there is nothing to fetch.
+    const notContinuable = rowsOf(await session.execute(exec('SELECT id FROM series ORDER BY id', { maxRows: 3, fetchSize: 3, continuable: false })))
     assert.equal(notContinuable.rows.length, 3)
     assert.equal(notContinuable.hasMore, true)
-    assert.equal(notContinuable.continuation, false)
     await assert.rejects(session.continuation.fetch({ maxRows: 1, fetchSize: 1, signal: SIGNAL }), (error: unknown) => runtime.classifyError(error).kind === 'unsupported')
-    const stillUsable = await session.execute(exec('SELECT count(*) AS n FROM series'))
+    const stillUsable = rowsOf(await session.execute(exec('SELECT count(*) AS n FROM series')))
     assert.deepEqual(stillUsable.rows[0]![0], { kind: 'int64', value: '7' })
   } finally {
     await session.close()
@@ -347,7 +431,7 @@ test('cancel kills the running statement, reports cancelled, and makes the sessi
     const fresh = await connect(runtime, path)
     try {
       const result = await fresh.execute(exec('SELECT v FROM keep'))
-      assert.deepEqual(result.rows[0]![0], { kind: 'text', value: 'alive' })
+      assert.deepEqual(rowsOf(result).rows[0]![0], { kind: 'text', value: 'alive' })
     } finally { await fresh.close() }
   } finally {
     await session?.close()
@@ -366,33 +450,48 @@ test('managed transactions and ordinary SQL transaction statements', async () =>
     session = await connect(runtime, path)
     const tx = session.transaction
     assert.ok(tx)
+    assert.deepEqual(await tx.status(), { open: false, aborted: false })
     await tx.begin(SIGNAL)
-    assert.equal(await tx.inTransaction(), true)
+    assert.deepEqual(await tx.status(), { open: true, aborted: false })
     await session.execute(exec('UPDATE accounts SET balance = balance - ? WHERE id = ?', { params: [{ kind: 'int64', value: '30' }, { kind: 'int64', value: '1' }] }))
     await session.execute(exec('INSERT INTO accounts (id, balance) VALUES (?, ?)', { params: [{ kind: 'int64', value: '3' }, { kind: 'int64', value: '10' }] }))
     await tx.rollback(SIGNAL)
-    assert.equal(await tx.inTransaction(), false)
+    assert.equal((await tx.status()).open, false)
 
     await tx.begin(SIGNAL)
     await session.execute(exec('UPDATE accounts SET balance = balance + ? WHERE id = ?', { params: [{ kind: 'int64', value: '25' }, { kind: 'int64', value: '2' }] }))
-    assert.equal(await tx.inTransaction(), true)
-    await tx.commit(SIGNAL)
-    assert.equal(await tx.inTransaction(), false)
+    assert.equal((await tx.status()).open, true)
+    assert.deepEqual(await tx.commit(SIGNAL), { commandTag: 'COMMIT' })
+    assert.equal((await tx.status()).open, false)
     await assert.rejects(tx.commit(SIGNAL))
 
-    const rows = await session.execute(exec('SELECT id, balance FROM accounts ORDER BY id'))
+    // The runner issues a plain BEGIN. SQLite's own level (`serializable`) and an explicit
+    // `readOnly: false` are the no-ops they describe; any other option is refused as an unsupported
+    // feature path and leaves no transaction open.
+    for (const options of [{ isolation: 'read-committed' as const }, { readOnly: true }, { immediate: true }]) {
+      await assert.rejects(tx.begin(SIGNAL, options), (error: unknown) =>
+        isDriverError(error) && error.kind === 'unsupported' && error.featureId === 'transaction.managed' && error.retryable === false)
+      assert.equal((await tx.status()).open, false)
+    }
+    for (const options of [{ isolation: 'serializable' as const }, { readOnly: false }]) {
+      await tx.begin(SIGNAL, options)
+      assert.equal((await tx.status()).open, true)
+      await tx.rollback(SIGNAL)
+    }
+
+    const rows = rowsOf(await session.execute(exec('SELECT id, balance FROM accounts ORDER BY id')))
     assert.deepEqual(rows.rows, [
       [{ kind: 'int64', value: '1' }, { kind: 'int64', value: '100' }],
       [{ kind: 'int64', value: '2' }, { kind: 'int64', value: '75' }],
     ])
 
-    // BEGIN/COMMIT are ordinary SQL too, and inTransaction reflects db.isTransaction after them.
+    // BEGIN/COMMIT are ordinary SQL too, and status() reflects db.isTransaction after them.
     await session.execute(exec('BEGIN'))
-    assert.equal(await tx.inTransaction(), true)
+    assert.equal((await tx.status()).open, true)
     await session.execute(exec('INSERT INTO accounts (id, balance) VALUES (9, 9)'))
     await session.execute(exec('ROLLBACK'))
-    assert.equal(await tx.inTransaction(), false)
-    const count = await session.execute(exec('SELECT count(*) FROM accounts'))
+    assert.equal((await tx.status()).open, false)
+    const count = rowsOf(await session.execute(exec('SELECT count(*) FROM accounts')))
     assert.deepEqual(count.rows[0]![0], { kind: 'int64', value: '2' })
 
     // A cancel inside a transaction kills the runner: the session is unusable and the write is not visible.
@@ -400,10 +499,10 @@ test('managed transactions and ordinary SQL transaction statements', async () =>
     await session.execute(exec('UPDATE accounts SET balance = 999 WHERE id = 1'))
     await session.cancel('timeout')
     assert.equal(session.closed, true)
-    await assert.rejects(tx.inTransaction(), (error: unknown) => runtime.classifyError(error).kind === 'timeout')
+    await assert.rejects(tx.status(), (error: unknown) => runtime.classifyError(error).kind === 'timeout')
     const fresh = await connect(runtime, path)
     try {
-      const persisted = await fresh.execute(exec('SELECT balance FROM accounts WHERE id = 1'))
+      const persisted = rowsOf(await fresh.execute(exec('SELECT balance FROM accounts WHERE id = 1')))
       assert.deepEqual(persisted.rows[0]![0], { kind: 'int64', value: '100' })
     } finally { await fresh.close() }
   } finally {
@@ -427,6 +526,7 @@ test('catalog browse, describe indexes/foreign keys/generated columns, ddl and b
         doubled INTEGER GENERATED ALWAYS AS (id * 2) STORED
       );
       CREATE INDEX idx_users_dept ON users(dept_id);
+      CREATE INDEX idx_users_dept_name ON users(dept_id, name);
       CREATE UNIQUE INDEX idx_users_name ON users(name) WHERE name IS NOT NULL;
       CREATE VIEW active_users AS SELECT id, email FROM users WHERE active = 1;
       CREATE TABLE no_pk (a TEXT, b INTEGER);
@@ -440,16 +540,22 @@ test('catalog browse, describe indexes/foreign keys/generated columns, ddl and b
   const session = await connect(runtime, path)
   try {
     const namespaces = await session.catalog.namespaces(SIGNAL)
-    assert.deepEqual(namespaces, [{ name: 'main', isDefault: true }])
-    const objects = await session.catalog.objects(['main'], SIGNAL)
+    assert.deepEqual(namespaces, [{ path: ['main'], isDefault: true }])
+    const objects = await session.catalog.objects(['main'], {}, SIGNAL)
     assert.ok(objects.some((object) => object.name === 'users' && object.kind === 'table' && object.schema === 'main'))
     assert.ok(objects.some((object) => object.name === 'active_users' && object.kind === 'view'))
     assert.ok(objects.some((object) => object.name === 'departments'))
     assert.equal(objects.some((object) => object.name.startsWith('sqlite_')), false)
+    // A `kinds` filter admits only the named kinds; an absent filter admits every kind.
+    assert.deepEqual((await session.catalog.objects(['main'], { kinds: ['view'] }, SIGNAL)).map((object) => object.name), ['active_users'])
+    assert.deepEqual(await session.catalog.objects(['main'], { kinds: ['trigger'] }, SIGNAL), [])
 
     const users = await session.catalog.describe({ namespace: ['main'], name: 'users' }, SIGNAL)
     assert.equal(users.kind, 'table')
     assert.deepEqual(users.ref, { namespace: ['main'], name: 'users', kind: 'table' })
+    // Table-level CHECK constraints and triggers are not read yet.
+    assert.deepEqual(users.checkConstraints, [])
+    assert.deepEqual(users.triggers, [])
     assert.deepEqual(users.columns.map((column) => column.name), ['id', 'email', 'dept_id', 'name', 'score', 'active', 'payload', 'doubled'])
     const idColumn = users.columns[0]!
     assert.deepEqual(idColumn, { name: 'id', ordinal: 1, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: true, generated: false, identity: true })
@@ -472,13 +578,20 @@ test('catalog browse, describe indexes/foreign keys/generated columns, ddl and b
     assert.deepEqual(users.rowIdentity.columns, ['id'])
     const primary = users.indexes.find((index) => index.kind === 'primary')
     assert.ok(primary)
-    assert.deepEqual(primary.columns, ['id'])
-    const uniqueEmail = users.indexes.find((index) => index.kind === 'unique' && index.columns.includes('email'))
+    assert.deepEqual(primary.columns, [{ name: 'id', position: 1 }])
+    assert.deepEqual(columnsOf(primary), ['id'])
+    const uniqueEmail = users.indexes.find((index) => index.kind === 'unique' && columnsOf(index).includes('email'))
     assert.ok(uniqueEmail)
+    assert.deepEqual(uniqueEmail.columns, [{ name: 'email', position: 1 }])
     const deptIndex = users.indexes.find((index) => index.name === 'idx_users_dept')
     assert.ok(deptIndex)
     assert.equal(deptIndex.kind, 'nonUnique')
-    assert.deepEqual(deptIndex.columns, ['dept_id'])
+    assert.deepEqual(deptIndex.columns, [{ name: 'dept_id', position: 1 }])
+    // Key columns carry their 1-based position in the index, in key order.
+    const composite = users.indexes.find((index) => index.name === 'idx_users_dept_name')
+    assert.ok(composite)
+    assert.deepEqual(composite.columns, [{ name: 'dept_id', position: 1 }, { name: 'name', position: 2 }])
+    assert.deepEqual(columnsOf(composite), ['dept_id', 'name'])
     const partial = users.indexes.find((index) => index.name === 'idx_users_name')
     assert.ok(partial)
     assert.equal(partial.kind, 'unique')
@@ -501,6 +614,8 @@ test('catalog browse, describe indexes/foreign keys/generated columns, ddl and b
     assert.equal(view.columns.every((column) => column.editable === false), true)
     assert.deepEqual(view.indexes, [])
     assert.deepEqual(view.foreignKeys, [])
+    assert.deepEqual(view.checkConstraints, [])
+    assert.deepEqual(view.triggers, [])
 
     const ddl = await session.catalog.ddl({ namespace: ['main'], name: 'users' }, SIGNAL)
     assert.match(ddl, /^CREATE TABLE users/)
@@ -510,24 +625,28 @@ test('catalog browse, describe indexes/foreign keys/generated columns, ddl and b
     await assert.rejects(session.catalog.ddl({ namespace: ['main'], name: 'missing_table' }, SIGNAL),
       (error: unknown) => isDriverError(error) && error.kind === 'not-found')
 
-    const found = await session.catalog.search('user', ['main'], 10, SIGNAL)
+    const found = await session.catalog.search('user', ['main'], 10, {}, SIGNAL)
     assert.ok(found.some((object) => object.name === 'users'))
     assert.ok(found.some((object) => object.name === 'active_users'))
     assert.equal(found.some((object) => object.name === 'departments'), false)
-    const limited = await session.catalog.search('user', undefined, 1, SIGNAL)
+    const limited = await session.catalog.search('user', undefined, 1, {}, SIGNAL)
     assert.equal(limited.length, 1)
-    const literalPercent = await session.catalog.search('100%', ['main'], 10, SIGNAL)
+    const literalPercent = await session.catalog.search('100%', ['main'], 10, {}, SIGNAL)
     assert.deepEqual(literalPercent.map((object) => object.name), ['rate_100%'])
-    const injection = await session.catalog.search("' OR 1=1 --", ['main'], 10, SIGNAL)
+    const injection = await session.catalog.search("' OR 1=1 --", ['main'], 10, {}, SIGNAL)
     assert.deepEqual(injection, [])
+    // The `kinds` filter applies to search too.
+    assert.deepEqual((await session.catalog.search('user', ['main'], 10, { kinds: ['view'] }, SIGNAL)).map((object) => object.name), ['active_users'])
+    assert.deepEqual(await session.catalog.search('user', ['main'], 10, { kinds: ['sequence'] }, SIGNAL), [])
 
     // Bound table-valued PRAGMA functions cover attached databases too.
     const attached = join(dir, 'attached.db')
     await session.execute(exec('ATTACH DATABASE ? AS aux', { params: [{ kind: 'text', value: attached }] }))
     await session.execute(exec('CREATE TABLE aux.extra (id INTEGER PRIMARY KEY)'))
     const allNamespaces = await session.catalog.namespaces(SIGNAL)
-    assert.ok(allNamespaces.some((namespace) => namespace.name === 'aux' && namespace.isDefault === false))
-    const auxObjects = await session.catalog.objects(['aux'], SIGNAL)
+    assert.deepEqual(allNamespaces.find((namespace) => namespace.path[0] === 'aux'), { path: ['aux'] })
+    assert.deepEqual(allNamespaces.find((namespace) => namespace.isDefault === true), { path: ['main'], isDefault: true })
+    const auxObjects = await session.catalog.objects(['aux'], {}, SIGNAL)
     assert.deepEqual(auxObjects.map((object) => object.name), ['extra'])
   } finally {
     await session.close()
@@ -566,10 +685,10 @@ test('data.edit builds parameterised insert/update/delete, safe previews and row
     assert.match(insertStatement.summary, /插入/)
     assert.ok(insertStatement.summary.includes('people'))
 
-    const appliedInsert = await session.execute(exec(insertStatement.sql, { params: insertStatement.params }))
+    const appliedInsert = statusOf(await session.execute(exec(insertStatement.sql, { params: insertStatement.params })))
     assert.equal(appliedInsert.affectedRows, 1)
     assert.equal(appliedInsert.insertId, '2')
-    const afterInsert = await session.execute(exec('SELECT name, score, avatar FROM people WHERE id = 2'))
+    const afterInsert = rowsOf(await session.execute(exec('SELECT name, score, avatar FROM people WHERE id = 2')))
     assert.deepEqual(afterInsert.rows[0]![0], { kind: 'text', value: "O'Brien'); DROP TABLE people; --" })
     assert.deepEqual(afterInsert.rows[0]![2], { kind: 'bytes', base64: 'AQID', length: 3 })
 
@@ -584,8 +703,8 @@ test('data.edit builds parameterised insert/update/delete, safe previews and row
     ])
     assert.equal(updateStatement.preview, `UPDATE "main"."people" SET "name" = 'Ada''s', "score" = 10.25 WHERE "id" = 2`)
     assert.match(updateStatement.summary, /更新/)
-    assert.equal((await session.execute(exec(updateStatement.sql, { params: updateStatement.params }))).affectedRows, 1)
-    const afterUpdate = await session.execute(exec('SELECT name, score FROM people WHERE id = 2'))
+    assert.equal(statusOf(await session.execute(exec(updateStatement.sql, { params: updateStatement.params }))).affectedRows, 1)
+    const afterUpdate = rowsOf(await session.execute(exec('SELECT name, score FROM people WHERE id = 2')))
     assert.deepEqual(afterUpdate.rows[0], [{ kind: 'text', value: "Ada's" }, { kind: 'number', value: 10.25 }])
 
     const del = await session.edit.build({
@@ -597,8 +716,8 @@ test('data.edit builds parameterised insert/update/delete, safe previews and row
     assert.deepEqual(deleteStatement.params, [{ kind: 'int64', value: '2' }])
     assert.equal(deleteStatement.preview, 'DELETE FROM "main"."people" WHERE "id" = 2')
     assert.match(deleteStatement.summary, /删除/)
-    assert.equal((await session.execute(exec(deleteStatement.sql, { params: deleteStatement.params }))).affectedRows, 1)
-    assert.equal(valueOf((await session.execute(exec('SELECT count(*) FROM people'))).rows[0]![0]), '1')
+    assert.equal(statusOf(await session.execute(exec(deleteStatement.sql, { params: deleteStatement.params }))).affectedRows, 1)
+    assert.equal(valueOf(rowsOf(await session.execute(exec('SELECT count(*) FROM people'))).rows[0]![0]), '1')
 
     const notes = await session.catalog.describe({ namespace: ['main'], name: 'notes' }, SIGNAL)
     assert.deepEqual(notes.rowIdentity, { kind: 'rowid', columns: ['rowid'] })
@@ -608,8 +727,8 @@ test('data.edit builds parameterised insert/update/delete, safe previews and row
     })
     assert.equal(rowidUpdate.statements[0]!.sql, 'UPDATE "main"."notes" SET "body" = ? WHERE "rowid" = ?')
     assert.deepEqual(rowidUpdate.statements[0]!.params, [{ kind: 'text', value: 'changed' }, { kind: 'int64', value: '2' }])
-    assert.equal((await session.execute(exec(rowidUpdate.statements[0]!.sql, { params: rowidUpdate.statements[0]!.params }))).affectedRows, 1)
-    const noteRows = await session.execute(exec('SELECT body FROM notes ORDER BY rowid'))
+    assert.equal(statusOf(await session.execute(exec(rowidUpdate.statements[0]!.sql, { params: rowidUpdate.statements[0]!.params }))).affectedRows, 1)
+    const noteRows = rowsOf(await session.execute(exec('SELECT body FROM notes ORDER BY rowid')))
     assert.deepEqual(noteRows.rows.map((row) => valueOf(row[0])), ['first', 'changed'])
 
     await assert.rejects(session.edit.build({
@@ -649,7 +768,7 @@ test('probe reflects access mode, read-only is enforced by SQLite, and :memory: 
     const roProbe = await ro.probe(SIGNAL)
     assert.equal(roProbe.facts.readOnlyEnforcement, 'server')
     assert.equal(roProbe.facts.stringEscapes, 'standard')
-    const read = await ro.execute(exec('SELECT v FROM items'))
+    const read = rowsOf(await ro.execute(exec('SELECT v FROM items')))
     assert.deepEqual(read.rows[0]![0], { kind: 'text', value: 'one' })
     await assert.rejects(ro.execute(exec("INSERT INTO items VALUES ('two')")), (error: unknown) => {
       const classified = runtime.classifyError(error)
@@ -662,9 +781,9 @@ test('probe reflects access mode, read-only is enforced by SQLite, and :memory: 
     try {
       await memoryA.execute(exec('CREATE TABLE only_a (v TEXT)'))
       await memoryA.execute(exec("INSERT INTO only_a VALUES ('a')"))
-      assert.equal(valueOf((await memoryA.execute(exec('SELECT count(*) FROM only_a'))).rows[0]![0]), '1')
+      assert.equal(valueOf(rowsOf(await memoryA.execute(exec('SELECT count(*) FROM only_a'))).rows[0]![0]), '1')
       await assert.rejects(memoryB.execute(exec('SELECT * FROM only_a')))
-      const count = await memoryB.execute(exec('SELECT count(*) FROM sqlite_master'))
+      const count = rowsOf(await memoryB.execute(exec('SELECT count(*) FROM sqlite_master')))
       assert.deepEqual(count.rows[0]![0], { kind: 'int64', value: '0' })
     } finally { await memoryA.close(); await memoryB.close() }
   } finally {
@@ -676,7 +795,7 @@ test('probe reflects access mode, read-only is enforced by SQLite, and :memory: 
 
 test('driver contract suite: manifest, probe and facets agree on a real file database', async () => {
   const { dir, path } = tempDatabase((db) => {
-    db.exec("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL); INSERT INTO people VALUES (1, 'Ada')")
+    db.exec("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL); INSERT INTO people VALUES (1, 'Ada'), (2, 'Bo'), (3, 'Cy'), (4, 'Di')")
     db.exec('CREATE VIEW adults AS SELECT id FROM people')
   })
   const runtime = createSqliteRuntime()
@@ -690,6 +809,8 @@ test('driver contract suite: manifest, probe and facets agree on a real file dat
         describe: { namespace: ['main'], name: 'people' },
         ddl: { namespace: ['main'], name: 'people' },
         search: { text: 'peo', namespace: ['main'], limit: 5 },
+        // More rows than the suite's 2-row pages, so the cursor continuation is exercised to exhaustion.
+        longRead: 'SELECT id, name FROM people ORDER BY id',
         edit: {
           table: { namespace: ['main'], name: 'people' },
           columns: [{ name: 'id', ordinal: 1, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: true, generated: false, identity: false }],
@@ -706,7 +827,7 @@ test('driver contract suite: manifest, probe and facets agree on a real file dat
       assert.equal(feature.facet, 'present', feature.id)
       assert.equal(feature.probeState, 'supported', feature.id)
     }
-    for (const id of ['query.execute', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.search', 'data.edit']) {
+    for (const id of ['query.execute', 'result.continue', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.search', 'data.edit']) {
       assert.equal(report[0]!.features.find((feature) => feature.id === id)?.exercised, true, `${id} should be exercised`)
     }
     // Declared-absent facets stay absent; the suite never invents them.

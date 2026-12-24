@@ -48,28 +48,68 @@ const keywords: readonly string[] = Object.freeze([
   'DUPLICATE', 'CONFLICT', 'LOW_PRIORITY', 'SHARE', 'NOWAIT', 'SKIP', 'LOCKED', 'OF', 'MODE', 'ONLY', 'WRITE', 'READ',
 ])
 
+/**
+ * Leading keywords of statements that implicitly end an open transaction (MySQL DDL and the
+ * administrative statements that commit). `SET` is deliberately absent: only `SET autocommit = 1`
+ * commits, and the shared transaction rules handle that one; listing `SET` would flag every
+ * `SET @var` as a commit. `BEGIN` / `START TRANSACTION` / `COMMIT` / `ROLLBACK` are transaction
+ * control, not implicit commits, and are classified by the shared rules too. Shared with the
+ * session's manual transaction mirror so both agree.
+ */
+export const IMPLICIT_COMMIT_KEYWORDS: readonly string[] = Object.freeze([
+  'CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'RENAME', 'GRANT', 'REVOKE', 'LOAD', 'LOCK', 'UNLOCK',
+  'ANALYZE', 'OPTIMIZE', 'REPAIR', 'FLUSH',
+])
+
 export const mysqlAuthoring: SqlAuthoringProfile = {
-  version: 1,
+  version: 2,
   editorLanguageId: 'mysql',
   identifierQuote: '`',
   stringQuote: "'",
+  // Under the default sql_mode (no ANSI_QUOTES) a double-quoted word is a string literal.
+  extraStringQuotes: ['"'],
   stringEscape: 'backslash',
+  escapeStringPrefixes: [],
   lineComments: ['--', '#'],
-  blockComments: [{ start: '/*', end: '*/' }],
+  // `--` is a comment only when whitespace (or end of line) follows: `5--3` is `5 - (-3)`.
+  lineCommentRequiresWhitespace: true,
+  blockComments: [{ start: '/*', end: '*/', nested: false }],
+  // `/*! … */` bodies are executed by the server (`/*!80000 … */` version comments included).
+  executableComments: ['/*!'],
   supportsDollarQuote: false,
+  batchTerminator: '',
   // Routine bodies are plain `BEGIN … END` text (no dollar quotes); their inner `;` never ends the statement.
   routineObjectKeywords: ['PROCEDURE', 'FUNCTION', 'TRIGGER', 'EVENT'],
+  // Stored-program blocks closed by `END <word>` (`END WHILE`, `END IF`, `END LOOP`, `END REPEAT`, `END CASE`) or a bare `END`.
+  blockOpeners: ['BEGIN', 'CASE', 'LOOP', 'IF', 'REPEAT', 'WHILE'],
   statementCategories: { ...statementCategories },
+  lockingReadPatterns: ['\\bFOR\\s+(?:NO\\s+KEY\\s+)?UPDATE\\b', '\\bFOR\\s+SHARE\\b', '\\bLOCK\\s+IN\\s+SHARE\\s+MODE\\b'],
+  writingReadPatterns: ['\\bINTO\\s+(?:OUTFILE|DUMPFILE)\\b', '\\bINTO\\s+TEMPORARY\\b'],
+  implicitCommitKeywords: IMPLICIT_COMMIT_KEYWORDS,
   keywords: keywords.filter((word, index) => !word.includes(' ') && keywords.indexOf(word) === index),
-  literals: { booleanLiteral: 'integers', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text' },
+  literals: {
+    booleanLiteral: 'integers', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text',
+    // MySQL spells every temporal literal as bare text; intervals are `INTERVAL 'P1DT2H3M4S'`-style
+    // ISO 8601 strings inside `INTERVAL` expressions, and a JSON column takes a plain string literal.
+    timestampLiteral: 'bare', timestamptzLiteral: 'bare', intervalLiteral: 'iso-8601', jsonLiteral: 'text',
+  },
 }
 
+/**
+ * Capabilities with a real implementation. A feature declares `limits` only when it has facts to
+ * add: the SDK's `FEATURE_LIMITS_SCHEMAS` fixes each structure, and an absent `limits` means none.
+ */
 export function declaredFeatures(): Readonly<Record<string, DeclaredFeature>> {
   return {
     'query.execute': { available: true },
     'query.cancel': { available: true, limits: { mode: 'protocol' } },
     'result.continue': { available: true, limits: { mode: 'offset' } },
-    'transaction.managed': { available: true },
+    // MySQL accepts every InnoDB isolation level on `begin`; no savepoint facet yet. `readOnly` begins with
+    // `START TRANSACTION READ ONLY`.
+    'transaction.managed': {
+      available: true,
+      limits: { isolations: ['read-uncommitted', 'read-committed', 'repeatable-read', 'serializable'], savepoints: false, readOnlyBegin: true },
+    },
     'catalog.browse': { available: true },
     'catalog.ddl': { available: true },
     'catalog.routines': { available: true },
@@ -77,7 +117,8 @@ export function declaredFeatures(): Readonly<Record<string, DeclaredFeature>> {
     'planner.estimated': { available: true },
     'planner.analyze': { available: true },
     'session.list': { available: true },
-    'session.kill': { available: true },
+    // `KILL CONNECTION` only; `KILL QUERY` for the `cancel` mode is a later step.
+    'session.kill': { available: true, limits: { modes: ['terminate'] } },
     'data.edit': { available: true },
   }
 }
@@ -122,7 +163,7 @@ function productManifest(id: 'mysql' | 'oceanbase-mysql'): ProductManifest {
 }
 
 export const manifest: DriverManifest = {
-  apiVersion: 2,
+  apiVersion: 3,
   id: driverId(MYSQL_DRIVER_ID),
   version: MYSQL_DRIVER_VERSION,
   label: 'MySQL / OceanBase（MySQL 模式）',

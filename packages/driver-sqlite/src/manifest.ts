@@ -77,19 +77,39 @@ export const keywords: readonly string[] = Object.freeze([
 ])
 
 export const authoring: SqlAuthoringProfile = Object.freeze({
-  version: 1,
+  version: 2,
   editorLanguageId: 'sqlite',
   identifierQuote: '"',
   stringQuote: "'",
+  // SQLite has no extra string quotes (a double-quoted word is an identifier), no escape-string
+  // prefix and no comment whose body the server executes.
+  extraStringQuotes: [],
   stringEscape: 'standard',
+  escapeStringPrefixes: [],
   lineComments: ['--'],
-  blockComments: [{ start: '/*', end: '*/' }],
+  // `--` starts a comment wherever it appears, even glued to a token (`5--3` is `5` then a comment).
+  lineCommentRequiresWhitespace: false,
+  blockComments: [{ start: '/*', end: '*/', nested: false }],
+  executableComments: [],
   supportsDollarQuote: false,
+  batchTerminator: '',
   // `CREATE TRIGGER … BEGIN … END` bodies carry `;` between their statements.
   routineObjectKeywords: ['TRIGGER'],
+  // Trigger bodies nest `BEGIN … END`; `CASE … END` closes its own level inside them.
+  blockOpeners: ['BEGIN', 'CASE', 'LOOP', 'IF', 'REPEAT'],
   statementCategories,
+  // SQLite has no locking read, no read statement that writes, and no statement that implicitly
+  // commits: DDL is transactional.
+  lockingReadPatterns: [],
+  writingReadPatterns: [],
+  implicitCommitKeywords: [],
   keywords,
-  literals: { booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text' } as const,
+  // Every literal is bare text: temporal values are untyped strings, an interval has no SQLite type
+  // of its own (ISO 8601 where one is spelled), and a JSON column takes a plain string literal.
+  literals: {
+    booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text',
+    timestampLiteral: 'bare', timestamptzLiteral: 'bare', intervalLiteral: 'iso-8601', jsonLiteral: 'text',
+  } as const,
 })
 
 /**
@@ -101,7 +121,11 @@ export const featureDeclarations: Readonly<Record<string, DeclaredFeature>> = Ob
   'query.execute': Object.freeze({ available: true }),
   'query.cancel': Object.freeze({ available: true, limits: Object.freeze({ mode: 'destroy-session' }) }),
   'result.continue': Object.freeze({ available: true, limits: Object.freeze({ mode: 'cursor' }) }),
-  'transaction.managed': Object.freeze({ available: true }),
+  // SQLite is serializable by nature (one writer at a time, file locking) and the runner issues a plain
+  // `BEGIN`: no savepoint facet and no read-only begin.
+  'transaction.managed': Object.freeze({
+    available: true, limits: Object.freeze({ isolations: ['serializable'], savepoints: false, readOnlyBegin: false }),
+  }),
   'catalog.browse': Object.freeze({ available: true }),
   'catalog.ddl': Object.freeze({ available: true }),
   'catalog.search': Object.freeze({ available: true }),
@@ -138,7 +162,7 @@ export const productManifest: ProductManifest = {
 }
 
 export const manifest: DriverManifest = {
-  apiVersion: 2,
+  apiVersion: 3,
   id: DRIVER_ID as DriverId,
   version: DRIVER_VERSION,
   label: driverLabel,

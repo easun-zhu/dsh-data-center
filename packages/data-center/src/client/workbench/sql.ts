@@ -102,7 +102,7 @@ export function statementRanges(sql: string, profile: SqlAuthoringProfile): Stat
     const start = from + leading
     ranges.push({ start, end: start + text.length, sql: text })
   }
-  const separator = profile.batchSeparator?.toUpperCase()
+  const separator = profile.batchTerminator === '' ? undefined : profile.batchTerminator.toUpperCase()
   const tokens = lexTokens(sql, profile)
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!

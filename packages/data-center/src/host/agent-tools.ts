@@ -109,7 +109,8 @@ export function clipCellForTool(cell: CellValue): { readonly cell: CellValue; re
       return size <= TOOL_MAX_CELL_CHARS ? { cell, clipped: false } : { cell: { kind: 'opaque', typeName: 'bytes', display: `(${cell.length} bytes omitted)` }, clipped: true }
     }
     case 'json': case 'array': {
-      const text = JSON.stringify(cell.value)
+      // The JSON cell's own text: parsing it first would round large integers.
+      const text = cell.kind === 'json' ? cell.raw : JSON.stringify(cell.value)
       return text.length <= TOOL_MAX_CELL_CHARS ? { cell, clipped: false } : { cell: { kind: 'opaque', typeName: cell.kind, display: `(${cell.kind}, ${text.length} chars omitted)` }, clipped: true }
     }
     case 'opaque':

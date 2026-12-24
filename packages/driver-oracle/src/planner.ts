@@ -7,7 +7,7 @@
  * consume `PlanOutcome.tree`.
  */
 import type { PlanOutcome, PlanSummary, PlanTree } from '@dsh-data-center/driver-sdk/wire'
-import type { PlannerFacet } from '@dsh-data-center/driver-sdk/runtime'
+import type { ExplainOptions, PlannerFacet } from '@dsh-data-center/driver-sdk/runtime'
 import { isDriverError, planNormalizer } from '@dsh-data-center/driver-sdk/runtime'
 import { fault } from './errors.ts'
 import { rowValue, type OracleQuery } from './catalog.ts'
@@ -166,7 +166,10 @@ let planSequence = 0
 
 export function createPlannerFacet(ctx: { readonly query: OracleQuery }): PlannerFacet {
   return {
-    async explain(sql: string, options: { analyze: boolean; signal: AbortSignal }): Promise<PlanOutcome> {
+    // Only `analyze` and `signal` are read: Oracle has no EXPLAIN with binds, and the verbose /
+    // buffers / costs / timeout switches have no DBMS_XPLAN equivalent (a bind-parameterised
+    // statement is planned with its literal text).
+    async explain(sql: string, options: ExplainOptions): Promise<PlanOutcome> {
       if (options.analyze) return explainOracleActualPlan(ctx.query, sql, options.signal)
       if (sql.trim() === '') throw fault('protocol', 'DC-EMPTY-SQL', 'Cannot explain an empty statement.')
       planSequence += 1

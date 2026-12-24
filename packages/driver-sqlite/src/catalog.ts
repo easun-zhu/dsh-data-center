@@ -1,7 +1,7 @@
 /** SQLite catalog facet: sqlite_master + table-valued PRAGMA functions with bound parameters. */
-import type { CatalogFacet } from '@dsh-data-center/driver-sdk/runtime'
+import type { CatalogFacet, CatalogObjectsOptions } from '@dsh-data-center/driver-sdk/runtime'
 import type {
-  ColumnMetadata, ForeignKeyInfo, IndexInfo, NamespaceInfo, ObjectDescription,
+  ColumnMetadata, ForeignKeyInfo, IndexColumn, IndexInfo, NamespaceInfo, ObjectDescription,
   ObjectInfo, ObjectRef,
 } from '@dsh-data-center/driver-sdk/wire'
 import { deriveRowIdentity, groupRows } from '@dsh-data-center/driver-sdk/runtime'
@@ -47,6 +47,12 @@ function isWithoutRowid(sql: string): boolean {
   return /\bWITHOUT\s+ROWID\b/i.test(sql)
 }
 
+/** Applies the caller's `kinds` filter; an absent filter admits every kind. */
+function filterKinds(objects: readonly ObjectInfo[], options: CatalogObjectsOptions): ObjectInfo[] {
+  const kinds = options.kinds
+  return kinds === undefined ? [...objects] : objects.filter((object) => kinds.includes(object.kind))
+}
+
 export interface CatalogDeps {
   readonly defaultSchema: () => string
   readonly query: (sql: string, params: readonly (string | number | bigint | null | Uint8Array)[], signal: AbortSignal) => Promise<CatalogQuery>
@@ -79,11 +85,12 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
       const fallback = defaultName()
       const names = recordsOf(result).map((record) => text(record.name)).filter((name) => name.length > 0)
       if (names.length === 0) names.push('main')
-      return names.map((name) => ({ name, isDefault: name === fallback }))
+      // One attached database is one namespace level; `isDefault` marks the one unqualified names resolve in.
+      return names.map((name) => ({ path: [name], ...(name === fallback ? { isDefault: true } : {}) }))
     },
 
-    async objects(namespace: readonly string[], signal: AbortSignal): Promise<ObjectInfo[]> {
-      return listObjects(normalizeNamespace(namespace, defaultName()), signal)
+    async objects(namespace: readonly string[], options: CatalogObjectsOptions, signal: AbortSignal): Promise<ObjectInfo[]> {
+      return filterKinds(await listObjects(normalizeNamespace(namespace, defaultName()), signal), options)
     },
 
     async describe(ref: ObjectRef, signal: AbortSignal): Promise<ObjectDescription> {
@@ -141,7 +148,12 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
         const origin = text(entry.origin)
         const unique = integer(entry.is_unique) === 1
         const indexKind: IndexInfo['kind'] = origin === 'pk' ? 'primary' : unique ? 'unique' : 'nonUnique'
-        const indexColumns = parts.map((row) => text(row.column_name)).filter((name) => name.length > 0)
+        // `pragma_index_info` lists key columns by `seqno` (0-based); an expression column reports no
+        // name and is not a plain column reference. SQLite's index info declares no sort direction here.
+        const indexColumns: IndexColumn[] = parts.flatMap((row, index) => {
+          const name = text(row.column_name)
+          return name.length === 0 ? [] : [{ name, position: integer(row.seqno, index) + 1 }]
+        })
         indexes.push({
           name: indexName, kind: indexKind, columns: indexColumns, method: 'BTREE',
           ...(integer(entry.partial) === 1 ? { partial: true } : {}),
@@ -149,7 +161,9 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
       }
       // A rowid-table primary key (INTEGER PRIMARY KEY) is not an index; surface it like every other driver.
       if (!indexes.some((index) => index.kind === 'primary') && pkColumns.length > 0) {
-        indexes.unshift({ name: 'PRIMARY', kind: 'primary', columns: pkColumns, method: 'BTREE' })
+        indexes.unshift({
+          name: 'PRIMARY', kind: 'primary', columns: pkColumns.map((name, index) => ({ name, position: index + 1 })), method: 'BTREE',
+        })
       }
 
       const foreignKeys: ForeignKeyInfo[] = []
@@ -188,7 +202,11 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
         })
       }
 
-      return { ref: { namespace: [schema], name: ref.name, kind }, kind, columns, indexes, foreignKeys, rowIdentity }
+      // Table-level CHECK constraints and triggers are not read yet; empty when none or unqueried.
+      return {
+        ref: { namespace: [schema], name: ref.name, kind }, kind, columns, indexes, foreignKeys, rowIdentity,
+        checkConstraints: [], triggers: [],
+      }
     },
 
     async ddl(ref: ObjectRef, signal: AbortSignal): Promise<string> {
@@ -202,7 +220,9 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
       return String(sql)
     },
 
-    async search(searchText: string, namespace: readonly string[] | undefined, limit: number, signal: AbortSignal): Promise<ObjectInfo[]> {
+    async search(
+      searchText: string, namespace: readonly string[] | undefined, limit: number, options: CatalogObjectsOptions, signal: AbortSignal,
+    ): Promise<ObjectInfo[]> {
       const schema = normalizeNamespace(namespace, defaultName())
       const capped = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 10000) : 0
       if (capped === 0) return []
@@ -211,11 +231,11 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
         `SELECT name, type FROM ${master(schema)} WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name LIKE ? ESCAPE '\\' ORDER BY name LIMIT ?`,
         [pattern, capped], signal,
       )
-      return recordsOf(result).map((record) => ({
+      return filterKinds(recordsOf(result).map((record) => ({
         name: text(record.name),
         kind: record.type === 'view' ? 'view' as const : 'table' as const,
         schema,
-      }))
+      })), options)
     },
   }
 }

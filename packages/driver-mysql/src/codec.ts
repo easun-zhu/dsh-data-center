@@ -1,7 +1,8 @@
 /** MySQL wire values → canonical CellValue, column metadata, and parameter encoding. */
-import type { CellValue, ColumnMetadata, JsonValue, LogicalType } from '@dsh-data-center/driver-sdk/wire'
+import type { CellValue, ColumnMetadata, LogicalType } from '@dsh-data-center/driver-sdk/wire'
 import type { ValueCodec } from '@dsh-data-center/driver-sdk/runtime'
-import { bytesFromBase64Cell, cellToPlainJson } from '@dsh-data-center/driver-sdk/cells'
+import { bytesFromBase64Cell, cellToPlainJson, numberCell } from '@dsh-data-center/driver-sdk/cells'
+import { DriverFault } from './errors.ts'
 
 export interface FieldLike {
   readonly name: string
@@ -183,18 +184,17 @@ function opaque(raw: unknown, column: Pick<ColumnMetadata, 'nativeType'>): CellV
   return { kind: 'opaque', typeName: column.nativeType || 'unknown', display }
 }
 
-function normalizeJson(raw: unknown): JsonValue | undefined {
-  if (typeof raw === 'string') {
-    try { return JSON.parse(raw) as JsonValue } catch { return raw }
-  }
-  if (Buffer.isBuffer(raw) || raw instanceof Uint8Array) {
-    const text = Buffer.from(raw).toString('utf8')
-    try { return JSON.parse(text) as JsonValue } catch { return text }
-  }
-  if (raw === undefined) return undefined
+/**
+ * The server's own JSON text. Connections ask mysql2 for `jsonStrings`, so a JSON column already
+ * arrives as text and is kept verbatim (a JSON integer stays exact); a parsed object (the flag off,
+ * a proxy) is re-serialised. `undefined` when there is no text form.
+ */
+function jsonRaw(raw: unknown): string | undefined {
+  if (typeof raw === 'string') return raw
+  if (Buffer.isBuffer(raw) || raw instanceof Uint8Array) return Buffer.from(raw).toString('utf8')
   if (typeof raw === 'bigint') return raw.toString()
-  if (raw === null || typeof raw === 'boolean' || typeof raw === 'number' || typeof raw === 'string') return raw as JsonValue
-  try { return JSON.parse(JSON.stringify(raw)) as JsonValue } catch { return String(raw) }
+  if (raw === undefined) return undefined
+  try { return JSON.stringify(raw) ?? undefined } catch { return undefined }
 }
 
 export const valueCodec: ValueCodec = {
@@ -214,8 +214,9 @@ export const valueCodec: ValueCodec = {
         return integer === undefined ? opaque(raw, column) : { kind: 'int64', value: integer }
       }
       case 'number': {
-        if (typeof raw === 'number' && Number.isFinite(raw)) return { kind: 'number', value: raw }
-        if (typeof raw === 'bigint') return { kind: 'number', value: Number(raw) }
+        // `numberCell` keeps every finite number a `number` and hands NaN / ±Infinity on as `float-special`.
+        if (typeof raw === 'number') return numberCell(raw)
+        if (typeof raw === 'bigint') return numberCell(Number(raw))
         if (typeof raw === 'string' && raw.trim() !== '' && Number.isFinite(Number(raw))) return { kind: 'number', value: Number(raw) }
         return opaque(raw, column)
       }
@@ -238,13 +239,12 @@ export const valueCodec: ValueCodec = {
         return { kind: 'temporal', subtype, value }
       }
       case 'json': {
-        const value = normalizeJson(raw)
-        return value === undefined ? opaque(raw, column) : { kind: 'json', value }
+        const text = jsonRaw(raw)
+        return text === undefined ? opaque(raw, column) : { kind: 'json', raw: text }
       }
       case 'array': {
+        // MySQL has no array type; a driver-native array is still folded element-wise.
         if (Array.isArray(raw)) return { kind: 'array', value: raw.map((entry) => valueCodec.decode(entry, { nativeType: column.nativeType, logicalType: 'unknown' })) }
-        const value = normalizeJson(raw)
-        if (Array.isArray(value)) return { kind: 'json', value }
         return opaque(raw, column)
       }
       case 'unknown':
@@ -258,13 +258,17 @@ export const valueCodec: ValueCodec = {
     switch (value.kind) {
       case 'null': return null
       case 'bool': return value.value ? 1 : 0
+      case 'float-special':
+        // MySQL has no literal or bindable form for NaN / ±Infinity; binding one silently as NULL would lie.
+        throw new DriverFault('unsupported', `MySQL cannot bind the non-finite number ${value.value}.`, { driverCode: 'DC_BIND_FLOAT_SPECIAL' })
       case 'number': return value.value
       case 'int64': return value.value
       case 'decimal': return value.value
       case 'text': return value.value
       case 'bytes': return Buffer.from(bytesFromBase64Cell(value))
       case 'temporal': return value.value
-      case 'json': return JSON.stringify(value.value)
+      // The server's own text, bound as a string: never parse-then-stringify (a big integer would round).
+      case 'json': return value.raw
       case 'array': return JSON.stringify(value.value.map(cellToPlainJson))
       case 'opaque': return value.display
     }

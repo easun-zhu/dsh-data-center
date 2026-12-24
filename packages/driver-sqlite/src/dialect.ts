@@ -37,7 +37,7 @@ export function literal(value: CellValue, _column?: ColumnMetadata): string | un
       return `X'${Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('hex')}'`
     }
     case 'temporal': return literalText(value.value)
-    case 'json': return literalText(JSON.stringify(value.value))
+    case 'json': return literalText(value.raw)
     case 'array': return literalText(JSON.stringify(value.value.map(cellToPlainJson)))
     // SQLite has no literal for opaque native values or the IEEE specials; the exporter writes NULL and reports it.
     case 'float-special': case 'opaque': return undefined

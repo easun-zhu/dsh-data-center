@@ -19,9 +19,6 @@ export function retryableByKind(kind: DriverErrorKind): boolean {
   return kind === 'transient' || kind === 'timeout'
 }
 
-/** @deprecated since SDK v3 additions; use `retryableByKind`. Removed with the apiVersion 3 switch. */
-export const defaultRetryable = retryableByKind
-
 /* -------------------------------------------------------------------------- */
 /* Shared SQLSTATE classification                                             */
 /* -------------------------------------------------------------------------- */

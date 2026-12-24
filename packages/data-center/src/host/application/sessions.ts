@@ -66,7 +66,7 @@ export class SessionAdminService {
         if (sessions.some((candidate) => String(candidate.id) === String(request.sessionId) && candidate.self === true)) {
           throw new DomainError('database/permission-denied', 'The current workbench session cannot end itself.')
         }
-        await this.#timed((signal) => facet.kill(request.sessionId, signal))
+        await this.#timed((signal) => facet.kill(request.sessionId, { mode: request.mode ?? 'terminate' }, signal))
       },
     )
   }

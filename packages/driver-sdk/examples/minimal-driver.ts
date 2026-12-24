@@ -1,15 +1,15 @@
 /**
  * 最小可用 DriverPack：一个内存里的「echo」数据库。
  *
- * 只实现两个必需能力（执行、取消），没有任何 facet；真实驱动在此基础上按指南 §8 逐个加 facet。
+ * 只实现三个必需能力（执行、取消、托管事务），没有其他 facet；真实驱动在此基础上按指南 §8 逐个加 facet。
  * 根 tsconfig 的 typecheck 覆盖本文件，所以接入指南引用的示例始终能对已发布的 SDK 声明编译通过。
  * 指南：docs/DRIVER-PACK-GUIDE.md
  */
-import { driverId, productId, type CellValue, type ColumnMetadata, type DriverManifest, type ProductManifest } from '@dsh-data-center/driver-sdk/wire'
+import { driverId, productId, type CellValue, type ColumnMetadata, type DriverManifest, type ProductManifest, type TransactionStatus } from '@dsh-data-center/driver-sdk/wire'
 import {
-  DriverFault, asDriverError, cancelledFault, deriveFeatureStates, raceAbort,
+  DriverFault, asDriverError, cancelledFault, deriveFeatureStates, numberCell, raceAbort,
   type ConnectionIssue, type DialectRuntime, type DriverContribution, type DriverError, type DriverRegistrar, type DriverSession,
-  type ExecuteRequest, type ProbeResult, type ProductRuntime, type StatementOutcome, type ValueCodec,
+  type DriverSessionFacets, type ExecuteRequest, type ProbeResult, type ProductRuntime, type StatementOutcome, type TransactionFacet, type ValueCodec,
 } from '@dsh-data-center/driver-sdk/runtime'
 
 /* -------------------------------------------------------------------------- */
@@ -17,14 +17,19 @@ import {
 /* -------------------------------------------------------------------------- */
 
 const authoring: ProductManifest['authoring'] = {
-  version: 1,
+  version: 2,
   editorLanguageId: 'echo',           // 自己的 id：Client 会按下面的 profile 派生高亮方言
   identifierQuote: '"',
   stringQuote: "'",
+  extraStringQuotes: [],              // 额外的字符串引号（MySQL 用 ["\"]）
   stringEscape: 'standard',
+  escapeStringPrefixes: [],           // 反斜杠转义字符串的前缀（PostgreSQL 用 ["E"]）
   lineComments: ['--'],
-  blockComments: [{ start: '/*', end: '*/' }],
+  lineCommentRequiresWhitespace: false, // MySQL 为 true：`--` 后必须跟空白，`5--3` 才是减法
+  blockComments: [{ start: '/*', end: '*/', nested: false }],
+  executableComments: [],             // 服务器会执行其内容的注释（MySQL 用 ["/*!"]）
   supportsDollarQuote: false,
+  batchTerminator: '',                // 独占一行的终止符（SQL Server "GO"、Oracle "/"）
   // 可能写但不是 DML 的语句归 maintain；分不清的归 unknown，绝不归 read。
   statementCategories: {
     SELECT: 'read', VALUES: 'read', WITH: 'read', EXPLAIN: 'explain',
@@ -32,14 +37,22 @@ const authoring: ProductManifest['authoring'] = {
     SET: 'maintain', ANALYZE: 'maintain',
     BEGIN: 'transaction', COMMIT: 'transaction', ROLLBACK: 'transaction',
   },
+  blockOpeners: ['BEGIN', 'CASE', 'LOOP', 'IF'], // 以 END <词> 或 END 闭合的块
+  lockingReadPatterns: [],            // 作用于语句骨架的正则：读语句会加锁（FOR UPDATE）
+  writingReadPatterns: [],            // 读语句会写（INTO OUTFILE）
+  implicitCommitKeywords: ['CREATE', 'ALTER', 'DROP'], // 会隐式提交事务的语句
   keywords: ['SELECT', 'FROM', 'WHERE', 'INSERT', 'UPDATE', 'DELETE'],
-  literals: { booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text' },
+  literals: {
+    booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text',
+    timestampLiteral: 'bare', timestamptzLiteral: 'bare', intervalLiteral: 'unit-text', jsonLiteral: 'text',
+  },
 }
 
-/** 能力声明：没实现的不写。result.continue 若声明必须带 limits.mode。 */
+/** 能力声明：没实现的不写。三个必需能力（执行、取消、托管事务）必须有。 */
 const features: ProductManifest['features'] = {
   'query.execute': { available: true },
   'query.cancel': { available: true, limits: { mode: 'protocol' } },
+  'transaction.managed': { available: true, limits: { isolations: ['read-committed'], savepoints: false, readOnlyBegin: false } },
 }
 
 const product: ProductManifest = {
@@ -59,7 +72,7 @@ const product: ProductManifest = {
 }
 
 export const manifest: DriverManifest = {
-  apiVersion: 2,
+  apiVersion: 3,
   id: driverId('echo'),
   version: '0.1.0',
   label: { zh: '示例驱动', en: 'Echo driver' },
@@ -72,6 +85,7 @@ export const manifest: DriverManifest = {
 
 const quote = (name: string): string => `"${name.replaceAll('"', '""')}"`
 
+// dialect 属于会话（字面量转义可能依赖会话状态）；这里是无状态的，所以一份常量每个会话共用。
 const dialect: DialectRuntime = {
   quoteIdentifier: quote,
   qualify: (ref) => [...ref.namespace, ref.name].map(quote).join('.'),
@@ -82,7 +96,8 @@ const dialect: DialectRuntime = {
       case 'bool': return value.value ? 'TRUE' : 'FALSE'
       case 'number': case 'int64': case 'decimal': return String(value.value)
       case 'text': return `'${value.value.replaceAll("'", "''")}'`
-      default: throw new DriverFault('unsupported', `Cannot render a ${value.kind} cell as a literal.`, { driverCode: 'ECHO_LITERAL' })
+      // 渲染不了返回 undefined：导出器写 NULL 并按列计数提示，不再抛错。
+      default: return undefined
     }
   },
 }
@@ -94,7 +109,8 @@ const valueCodec: ValueCodec = {
     if (typeof raw === 'bigint') return { kind: 'int64', value: raw.toString() }
     if (typeof raw === 'number') {
       if (Number.isSafeInteger(raw)) return { kind: 'int64', value: String(raw) }
-      return Number.isFinite(raw) ? { kind: 'number', value: raw } : { kind: 'opaque', typeName: 'FLOAT', display: String(raw) }
+      // NaN / Infinity 作为 float-special 原样传递，不能变成 null。
+      return Number.isFinite(raw) ? { kind: 'number', value: raw } : numberCell(raw)
     }
     if (typeof raw === 'boolean') return { kind: 'bool', value: raw }
     if (typeof raw === 'string') return { kind: 'text', value: raw }
@@ -108,6 +124,7 @@ const valueCodec: ValueCodec = {
       case 'number': return value.value
       case 'int64': return BigInt(value.value)
       case 'decimal': case 'text': case 'temporal': return value.value
+      case 'json': return value.raw                 // 服务器原文，不要先 parse 再 stringify
       default: throw new DriverFault('unsupported', `Cannot bind a ${value.kind} cell.`, { driverCode: 'ECHO_BIND' })
     }
   },
@@ -115,8 +132,8 @@ const valueCodec: ValueCodec = {
 
 /**
  * 任何原生错误 → DriverError。自己抛的 DriverFault 已经分好类；数据库库的错误在这里查码表：
- * 认证失败 → auth、连接被重置 → disconnect、唯一键冲突 → constraint、表不存在 → not-found、
- * 锁等待 / 临时不可用 → transient……尽量穷尽，unknown 会结束整个「遇错继续」批次。
+ * 认证失败 → auth、连接被重置 → disconnect、唯一键冲突 → constraint、值/转换错误 → data、表不存在 → not-found、
+ * 锁等待 / 临时不可用 → transient……尽量穷尽，带服务端码的错误绝不能归 unknown。
  * 生成 message 前清掉可能带秘密的连接串。
  */
 function classifyError(error: unknown): DriverError {
@@ -135,10 +152,24 @@ const column: ColumnMetadata = {
 }
 
 class EchoSession implements DriverSession {
-  /** 没有 facet：能力只有 execute / cancel。 */
-  readonly facets = {}
+  /** 只有托管事务一个 facet。 */
+  readonly facets: DriverSessionFacets
+  readonly dialect = dialect
   #active: AbortController | undefined
   #closed = false
+  #open = false
+
+  constructor() {
+    const transaction: TransactionFacet = {
+      begin: async () => { this.#open = true },
+      // 服务器回了什么标签就报什么：PostgreSQL 对已失败的事务回 ROLLBACK；确认不了就抛 disconnect。
+      commit: async () => { this.#open = false; return { commandTag: 'COMMIT' } },
+      rollback: async () => { this.#open = false },
+      // 每条语句之后都要反映服务器实况：open=false 表示被隐式提交，aborted=true 表示只剩 ROLLBACK 可用。
+      status: async (): Promise<TransactionStatus> => ({ open: this.#open, aborted: false, isolation: 'read-committed' }),
+    }
+    this.facets = { transaction }
+  }
 
   async probe(_signal: AbortSignal): Promise<ProbeResult> {
     return {
@@ -168,8 +199,8 @@ class EchoSession implements DriverSession {
     const total = 3
     const count = Math.min(total, Math.max(0, request.maxRows))
     const rows: CellValue[][] = Array.from({ length: count }, (_, index) => [{ kind: 'int64', value: String(index) }])
-    // 没有续取 facet：即使还有更多行也不能报 continuation，核心会把结果标成「被语句截断」。
-    return { columns: [column], rows, hasMore: total > count, continuation: false }
+    // 没有续取 facet：hasMore 只能是 false（它表示续取 facet 上有打开的游标）。
+    return { results: [{ kind: 'rows', columns: [column], rows, hasMore: false, commandTag: 'SELECT', warnings: [] }] }
   }
 
   /** 真正停掉正在执行的语句；幂等。 */
@@ -196,7 +227,6 @@ export const runtime: ProductRuntime = {
     if (request.signal.aborted) throw cancelledFault('The connection was cancelled before it started.')
     return new EchoSession()
   },
-  dialect,
   valueCodec,
   classifyError,
 }

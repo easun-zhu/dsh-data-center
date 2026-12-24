@@ -1,6 +1,6 @@
 /** DriverError translation for PostgreSQL and Node socket failures. No DSH runtime import. */
 import type { DriverError } from '@dsh-data-center/driver-sdk/wire'
-import { DriverFault, asDriverError, defaultRetryable } from '@dsh-data-center/driver-sdk/runtime'
+import { DriverFault, asDriverError, retryableByKind } from '@dsh-data-center/driver-sdk/runtime'
 
 const NOT_FOUND_SQLSTATES: ReadonlySet<string> = new Set([
   '42P01', '42703', '42883', '42704', '3D000',
@@ -72,6 +72,6 @@ export function classifyError(error: unknown): DriverError {
     return makeDriverError('disconnect', message, { ...(code === undefined ? {} : { driverCode: code }), retryable: false })
   }
   return makeDriverError('unknown', message, {
-    ...(code === undefined ? {} : { driverCode: code }), ...(code !== undefined && isSqlState(code) ? { sqlState: code } : {}), retryable: defaultRetryable('unknown'),
+    ...(code === undefined ? {} : { driverCode: code }), ...(code !== undefined && isSqlState(code) ? { sqlState: code } : {}), retryable: retryableByKind('unknown'),
   })
 }

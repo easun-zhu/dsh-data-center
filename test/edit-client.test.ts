@@ -36,10 +36,10 @@ test('client expected map keeps only round-trippable scalar cells for scalar col
   // Values whose display form is not a faithful bind value never enter `expected`.
   assert.equal(expectedCellValue({ kind: 'bytes', base64: 'AQID', length: 3 }, { logicalType: 'text' }), undefined)
   assert.equal(expectedCellValue({ kind: 'opaque', typeName: 'X', display: 'x' }, { logicalType: 'text' }), undefined)
-  assert.equal(expectedCellValue({ kind: 'json', value: { a: 1 } }, { logicalType: 'text' }), undefined)
+  assert.equal(expectedCellValue({ kind: 'json', raw: '{"a":1}' }, { logicalType: 'text' }), undefined)
   assert.equal(expectedCellValue({ kind: 'array', value: [text] }, { logicalType: 'text' }), undefined)
   assert.equal(expectedCellValue(text, { logicalType: 'json' }), undefined)
-  assert.equal(expectedCellValue({ kind: 'json', value: { a: 1 } }, { logicalType: 'json' }), undefined)
+  assert.equal(expectedCellValue({ kind: 'json', raw: '{"a":1}' }, { logicalType: 'json' }), undefined)
   assert.equal(expectedCellValue({ kind: 'array', value: [text] }, { logicalType: 'array' }), undefined)
   assert.equal(expectedCellValue(text, { logicalType: 'bytes' }), undefined)
   assert.equal(expectedCellValue(text, { logicalType: 'unknown' }), undefined)

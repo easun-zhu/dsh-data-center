@@ -51,10 +51,10 @@ test('every shipped product declares a distinct icon that passes the schema', ()
 
 test('client: productIconOf reads the manifest icon and parseIconSvg falls back without a DOM or for unsafe markup', () => {
   const svg = productBadgeIcon('PG', '#336791')
-  const drivers = { apiVersion: 2 as const, packs: [{ id: 'drv', version: '1', label: { zh: 'd', en: 'd' }, products: [{ manifest: { id: 'pg', label: { zh: 'p', en: 'p' }, icon: svg } }] }] }
+  const drivers = { apiVersion: 3 as const, packs: [{ id: 'drv', version: '1', label: { zh: 'd', en: 'd' }, products: [{ manifest: { id: 'pg', label: { zh: 'p', en: 'p' }, icon: svg } }] }] }
   assert.equal(productIconOf(drivers as never, 'drv', 'pg'), svg)
   assert.equal(productIconOf(drivers as never, 'drv', 'other'), undefined, 'unknown product')
-  assert.equal(productIconOf({ apiVersion: 2, packs: [] } as never, 'drv', 'pg'), undefined, 'no pack')
+  assert.equal(productIconOf({ apiVersion: 3, packs: [] } as never, 'drv', 'pg'), undefined, 'no pack')
   // Node has no DOMParser: the client-side parser reports "unusable" and the generic glyph is drawn.
   assert.equal(parseIconSvg(svg), undefined)
   assert.equal(parseIconSvg('<svg onload="alert(1)"></svg>'), undefined, 'unsafe markup is refused before any parsing')

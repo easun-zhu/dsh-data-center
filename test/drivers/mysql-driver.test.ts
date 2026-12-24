@@ -36,8 +36,8 @@ const JSON_COLUMN: ColumnMetadata = {
 function text(value: string): CellValue { return { kind: 'text', value } }
 function int(value: string): CellValue { return { kind: 'int64', value } }
 
-test('mysql manifest: one apiVersion-2 pack with two products and all declared features known', () => {
-  assert.equal(manifest.apiVersion, 2)
+test('mysql manifest: one apiVersion-3 pack with two products and all declared features known', () => {
+  assert.equal(manifest.apiVersion, 3)
   assert.equal(manifest.id, MYSQL_DRIVER_ID)
   assert.equal(manifest.version, MYSQL_DRIVER_VERSION)
   assert.deepEqual(manifest.products.map((product) => product.id), ['mysql', 'oceanbase-mysql'])
@@ -45,14 +45,23 @@ test('mysql manifest: one apiVersion-2 pack with two products and all declared f
   for (const product of manifest.products) {
     assert.deepEqual(Object.keys(product.features).sort(), [...FEATURE_IDS].sort())
     for (const [id, feature] of Object.entries(product.features)) assert.equal(feature.available, true, `${product.id}/${id}`)
+    // `limits` appears only where the feature has facts to add; absent means none.
+    assert.deepEqual(product.features['query.execute'].limits, undefined, 'execute declares no further limits')
+    assert.deepEqual(product.features['planner.estimated'].limits, undefined)
+    assert.deepEqual(product.features['data.edit'].limits, undefined)
+    assert.deepEqual(product.features['catalog.ddl'].limits, undefined)
     assert.deepEqual(product.features['query.cancel'].limits, { mode: 'protocol' })
     assert.deepEqual(product.features['result.continue'].limits, { mode: 'offset' })
+    assert.deepEqual(product.features['transaction.managed'].limits, {
+      isolations: ['read-uncommitted', 'read-committed', 'repeatable-read', 'serializable'], savepoints: false, readOnlyBegin: true,
+    })
+    assert.deepEqual(product.features['session.kill'].limits, { modes: ['terminate'] })
     assert.deepEqual(product.namespaces, [{ key: 'database', label: '数据库', required: true }], 'the optional database option means the tab must pick a database before executing')
     assert.deepEqual(product.secretSlots.map((slot) => [slot.key, slot.required]), [['password', false]])
   }
 })
 
-test('mysql manifest: shared connection fields, Chinese labels, authoring facts and product differences', () => {
+test('mysql manifest: shared connection fields, Chinese labels, authoring v2 facts and product differences', () => {
   const [mysql, oceanbase] = manifest.products
   assert.ok(mysql !== undefined && oceanbase !== undefined)
   assert.equal(mysql.label, 'MySQL 数据库')
@@ -70,23 +79,52 @@ test('mysql manifest: shared connection fields, Chinese labels, authoring facts 
     assert.equal(fields.get('tls')?.kind, 'enum')
     assert.equal(fields.get('tls')?.default, 'prefer')
     assert.deepEqual(fields.get('tls')?.options?.map((option) => option.value), ['disabled', 'prefer', 'require'])
-    assert.deepEqual(product.authoring.lineComments, ['--', '#'])
-    assert.deepEqual(product.authoring.blockComments, [{ start: '/*', end: '*/' }])
-    assert.equal(product.authoring.identifierQuote, '`')
-    assert.equal(product.authoring.stringEscape, 'backslash')
-    assert.equal(product.authoring.supportsDollarQuote, false)
-    assert.equal(product.authoring.editorLanguageId, 'mysql')
-    assert.equal(product.authoring.statementCategories['WITH'], 'read')
-    assert.equal(product.authoring.statementCategories['SELECT'], 'read')
-    assert.equal(product.authoring.statementCategories['SHOW'], 'read')
-    assert.equal(product.authoring.statementCategories['EXPLAIN'], 'explain')
+    const authoring = product.authoring
+    assert.equal(authoring.version, 2)
+    assert.deepEqual(authoring.lineComments, ['--', '#'])
+    // `--` needs whitespace after it: `5--3` is subtraction, not a comment.
+    assert.equal(authoring.lineCommentRequiresWhitespace, true)
+    assert.deepEqual(authoring.blockComments, [{ start: '/*', end: '*/', nested: false }])
+    // `/*! … */` bodies are executed by the server and must reach the statement skeleton.
+    assert.deepEqual(authoring.executableComments, ['/*!'])
+    // Without ANSI_QUOTES a double-quoted word is a string literal.
+    assert.deepEqual(authoring.extraStringQuotes, ['"'])
+    assert.deepEqual(authoring.escapeStringPrefixes, [])
+    assert.equal(authoring.batchTerminator, '')
+    assert.equal(authoring.identifierQuote, '`')
+    assert.equal(authoring.stringEscape, 'backslash')
+    assert.equal(authoring.supportsDollarQuote, false)
+    assert.equal(authoring.editorLanguageId, 'mysql')
+    // Stored-program blocks: `WHILE` is a block opener for MySQL because it closes with `END WHILE`.
+    assert.deepEqual(authoring.blockOpeners, ['BEGIN', 'CASE', 'LOOP', 'IF', 'REPEAT', 'WHILE'])
+    assert.deepEqual(authoring.routineObjectKeywords, ['PROCEDURE', 'FUNCTION', 'TRIGGER', 'EVENT'])
+    assert.deepEqual(authoring.lockingReadPatterns, ['\\bFOR\\s+(?:NO\\s+KEY\\s+)?UPDATE\\b', '\\bFOR\\s+SHARE\\b', '\\bLOCK\\s+IN\\s+SHARE\\s+MODE\\b'])
+    assert.deepEqual(authoring.writingReadPatterns, ['\\bINTO\\s+(?:OUTFILE|DUMPFILE)\\b', '\\bINTO\\s+TEMPORARY\\b'])
+    assert.deepEqual(authoring.implicitCommitKeywords, [
+      'CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'RENAME', 'GRANT', 'REVOKE', 'LOAD', 'LOCK', 'UNLOCK',
+      'ANALYZE', 'OPTIMIZE', 'REPAIR', 'FLUSH',
+    ])
+    // `SET` is mostly session variables; only `SET autocommit = 1` commits, which the shared rules know.
+    assert.ok(!authoring.implicitCommitKeywords.includes('SET'))
+    // MySQL spells temporal literals as bare text, intervals as ISO 8601 and JSON as a plain string.
+    assert.deepEqual(authoring.literals, {
+      booleanLiteral: 'integers', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text',
+      timestampLiteral: 'bare', timestamptzLiteral: 'bare', intervalLiteral: 'iso-8601', jsonLiteral: 'text',
+    })
+    assert.equal(authoring.statementCategories['WITH'], 'read')
+    assert.equal(authoring.statementCategories['SELECT'], 'read')
+    assert.equal(authoring.statementCategories['SHOW'], 'read')
+    assert.equal(authoring.statementCategories['EXPLAIN'], 'explain')
     for (const keyword of ['WITH', 'SELECT', 'SHOW', 'DESCRIBE', 'DESC', 'EXPLAIN', 'TABLE', 'VALUES', 'INSERT', 'REPLACE', 'UPDATE', 'DELETE',
       'CREATE', 'ALTER', 'DROP', 'RENAME', 'TRUNCATE', 'GRANT', 'REVOKE', 'CALL', 'LOAD', 'DO', 'SET', 'USE', 'BEGIN', 'START', 'COMMIT',
       'ROLLBACK', 'SAVEPOINT', 'RELEASE', 'XA', 'ANALYZE', 'OPTIMIZE', 'REPAIR', 'CHECK', 'FLUSH', 'KILL']) {
-      assert.ok(keyword in product.authoring.statementCategories, `missing category ${keyword}`)
+      assert.ok(keyword in authoring.statementCategories, `missing category ${keyword}`)
     }
-    assert.ok(product.authoring.keywords.includes('SELECT'))
-    assert.ok(product.authoring.keywords.includes('JOIN'))
+    assert.ok(authoring.keywords.includes('SELECT'))
+    assert.ok(authoring.keywords.includes('JOIN'))
+    // The manifest's implicit-commit list and the session's manual mirror are one source of truth.
+    assert.equal(causesImplicitCommit('LOAD DATA INFILE \'x\' INTO TABLE t'), true)
+    assert.equal(causesImplicitCommit('CHECK TABLE t'), false)
   }
   assert.deepEqual(mysql.authoring, oceanbase.authoring)
   assert.deepEqual(mysql.features, oceanbase.features)
@@ -113,9 +151,15 @@ test('value codec: decode keeps integer/decimal precision and maps native famili
     { kind: 'temporal', subtype: 'timestamp', value: '2024-01-02 03:04:05.123' })
   assert.deepEqual(valueCodec.decode('12:34:56', { nativeType: 'TIME', logicalType: 'time' }),
     { kind: 'temporal', subtype: 'time', value: '12:34:56' })
-  assert.deepEqual(valueCodec.decode('{"a":[1,true,"x"]}', { nativeType: 'JSON', logicalType: 'json' }),
-    { kind: 'json', value: { a: [1, true, 'x'] } })
-  assert.deepEqual(valueCodec.decode({ a: 1 }, { nativeType: 'JSON', logicalType: 'json' }), { kind: 'json', value: { a: 1 } })
+  // JSON keeps the server's own text: a big integer is never rounded through a JS number, and a
+  // parsed object (jsonStrings off) is re-serialised.
+  assert.deepEqual(valueCodec.decode('{"a":[1,true,"x"]}', { nativeType: 'JSON', logicalType: 'json' }), { kind: 'json', raw: '{"a":[1,true,"x"]}' })
+  assert.deepEqual(valueCodec.decode('{"id":12345678901234567890}', { nativeType: 'JSON', logicalType: 'json' }), { kind: 'json', raw: '{"id":12345678901234567890}' })
+  assert.deepEqual(valueCodec.decode({ a: 1 }, { nativeType: 'JSON', logicalType: 'json' }), { kind: 'json', raw: '{"a":1}' })
+  assert.deepEqual(valueCodec.decode(Buffer.from('[1,2]'), { nativeType: 'JSON', logicalType: 'json' }), { kind: 'json', raw: '[1,2]' })
+  // IEEE specials arrive as float-special, never as null or a silent number.
+  assert.deepEqual(valueCodec.decode(NaN, { nativeType: 'DOUBLE', logicalType: 'number' }), { kind: 'float-special', value: 'NaN' })
+  assert.deepEqual(valueCodec.decode(Number.POSITIVE_INFINITY, { nativeType: 'DOUBLE', logicalType: 'number' }), { kind: 'float-special', value: 'Infinity' })
   const opaque = valueCodec.decode(7, { nativeType: 'MYSTERY', logicalType: 'unknown' })
   assert.deepEqual(opaque, { kind: 'opaque', typeName: 'MYSTERY', display: '7' })
   // A text that merely looks like a binary/JSON prefix stays text: no prefix guessing.
@@ -131,7 +175,11 @@ test('value codec: encode produces bindable parameter values', () => {
   assert.equal(valueCodec.encode(text("a'b")), "a'b")
   assert.deepEqual(valueCodec.encode({ kind: 'bytes', base64: 'aGk=', length: 2 }), Buffer.from('hi'))
   assert.equal(valueCodec.encode({ kind: 'temporal', subtype: 'date', value: '2024-01-02' }), '2024-01-02')
-  assert.equal(valueCodec.encode({ kind: 'json', value: { a: 1 } }), '{"a":1}')
+  // The server's own text is bound verbatim, not parse-then-stringify.
+  assert.equal(valueCodec.encode({ kind: 'json', raw: '{"a":1}' }), '{"a":1}')
+  assert.equal(valueCodec.encode({ kind: 'json', raw: '{"id":12345678901234567890}' }), '{"id":12345678901234567890}')
+  // MySQL has no bindable NaN / Infinity; the codec refuses instead of silently binding NULL.
+  assert.throws(() => valueCodec.encode({ kind: 'float-special', value: 'NaN' }), (error: unknown) => error instanceof DriverFault && error.kind === 'unsupported')
 })
 
 test('column metadata from mysql2 fields: type codes, nullability, identity, binary charsets', () => {
@@ -179,7 +227,7 @@ test('catalog logical types and generated-column detection follow information_sc
 test('decodeRows uses columns and preserves row width', () => {
   const rows = decodeRows([['7', 'Ann', '{"ok":true}'], [8, null, null]], [INT, TEXT, JSON_COLUMN])
   assert.deepEqual(rows, [
-    [int('7'), text('Ann'), { kind: 'json', value: { ok: true } }],
+    [int('7'), text('Ann'), { kind: 'json', raw: '{"ok":true}' }],
     [int('8'), { kind: 'null' }, { kind: 'null' }],
   ])
 })
@@ -235,7 +283,9 @@ test('dialect: quoting, placeholders and safe literal previews', () => {
   assert.equal(literal(text("O'Brien")), "'O''Brien'")
   assert.equal(literal(text('a\\b\nc')), "'a\\\\b\\nc'")
   assert.equal(literal({ kind: 'bytes', base64: 'aGk=', length: 2 }), "X'6869'")
-  assert.equal(literal({ kind: 'json', value: { a: 1 } }), `'{"a":1}'`)
+  assert.equal(literal({ kind: 'json', raw: '{"a":1}' }), `'{"a":1}'`)
+  // The server's own text is rendered verbatim: a big integer never passes through a JS number.
+  assert.equal(literal({ kind: 'json', raw: '{"id":12345678901234567890}' }), `'{"id":12345678901234567890}'`)
   assert.equal(literal({ kind: 'opaque', typeName: 'X', display: 'x' }), undefined)
   assert.equal(literal({ kind: 'float-special', value: 'Infinity' }), undefined)
 })
@@ -247,23 +297,23 @@ test('edit build: parameterised INSERT/UPDATE/DELETE with literal previews and J
 
   const insertPlan = buildEdit({
     table, columns, rowIdentity,
-    operation: { kind: 'insert', values: { name: text("O'Brien\\x"), doc: { kind: 'json', value: { a: 1 } }, id: int('7') } },
+    operation: { kind: 'insert', values: { name: text("O'Brien\\x"), doc: { kind: 'json', raw: '{"a":1}' }, id: int('7') } },
   })
   assert.equal(insertPlan.statements.length, 1)
   const stmt = insertPlan.statements[0]!
   assert.equal(stmt.sql, 'INSERT INTO `shop`.`items` (`id`, `name`, `doc`) VALUES (?, ?, ?)')
-  assert.deepEqual(stmt.params, [int('7'), text("O'Brien\\x"), { kind: 'json', value: { a: 1 } }])
+  assert.deepEqual(stmt.params, [int('7'), text("O'Brien\\x"), { kind: 'json', raw: '{"a":1}' }])
   assert.equal(stmt.preview,
     "INSERT INTO `shop`.`items` (`id`, `name`, `doc`) VALUES (7, 'O''Brien\\\\x', '{\"a\":1}')")
   assert.ok(stmt.summary.includes('INSERT'))
 
   const updatePlan = buildEdit({
     table, columns, rowIdentity,
-    operation: { kind: 'update', key: { id: int('7') }, values: { name: text('new'), doc: { kind: 'json', value: [1, 2] } } },
+    operation: { kind: 'update', key: { id: int('7') }, values: { name: text('new'), doc: { kind: 'json', raw: '[1,2]' } } },
   })
   const update = updatePlan.statements[0]!
   assert.equal(update.sql, 'UPDATE `shop`.`items` SET `name` = ?, `doc` = ? WHERE `id` = ?')
-  assert.deepEqual(update.params, [text('new'), { kind: 'json', value: [1, 2] }, int('7')])
+  assert.deepEqual(update.params, [text('new'), { kind: 'json', raw: '[1,2]' }, int('7')])
   assert.equal(update.preview, "UPDATE `shop`.`items` SET `name` = 'new', `doc` = '[1,2]' WHERE `id` = 7")
 
   const deletePlan = buildEdit({
@@ -276,7 +326,7 @@ test('edit build: parameterised INSERT/UPDATE/DELETE with literal previews and J
 
   const jsonKeyPlan = buildEdit({
     table, columns, rowIdentity: { columns: ['doc'], kind: 'unique-key' },
-    operation: { kind: 'delete', key: { doc: { kind: 'json', value: { k: 1 } } } },
+    operation: { kind: 'delete', key: { doc: { kind: 'json', raw: '{"k":1}' } } },
   })
   assert.equal(jsonKeyPlan.statements[0]!.sql, 'DELETE FROM `shop`.`items` WHERE `doc` = CAST(? AS JSON)')
   assert.equal(jsonKeyPlan.statements[0]!.preview, `DELETE FROM \`shop\`.\`items\` WHERE \`doc\` = CAST('{"k":1}' AS JSON)`)
@@ -318,7 +368,7 @@ test('error mapping covers auth, permission, syntax, constraint, cancellation, d
   assert.equal(mapped({ errno: 1146 }).kind, 'not-found')
 })
 
-test('runtime facade: validateConnection, dialect/codec exposure and lazy product loading', async () => {
+test('runtime facade: validateConnection, codec exposure and lazy product loading; the dialect lives on the session', async () => {
   for (const id of MYSQL_PRODUCT_IDS) {
     const runtime = createProductRuntime(MYSQL_PROFILES[id])
     const valid = await runtime.validateConnection({
@@ -332,7 +382,8 @@ test('runtime facade: validateConnection, dialect/codec exposure and lazy produc
     })
     const paths = invalid.map((issue) => issue.path)
     for (const path of ['host', 'port', 'user', 'database', 'tls']) assert.ok(paths.includes(path), `${id}: ${path}`)
-    assert.equal(typeof runtime.dialect.paginateRead, 'function')
+    // apiVersion 3 moved the dialect from the runtime to the session (literal escaping may depend on session state).
+    assert.equal('dialect' in runtime, false)
     assert.equal(typeof runtime.valueCodec.decode, 'function')
     assert.equal(runtime.classifyError({ code: 'ER_PARSE_ERROR' }).kind, 'syntax')
     for (const code of ['ER_NO_SUCH_TABLE', 'ER_BAD_FIELD_ERROR', 'ER_BAD_DB_ERROR']) assert.equal(runtime.classifyError({ code }).kind, 'not-found', code)
@@ -376,17 +427,23 @@ test('plugin entry: name/inject/apply register the contribution through ctx.effe
   assert.equal(await (effectResult as Promise<() => Promise<void>>), disposer)
   assert.ok(typeof effectLabel === 'string')
   assert.equal(plugin.contribution.manifest, manifest)
-  const loaded = await plugin.contribution.load('mysql') as { dialect: { quoteIdentifier: (name: string) => string } }
-  assert.equal(loaded.dialect.quoteIdentifier('x'), '`x`')
+  const loaded = await plugin.contribution.load('mysql') as Record<string, unknown>
+  assert.equal('dialect' in loaded, false, 'the runtime no longer carries a dialect')
+  assert.equal(typeof loaded.valueCodec, 'object')
   await assert.rejects(plugin.contribution.load('not-a-product'))
 })
 
-test('selected dialect signature exposes paginateRead and literal on the runtime', () => {
-  const runtime = createProductRuntime(MYSQL_PROFILES['oceanbase-mysql'])
-  assert.equal(runtime.dialect.quoteIdentifier('x'), '`x`')
-  assert.equal(runtime.dialect.qualify({ namespace: ['db'], name: 't' }), '`db`.`t`')
-  assert.equal(runtime.dialect.paginateRead?.('SELECT 1', 4, 8), 'SELECT * FROM (SELECT 1) AS `dc_page` LIMIT 5 OFFSET 8')
-  assert.equal(runtime.dialect.literal(text("a'b")), "'a''b'")
+test('the session-bound dialect exposes quoting, paginateRead and literal rendering', () => {
+  assert.equal(dialectRuntime.quoteIdentifier('x'), '`x`')
+  assert.equal(dialectRuntime.qualify({ namespace: ['db'], name: 't' }), '`db`.`t`')
+  assert.equal(dialectRuntime.paginateRead?.('SELECT 1', 4, 8), 'SELECT * FROM (SELECT 1) AS `dc_page` LIMIT 5 OFFSET 8')
+  assert.equal(dialectRuntime.literal(text("a'b")), "'a''b'")
+  // A session hands out that runtime as its `dialect`: the only surface feature facets are read from.
+  const session = contractSession(manifest.products[0]!, '8.0.36') as MysqlSession
+  assert.equal(session.dialect, dialectRuntime)
+  assert.equal(session.facets.transaction !== undefined && typeof session.facets.transaction.status, 'function')
+  assert.equal(session.facets.transaction?.savepoint, undefined, 'no savepoint facet is declared')
+  assert.equal(session.facets.continuation?.next, undefined, 'offset continuation has no next-result-set')
 })
 
 /** Answers every statement the contract suite issues through a MysqlSession backed by a fake connection. */
@@ -394,12 +451,17 @@ function contractSession(product: ProductManifest, version: string): DriverSessi
   const idField: { name: string; type: number; flags: number } = { name: 'id', type: 8, flags: 1 }
   const rows = (values: Record<string, unknown>[], asArray = false): unknown[] => (asArray ? values.map((row) => Object.values(row)) : values)
   const createTable = 'CREATE TABLE items (id bigint NOT NULL)'
+  // The fake server tracks `@@session.in_transaction` so `status()` has a truth to report.
+  let inTransaction = 0
   // No explicit tuple return type here: Node's type stripper mis-parses that combination.
   function respond(options: { sql: string; rowsAsArray?: boolean }) {
     const sql = options.sql
     const asArray = options.rowsAsArray === true
     if (sql.startsWith('SELECT VERSION()')) return [rows([{ version }], asArray), []]
     if (sql.startsWith('SELECT @@sql_mode')) return [rows([{ sql_mode: 'STRICT_TRANS_TABLES' }], asArray), []]
+    if (sql.includes('@@session.in_transaction')) return [rows([{ in_transaction: inTransaction }], asArray), []]
+    if (sql === 'BEGIN' || sql === 'START TRANSACTION READ ONLY') { inTransaction = 1; return [{ affectedRows: 0, insertId: 0 }, undefined] }
+    if (sql === 'COMMIT' || sql === 'ROLLBACK') { inTransaction = 0; return [{ affectedRows: 0, insertId: 0 }, undefined] }
     if (sql.startsWith('EXPLAIN') || sql.includes('information_schema.ROUTINES') || sql.includes('information_schema.SCHEMATA')) return [[], undefined]
     if (sql.startsWith('SELECT TABLE_TYPE AS type, TABLE_COMMENT')) return [rows([{ type: 'BASE TABLE', comment: 'items' }]), undefined]
     if (sql.startsWith('SELECT TABLE_TYPE AS type FROM')) return [rows([{ type: 'BASE TABLE' }]), undefined]
@@ -483,5 +545,7 @@ test('driver contract suite: an older mysql server reports EXPLAIN ANALYZE as ve
   })
   const analyze = report[0]!.features.find((feature) => feature.id === 'planner.analyze')
   assert.equal(analyze?.probeState, 'unavailable')
-  assert.deepEqual(checkOutcome({ columns: [], rows: [], hasMore: false, continuation: false }), [])
+  // A statement without a result set is a `status` result with a synthesised tag and the server's counters.
+  assert.deepEqual(checkOutcome({ results: [{ kind: 'status', commandTag: 'UPDATE', affectedRows: 3, changedRows: 2, warnings: [] }] }), [])
+  assert.ok(checkOutcome({ results: [{ kind: 'status', commandTag: 'X', affectedRows: -1, warnings: [] }] }).length > 0, 'a negative counter is refused')
 })

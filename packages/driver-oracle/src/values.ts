@@ -1,5 +1,5 @@
-import { bytesCell, bytesFromBase64Cell } from '@dsh-data-center/driver-sdk/cells'
-import type { CellValue, ColumnMetadata, JsonValue, LogicalType } from '@dsh-data-center/driver-sdk/wire'
+import { bytesCell, bytesFromBase64Cell, numberCell } from '@dsh-data-center/driver-sdk/cells'
+import type { CellValue, ColumnMetadata, LogicalType } from '@dsh-data-center/driver-sdk/wire'
 import type { ValueCodec } from '@dsh-data-center/driver-sdk/runtime'
 import type { OraMetaData } from './oracledb-types.ts'
 import { fault } from './errors.ts'
@@ -141,13 +141,6 @@ function temporalFromDate(date: Date, logical: LogicalType): CellValue {
   return { kind: 'temporal', subtype: 'timestamp', value, ...(precision === undefined ? {} : { precision }) }
 }
 
-function toJsonValue(raw: unknown): JsonValue | undefined {
-  try {
-    const value = JSON.parse(JSON.stringify(raw)) as JsonValue
-    return value
-  } catch { return undefined }
-}
-
 function bytesFromRaw(raw: unknown): CellValue | undefined {
   if (raw instanceof Uint8Array) return bytesCell(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength))
   if (raw instanceof ArrayBuffer) return bytesCell(new Uint8Array(raw))
@@ -164,8 +157,11 @@ function decodeValue(raw: unknown, nativeType: string, logical: LogicalType): Ce
       return opaque(nativeType, raw)
     }
     case 'number': {
-      const value = typeof raw === 'number' ? raw : Number(typeof raw === 'bigint' ? raw.toString() : String(raw))
-      return Number.isFinite(value) ? { kind: 'number', value } : opaque(nativeType, raw)
+      // BINARY_FLOAT / BINARY_DOUBLE arrive as JS numbers; the IEEE specials (Oracle's
+      // BINARY_DOUBLE_NAN / _INFINITY) become `float-special` cells, never an opaque guess.
+      if (typeof raw === 'number') return numberCell(raw)
+      const value = Number(typeof raw === 'bigint' ? raw.toString() : String(raw))
+      return Number.isFinite(value) ? numberCell(value) : opaque(nativeType, raw)
     }
     case 'integer': {
       if (typeof raw === 'number' && Number.isFinite(raw)) {
@@ -200,10 +196,13 @@ function decodeValue(raw: unknown, nativeType: string, logical: LogicalType): Ce
     }
     case 'json': {
       if (typeof raw === 'string') {
-        try { return { kind: 'json', value: JSON.parse(raw) as JsonValue } } catch { return opaque(nativeType, raw) }
+        // The server's own text: a JSON integer stays exact; the Client parses it lazily.
+        try { JSON.parse(raw); return { kind: 'json', raw } } catch { return opaque(nativeType, raw) }
       }
-      const value = toJsonValue(raw)
-      return value === undefined ? opaque(nativeType, raw) : { kind: 'json', value }
+      // A value the driver already parsed is re-serialised; the Client still receives text.
+      let text: string | undefined
+      try { text = JSON.stringify(raw) } catch { text = undefined }
+      return typeof text === 'string' ? { kind: 'json', raw: text } : opaque(nativeType, raw)
     }
     default: {
       // Unknown logical type: only strong runtime evidence is converted; otherwise it stays opaque.
@@ -233,7 +232,7 @@ export const oracleValueCodec: ValueCodec = {
       case 'text': return value.value
       case 'bytes': return Buffer.from(bytesFromBase64Cell(value))
       case 'temporal': return value.value
-      case 'json': return JSON.stringify(value.value)
+      case 'json': return value.raw
       case 'array': throw fault('unsupported', 'DC-BIND-ARRAY', 'Array binds are not supported by the Oracle driver.')
       case 'opaque': throw fault('unsupported', 'DC-BIND-OPAQUE', `Opaque ${value.typeName} values cannot be bound.`)
     }

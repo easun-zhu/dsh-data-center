@@ -1,6 +1,6 @@
-/** pg_stat_activity listing and pg_terminate_backend. */
+/** pg_stat_activity listing and pg_terminate_backend (the only session.kill mode this DriverPack offers). */
 import type { SessionAdminFacet } from '@dsh-data-center/driver-sdk/runtime'
-import type { ServerSession } from '@dsh-data-center/driver-sdk/wire'
+import type { ServerSession, SessionKillOptions } from '@dsh-data-center/driver-sdk/wire'
 import type { QueryRunner } from './client.ts'
 import { makeDriverError } from './errors.ts'
 
@@ -35,7 +35,10 @@ export function createSessionAdminFacet(run: QueryRunner, currentPid: number): S
         }
       })
     },
-    kill: async (id: string | number, signal: AbortSignal): Promise<void> => {
+    kill: async (id: string | number, options: SessionKillOptions, signal: AbortSignal): Promise<void> => {
+      if (options.mode !== 'terminate') {
+        throw makeDriverError('unsupported', `PostgreSQL session administration cannot "${options.mode}" a session; only terminate (pg_terminate_backend) is available.`, { driverCode: 'DC_SESSION_KILL_MODE', featureId: 'session.kill', retryable: false })
+      }
       const pid = typeof id === 'number' ? id : typeof id === 'string' && /^\d+$/.test(id.trim()) ? Number(id.trim()) : Number.NaN
       if (!Number.isInteger(pid) || pid <= 0) {
         throw makeDriverError('unsupported', 'A PostgreSQL session id must be a positive integer backend PID.', { driverCode: 'DC_INVALID_SESSION_ID', retryable: false })

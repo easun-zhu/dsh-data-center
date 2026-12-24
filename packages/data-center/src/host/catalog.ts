@@ -29,7 +29,7 @@ function isProductRuntime(value: unknown): value is ProductRuntime {
   if (value === null || typeof value !== 'object') return false
   const runtime = value as Partial<ProductRuntime>
   return typeof runtime.validateConnection === 'function' && typeof runtime.connect === 'function'
-    && typeof runtime.classifyError === 'function' && typeof runtime.dialect?.quoteIdentifier === 'function'
+    && typeof runtime.classifyError === 'function'
     && typeof runtime.valueCodec?.decode === 'function'
     && typeof runtime.valueCodec?.encode === 'function'
 }
@@ -50,12 +50,12 @@ export class DriverCatalog implements DriverRegistrar {
   async register(contribution: DriverContribution): Promise<() => Promise<void>> {
     if (this.#closed) throw new DomainError('database/shutdown', 'The DriverCatalog is shutting down.')
     const manifest = contribution?.manifest
-    if (manifest?.apiVersion !== 2) {
-      throw new DomainError('database/driver-api-incompatible', `Driver "${manifest?.id ?? '<unknown>'}" uses unsupported API version ${String(manifest?.apiVersion)}; this core accepts apiVersion 2.`, { driverId: manifest?.id, apiVersion: manifest?.apiVersion })
+    if (manifest?.apiVersion !== 3) {
+      throw new DomainError('database/driver-api-incompatible', `Driver "${manifest?.id ?? '<unknown>'}" uses unsupported API version ${String(manifest?.apiVersion)}; this core accepts apiVersion 3.`, { driverId: manifest?.id, apiVersion: manifest?.apiVersion })
     }
     if (typeof contribution.load !== 'function') throw new DomainError('database/driver-manifest-invalid', 'DriverContribution.load must be a function.')
     if (this.#entries.has(manifest.id)) throw new DomainError('database/already-exists', `Driver "${manifest.id}" is already registered.`, { driverId: manifest.id })
-    const issues = validateManifest(manifest, this.#features.ids())
+    const issues = validateManifest(manifest, this.#features.ids(), { requiredFeatureIds: this.#features.requiredIds() })
     for (const product of manifest.products) {
       for (const problem of this.#features.validateDeclaration(product)) issues.push({ path: `products.${product.id}.features`, message: problem })
     }
@@ -80,7 +80,7 @@ export class DriverCatalog implements DriverRegistrar {
       })
     }
     packs.sort((a, b) => a.id.localeCompare(b.id))
-    return { apiVersion: 2, packs }
+    return { apiVersion: 3, packs }
   }
 
   hasProduct(driverId: string, productId: string): boolean {

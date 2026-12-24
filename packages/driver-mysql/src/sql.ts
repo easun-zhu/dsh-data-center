@@ -5,13 +5,18 @@
 import {
   leadingKeyword as scanLeadingKeyword, leadingStatement as scanLeadingStatement, transactionEffect, type TransactionEffect, type TransactionRules,
 } from '@dsh-data-center/driver-sdk/runtime'
-import { mysqlAuthoring } from './manifest.ts'
+import { IMPLICIT_COMMIT_KEYWORDS, mysqlAuthoring } from './manifest.ts'
 
 export const PAGE_ALIAS = 'dc_page'
 export const PAGEABLE_KEYWORDS: ReadonlySet<string> = new Set(['SELECT', 'VALUES', 'TABLE'])
 
-/** MySQL comment syntax for the shared scanner: `--` (no space required) and `#` line comments, nested slash-star blocks. */
-export const MYSQL_TRIVIA = Object.freeze({ lineComments: mysqlAuthoring.lineComments, blockComments: mysqlAuthoring.blockComments })
+/** MySQL comment syntax for the shared scanner: `-- ` (whitespace required) and `#` line comments, non-nested slash-star blocks, `/*!` executable. */
+export const MYSQL_TRIVIA = Object.freeze({
+  lineComments: mysqlAuthoring.lineComments,
+  blockComments: mysqlAuthoring.blockComments,
+  lineCommentRequiresWhitespace: mysqlAuthoring.lineCommentRequiresWhitespace,
+  executableComments: mysqlAuthoring.executableComments,
+})
 
 /** First SQL keyword, ignoring leading whitespace and comments. Returns undefined for (, literals, etc. */
 export function leadingKeyword(sql: string): string | undefined {
@@ -45,10 +50,8 @@ export function paginateRead(sql: string, limit: number, offset: number): string
   return `SELECT * FROM (${body}) AS \`${PAGE_ALIAS}\` LIMIT ${limit + 1} OFFSET ${offset}`
 }
 
-const IMPLICIT_COMMIT_KEYWORDS: ReadonlySet<string> = new Set([
-  'ALTER', 'CREATE', 'DROP', 'RENAME', 'TRUNCATE', 'GRANT', 'REVOKE',
-  'ANALYZE', 'OPTIMIZE', 'REPAIR', 'CHECK', 'FLUSH', 'LOCK', 'UNLOCK',
-])
+/** The manifest's implicit-commit keywords, so the manual mirror and core's policy never disagree. */
+const IMPLICIT_COMMIT_KEYWORD_SET: ReadonlySet<string> = new Set(IMPLICIT_COMMIT_KEYWORDS)
 
 function isTemporaryTableDdl(keyword: string, statement: string): boolean {
   return (keyword === 'CREATE' || keyword === 'DROP') && /^(?:CREATE|DROP)\s+TEMPORARY\s+TABLE\b/i.test(statement)
@@ -61,13 +64,13 @@ function isTemporaryTableDdl(keyword: string, statement: string): boolean {
  */
 export function causesImplicitCommit(sql: string): boolean {
   const keyword = leadingKeyword(sql)
-  return keyword !== undefined && IMPLICIT_COMMIT_KEYWORDS.has(keyword) && !isTemporaryTableDdl(keyword, leadingStatement(sql))
+  return keyword !== undefined && IMPLICIT_COMMIT_KEYWORD_SET.has(keyword) && !isTemporaryTableDdl(keyword, leadingStatement(sql))
 }
 
 const TRANSACTION_RULES: TransactionRules = {
   keyword: leadingKeyword,
   statement: leadingStatement,
-  implicitCommit: (keyword, statement) => IMPLICIT_COMMIT_KEYWORDS.has(keyword) && !isTemporaryTableDdl(keyword, statement),
+  implicitCommit: (keyword, statement) => IMPLICIT_COMMIT_KEYWORD_SET.has(keyword) && !isTemporaryTableDdl(keyword, statement),
   extra: (keyword, statement) => {
     if (keyword === 'XA' || keyword === 'USE' || keyword === 'SAVEPOINT' || keyword === 'RELEASE') return 'unchanged'
     // START without TRANSACTION (START SLAVE / REPLICA, START GROUP_REPLICATION) is maintenance, not transaction

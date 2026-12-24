@@ -32,7 +32,7 @@ test('a CTE is classified by what its body does, outside literals and comments',
 })
 
 const oracle = {
-  ...authoring, identifierQuote: '"' as const, supportsQQuote: true, anonymousBlock: true, batchSeparator: '/',
+  ...authoring, identifierQuote: '"' as const, supportsQQuote: true, anonymousBlock: true, batchTerminator: '/',
   routineObjectKeywords: ['PROCEDURE', 'FUNCTION', 'PACKAGE', 'TRIGGER', 'TYPE', 'LIBRARY'],
   statementCategories: {
     ...authoring.statementCategories, BEGIN: 'maintain' as const, DECLARE: 'maintain' as const, MERGE: 'update' as const,

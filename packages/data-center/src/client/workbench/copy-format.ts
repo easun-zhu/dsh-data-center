@@ -1,6 +1,6 @@
 /** Clipboard block formats over v2's typed CellValue. SQL literals follow the product's manifest `literals`. */
 import type { CellValue, ColumnMetadata, SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
-import { clipboardValue } from '@dsh-data-center/driver-sdk/cells'
+import { clipboardValue, parseJsonCell } from '@dsh-data-center/driver-sdk/cells'
 import type { CopyFormat } from './context-menu.ts'
 
 type NamedColumn = Pick<ColumnMetadata, 'name'>
@@ -8,7 +8,10 @@ export type CopyDialect = Pick<SqlAuthoringProfile, 'identifierQuote' | 'stringE
 /** Standard SQL when no connection is bound: the product-neutral baseline every manifest specialises. */
 export const STANDARD_SQL_DIALECT: CopyDialect = {
   identifierQuote: '"', stringEscape: 'standard',
-  literals: { booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text' },
+  literals: {
+    booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text',
+    timestampLiteral: 'bare', timestamptzLiteral: 'bare', intervalLiteral: 'unit-text', jsonLiteral: 'text',
+  },
 }
 
 function csvCell(text: string): string {
@@ -17,14 +20,19 @@ function csvCell(text: string): string {
 function tsvCell(text: string): string { return text.replace(/[\t\r\n]+/g, ' ') }
 function mdCell(text: string): string { return text.replaceAll('|', '\\|').replace(/\r?\n/g, '<br>') }
 
+function jsonOf(cell: Extract<CellValue, { kind: 'json' }>): unknown {
+  const parsed = parseJsonCell(cell)
+  return parsed.ok ? parsed.value : cell.raw
+}
+
 export function jsonValueOf(cell: CellValue): unknown {
   switch (cell.kind) {
     case 'null': return null
     case 'bool': return cell.value
     case 'number': return cell.value
-    case 'int64': case 'decimal': case 'text': case 'temporal': return cell.value
+    case 'float-special': case 'int64': case 'decimal': case 'text': case 'temporal': return cell.value
     case 'bytes': return clipboardValue(cell)
-    case 'json': return cell.value
+    case 'json': return jsonOf(cell)
     case 'array': return cell.value.map(jsonValueOf)
     case 'opaque': return cell.display
   }
@@ -95,7 +103,7 @@ export function sqlLiteralOf(cell: CellValue, dialect: CopyDialect = STANDARD_SQ
       return `X'${digits}'`
     }
     case 'text': case 'temporal': case 'float-special': return quoteString(cell.value, dialect)
-    case 'json': return quoteString(JSON.stringify(cell.value), dialect)
+    case 'json': return quoteString(cell.raw, dialect)
     case 'array': {
       const items = cell.value.map(jsonValueOf)
       return quoteString(literals.arrayLiteral === 'brace-list' ? `{${items.map(braceElement).join(',')}}` : JSON.stringify(items), dialect)

@@ -5,7 +5,8 @@
  * ResultStore (interactive) or streams every batch to a task-owned sink (export); the lease,
  * cancel, grace and terminal discipline are identical for both.
  */
-import { DRIVER_ERROR_KINDS, type CellValue, type DriverErrorKind } from '@dsh-data-center/driver-sdk/wire'
+import { DRIVER_ERROR_KINDS, type CellValue, type DriverErrorKind, type StatementOutcome } from '@dsh-data-center/driver-sdk/wire'
+import type { DialectRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import type {
   CancelReason, LeaseDisposition, OwnerRef, QueryRunOptions, ResultId, RiskLevel, RunCancelResult, RunEvent,
   RunFailure, RunId, RunSnapshot, RunStart, RunState, RunStatusView, StatementCategory, StatementSummary,
@@ -44,6 +45,8 @@ export interface SupervisorStatement {
  */
 export type RunSink = { readonly kind: 'result-store' } | {
   readonly kind: 'stream'
+  /** Called once the run holds its lease, before the first batch: hands over the session-bound dialect. */
+  bind?(context: { readonly dialect: DialectRuntime }): void
   /** Consume one batch; resolve false to stop fetching (the cursor is then closed by the run). */
   write(rows: readonly (readonly CellValue[])[], columns: readonly { readonly name: string }[]): Promise<boolean>
 }
@@ -70,6 +73,8 @@ interface MutableStatement {
   status: StatementSummary['status']
   resultId?: ResultId
   affectedRows?: number
+  changedRows?: number
+  commandTag?: string
   rowCount?: number
   durationMs?: number
   error?: RunFailure
@@ -138,6 +143,12 @@ function cancellationFailure(reason: CancelReason): { readonly state: 'failed' |
 }
 
 /** Failures after which a transaction's state is unknown and must be lost rather than left open. */
+/** True when the primary result is a read that left a cursor open on the continuation facet. */
+function cursorOpen(outcome: StatementOutcome): boolean {
+  const primary = outcome.results[0]
+  return primary?.kind === 'rows' && primary.hasMore
+}
+
 function isFatalDriverFailure(failure: RunFailure | undefined): boolean {
   if (failure === undefined) return false
   return failure.code === 'database/timeout' || failure.code === 'database/cancelled' || failure.code === 'database/shutdown'
@@ -345,21 +356,34 @@ export class ExecutionSupervisor {
           run.statementTimer = undefined
         }
         if (run.cancelReason !== undefined) {
-          if (outcome.continuation) await this.#sessionRuntime.closeContinuation(lease).catch(() => undefined)
+          if (cursorOpen(outcome)) await this.#sessionRuntime.closeContinuation(lease).catch(() => undefined)
           throw new CancellationSignal()
+        }
+        // One statement yields at least one result: a read's rows, a DML/DDL status, or several of
+        // either (`CALL`). The primary result drives the result buffer; a status result anywhere
+        // supplies the affected-row count.
+        const primary = outcome.results[0]!
+        const status = outcome.results.find((set): set is Extract<typeof set, { kind: 'status' }> => set.kind === 'status')
+        const rowsResult = primary.kind === 'rows' ? primary : undefined
+        const affectedRows = status?.affectedRows
+        const commandTag = primary.commandTag
+        if (outcome.results.length > 1) {
+          this.#logger.warn?.(`db.result.multi-result: statement ${String(index)} returned ${String(outcome.results.length)} result sets; the extra sets are not consumed yet`)
         }
         summary.status = 'completed'
         summary.durationMs = this.#now() - started
-        if (outcome.affectedRows !== undefined) summary.affectedRows = outcome.affectedRows
-        summary.rowCount = outcome.rows.length
-        if (streaming && outcome.columns.length > 0 && isLast) {
-          summary.rowCount = await this.#stream(run, lease, outcome)
+        if (affectedRows !== undefined) summary.affectedRows = affectedRows
+        if (status?.changedRows !== undefined) summary.changedRows = status.changedRows
+        summary.commandTag = commandTag
+        summary.rowCount = rowsResult?.rows.length ?? 0
+        if (rowsResult !== undefined && streaming && isLast) {
+          summary.rowCount = await this.#stream(run, lease, rowsResult)
           // Cancellation may have been requested while batches were streaming; never report it as a completion.
           if (run.cancelReason !== undefined) throw new CancellationSignal()
-        } else if (outcome.columns.length > 0) {
+        } else if (rowsResult !== undefined) {
           const result = this.#store.create({
-            runId: run.id, owner: run.plan.owner, statementIndex: index, columns: outcome.columns, scope: run.target, generationId: run.generationId,
-            ...(outcome.affectedRows === undefined ? {} : { affectedRows: outcome.affectedRows }),
+            runId: run.id, owner: run.plan.owner, statementIndex: index, columns: rowsResult.columns, scope: run.target, generationId: run.generationId,
+            ...(affectedRows === undefined ? {} : { affectedRows }),
             maxRows: run.plan.options.maxRows, maxBytes: run.plan.options.maxBytes, ttlMs: this.#config().results.ttlMs,
             totalLimitBytes: Math.max(32 * MB, run.plan.options.maxBytes * 4), now: this.#now(),
           })
@@ -367,10 +391,11 @@ export class ExecutionSupervisor {
           summary.resultId = resultId
           run.resultIds.push(resultId)
           this.#emit(run, { type: 'result/created', index, resultId })
-          this.#store.append(resultId, outcome.rows)
-          let hasMore = outcome.hasMore
+          this.#store.append(resultId, rowsResult.rows)
+          let hasMore = rowsResult.hasMore
           let handedOff = false
-          const continuation = outcome.continuation && this.#sessionRuntime.hasContinuation(lease)
+          // `hasMore` is the only continuation switch; the facet check guards a driver that set it without a cursor.
+          const continuation = rowsResult.hasMore && this.#sessionRuntime.hasContinuation(lease)
           if (hasMore) {
             const feature = run.plan.definition.manifest.features[FEATURE_SLICES.result.continue]
             const limitMode = feature?.limits !== null && typeof feature?.limits === 'object' ? (feature.limits as { mode?: unknown }).mode : undefined
@@ -400,13 +425,13 @@ export class ExecutionSupervisor {
           const completedInfo = this.#store.info(resultId)
           const truncated = [...completedInfo.truncated]
           this.#emit(run, {
-            type: 'statement/completed', index, status: 'completed', rowCount: outcome.rows.length, hasMore: this.#store.info(resultId).hasMore,
-            ...(outcome.affectedRows === undefined ? {} : { affectedRows: outcome.affectedRows }), truncated,
+            type: 'statement/completed', index, status: 'completed', rowCount: rowsResult.rows.length, hasMore: this.#store.info(resultId).hasMore,
+            commandTag, ...(affectedRows === undefined ? {} : { affectedRows }), ...(status?.changedRows === undefined ? {} : { changedRows: status.changedRows }), truncated,
           })
         } else {
           this.#emit(run, {
             type: 'statement/completed', index, status: 'completed', rowCount: summary.rowCount, hasMore: false, truncated: [],
-            ...(outcome.affectedRows === undefined ? {} : { affectedRows: outcome.affectedRows }),
+            commandTag, ...(affectedRows === undefined ? {} : { affectedRows }), ...(status?.changedRows === undefined ? {} : { changedRows: status.changedRows }),
           })
         }
         if (run.plan.transactionId !== undefined) this.#transactions.noteStatement(run.plan.transactionId, 1)
@@ -473,6 +498,7 @@ export class ExecutionSupervisor {
   async #stream(run: RunRecord, lease: Lease, first: { readonly rows: readonly (readonly CellValue[])[]; readonly hasMore: boolean; readonly columns: readonly { readonly name: string }[] }): Promise<number> {
     const sink = run.plan.sink
     if (sink?.kind !== 'stream') throw new DomainError('database/internal', 'Streaming run without a sink.')
+    sink.bind?.({ dialect: this.#sessionRuntime.dialectOf(lease) })
     let total = first.rows.length
     let more = await sink.write(first.rows, first.columns)
     let hasMore = first.hasMore

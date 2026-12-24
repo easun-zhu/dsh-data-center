@@ -122,7 +122,7 @@ export interface DriverPackView {
 }
 export interface DriverCatalogView {
   readonly packs: readonly DriverPackView[]
-  readonly apiVersion: 2
+  readonly apiVersion: 3
 }
 
 export interface ConnectionsExport {
@@ -239,6 +239,10 @@ export interface StatementSummary {
   readonly status: StatementStatus
   readonly resultId?: ResultId
   readonly affectedRows?: number
+  /** Rows actually changed where the product reports it separately from matched rows (MySQL). */
+  readonly changedRows?: number
+  /** Server command tag of the primary result (`SELECT 3`, `INSERT`, `CREATE TABLE`). */
+  readonly commandTag?: string
   readonly rowCount?: number
   readonly durationMs?: number
   readonly error?: RunFailure
@@ -250,7 +254,8 @@ export interface RunStartedEvent extends RunEventBase { readonly type: 'run/star
 export interface StatementStartedEvent extends RunEventBase { readonly type: 'statement/started'; readonly index: number }
 export interface ResultCreatedEvent extends RunEventBase { readonly type: 'result/created'; readonly index: number; readonly resultId: ResultId }
 export interface StatementCompletedEvent extends RunEventBase {
-  readonly type: 'statement/completed'; readonly index: number; readonly status: 'completed'; readonly affectedRows?: number
+  readonly type: 'statement/completed'; readonly index: number; readonly status: 'completed'; readonly affectedRows?: number; readonly changedRows?: number
+  readonly commandTag?: string
   readonly rowCount: number; readonly hasMore: boolean; readonly truncated: readonly TruncatedReason[]
 }
 export interface StatementFailedEvent extends RunEventBase { readonly type: 'statement/failed'; readonly index: number; readonly error: RunFailure }
@@ -371,7 +376,8 @@ export interface CatalogDdl { readonly ddl: string }
 export interface CatalogRoutines { readonly items: readonly RoutineInfo[] }
 export interface CatalogSearchHits { readonly items: readonly ObjectInfo[]; readonly maybeMore: boolean }
 export interface CatalogSessions { readonly items: readonly ServerSession[] }
-export interface ServerSessionKillRequest extends CatalogListRequest { readonly sessionId: string | number }
+/** `mode` defaults to `terminate`; `cancel` stops the running statement only where the product supports it. */
+export interface ServerSessionKillRequest extends CatalogListRequest { readonly sessionId: string | number; readonly mode?: 'cancel' | 'terminate' }
 
 /* -------------------------------- explain -------------------------------- */
 

@@ -50,10 +50,12 @@ function connectRequest(target: Target, url: string): ConnectRequest {
   }
 }
 
-function firstCellText(outcome: { rows: readonly (readonly { kind: string; value?: unknown }[])[] }): string {
-  const cell = outcome.rows[0]?.[0]
+/** Text of the first cell of a rows result or chunk. */
+function firstCellText(set: { readonly rows: readonly (readonly { kind: string; value?: unknown; raw?: unknown }[])[] }): string {
+  const cell = set.rows[0]?.[0]
   if (cell === undefined) return ''
   if ('value' in cell) return String(cell.value)
+  if ('raw' in cell) return String(cell.raw)
   return ''
 }
 
@@ -69,13 +71,16 @@ async function assertContinuation(
 ): Promise<void> {
   const signal = new AbortController().signal
   const collected: string[] = []
-  const collect = (rows: readonly (readonly { kind: string; value?: unknown }[])[]): void => {
+  const collect = (rows: readonly (readonly { kind: string; value?: unknown; raw?: unknown }[])[]): void => {
     for (const row of rows) collected.push(firstCellText({ rows: [row] }))
   }
-  const first = await session.execute({ sql: fiveRowsSql(target), maxRows: 2, fetchSize: 2, offset: 0, continuable: true, signal })
+  const outcome = await session.execute({ sql: fiveRowsSql(target), maxRows: 2, fetchSize: 2, offset: 0, continuable: true, signal })
+  const first = outcome.results[0]!
+  assert.equal(first.kind, 'rows')
+  if (first.kind !== 'rows') return
   assert.equal(first.rows.length, 2)
+  // `hasMore` is the one continuation switch: true means the cursor is open.
   assert.equal(first.hasMore, true)
-  assert.equal(first.continuation, true)
   collect(first.rows)
   let hasMore: boolean = first.hasMore
   while (hasMore) {
@@ -85,7 +90,8 @@ async function assertContinuation(
   }
   assert.deepEqual(collected, ['1', '2', '3', '4', '5'])
   const after = await session.execute({ sql: target.kind === 'oracle' ? 'SELECT 2 AS n FROM dual' : 'SELECT 2 AS n', maxRows: 10, fetchSize: 10, offset: 0, continuable: false, signal })
-  assert.equal(firstCellText(after), '2', 'the same session is reusable after its continuation is exhausted')
+  const afterFirst = after.results[0]!
+  assert.equal(firstCellText(afterFirst.kind === 'rows' ? afterFirst : { rows: [] }), '2', 'the same session is reusable after its continuation is exhausted')
 }
 
 for (const target of TARGETS) {
@@ -101,9 +107,13 @@ for (const target of TARGETS) {
       assert.ok(probe.serverVersion.length > 0)
       const sql = target.kind === 'oracle' ? 'SELECT 1 AS n FROM dual' : 'SELECT 1 AS n'
       const outcome = await session.execute({ sql, maxRows: 10, fetchSize: 10, offset: 0, continuable: false, signal: new AbortController().signal })
-      assert.equal(outcome.rows.length, 1)
-      assert.equal(firstCellText(outcome), '1')
-      assert.equal(outcome.columns.length, 1)
+      const first = outcome.results[0]!
+      assert.equal(first.kind, 'rows')
+      if (first.kind === 'rows') {
+        assert.equal(first.rows.length, 1)
+        assert.equal(first.columns.length, 1)
+      }
+      assert.equal(firstCellText(first.kind === 'rows' ? first : { rows: [] }), '1')
       // All published drivers must provide the result.continue mode they advertise against the
       // real server, including look-ahead and same-session reuse after exhaustion.
       await assertContinuation(target, session)
@@ -114,7 +124,7 @@ for (const target of TARGETS) {
         // the real server so a bad catalog SQL fails here instead of only in the driver's mock.
         const pick = namespaces.find((namespace) => namespace.isDefault === true) ?? namespaces[0]
         if (pick !== undefined) {
-          const objects = await session.facets.catalog.objects([pick.name], new AbortController().signal)
+          const objects = await session.facets.catalog.objects(pick.path, {}, new AbortController().signal)
           assert.ok(Array.isArray(objects))
           for (const object of objects) {
             assert.equal(typeof object.name, 'string')
@@ -122,9 +132,10 @@ for (const target of TARGETS) {
             if (object.rowsEstimate !== undefined) assert.equal(typeof object.rowsEstimate, 'number')
           }
           if (objects[0] !== undefined) {
-            const described = await session.facets.catalog.describe({ namespace: [pick.name], name: objects[0].name, kind: objects[0].kind }, new AbortController().signal)
+            const described = await session.facets.catalog.describe({ namespace: pick.path, name: objects[0].name, kind: objects[0].kind }, new AbortController().signal)
             assert.equal(described.ref.name, objects[0].name)
             assert.ok(Array.isArray(described.columns))
+            assert.ok(Array.isArray(described.checkConstraints) && Array.isArray(described.triggers))
           }
         }
       }
@@ -149,12 +160,12 @@ for (const target of TARGETS) {
       if (probeFeature('catalog.routines') && session.facets.catalog?.routines !== undefined) {
         const namespaces = await session.facets.catalog.namespaces(new AbortController().signal)
         const pick = namespaces.find((namespace) => namespace.isDefault === true) ?? namespaces[0]
-        if (pick !== undefined) assert.ok(Array.isArray(await session.facets.catalog.routines([pick.name], new AbortController().signal)))
+        if (pick !== undefined) assert.ok(Array.isArray(await session.facets.catalog.routines(pick.path, {}, new AbortController().signal)))
       }
       if (probeFeature('catalog.search') && session.facets.catalog?.search !== undefined) {
         const namespaces = await session.facets.catalog.namespaces(new AbortController().signal)
         const pick = namespaces.find((namespace) => namespace.isDefault === true) ?? namespaces[0]
-        if (pick !== undefined) assert.ok(Array.isArray(await session.facets.catalog.search('a', [pick.name], 20, new AbortController().signal)))
+        if (pick !== undefined) assert.ok(Array.isArray(await session.facets.catalog.search('a', pick.path, 20, {}, new AbortController().signal)))
       }
       if (probeFeature('session.list')) {
         assert.ok(session.facets.sessions !== undefined)
@@ -163,14 +174,15 @@ for (const target of TARGETS) {
       if (session.facets.transaction !== undefined) {
         const signal = new AbortController().signal
         await session.facets.transaction.begin(signal)
-        assert.equal(await session.facets.transaction.inTransaction(), true)
+        assert.equal((await session.facets.transaction.status()).open, true)
         await session.execute({ sql: target.kind === 'oracle' ? 'SELECT 1 FROM dual' : 'SELECT 1', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal })
-        await session.facets.transaction.commit(signal)
-        assert.equal(await session.facets.transaction.inTransaction(), false)
+        const committed = await session.facets.transaction.commit(signal)
+        assert.ok(committed.commandTag === 'COMMIT' || committed.commandTag === 'ROLLBACK')
+        assert.equal((await session.facets.transaction.status()).open, false)
         await session.facets.transaction.begin(signal)
         await session.execute({ sql: target.kind === 'oracle' ? 'SELECT 1 FROM dual' : 'SELECT 1', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal })
         await session.facets.transaction.rollback(signal)
-        assert.equal(await session.facets.transaction.inTransaction(), false)
+        assert.equal((await session.facets.transaction.status()).open, false)
       }
     } finally {
       await session.close().catch(() => undefined)

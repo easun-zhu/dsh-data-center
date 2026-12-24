@@ -1,7 +1,7 @@
 /** Native SQLite value ↔ canonical CellValue bridge and declared-type metadata helpers. */
 import type { CellValue, ColumnMetadata, LogicalType } from '@dsh-data-center/driver-sdk/wire'
 import type { ValueCodec } from '@dsh-data-center/driver-sdk/runtime'
-import { bytesFromBase64Cell, bytesToBase64, cellToPlainJson } from '@dsh-data-center/driver-sdk/cells'
+import { bytesFromBase64Cell, bytesToBase64, cellToPlainJson, numberCell } from '@dsh-data-center/driver-sdk/cells'
 import { protocolError, unsupportedError } from './errors.ts'
 
 export function logicalTypeForNativeType(nativeType: string): LogicalType {
@@ -53,12 +53,14 @@ export const sqliteValueCodec: ValueCodec = {
       case 'bigint': return { kind: 'int64', value: raw.toString() }
       case 'boolean': return { kind: 'bool', value: raw }
       case 'number':
-        if (!Number.isFinite(raw)) return opaque(raw, nativeType || 'REAL')
+        // IEEE specials are their own cell kind; a finite value stays a `number`.
+        if (!Number.isFinite(raw)) return numberCell(raw)
         // With statement.setReadBigInts(true), SQLite INTEGER values are bigint. A safe integer
         // JS number in an INTEGER column can only come from a controlled decoder/test double.
         if (column?.logicalType === 'integer' && Number.isSafeInteger(raw)) return { kind: 'int64', value: String(raw) }
         return { kind: 'number', value: raw }
-      case 'string': return { kind: 'text', value: raw }
+      // SQLite stores JSON as text: the server's own text is the cell, parsed lazily by the Client.
+      case 'string': return column?.logicalType === 'json' ? { kind: 'json', raw } : { kind: 'text', value: raw }
       case 'object':
         if (raw instanceof Uint8Array) {
           return { kind: 'bytes', base64: bytesToBase64(raw), length: raw.byteLength }
@@ -87,7 +89,8 @@ export const sqliteValueCodec: ValueCodec = {
       case 'text': return value.value
       case 'bytes': return bytesFromBase64Cell(value)
       case 'temporal': return value.value
-      case 'json': return JSON.stringify(value.value)
+      // The server's own text is bound as it is; it is never parsed and re-serialised.
+      case 'json': return value.raw
       case 'array': return JSON.stringify(value.value.map(cellToPlainJson))
       case 'opaque': throw unsupportedError('An opaque value cannot be bound as a SQLite parameter.', 'DC_OPAQUE_PARAMETER')
       default: throw protocolError(`Unsupported CellValue kind "${String((value as { kind?: unknown }).kind)}".`)

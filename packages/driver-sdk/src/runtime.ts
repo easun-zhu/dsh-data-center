@@ -13,10 +13,10 @@ import type {
   CellValue, ColumnMetadata, ConnectionIssue, ContinueRequest,
   DriverError, DriverId, DriverManifest, EditBuildRequest, EditPlan, EffectiveCapabilities, ExecuteRequest,
   JsonObject, JsonValue, NamespaceInfo, ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, ProbeResult, ProductId,
-  ProductManifest, RoutineInfo, RoutineKind, RoutineSource, ResultSet, RowsChunk, ServerSession, StatementOutcome,
+  ProductManifest, RoutineInfo, RoutineKind, RoutineSource, ResultSet, RowsChunk, ServerSession, SessionKillOptions, StatementOutcome,
   TransactionBeginOptions, TransactionStatus,
 } from './wire.ts'
-import { driverManifestSchema } from './wire.ts'
+import { driverManifestSchema, FEATURE_LIMITS_SCHEMAS, REQUIRED_FEATURE_IDS, scan } from './wire.ts'
 export type {
   CellValue, ColumnMetadata, ConnectionIssue, ContinueRequest, DriverContribution, DriverError, DriverErrorDetails, DriverManifest, DriverRegistrar,
   EditBuildRequest, EditPlan, EffectiveCapabilities, ExecuteRequest, JsonObject, JsonValue, ObjectDescription, ObjectInfo, ObjectRef,
@@ -25,16 +25,17 @@ export type {
   TransactionBeginOptions, TransactionLimits, TransactionStatus, ResultSet, ParamMode, CheckConstraintInfo, PartitionInfo, TriggerSummary,
   IndexColumn, IndexKind, OpaqueReason, FloatSpecial, TimestampLiteral, BlockCommentSyntax,
 } from './wire.ts'
+export { columnsOf } from './wire.ts'
 export type { DriverErrorKind } from './wire.ts'
 export {
-  DriverFault, isDriverError, isDriverErrorKind, retryableByKind, defaultRetryable, unsupportedFeature, cancelledFault, timeoutFault, asDriverError,
+  DriverFault, isDriverError, isDriverErrorKind, retryableByKind, unsupportedFeature, cancelledFault, timeoutFault, asDriverError,
   classifyBySqlState, hasServerCode,
 } from './errors.ts'
 export type { DriverFaultOptions } from './errors.ts'
 export { settleWithin, raceAbort, closeWithGrace } from './async.ts'
 export type { RaceAbortOptions, Settled } from './async.ts'
 export {
-  quoteIdentifier, skipLeadingTrivia, skipCommentAt, leadingKeyword, leadingStatement, sameStatement, transactionEffect,
+  quoteIdentifier, skipLeadingTrivia, skipCommentAt, leadingKeyword, leadingStatement, sameStatement, transactionEffect, implicitCommitFromProfile,
 } from './sql.ts'
 export type { SqlTriviaSyntax, LeadingTokenOptions, TransactionRules, TransactionEffect } from './sql.ts'
 export { numberish, planNormalizer } from './plan.ts'
@@ -46,7 +47,7 @@ export type { RowIdentityOptions, DerivedRowIdentity } from './identity.ts'
 export { buildSimpleEdit, buildBatchInsert } from './edit.ts'
 export type { EditDialectHooks, EditSummaries, EditTarget } from './edit.ts'
 export { parseVersion, compareVersions } from './versions.ts'
-export { cellToPlainJson, bytesFromBase64Cell, numberCell, isTruncatedCell, temporalInstant } from './cells.ts'
+export { cellToPlainJson, bytesFromBase64Cell, numberCell, isTruncatedCell, temporalInstant, parseJsonCell } from './cells.ts'
 export { SidecarClient, SidecarReplyError, serveSidecar } from './sidecar.ts'
 export type { SidecarOptions, SidecarSpawn, SidecarRequestOptions } from './sidecar.ts'
 
@@ -73,9 +74,9 @@ export interface ConnectRequest {
 }
 
 /**
- * Quoting, placeholders, pagination and safe literal rendering. No security/policy decisions.
- * From apiVersion 3 this lives on the session (literal escaping depends on session state such as
- * `sql_mode` / `search_path`); the `ProductRuntime.dialect` copy is the stateless fallback until then.
+ * Quoting, placeholders, pagination and safe literal rendering of one session. No security/policy
+ * decisions. It lives on the session because literal escaping may depend on session state
+ * (`sql_mode`, `search_path`, NLS formats).
  */
 export interface DialectRuntime {
   quoteIdentifier(name: string): string
@@ -89,7 +90,7 @@ export interface DialectRuntime {
   /**
    * Safely renders one value as a literal, used only for previews and INSERT export (execution binds
    * parameters). Returns `undefined` when the value has no literal form in this dialect (opaque
-   * types, truncated LOBs); callers skip the column or write NULL and say so.
+   * types, truncated LOBs, specials the product cannot spell); callers skip the column or write NULL and say so.
    */
   literal(value: CellValue, column?: ColumnMetadata): string | undefined
 }
@@ -117,28 +118,35 @@ export interface ContinuationFacet {
 export interface TransactionFacet {
   begin(signal: AbortSignal, options?: TransactionBeginOptions): Promise<void>
   /**
-   * From apiVersion 3: resolves with the tag the server reported (`ROLLBACK` when it refused to
-   * commit an aborted transaction, as PG does); a driver that cannot confirm the outcome throws
-   * `disconnect`. Until the switch the v2 `Promise<void>` shape applies.
+   * Resolves with the tag the server reported: `ROLLBACK` when it refused to commit an aborted
+   * transaction (PG `in_failed_sql_transaction`). A driver that cannot confirm the outcome must
+   * throw `disconnect`.
    */
-  commit(signal: AbortSignal): Promise<void>
+  commit(signal: AbortSignal): Promise<{ readonly commandTag: 'COMMIT' | 'ROLLBACK' }>
   rollback(signal: AbortSignal): Promise<void>
-  /** v2 query: whether a transaction is open. Replaced by `status()` with the apiVersion 3 switch. */
-  inTransaction(): Promise<boolean>
-  /** Server truth: `open` false after an implicit commit (DDL), `aborted` true when only ROLLBACK is accepted. */
-  status?(): Promise<TransactionStatus>
+  /**
+   * Server truth after every statement: `open` false means an implicit commit ended the transaction
+   * (MySQL / Oracle DDL); `aborted` true means only ROLLBACK is accepted. Uses protocol state where the
+   * protocol has it (PG ReadyForQuery, MySQL server status), otherwise the driver tracks it.
+   */
+  status(): Promise<TransactionStatus>
   savepoint?(name: string, signal: AbortSignal): Promise<void>
   rollbackTo?(name: string, signal: AbortSignal): Promise<void>
 }
 
+export interface CatalogObjectsOptions { readonly kinds?: readonly ObjectKind[] }
+export interface CatalogRoutinesOptions { readonly kinds?: readonly RoutineKind[] }
+
 export interface CatalogFacet {
+  /** Namespace paths the product can switch to (one entry per level value; two-level products give both levels). */
   namespaces(signal: AbortSignal): Promise<NamespaceInfo[]>
-  objects(namespace: readonly string[], signal: AbortSignal, options?: { readonly kinds?: readonly ObjectKind[] }): Promise<ObjectInfo[]>
+  objects(namespace: readonly string[], options: CatalogObjectsOptions, signal: AbortSignal): Promise<ObjectInfo[]>
   describe(ref: ObjectRef, signal: AbortSignal): Promise<ObjectDescription>
   ddl?(ref: ObjectRef, signal: AbortSignal): Promise<string>
-  routines?(namespace: readonly string[], signal: AbortSignal, options?: { readonly kinds?: readonly RoutineKind[] }): Promise<RoutineInfo[]>
+  routines?(namespace: readonly string[], options: CatalogRoutinesOptions, signal: AbortSignal): Promise<RoutineInfo[]>
+  /** `ref.name` may carry a signature (`name(integer, text)`) to pick one overload; the returned `ref` is the one matched. */
   routineSource?(ref: ObjectRef, signal: AbortSignal): Promise<RoutineSource>
-  search?(text: string, namespace: readonly string[] | undefined, limit: number, signal: AbortSignal, options?: { readonly kinds?: readonly ObjectKind[] }): Promise<ObjectInfo[]>
+  search?(text: string, namespace: readonly string[] | undefined, limit: number, options: CatalogObjectsOptions, signal: AbortSignal): Promise<ObjectInfo[]>
 }
 
 export interface ExplainOptions {
@@ -158,8 +166,8 @@ export interface PlannerFacet {
 
 export interface SessionAdminFacet {
   list(signal: AbortSignal): Promise<ServerSession[]>
-  /** From apiVersion 3: `kill(id, { mode: 'cancel' | 'terminate' }, signal)`; a mode the product lacks is `unsupported`. */
-  kill(id: string | number, signal: AbortSignal): Promise<void>
+  /** `cancel` stops the running statement of `id`; `terminate` ends the session. A mode the product lacks is `unsupported`. */
+  kill(id: string | number, options: SessionKillOptions, signal: AbortSignal): Promise<void>
 }
 
 /** Builds parameterised edit DML. It is the only place product-specific edit SQL exists. */
@@ -192,8 +200,8 @@ export interface DriverSession {
   close(): Promise<void>
   /** The only surface feature facets are read from. */
   readonly facets: DriverSessionFacets
-  /** Session-bound dialect (from apiVersion 3 the only one; literal escaping may depend on session state). */
-  readonly dialect?: DialectRuntime
+  /** Session-bound dialect: literal escaping may depend on session state (`sql_mode`, `search_path`). */
+  readonly dialect: DialectRuntime
   /** Liveness check without a statement round trip where the protocol allows; otherwise a trivial query. */
   ping?(signal: AbortSignal): Promise<void>
   /** Rolls back, closes cursors and clears temporary state; the session stays usable. */
@@ -215,28 +223,43 @@ export interface ProductRuntime {
   /** OAuth / IAM token exchange before `connect`; absent when the product needs none. */
   authenticate?(draft: ConnectionDraft, signal: AbortSignal): Promise<AuthenticationResult>
   connect(request: ConnectRequest): Promise<DriverSession>
-  /** Stateless dialect; sessions may override it with one bound to their state. */
-  readonly dialect: DialectRuntime
   readonly valueCodec: ValueCodec
   classifyError(error: unknown): DriverError
 }
 
 export interface ManifestIssue { readonly path: string; readonly message: string }
 
+export interface ValidateManifestOptions {
+  /** Feature ids the installed core requires every product to declare available; defaults to `REQUIRED_FEATURE_IDS`. */
+  readonly requiredFeatureIds?: Iterable<string>
+}
+
+/** A declared `limits` must match its feature's structure; an absent `limits` means "no limits" and is fine. */
+function scanLimits(featureId: string, limits: unknown): string | undefined {
+  if (limits === undefined) return undefined
+  const schema = FEATURE_LIMITS_SCHEMAS[featureId]
+  if (schema === undefined) return undefined
+  const scanned = scan(schema, limits)
+  return scanned.ok ? undefined : scanned.error
+}
+
 /**
  * Validates the serialisable manifest and checks that every declared feature is known to the
- * installed core feature registry. Returns all problems; callers register nothing when non-empty.
+ * installed core feature registry, that the required features are present, that every declared
+ * `limits` has the structure its feature promises, and that namespace levels are well-formed.
+ * Returns all problems; callers register nothing when non-empty.
  */
-export function validateManifest(manifest: DriverManifest, knownFeatureIds: ReadonlySet<string>): ManifestIssue[] {
+export function validateManifest(manifest: DriverManifest, knownFeatureIds: ReadonlySet<string>, options: ValidateManifestOptions = {}): ManifestIssue[] {
   const issues: ManifestIssue[] = []
   const parsed = driverManifestSchema.safeParse(manifest)
   if (!parsed.success) {
     for (const issue of parsed.error.issues) issues.push({ path: issue.path.join('.') || '<root>', message: issue.message })
     return issues
   }
-  if (manifest.apiVersion !== 2) issues.push({ path: 'apiVersion', message: `Unsupported driver API version ${String(manifest.apiVersion)}; this SDK implements apiVersion 2.` })
+  if (manifest.apiVersion !== 3) issues.push({ path: 'apiVersion', message: `Unsupported driver API version ${String(manifest.apiVersion)}; this SDK implements apiVersion 3.` })
   if (!/^[a-z][a-z0-9-]*$/.test(manifest.id)) issues.push({ path: 'id', message: 'Driver id must be a lower-case hyphenated identifier.' })
   if (manifest.products.length === 0) issues.push({ path: 'products', message: 'A DriverPack must declare at least one product.' })
+  const required = new Set(options.requiredFeatureIds ?? REQUIRED_FEATURE_IDS)
   const productIds = new Set<string>()
   for (const [productIndex, product] of manifest.products.entries()) {
     const prefix = `products.${productIndex}`
@@ -255,11 +278,31 @@ export function validateManifest(manifest: DriverManifest, knownFeatureIds: Read
       if (fieldKeys.has(slot.key)) issues.push({ path: `${prefix}.secretSlots.${slot.key}`, message: 'Secret slots cannot also be ordinary fields.' })
       secretKeys.add(slot.key)
     }
-    for (const key of Object.keys(product.features)) {
+    const levelKeys = new Set<string>()
+    for (const level of product.namespaces) {
+      if (levelKeys.has(level.key)) issues.push({ path: `${prefix}.namespaces`, message: `Duplicate namespace level "${level.key}".` })
+      levelKeys.add(level.key)
+      if (secretKeys.has(level.key)) issues.push({ path: `${prefix}.namespaces.${level.key}`, message: 'A namespace level key cannot also be a secret slot.' })
+      // A field that shares the level's key is where the level's default comes from; its role must say so.
+      const matching = product.fields.find((candidate) => candidate.key === level.key)
+      if (matching !== undefined && matching.role !== 'database' && matching.role !== 'service') {
+        issues.push({ path: `${prefix}.namespaces.${level.key}`, message: `Field "${level.key}" shares the namespace level key and must carry the database or service role.` })
+      }
+    }
+    for (const id of required) {
+      if (product.features[id] === undefined) issues.push({ path: `${prefix}.features.${id}`, message: `Feature "${id}" is required and must be declared.` })
+      else if (!product.features[id]!.available) issues.push({ path: `${prefix}.features.${id}`, message: `Feature "${id}" is required and must be declared available.` })
+    }
+    for (const [key, declared] of Object.entries(product.features)) {
       if (!knownFeatureIds.has(key)) issues.push({ path: `${prefix}.features.${key}`, message: `Feature "${key}" is not registered by the installed core.` })
+      const problem = scanLimits(key, declared.limits)
+      if (problem !== undefined) issues.push({ path: `${prefix}.features.${key}.limits`, message: problem })
     }
     const categoryKeys = Object.keys(product.authoring.statementCategories)
     if (categoryKeys.length === 0) issues.push({ path: `${prefix}.authoring.statementCategories`, message: 'At least one statement category is required.' })
+    for (const pattern of [...product.authoring.lockingReadPatterns, ...product.authoring.writingReadPatterns]) {
+      try { new RegExp(pattern, 'i') } catch { issues.push({ path: `${prefix}.authoring`, message: `Invalid statement pattern ${JSON.stringify(pattern)}.` }) }
+    }
   }
   return issues
 }

@@ -133,13 +133,19 @@ export function compareCells(left: CellValue, right: CellValue): number {
     return a < b ? -1 : a > b ? 1 : 0
   }
   if (left.kind === 'json' && right.kind === 'json') {
-    const a = JSON.stringify(left.value)
-    const b = JSON.stringify(right.value)
-    return a < b ? -1 : a > b ? 1 : 0
+    return left.raw < right.raw ? -1 : left.raw > right.raw ? 1 : 0
   }
   const a = displayValue(left)
   const b = displayValue(right)
   return a < b ? -1 : a > b ? 1 : 0
+}
+
+/** Whether two JSON cells are the same value regardless of whitespace or key order; falls back to text comparison when either side is not valid JSON. */
+export function jsonCellsEqual(left: Extract<CellValue, { kind: 'json' }>, right: Extract<CellValue, { kind: 'json' }>): boolean {
+  if (left.raw === right.raw) return true
+  const a = parseJsonCell(left)
+  const b = parseJsonCell(right)
+  return a.ok && b.ok ? JSON.stringify(a.value) === JSON.stringify(b.value) : false
 }
 
 export function isNullCell(cell: CellValue): boolean { return cell.kind === 'null' }
@@ -171,10 +177,25 @@ export function displayValue(cell: CellValue): string {
     case 'int64': case 'decimal': case 'text': return cell.value
     case 'bytes': return cell.truncated === true ? `bytes[>${cell.length}]` : `bytes[${cell.length}]`
     case 'temporal': return cell.value
-    case 'json': return JSON.stringify(cell.value)
+    case 'json': return cell.raw
     case 'array': return `[${cell.value.map(displayValue).join(', ')}]`
     case 'opaque': return cell.display
   }
+}
+
+/**
+ * Lazily parses a JSON cell's server text. Large integers stay exact only while unparsed, so
+ * callers that merely display or export should use `raw`; the grid parses on demand for the
+ * tree view and keeps the text for copy.
+ */
+export function parseJsonCell(cell: Extract<CellValue, { kind: 'json' }>): { readonly ok: true; readonly value: JsonValue } | { readonly ok: false; readonly error: string } {
+  try { return { ok: true, value: JSON.parse(cell.raw) as JsonValue } } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } }
+}
+
+/** Pretty-printed JSON when the text parses, the raw text otherwise. */
+export function displayJson(cell: Extract<CellValue, { kind: 'json' }>, indent = 2): string {
+  const parsed = parseJsonCell(cell)
+  return parsed.ok ? JSON.stringify(parsed.value, null, indent) : cell.raw
 }
 
 /** Text placed on the clipboard / in a text export. */
@@ -226,7 +247,8 @@ export function cellToJson(cell: CellValue): JsonValue { return cell as unknown 
 /**
  * A cell as plain JSON for export / JSON-text array literals. int64 and decimal stay strings so no
  * precision is lost; bytes become base64 (arbitrary bytes are not UTF-8 text); IEEE specials become
- * their names (JSON has no NaN); opaque uses its display text.
+ * their names (JSON has no NaN); a JSON cell is parsed when its text is valid and kept as text otherwise;
+ * opaque uses its display text.
  */
 export function cellToPlainJson(cell: CellValue): JsonValue {
   switch (cell.kind) {
@@ -235,7 +257,7 @@ export function cellToPlainJson(cell: CellValue): JsonValue {
     case 'number': return cell.value
     case 'float-special': case 'int64': case 'decimal': case 'text': case 'temporal': return cell.value
     case 'bytes': return cell.base64
-    case 'json': return cell.value
+    case 'json': { const parsed = parseJsonCell(cell); return parsed.ok ? parsed.value : cell.raw }
     case 'array': return cell.value.map(cellToPlainJson)
     case 'opaque': return cell.display
   }
@@ -244,7 +266,7 @@ export function cellToPlainJson(cell: CellValue): JsonValue {
 /**
  * Parse user text for editing into a typed value. An empty string is the empty string only for text
  * columns; for every other type it means "no value" (undefined) — NULL must be typed explicitly.
- * Opaque / unknown types are never coerced.
+ * A JSON cell keeps the text the user typed once it parses. Opaque / unknown types are never coerced.
  */
 export function parseEditText(text: string, column: Pick<ColumnMetadata, 'logicalType'>): CellValue | undefined {
   if (column.logicalType === 'unknown') return undefined
@@ -258,7 +280,7 @@ export function parseEditText(text: string, column: Pick<ColumnMetadata, 'logica
     }
     case 'integer': return /^-?\d+$/.test(text) ? { kind: 'int64', value: text } : undefined
     case 'number': case 'decimal': return isDecimalText(text) ? { kind: 'decimal', value: text } : undefined
-    case 'json': { try { return { kind: 'json', value: JSON.parse(text) as JsonValue } } catch { return undefined } }
+    case 'json': { try { JSON.parse(text); return { kind: 'json', raw: text } } catch { return undefined } }
     case 'date': return { kind: 'temporal', subtype: 'date', value: text }
     case 'time': return { kind: 'temporal', subtype: 'time', value: text }
     case 'timestamp': return { kind: 'temporal', subtype: 'timestamp', value: text }

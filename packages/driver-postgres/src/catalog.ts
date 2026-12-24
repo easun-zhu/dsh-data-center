@@ -1,10 +1,10 @@
 /** PostgreSQL catalog facets: read-only metadata via parameterised pg_catalog queries. */
-import type { CatalogFacet, DialectRuntime } from '@dsh-data-center/driver-sdk/runtime'
+import type { CatalogFacet, CatalogObjectsOptions, CatalogRoutinesOptions, DialectRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import type {
-  ColumnMetadata, DriverError, ForeignKeyInfo, IndexInfo, NamespaceInfo, ObjectDescription, ObjectInfo, ObjectKind, ObjectRef,
+  ColumnMetadata, DriverError, ForeignKeyInfo, IndexColumn, IndexInfo, NamespaceInfo, ObjectDescription, ObjectInfo, ObjectKind, ObjectRef,
   RoutineInfo, RoutineSource,
 } from '@dsh-data-center/driver-sdk/wire'
-import { deriveRowIdentity, groupRows } from '@dsh-data-center/driver-sdk/runtime'
+import { columnsOf, deriveRowIdentity, groupRows } from '@dsh-data-center/driver-sdk/runtime'
 import type { QueryRunner } from './client.ts'
 import { logicalTypeForUdtName } from './codec.ts'
 import { makeDriverError } from './errors.ts'
@@ -34,6 +34,18 @@ function relationKind(relkind: string): ObjectKind {
 function notFound(ref: ObjectRef, schema: string | undefined): DriverError {
   const label = `${schema !== undefined && schema !== '' ? `${schema}.` : ''}${ref.name}`
   return makeDriverError('not-found', `The relation "${label}" was not found, or the account cannot see it.`, { driverCode: 'DC_OBJECT_NOT_FOUND' })
+}
+
+/** `options.kinds` as a membership test; undefined means every kind. */
+function kindFilter(kinds: readonly string[] | undefined): (kind: string) => boolean {
+  if (kinds === undefined) return () => true
+  const wanted = new Set<string>(kinds)
+  return (kind) => wanted.has(kind)
+}
+
+/** Sort direction of one index element as pg_get_indexdef spells it (`name`, `name DESC`, `name DESC NULLS LAST`); ASC is the default. */
+function indexDirection(columnDef: string | undefined): 'asc' | 'desc' {
+  return columnDef !== undefined && /\bDESC(?:\s+NULLS\s+(?:FIRST|LAST))?\s*$/i.test(columnDef) ? 'desc' : 'asc'
 }
 
 interface RelationHead { readonly oid: number; readonly relkind: string; readonly comment: string; readonly schema: string; readonly name: string }
@@ -97,7 +109,7 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
     )).rows
     interface IndexGroup {
       readonly name: string; readonly primary: boolean; readonly unique: boolean; readonly method: string
-      readonly partial: boolean; readonly valid: boolean; readonly columns: string[]
+      readonly partial: boolean; readonly valid: boolean; readonly columns: IndexColumn[]
       expressional: boolean; allNotNull: boolean
     }
     const groups: IndexGroup[] = []
@@ -115,8 +127,9 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
         groups.push(group)
       }
       const attnum = Number(row[7] ?? 0)
-      const columnName = text(row[8]) ?? text(row[9]) ?? ''
-      group.columns.push(columnName)
+      const columnDef = text(row[9])
+      const columnName = text(row[8]) ?? columnDef ?? ''
+      group.columns.push({ name: columnName, position: Number(row[6] ?? group.columns.length + 1), direction: indexDirection(columnDef) })
       if (attnum <= 0 || text(row[8]) === undefined) group.expressional = true
       if (columnName === '' || nullableByName.get(columnName) !== false) group.allNotNull = false
     }
@@ -125,8 +138,8 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
       columns: [...group.columns], ...(group.partial ? { partial: true } : {}), ...(group.method === '' ? {} : { method: group.method }),
     }))
     // Only valid, non-expressional indexes are locator material; the listing above keeps the others visible.
-    const locators = groups.filter((group) => group.valid && !group.expressional).map((group) => ({
-      name: group.name, kind: group.primary ? 'primary' as const : group.unique ? 'unique' as const : 'nonUnique' as const, columns: group.columns,
+    const locators: IndexInfo[] = groups.filter((group) => group.valid && !group.expressional).map((group) => ({
+      name: group.name, kind: group.primary ? 'primary' as const : group.unique ? 'unique' as const : 'nonUnique' as const, columns: [...group.columns],
       ...(group.partial ? { partial: true } : {}),
     }))
     const { rowIdentity, rowIdentityCandidates } = deriveRowIdentity(locators, columns)
@@ -153,6 +166,8 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
     const result: ObjectDescription = {
       ref: { namespace, name: head.name, kind }, kind, columns, indexes, foreignKeys, rowIdentity,
       ...(rowIdentityCandidates.length === 0 ? {} : { rowIdentityCandidates }),
+      // Table-level CHECK constraints and triggers are not read yet; empty means "none reported".
+      checkConstraints: [], triggers: [],
       ...(head.comment === '' ? {} : { comment: head.comment }),
     }
     return result
@@ -194,12 +209,12 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
     }
     const primaryKey = description.indexes.find((index) => index.kind === 'primary')
     if (primaryKey !== undefined && primaryKey.columns.length > 0) {
-      parts.push(`PRIMARY KEY (${primaryKey.columns.map((column) => dialect.quoteIdentifier(column)).join(', ')})`)
+      parts.push(`PRIMARY KEY (${columnsOf(primaryKey).map((column) => dialect.quoteIdentifier(column)).join(', ')})`)
     }
     return `CREATE TABLE ${qualified} (\n  ${parts.join(',\n  ')}\n);\n`
   }
 
-  const routines = async (namespace: readonly string[], signal: AbortSignal): Promise<RoutineInfo[]> => {
+  const routines = async (namespace: readonly string[], options: CatalogRoutinesOptions, signal: AbortSignal): Promise<RoutineInfo[]> => {
     const rows = (await run.query(
       'SELECT n.nspname, p.proname, p.prokind, pg_get_function_identity_arguments(p.oid) AS signature '
       + 'FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace '
@@ -207,13 +222,15 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
       + 'ORDER BY p.proname, pg_get_function_identity_arguments(p.oid)',
       [schemaOf(namespace)], signal,
     )).rows
-    return rows.map((row) => {
+    const wanted = kindFilter(options.kinds)
+    return rows.flatMap((row) => {
       const signature = text(row[3])
-      return {
-        namespace: [String(row[0] ?? '')], name: String(row[1] ?? ''),
-        kind: String(row[2] ?? '') === 'p' ? 'procedure' as const : 'function' as const,
+      const kind = String(row[2] ?? '') === 'p' ? 'procedure' as const : 'function' as const
+      if (!wanted(kind)) return []
+      return [{
+        namespace: [String(row[0] ?? '')], name: String(row[1] ?? ''), kind,
         ...(signature === undefined || signature === '' ? {} : { signature }),
-      }
+      }]
     })
   }
 
@@ -238,11 +255,11 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
     }
   }
 
-  const search = async (literal: string, namespace: readonly string[] | undefined, limit: number, signal: AbortSignal): Promise<ObjectInfo[]> => {
+  const search = async (needle: string, namespace: readonly string[] | undefined, limit: number, options: CatalogObjectsOptions, signal: AbortSignal): Promise<ObjectInfo[]> => {
     const requested = Math.trunc(limit)
     if (!Number.isFinite(requested) || requested <= 0) return []
     const capped = Math.min(requested, 1000)
-    const pattern = `%${literal.replace(/[\\%_]/g, '\\$&')}%`
+    const pattern = `%${needle.replace(/[\\%_]/g, '\\$&')}%`
     const rows = (await run.query(
       'SELECT DISTINCT hits.name, hits.kind, hits.schema FROM ('
       + 'SELECT c.relname::text AS name, '
@@ -262,7 +279,11 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
       + ') AS hits ORDER BY hits.name, hits.kind, hits.schema LIMIT $3::int',
       [pattern, schemaOf(namespace), capped], signal,
     )).rows
-    return rows.map((row) => ({ name: String(row[0] ?? ''), kind: objectKind(String(row[1] ?? '')), schema: String(row[2] ?? '') }))
+    const wanted = kindFilter(options.kinds)
+    return rows.flatMap((row) => {
+      const kind = objectKind(String(row[1] ?? ''))
+      return wanted(kind) ? [{ name: String(row[0] ?? ''), kind, schema: String(row[2] ?? '') }] : []
+    })
   }
 
   return {
@@ -274,9 +295,9 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
         + 'ORDER BY (n.nspname = current_schema()) DESC, n.nspname',
         [], signal,
       )).rows
-      return rows.map((row) => ({ name: String(row[0] ?? ''), isDefault: bool(row[1]) }))
+      return rows.map((row) => ({ path: [String(row[0] ?? '')], isDefault: bool(row[1]) }))
     },
-    objects: async (namespace: readonly string[], signal: AbortSignal): Promise<ObjectInfo[]> => {
+    objects: async (namespace: readonly string[], options: CatalogObjectsOptions, signal: AbortSignal): Promise<ObjectInfo[]> => {
       const rows = (await run.query(
         'SELECT hits.name, hits.kind, hits.schema, '
         + 'CASE WHEN c.reltuples >= 0 THEN c.reltuples::float8 END AS "rowsEstimate", '
@@ -293,11 +314,14 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
         + 'ORDER BY hits.kind, hits.name',
         [schemaOf(namespace)], signal,
       )).rows
-      return rows.map((row) => {
+      const wanted = kindFilter(options.kinds)
+      return rows.flatMap((row) => {
         const comment = text(row[4])
         const estimate = row[3] === null || row[3] === undefined ? undefined : Number(row[3])
+        const kind = objectKind(String(row[1] ?? ''))
+        if (!wanted(kind)) return []
         return {
-          name: String(row[0] ?? ''), kind: objectKind(String(row[1] ?? '')), schema: String(row[2] ?? ''),
+          name: String(row[0] ?? ''), kind, schema: String(row[2] ?? ''),
           ...(comment === undefined || comment === '' ? {} : { comment }),
           ...(estimate !== undefined && Number.isFinite(estimate) && estimate >= 0 ? { rowsEstimate: estimate } : {}),
         }

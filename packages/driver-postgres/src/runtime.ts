@@ -7,7 +7,7 @@ import { raceAbort } from '@dsh-data-center/driver-sdk/runtime'
 import { closeClientQuietly, destroyClientStream } from './async-util.ts'
 import { CANCEL_TIMEOUT_MS, type PostgresClientConfig, type PostgresClientFactory, type PostgresClientLike, type PostgresQueryResult } from './client.ts'
 import { postgresQueryTypes, postgresValueCodec } from './codec.ts'
-import { postgresDialect, quoteIdentifier } from './dialect.ts'
+import { quoteIdentifier } from './dialect.ts'
 import { cancelledError, classifyError, makeDriverError } from './errors.ts'
 import { PRODUCT_ID } from './manifest.ts'
 import { PostgresSession } from './session.ts'
@@ -179,7 +179,6 @@ export function createPostgresProductRuntime(deps: PostgresRuntimeDeps = {}): Pr
   return {
     validateConnection,
     connect,
-    dialect: postgresDialect,
     valueCodec: postgresValueCodec,
     classifyError,
   }

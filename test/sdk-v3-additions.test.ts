@@ -15,8 +15,8 @@ import {
 import { cellMatches, compareCells, parseEditText, sortRows } from '@dsh-data-center/driver-sdk/cells'
 import {
   DriverFault, asDriverError, buildBatchInsert, buildSimpleEdit, cellToPlainJson, classifyBySqlState,
-  hasServerCode, isTruncatedCell, isDriverError, numberCell, retryableByKind, SidecarClient, SidecarReplyError,
-  temporalInstant, type DialectRuntime, type EditBuildRequest, type ProductRuntime,
+  hasServerCode, isTruncatedCell, isDriverError, numberCell, parseJsonCell, retryableByKind, SidecarClient, SidecarReplyError,
+  temporalInstant, implicitCommitFromProfile, type DialectRuntime, type EditBuildRequest, type ProductRuntime,
 } from '@dsh-data-center/driver-sdk/runtime'
 import {
   checkDiagnostics, checkErrorSamples, checkLexicalSamples, checkResultSet, checkTransactionStatus, type ErrorSample,
@@ -29,6 +29,7 @@ const fixture = resolve(here, 'helpers', 'echo-sidecar.ts')
 /** The text of a scalar cell (for param order assertions). */
 function cellText(cell: CellValue): string {
   if (cell.kind === 'bytes') return cell.base64
+  if (cell.kind === 'json') return cell.raw
   if (cell.kind === 'null' || cell.kind === 'array' || cell.kind === 'opaque') return ''
   return String(cell.value)
 }
@@ -37,34 +38,43 @@ function cellText(cell: CellValue): string {
 /* Authoring profiles for the scanner                                         */
 /* -------------------------------------------------------------------------- */
 
-const base: Omit<SqlAuthoringProfile, 'identifierQuote' | 'lineComments' | 'blockComments' | 'stringEscape' | 'statementCategories' | 'keywords' | 'literals'> = {
-  version: 2, editorLanguageId: 'plain', stringQuote: "'", supportsDollarQuote: false,
+const base: Omit<SqlAuthoringProfile, 'identifierQuote' | 'lineComments' | 'blockComments' | 'stringEscape' | 'statementCategories' | 'keywords' | 'literals' | 'supportsDollarQuote'> = {
+  version: 2, editorLanguageId: 'plain', stringQuote: "'", extraStringQuotes: [], escapeStringPrefixes: [], lineCommentRequiresWhitespace: false,
+  executableComments: [], batchTerminator: '', blockOpeners: ['BEGIN', 'CASE', 'LOOP', 'IF', 'REPEAT'],
+  lockingReadPatterns: [], writingReadPatterns: [], implicitCommitKeywords: [],
 }
-const literals = { booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text' } as const
+const literals = {
+  booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text',
+  timestampLiteral: 'bare', timestamptzLiteral: 'bare', intervalLiteral: 'unit-text', jsonLiteral: 'text',
+} as const
 const categories = { SELECT: 'read', INSERT: 'insert', CREATE: 'create' } as const
 const plain: SqlAuthoringProfile = {
-  ...base, identifierQuote: '"', stringEscape: 'standard', lineComments: ['--'], blockComments: [{ start: '/*', end: '*/' }],
-  statementCategories: categories, keywords: ['SELECT'], literals,
+  ...base, identifierQuote: '"', stringEscape: 'standard', lineComments: ['--'], blockComments: [{ start: '/*', end: '*/', nested: false }],
+  statementCategories: categories, keywords: ['SELECT'], literals, supportsDollarQuote: false,
 }
 const mysql: SqlAuthoringProfile = {
   ...base, identifierQuote: '`', stringEscape: 'backslash', extraStringQuotes: ['"'], lineComments: ['--', '#'],
-  lineCommentRequiresWhitespace: true, blockComments: [{ start: '/*', end: '*/' }], executableComments: ['/*!'],
+  lineCommentRequiresWhitespace: true, blockComments: [{ start: '/*', end: '*/', nested: false }], executableComments: ['/*!'],
   blockOpeners: ['BEGIN', 'CASE', 'LOOP', 'IF', 'REPEAT', 'WHILE'], routineObjectKeywords: ['PROCEDURE', 'FUNCTION', 'TRIGGER'],
-  statementCategories: categories, keywords: ['SELECT'], literals,
+  lockingReadPatterns: ['\\bFOR\\s+(?:NO\\s+KEY\\s+)?UPDATE\\b'], writingReadPatterns: ['\\bINTO\\s+(?:OUTFILE|DUMPFILE)\\b'],
+  implicitCommitKeywords: ['CREATE', 'ALTER', 'DROP', 'TRUNCATE'],
+  statementCategories: categories, keywords: ['SELECT'], literals, supportsDollarQuote: false,
 }
 const postgres: SqlAuthoringProfile = {
   ...base, identifierQuote: '"', stringEscape: 'standard', escapeStringPrefixes: ['E'], lineComments: ['--'],
-  blockComments: [{ start: '/*', end: '*/', nested: true }], supportsDollarQuote: true,
-  statementCategories: categories, keywords: ['SELECT'], literals,
+  blockComments: [{ start: '/*', end: '*/', nested: true }], lockingReadPatterns: ['\\bFOR\\s+(?:NO\\s+KEY\\s+)?(?:UPDATE|SHARE)\\b'],
+  statementCategories: categories, keywords: ['SELECT'], literals: { ...literals, intervalLiteral: 'unit-text', timestampLiteral: 'bare', timestamptzLiteral: 'bare' }, supportsDollarQuote: true,
 }
 const sqlserver: SqlAuthoringProfile = {
-  ...base, identifierQuote: '[', stringEscape: 'standard', lineComments: ['--'], blockComments: [{ start: '/*', end: '*/' }],
-  batchTerminator: 'GO', statementCategories: categories, keywords: ['SELECT'], literals,
+  ...base, identifierQuote: '[', stringEscape: 'standard', lineComments: ['--'], blockComments: [{ start: '/*', end: '*/', nested: false }],
+  batchTerminator: 'GO', statementCategories: categories, keywords: ['SELECT'], literals, supportsDollarQuote: false,
 }
 const oracle: SqlAuthoringProfile = {
   ...base, identifierQuote: '"', stringEscape: 'standard', lineComments: ['--'], blockComments: [{ start: '/*', end: '*/', nested: true }],
-  supportsQQuote: true, anonymousBlock: true, batchTerminator: '/', routineObjectKeywords: ['PROCEDURE', 'FUNCTION', 'TRIGGER', 'PACKAGE', 'TYPE'],
-  statementCategories: categories, keywords: ['SELECT'], literals,
+  batchTerminator: '/', routineObjectKeywords: ['PROCEDURE', 'FUNCTION', 'TRIGGER', 'PACKAGE', 'TYPE'],
+  implicitCommitKeywords: ['CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'GRANT', 'REVOKE'],
+  literals: { ...literals, timestampLiteral: 'typed', timestamptzLiteral: 'typed', intervalLiteral: 'iso-8601', bytesLiteral: { kind: 'function', name: 'HEXTORAW' } },
+  statementCategories: categories, keywords: ['SELECT'], supportsQQuote: true, anonymousBlock: true, supportsDollarQuote: false,
 }
 
 const statements = (sql: string, profile: SqlAuthoringProfile): string[] => splitSqlBoundaries(sql, profile).map((range) => range.sql)
@@ -183,8 +193,19 @@ test('parseEditText: an empty string is a value only for text columns; JSON must
   assert.equal(parseEditText('', { logicalType: 'integer' }), undefined)
   assert.equal(parseEditText('', { logicalType: 'json' }), undefined)
   assert.equal(parseEditText('{bad', { logicalType: 'json' }), undefined)
-  assert.deepEqual(parseEditText('{"a":1}', { logicalType: 'json' }), { kind: 'json', value: { a: 1 } })
+  assert.deepEqual(parseEditText('{"a":1}', { logicalType: 'json' }), { kind: 'json', raw: '{"a":1}' })
   assert.deepEqual(parseEditText('null', { logicalType: 'integer' }), { kind: 'null' })
+})
+
+test('json cells keep the server text: big integers never round, parsing is lazy', () => {
+  const big = { kind: 'json' as const, raw: '{"id":12345678901234567890}' }
+  const parsed = parseJsonCell(big)
+  assert.equal(parsed.ok, true)
+  if (parsed.ok) assert.notEqual(String((parsed.value as { id: unknown }).id), '12345678901234567890', 'a JSON.parse rounds; the raw text is what copy and export use')
+  assert.equal(big.raw, '{"id":12345678901234567890}')
+  assert.equal(parseJsonCell({ kind: 'json', raw: '{bad' }).ok, false)
+  assert.deepEqual(cellToPlainJson({ kind: 'json', raw: '{bad' }), '{bad')
+  assert.equal(cellMatches({ kind: 'json', raw: '{"a":1}' }, '"a"'), true)
 })
 
 /* -------------------------------------------------------------------------- */
@@ -207,8 +228,9 @@ test('object kinds are closed; columns, fields, sessions and statuses accept the
   assert.equal(serverSessionSchema.safeParse({ id: 7, waitEvent: null }).success, true)
   assert.equal(transactionStatusSchema.safeParse({ open: true, aborted: true, isolation: 'serializable' }).success, true)
   assert.equal(transactionStatusSchema.safeParse({ open: true, aborted: 'yes' }).success, false)
-  assert.equal(sqlAuthoringProfileSchema.safeParse(plain).success, true, 'version 1 profiles still validate')
-  assert.equal(sqlAuthoringProfileSchema.safeParse({ ...plain, version: 1 }).success, true)
+  assert.equal(sqlAuthoringProfileSchema.safeParse(plain).success, true)
+  assert.equal(sqlAuthoringProfileSchema.safeParse({ ...plain, version: 1 }).success, false, 'version 1 profiles are refused with apiVersion 3')
+  assert.equal(sqlAuthoringProfileSchema.safeParse({ ...plain, batchTerminator: undefined }).success, false)
   for (const profile of [mysql, postgres, sqlserver, oracle]) assert.equal(sqlAuthoringProfileSchema.safeParse(profile).success, true)
 })
 
@@ -262,12 +284,19 @@ test('Oracle profile: a lone / line ends a PL/SQL block and is not part of it', 
   assert.deepEqual(statements('SELECT a / b FROM dual; SELECT 2', oracle), ['SELECT a / b FROM dual', 'SELECT 2'], 'a division is not a terminator')
 })
 
-test('version 1 profiles keep the version 1 boundaries', () => {
+test('version 1 rules no longer exist: every profile declares its openers and terminator', () => {
   assert.deepEqual(statements('SELECT "a;b" AS x; SELECT 1', plain), ['SELECT "a;b" AS x', 'SELECT 1'], 'a double quote is an identifier here')
   assert.deepEqual(statements('SELECT /* a /* b */ 1; SELECT 2', plain), ['SELECT /* a /* b */ 1', 'SELECT 2'], 'no nesting unless declared')
   assert.deepEqual(statements('SELECT 1 WHILE x DO y; END WHILE;', plain), ['SELECT 1 WHILE x DO y', 'END WHILE'], 'WHILE is not an opener unless declared')
   const tokens = tokenizeSql(plain, 'SELECT a; GO')
   assert.equal(tokens.filter((token) => token.kind === 'semi').length, 1)
+})
+
+test('implicitCommitFromProfile follows the profile list', () => {
+  const rule = implicitCommitFromProfile(mysql)
+  assert.equal(rule('CREATE', ''), true)
+  assert.equal(rule('SELECT', ''), false)
+  assert.equal(rule('select', ''), false, 'the leading keyword arrives upper-cased')
 })
 
 test('checkLexicalSamples reports count and text differences', () => {

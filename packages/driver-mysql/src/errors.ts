@@ -1,6 +1,6 @@
 /** mysql2 / Node network error classification for the MySQL DriverPack. */
 import type { DriverError } from '@dsh-data-center/driver-sdk/wire'
-import { asDriverError, defaultRetryable, DriverFault, isDriverError, type DriverErrorKind } from '@dsh-data-center/driver-sdk/runtime'
+import { asDriverError, DriverFault, isDriverError, retryableByKind, type DriverErrorKind } from '@dsh-data-center/driver-sdk/runtime'
 
 export { DriverFault, isDriverError }
 export type { DriverErrorKind }
@@ -88,7 +88,7 @@ export function classifyMysqlError(error: unknown): DriverError {
   const driverCode = code ?? (errno === undefined ? undefined : String(errno))
   const sqlState = typeof shape.sqlState === 'string' ? shape.sqlState : undefined
   return {
-    kind, message, retryable: defaultRetryable(kind),
+    kind, message, retryable: retryableByKind(kind),
     ...(driverCode === undefined ? {} : { driverCode }),
     ...(sqlState === undefined ? {} : { sqlState }),
   }

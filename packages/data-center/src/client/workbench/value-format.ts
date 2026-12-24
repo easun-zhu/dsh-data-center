@@ -1,6 +1,6 @@
 /** Pure formatting helpers restored for the richer read-only value viewer. */
 import type { CellValue } from '@dsh-data-center/driver-sdk/wire'
-import { base64ToBytes, clipboardValue, displayValue } from '@dsh-data-center/driver-sdk/cells'
+import { base64ToBytes, clipboardValue, displayValue, parseJsonCell } from '@dsh-data-center/driver-sdk/cells'
 import { jsonValueOf } from './copy-format.ts'
 
 export type ValueMode = 'text' | 'json' | 'hex' | 'image'
@@ -23,7 +23,8 @@ export function sniffImageMime(bytes: Uint8Array): string | undefined {
   return undefined
 }
 function jsonCandidate(cell: CellValue): { ok: boolean; value?: unknown } {
-  if (cell.kind === 'json') return { ok: true, value: cell.value }
+  // A JSON cell is parsed here and only here (the viewer); copy and export keep the server text.
+  if (cell.kind === 'json') { const parsed = parseJsonCell(cell); return parsed.ok ? { ok: true, value: parsed.value } : { ok: false } }
   if (cell.kind === 'array') return { ok: true, value: cell.value.map(jsonValueOf) }
   if (cell.kind === 'null' || cell.kind === 'bytes') return { ok: false }
   const raw = clipboardValue(cell)
@@ -99,6 +100,6 @@ export function buildJsonTree(value: unknown, limit = 500, maxDepth = 12): JsonT
 }
 export function copyPayload(cell: CellValue, what: 'value' | 'json' | 'hex'): string {
   if (what === 'hex') return [...(cell.kind === 'bytes' ? base64ToBytes(cell.base64) : new TextEncoder().encode(clipboardValue(cell)))].map((byte) => HEX[byte]).join('')
-  if (what === 'json') return cell.kind === 'json' ? prettyJson(cell.value) : JSON.stringify(jsonValueOf(cell), null, 2)
+  if (what === 'json') return cell.kind === 'json' ? cell.raw : JSON.stringify(jsonValueOf(cell), null, 2)
   return clipboardValue(cell)
 }

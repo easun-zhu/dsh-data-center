@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { unsupportedFeature, validateManifest } from '@dsh-data-center/driver-sdk/runtime'
 import type { CellValue, ColumnMetadata, DriverError, LogicalType } from '@dsh-data-center/driver-sdk/wire'
+import { columnsOf } from '@dsh-data-center/driver-sdk/wire'
 import type { PostgresQueryResult, QueryRunner } from '../../packages/driver-postgres/src/client.ts'
 import { createSessionAdminFacet } from '../../packages/driver-postgres/src/admin.ts'
 import { createCatalogFacet } from '../../packages/driver-postgres/src/catalog.ts'
@@ -34,8 +35,8 @@ function result(rows: unknown[][], fields: { name: string; dataTypeID: number }[
   return { rows, fields, rowCount: rows.length, command: 'SELECT' }
 }
 
-test('postgres manifest: apiVersion 2, product fields, Chinese labels and known features', () => {
-  assert.equal(manifest.apiVersion, 2)
+test('postgres manifest: apiVersion 3, product fields, Chinese labels and known features', () => {
+  assert.equal(manifest.apiVersion, 3)
   assert.equal(manifest.id, DRIVER_ID)
   assert.equal(manifest.version, DRIVER_VERSION)
   assert.equal(manifest.products.length, 1)
@@ -50,6 +51,15 @@ test('postgres manifest: apiVersion 2, product fields, Chinese labels and known 
   }
   assert.deepEqual(product.features['query.cancel'], { available: true, limits: { mode: 'protocol' } })
   assert.deepEqual(product.features['result.continue'], { available: true, limits: { mode: 'cursor' } })
+  assert.deepEqual(product.features['transaction.managed'], {
+    available: true,
+    limits: { isolations: ['read-committed', 'repeatable-read', 'serializable'], savepoints: false, readOnlyBegin: true },
+  })
+  assert.deepEqual(product.features['session.kill'], { available: true, minServerVersion: '12', limits: { modes: ['terminate'] } })
+  // Features without a limits entry declare no limits.
+  for (const id of ['query.execute', 'catalog.browse', 'catalog.routines', 'planner.estimated', 'planner.analyze', 'data.edit']) {
+    assert.equal(product.features[id]!.limits, undefined, id)
+  }
   assert.deepEqual(product.namespaces, [{ key: 'schema', label: { zh: '模式', en: 'Schema' } }])
   assert.deepEqual(product.secretSlots.map((slot) => [slot.key, slot.required]), [['password', false]])
 
@@ -71,13 +81,27 @@ test('postgres manifest: apiVersion 2, product fields, Chinese labels and known 
 
 test('postgres manifest: authoring facts and statement categories', () => {
   const authoring = postgresProduct.authoring
+  assert.equal(authoring.version, 2)
   assert.equal(authoring.editorLanguageId, 'postgresql')
   assert.equal(authoring.identifierQuote, '"')
   assert.equal(authoring.stringQuote, "'")
   assert.equal(authoring.stringEscape, 'standard')
+  assert.deepEqual(authoring.extraStringQuotes, [], 'a double-quoted word is always an identifier')
+  assert.deepEqual(authoring.escapeStringPrefixes, ['E'], "E'…' keeps backslash escapes under standard_conforming_strings")
   assert.deepEqual(authoring.lineComments, ['--'])
+  assert.equal(authoring.lineCommentRequiresWhitespace, false, '5--3 is 5 - (-3)')
   assert.deepEqual(authoring.blockComments, [{ start: '/*', end: '*/', nested: true }])
+  assert.deepEqual(authoring.executableComments, [])
+  assert.equal(authoring.batchTerminator, '', 'no GO / / line: the semicolon ends a statement')
+  assert.deepEqual(authoring.blockOpeners, ['BEGIN', 'CASE', 'LOOP', 'IF'], 'plpgsql closes with END LOOP / END CASE / END IF; no END WHILE')
   assert.equal(authoring.supportsDollarQuote, true)
+  assert.deepEqual(authoring.routineObjectKeywords, ['PROCEDURE', 'FUNCTION', 'TRIGGER'])
+  assert.deepEqual(authoring.lockingReadPatterns, ['\\bFOR\\s+(?:NO\\s+KEY\\s+)?(?:UPDATE|SHARE)\\b'])
+  assert.ok(authoring.writingReadPatterns.length > 0)
+  const writing = new RegExp(authoring.writingReadPatterns[0]!, 'i')
+  assert.ok(writing.test('SELECT * INTO temp new_t FROM t') && writing.test('SELECT 1 INTO new_t'), 'INTO [TEMP] writes from a read')
+  assert.ok(!writing.test('SELECT 1 AS into_x FROM t'), 'an identifier merely starting with INTO is not a write')
+  assert.deepEqual(authoring.implicitCommitKeywords, [], 'PostgreSQL DDL is transactional')
   const categories = authoring.statementCategories
   assert.equal(categories.WITH, 'read')
   assert.equal(categories.SELECT, 'read')
@@ -93,6 +117,12 @@ test('postgres manifest: authoring facts and statement categories', () => {
   })) assert.equal(categories[word], category, word)
   assert.ok(authoring.keywords.includes('RETURNING'))
   assert.ok(authoring.keywords.includes('LATERAL'))
+  assert.deepEqual(authoring.literals, {
+    booleanLiteral: 'keywords', bytesLiteral: { kind: 'backslash-hex', cast: 'bytea' }, arrayLiteral: 'brace-list',
+    timestampLiteral: 'bare', timestamptzLiteral: 'bare', intervalLiteral: 'unit-text', jsonLiteral: 'text',
+  })
+  // Every v2 pattern compiles (validateManifest checks the same).
+  for (const pattern of [...authoring.lockingReadPatterns, ...authoring.writingReadPatterns]) assert.doesNotThrow(() => new RegExp(pattern, 'i'))
 })
 
 test('postgres plugin entry: injects dataCenterDrivers, registers through ctx.effect, patch names the package', async () => {
@@ -112,9 +142,10 @@ test('postgres plugin entry: injects dataCenterDrivers, registers through ctx.ef
   const patch = readFileSync(new URL('../../packages/driver-postgres/cordis.patch.yml', import.meta.url), 'utf8')
   assert.match(patch, /id:\s*dc-driver-postgres/)
   assert.match(patch, /name:\s*['"]?@dsh-data-center\/driver-postgres['"]?/)
-  const runtime = await plugin.contribution.load('postgres') as { connect: unknown; dialect: { paginateRead?: unknown } }
+  const runtime = await plugin.contribution.load('postgres') as { connect: unknown; dialect?: unknown; valueCodec: unknown }
   assert.equal(typeof runtime.connect, 'function')
-  assert.equal(runtime.dialect.paginateRead, undefined, 'PostgreSQL continues with a server-side cursor and never re-queries by offset')
+  assert.equal(runtime.dialect, undefined, 'apiVersion 3: the dialect lives on the session, not on the ProductRuntime')
+  assert.equal(typeof runtime.valueCodec, 'object')
   await assert.rejects(() => plugin.contribution.load('mysql'))
 })
 
@@ -136,10 +167,19 @@ test('postgres value codec: strict scalar decode keeps int64/decimal precision a
   assert.deepEqual(decode('2024-01-02 03:04:05+08', 'timestamptz', 'timestamptz'), { kind: 'temporal', subtype: 'timestamptz', value: '2024-01-02 03:04:05+08' })
   assert.deepEqual(decode('03:04:05', 'time', 'time'), { kind: 'temporal', subtype: 'time', value: '03:04:05' })
   assert.deepEqual(decode('1 day 02:03:00', 'interval', 'interval'), { kind: 'temporal', subtype: 'interval', value: '1 day 02:03:00' })
-  assert.deepEqual(decode('{"a":[1,true,null]}', 'json', 'json'), { kind: 'json', value: { a: [1, true, null] } })
-  assert.deepEqual(decode('"123"', 'jsonb', 'json'), { kind: 'json', value: '123' })
-  assert.deepEqual(decode('null', 'jsonb', 'json'), { kind: 'json', value: null })
+  assert.deepEqual(decode('{"a":[1,true,null]}', 'json', 'json'), { kind: 'json', raw: '{"a":[1,true,null]}' })
+  assert.deepEqual(decode('"123"', 'jsonb', 'json'), { kind: 'json', raw: '"123"' })
+  assert.deepEqual(decode('null', 'jsonb', 'json'), { kind: 'json', raw: 'null' }, 'JSON null is a value, not SQL NULL')
+  assert.deepEqual(decode('{ "big": 12345678901234567890 }', 'jsonb', 'json'), { kind: 'json', raw: '{ "big": 12345678901234567890 }' }, 'server text stays verbatim')
+  assert.deepEqual(decode({ a: 1 }, 'jsonb', 'json'), { kind: 'json', raw: '{"a":1}' }, 'a value pg already parsed is re-serialised')
+  assert.deepEqual(decode(12, 'jsonb', 'json'), { kind: 'json', raw: '12' })
+  assert.deepEqual(decode('not json', 'json', 'json'), { kind: 'opaque', typeName: 'json', display: 'not json' })
   assert.deepEqual(decode(null, 'int8', 'integer'), { kind: 'null' })
+  // IEEE specials never round through a non-finite `number` cell.
+  assert.deepEqual(decode(NaN, 'float8', 'number'), { kind: 'float-special', value: 'NaN' })
+  assert.deepEqual(decode('Infinity', 'float8', 'number'), { kind: 'float-special', value: 'Infinity' })
+  assert.deepEqual(decode('-Infinity', 'float4', 'number'), { kind: 'float-special', value: '-Infinity' })
+  assert.deepEqual(decode('NaN', 'float8', 'number'), { kind: 'float-special', value: 'NaN' })
 })
 
 test('postgres value codec: arrays decode recursively, unknown OIDs stay opaque', () => {
@@ -166,7 +206,11 @@ test('postgres value codec: arrays decode recursively, unknown OIDs stay opaque'
     kind: 'array', elementType: 'numeric', value: [{ kind: 'decimal', value: '1.25', scale: 2 }, { kind: 'decimal', value: '2.50', scale: 2 }],
   })
   assert.deepEqual(decode('{"{\\"a\\":1}","{\\"b\\":2}"}', '_jsonb', 'array'), {
-    kind: 'array', elementType: 'jsonb', value: [{ kind: 'json', value: { a: 1 } }, { kind: 'json', value: { b: 2 } }],
+    kind: 'array', elementType: 'jsonb', value: [{ kind: 'json', raw: '{"a":1}' }, { kind: 'json', raw: '{"b":2}' }],
+  })
+  assert.deepEqual(decode('{NaN,Infinity,-Infinity,1.5}', '_float8', 'array'), {
+    kind: 'array', elementType: 'float8',
+    value: [{ kind: 'float-special', value: 'NaN' }, { kind: 'float-special', value: 'Infinity' }, { kind: 'float-special', value: '-Infinity' }, { kind: 'number', value: 1.5 }],
   })
   assert.deepEqual(parsePgArrayLiteral('{{1,2},{3,4}}'), [['1', '2'], ['3', '4']])
   assert.equal(parsePgArrayLiteral('{1,2'), undefined)
@@ -211,7 +255,9 @@ test('postgres value codec: encode binds canonical values as lossless driver par
   assert.equal(encodeCell(textCell('x')), 'x')
   assert.deepEqual(encodeCell({ kind: 'bytes', base64: 'AP8B', length: 3 }), Buffer.from([0, 255, 1]))
   assert.equal(encodeCell({ kind: 'temporal', subtype: 'date', value: '2024-01-01' }), '2024-01-01')
-  assert.equal(encodeCell({ kind: 'json', value: { a: 1 } }), '{"a":1}')
+  assert.equal(encodeCell({ kind: 'json', raw: '{ "a": 1 }' }), '{ "a": 1 }', 'the server text is bound as written')
+  assert.equal(encodeCell({ kind: 'float-special', value: 'NaN' }), 'NaN')
+  assert.equal(encodeCell({ kind: 'float-special', value: '-Infinity' }), '-Infinity')
   const encoded = encodeCell({ kind: 'array', value: [intCell('5'), textCell('a"b\\c'), { kind: 'null' }] })
   assert.equal(typeof encoded, 'string')
   assert.deepEqual(parsePgArrayLiteral(encoded as string), [['5', 'a"b\\c', null]].flat())
@@ -241,7 +287,8 @@ test('postgres dialect: identifiers, placeholders, cursor-eligible reads and saf
   assert.equal(literal({ kind: 'number', value: 1.5 }), '1.5')
   assert.equal(literal(intCell('9007199254740993123')), '9007199254740993123')
   assert.equal(literal(textCell("O'Brien'); DROP TABLE users; --")), "'O''Brien''); DROP TABLE users; --'")
-  assert.equal(literal({ kind: 'json', value: { a: "x'y" } }), `'{"a":"x''y"}'`)
+  assert.equal(literal({ kind: 'json', raw: `{"a":"x'y"}` }), `'{"a":"x''y"}'`)
+  assert.equal(pgArrayLiteralFromCells([{ kind: 'json', raw: '{"a":1}' }]), `{"{\\"a\\":1}"}`)
   assert.equal(literal({ kind: 'temporal', subtype: 'date', value: '2024-01-01' }), "'2024-01-01'")
   assert.equal(literal({ kind: 'bytes', base64: 'AP8B', length: 3 }), "decode('00ff01', 'hex')")
   assert.equal(literal({ kind: 'array', value: [intCell('1'), textCell('a b')] }), `'{"1","a b"}'`)
@@ -364,8 +411,8 @@ test('postgres edit facet: optimistic concurrency excludes json, xml and non-rou
     operation: {
       kind: 'update', key: { id: intCell('1') }, values: { name: textCell('new') },
       expected: {
-        id: intCell('1'), name: textCell('old'), payload: { kind: 'json', value: { a: 1 } },
-        doc: textCell('<x/>'), meta: { kind: 'json', value: { b: 2 } }, raw: { kind: 'bytes', base64: 'AP8B', length: 3 },
+        id: intCell('1'), name: textCell('old'), payload: { kind: 'json', raw: '{"a":1}' },
+        doc: textCell('<x/>'), meta: { kind: 'json', raw: '{"b":2}' }, raw: { kind: 'bytes', base64: 'AP8B', length: 3 },
         mystery: { kind: 'opaque', typeName: 'mystery_type', display: '?' },
       },
     },
@@ -404,7 +451,7 @@ test('postgres planner: EXPLAIN JSON parse, summary and analyze prefix', async (
   assert.equal(summarizePostgresPlan({}), undefined)
 })
 
-test('postgres sessions facet: pg_stat_activity mapping, self flag and kill semantics', async () => {
+test('postgres sessions facet: pg_stat_activity mapping, self flag, terminate-only kill semantics', async () => {
   const calls: { sql: string; values?: readonly unknown[] }[] = []
   const rows = [[101, 'alice', 'local', 'appdb', 'active', 'SELECT 1', 12.5], [4242, 'bob', '10.0.0.2', 'appdb', null, null, 3]]
   let killResult: unknown = true
@@ -427,15 +474,21 @@ test('postgres sessions facet: pg_stat_activity mapping, self flag and kill sema
   assert.equal(list[1]!.self, true)
   assert.equal(list[1]!.state, null)
   assert.equal(list[1]!.statement, null)
-  await admin.kill(101, SIGNAL)
+  await admin.kill(101, { mode: 'terminate' }, SIGNAL)
   assert.equal(calls.at(-1)!.sql, 'SELECT pg_terminate_backend($1)')
   assert.deepEqual(calls.at(-1)!.values, [101])
-  await assert.rejects(() => admin.kill(4242, SIGNAL), (error: unknown) => (error as DriverError).driverCode === 'DC_SELF_KILL' && (error as DriverError).kind === 'permission')
+  await assert.rejects(() => admin.kill(4242, { mode: 'terminate' }, SIGNAL), (error: unknown) => (error as DriverError).driverCode === 'DC_SELF_KILL' && (error as DriverError).kind === 'permission')
   assert.equal(calls.filter((call) => call.sql.includes('pg_terminate_backend')).length, 1, 'self-kill never reaches the server')
   killResult = false
-  await assert.rejects(() => admin.kill('101', SIGNAL), (error: unknown) =>
+  await assert.rejects(() => admin.kill('101', { mode: 'terminate' }, SIGNAL), (error: unknown) =>
     (error as DriverError).kind === 'permission' && (error as DriverError).driverCode === 'DC_SESSION_NOT_TERMINATED')
-  await assert.rejects(() => admin.kill('abc', SIGNAL), (error: unknown) => (error as DriverError).driverCode === 'DC_INVALID_SESSION_ID')
+  await assert.rejects(() => admin.kill('abc', { mode: 'terminate' }, SIGNAL), (error: unknown) => (error as DriverError).driverCode === 'DC_INVALID_SESSION_ID')
+  // The manifest declares `modes: ['terminate']`; `cancel` refuses as an unsupported feature before any SQL runs.
+  const before = calls.length
+  await assert.rejects(() => admin.kill(101, { mode: 'cancel' }, SIGNAL), (error: unknown) =>
+    (error as DriverError).kind === 'unsupported' && (error as DriverError).featureId === 'session.kill' && (error as DriverError).driverCode === 'DC_SESSION_KILL_MODE')
+  await assert.rejects(() => admin.kill(4242, { mode: 'cancel' }, SIGNAL), (error: unknown) => (error as DriverError).kind === 'unsupported', 'the mode is checked before the self-kill guard')
+  assert.equal(calls.length, before, 'an unsupported mode never reaches the server')
 })
 
 const CATALOG_COLUMN_ROWS: unknown[][] = [
@@ -497,11 +550,15 @@ test('postgres catalog: describe maps columns, generated/identity flags, indexes
   assert.equal(cols.get('tags')?.logicalType, 'array')
   assert.equal(cols.get('mystery')?.logicalType, 'unknown')
   assert.equal(cols.get('mystery')?.editable, false)
-  assert.deepEqual(described.indexes.map((index) => [index.name, index.kind, index.columns]), [
+  assert.deepEqual(described.indexes.map((index) => [index.name, index.kind, columnsOf(index)]), [
     ['people_pkey', 'primary', ['id']],
     ['people_name_key', 'unique', ['name']],
     ['people_lower_idx', 'nonUnique', ['lower(name)']],
   ])
+  assert.deepEqual(described.indexes[0]!.columns, [{ name: 'id', position: 1, direction: 'asc' }])
+  assert.deepEqual(described.indexes[2]!.columns, [{ name: 'lower(name)', position: 1, direction: 'asc' }], 'an expression index keeps its expression as the column name')
+  assert.deepEqual(described.checkConstraints, [])
+  assert.deepEqual(described.triggers, [])
   assert.equal(described.indexes[0]?.method, 'btree')
   assert.equal(described.indexes[2]?.partial, undefined)
   assert.deepEqual(described.rowIdentity, { columns: ['id'], kind: 'primary-key' })
@@ -552,21 +609,52 @@ test('postgres catalog: metadata queries bind every namespace/name/search/limit 
   await catalog.namespaces(SIGNAL)
   assert.deepEqual(calls.at(-1)!.values, [])
   assert.ok(calls.at(-1)!.sql.includes('pg_toast') && calls.at(-1)!.sql.includes('pg_temp'))
-  await catalog.objects(['pub"lic'], SIGNAL)
+  await catalog.objects(['pub"lic'], {}, SIGNAL)
   assert.deepEqual(calls.at(-1)!.values, ['pub"lic'])
   assert.ok(!calls.at(-1)!.sql.includes('pub"lic'))
-  await catalog.routines!(["o'brien"], SIGNAL)
+  await catalog.routines!(["o'brien"], {}, SIGNAL)
   assert.deepEqual(calls.at(-1)!.values, ["o'brien"])
   assert.ok(!calls.at(-1)!.sql.includes("o'brien"))
   await assert.rejects(() => catalog.routineSource!({ namespace: ['pub"lic'], name: "weird'name" }, SIGNAL),
     (error: unknown) => /not found/.test((error as DriverError).message) && (error as DriverError).kind === 'not-found' && (error as DriverError).driverCode === 'DC_OBJECT_NOT_FOUND')
   assert.deepEqual(calls.at(-1)!.values, ['pub"lic', "weird'name", null])
   assert.ok(!calls.at(-1)!.sql.includes("weird'name"))
-  const found = await catalog.search!('50%_\\', ['pub"lic'], 25, SIGNAL)
+  const found = await catalog.search!('50%_\\', ['pub"lic'], 25, {}, SIGNAL)
   assert.deepEqual(found, [])
   const searchCall = calls.at(-1)!
   assert.ok(searchCall.sql.includes('ILIKE $1::text'))
   assert.ok(!searchCall.sql.includes('50%'))
   assert.deepEqual(searchCall.values, ['%50\\%\\_\\\\%', 'pub"lic', 25])
-  assert.deepEqual(await catalog.search!('x', undefined, 0, SIGNAL), [])
+  assert.deepEqual(await catalog.search!('x', undefined, 0, {}, SIGNAL), [])
+})
+
+test('postgres catalog: namespaces are single-level paths and options.kinds filters objects, routines and search', async () => {
+  const runner: QueryRunner = {
+    async query(sql) {
+      if (sql.includes('pg_namespace n WHERE')) return result([['public', true], ['app', false]])
+      if (sql.includes('information_schema.tables')) return result([['users', 'table', 'public'], ['v_users', 'view', 'public'], ['mv', 'materialized-view', 'app']])
+      if (sql.includes('FROM pg_proc p') && sql.includes('pg_get_function_identity_arguments')) return result([['public', 'add', 'f', 'integer, integer'], ['public', 'reset', 'p', '']])
+      if (sql.includes('DISTINCT hits.name')) return result([['users', 'table', 'public'], ['add', 'function', 'public'], ['reset', 'procedure', 'public']])
+      return result([])
+    },
+  }
+  const catalog = createCatalogFacet(runner, postgresDialect)
+  assert.deepEqual(await catalog.namespaces(SIGNAL), [{ path: ['public'], isDefault: true }, { path: ['app'], isDefault: false }])
+
+  // The fake ignores the schema bind (the SQL filters it); the kind filter is applied by the facet.
+  const all = await catalog.objects(['public'], {}, SIGNAL)
+  assert.deepEqual(all.map((object) => [object.name, object.kind]), [['users', 'table'], ['v_users', 'view'], ['mv', 'materialized-view']])
+  assert.deepEqual((await catalog.objects(['public'], { kinds: ['view'] }, SIGNAL)).map((object) => object.name), ['v_users'])
+  assert.deepEqual(await catalog.objects(['public'], { kinds: ['sequence', 'trigger'] }, SIGNAL), [], 'PostgreSQL lists no sequences or triggers here')
+  assert.deepEqual(await catalog.objects(['public'], { kinds: [] }, SIGNAL), [], 'an empty kinds list selects nothing')
+
+  const routines = await catalog.routines!(['public'], {}, SIGNAL)
+  assert.deepEqual(routines.map((routine) => [routine.name, routine.kind, routine.signature]), [['add', 'function', 'integer, integer'], ['reset', 'procedure', undefined]])
+  assert.deepEqual((await catalog.routines!(['public'], { kinds: ['procedure'] }, SIGNAL)).map((routine) => routine.name), ['reset'])
+  assert.deepEqual(await catalog.routines!(['public'], { kinds: ['package'] }, SIGNAL), [])
+
+  const hits = await catalog.search!('user', ['public'], 10, {}, SIGNAL)
+  assert.deepEqual(hits, [{ name: 'users', kind: 'table', schema: 'public' }, { name: 'add', kind: 'function', schema: 'public' }, { name: 'reset', kind: 'procedure', schema: 'public' }])
+  assert.deepEqual((await catalog.search!('user', ['public'], 10, { kinds: ['table'] }, SIGNAL)).map((hit) => hit.name), ['users'])
+  assert.deepEqual((await catalog.search!('user', ['public'], 10, { kinds: ['function', 'procedure'] }, SIGNAL)).map((hit) => hit.name), ['add', 'reset'])
 })

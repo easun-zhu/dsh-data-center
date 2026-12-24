@@ -41,7 +41,13 @@ export function postgresComparable(column: Pick<ColumnMetadata, 'nativeType' | '
   return true
 }
 
-const POSTGRES_TRIVIA: SqlTriviaSyntax = Object.freeze({ lineComments: postgresProduct.authoring.lineComments, blockComments: postgresProduct.authoring.blockComments })
+/** Comment facts of the manifest, as the SDK's lexical scanners take them. */
+export const POSTGRES_TRIVIA: SqlTriviaSyntax = Object.freeze({
+  lineComments: postgresProduct.authoring.lineComments,
+  blockComments: postgresProduct.authoring.blockComments,
+  lineCommentRequiresWhitespace: postgresProduct.authoring.lineCommentRequiresWhitespace,
+  executableComments: postgresProduct.authoring.executableComments,
+})
 
 /** First keyword after whitespace, comments and leading parentheses, upper-cased. */
 export function firstKeyword(sql: string): string | undefined {
@@ -73,7 +79,7 @@ export function pgArrayLiteralFromCells(values: readonly CellValue[]): string {
       case 'number': text = String(cell.value); break
       case 'float-special': text = cell.value; break
       case 'int64': case 'decimal': case 'text': case 'temporal': text = cell.value; break
-      case 'json': text = JSON.stringify(cell.value); break
+      case 'json': text = cell.raw; break
       case 'bytes': text = `\\x${bytesHex(cell)}`; break
       case 'opaque': throw new TypeError(`Cannot render an opaque value as a PostgreSQL array element (${cell.typeName}).`)
     }
@@ -100,7 +106,7 @@ export function literal(value: CellValue, column?: { readonly logicalType?: stri
     case 'text': return quoteString(value.value)
     case 'bytes': return `decode('${bytesHex(value)}', 'hex')`
     case 'temporal': return quoteString(value.value)
-    case 'json': return quoteString(JSON.stringify(value.value))
+    case 'json': return quoteString(value.raw)
     case 'array': return quoteString(pgArrayLiteralFromCells(value.value))
     case 'opaque': return undefined
   }

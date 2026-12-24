@@ -1,6 +1,7 @@
 import type {
-  CatalogFacet, ContinueRequest, ContinuationFacet, DriverSession, DriverSessionFacets, EditFacet, ExecuteRequest,
-  PlannerFacet, ProbeResult, RowsChunk, SessionAdminFacet, StatementOutcome, TransactionFacet,
+  CatalogFacet, ContinueRequest, ContinuationFacet, DialectRuntime, DriverSession, DriverSessionFacets, EditFacet, ExecuteRequest,
+  IsolationLevel, PlannerFacet, ProbeResult, ResultSet, RowsChunk, SessionAdminFacet, StatementOutcome, TransactionBeginOptions,
+  TransactionFacet,
 } from '@dsh-data-center/driver-sdk/runtime'
 import { deriveFeatureStates, leadingKeyword, leadingStatement, transactionEffect } from '@dsh-data-center/driver-sdk/runtime'
 import type { CellValue, ColumnMetadata, FeatureState } from '@dsh-data-center/driver-sdk/wire'
@@ -8,12 +9,12 @@ import type { OraConnection, OraMetaData, OraResultSet } from './oracledb-types.
 import type { OracleConnectionConfig } from './config.ts'
 import type { OracleProfile } from './profile.ts'
 import { oracle as oracledb } from './oracledb.ts'
-import { classifyOracleError, fault, isUnknownStatementError, oraNumber } from './errors.ts'
+import { classifyOracleError, fault, featureFault, isUnknownStatementError, oraNumber } from './errors.ts'
 import { columnMetadataFromOracleMeta, oracleValueCodec } from './values.ts'
-import { oracleEditFacet } from './dialect.ts'
+import { oracleDialect, oracleEditFacet } from './dialect.ts'
 import { createCatalogFacet, createSessionsFacet, rowValue, type OracleQuery, type OracleRow } from './catalog.ts'
 import { createPlannerFacet, explainOracleActualPlan } from './planner.ts'
-import { oracleAuthoring, oracleManifest } from './manifest.ts'
+import { IMPLICIT_COMMIT_KEYWORDS, oracleAuthoring, oracleManifest } from './manifest.ts'
 
 export interface OracleSessionEnvironment {
   readonly profile: OracleProfile
@@ -25,12 +26,35 @@ export interface OracleSessionEnvironment {
   readonly statementTimeout?: 'server' | 'host'
 }
 
-const IMPLICIT_COMMIT = new Set(['CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'RENAME', 'GRANT', 'REVOKE', 'ANALYZE', 'AUDIT', 'COMMENT', 'PURGE'])
+const IMPLICIT_COMMIT = new Set(IMPLICIT_COMMIT_KEYWORDS)
 const DML = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE'])
 const ROW_PRODUCING = new Set(['SELECT', 'WITH', 'TABLE', 'VALUES', 'EXPLAIN', 'SHOW', 'DESCRIBE', 'DESC'])
 const LOCKING_READ = /FOR\s+(?:NO\s+KEY\s+)?UPDATE\b|FOR\s+SHARE\b|LOCK\s+IN\s+SHARE\s+MODE\b/i
 
-const ORACLE_TRIVIA = { lineComments: oracleAuthoring.lineComments, blockComments: oracleAuthoring.blockComments }
+const ORACLE_TRIVIA = {
+  lineComments: oracleAuthoring.lineComments, blockComments: oracleAuthoring.blockComments,
+  lineCommentRequiresWhitespace: oracleAuthoring.lineCommentRequiresWhitespace, executableComments: oracleAuthoring.executableComments,
+}
+
+/** `SET TRANSACTION ISOLATION LEVEL` spellings of the isolation levels Oracle provides. */
+const ISOLATION_SQL: Readonly<Partial<Record<IsolationLevel, string>>> = Object.freeze({
+  'read-committed': 'READ COMMITTED',
+  'serializable': 'SERIALIZABLE',
+})
+
+/** The leading keyword of a statement, upper-cased, as the synthesised server command tag. */
+function commandTagOf(sql: string): string {
+  return firstSqlKeyword(sql) ?? 'SELECT'
+}
+
+/** One result of a statement: a read's first page, or the status of a DML / DDL / PL/SQL statement. */
+function rowsOutcome(sql: string, columns: readonly ColumnMetadata[], rows: readonly (readonly CellValue[])[], hasMore: boolean): ResultSet {
+  return { kind: 'rows', columns, rows, hasMore, commandTag: commandTagOf(sql), warnings: [] }
+}
+
+function statusOutcome(sql: string, rowsAffected: number | undefined): ResultSet {
+  return { kind: 'status', commandTag: commandTagOf(sql), affectedRows: Math.max(0, Math.trunc(rowsAffected ?? 0)), warnings: [] }
+}
 
 /** First SQL keyword, skipping whitespace, comments and leading parentheses. */
 export function firstSqlKeyword(sql: string): string | undefined {
@@ -53,6 +77,8 @@ function cancelledFault(): ReturnType<typeof fault> {
 }
 
 export class OracleSession implements DriverSession {
+  /** Session-bound dialect; Oracle's literal escaping is static, so every session shares one runtime. */
+  readonly dialect: DialectRuntime = oracleDialect
   readonly continuation: ContinuationFacet
   readonly transaction: TransactionFacet
   readonly catalog: CatalogFacet
@@ -88,10 +114,14 @@ export class OracleSession implements DriverSession {
     this.edit = oracleEditFacet
     this.continuation = { fetch: (request) => this.#fetchMore(request), close: () => this.#closeCursor() }
     this.transaction = {
-      begin: (signal) => this.#begin(signal),
-      commit: (signal) => this.#endTransaction('commit', signal),
+      begin: (signal, options) => this.#begin(signal, options),
+      commit: async (signal) => {
+        await this.#endTransaction('commit', signal)
+        return { commandTag: 'COMMIT' as const }
+      },
       rollback: (signal) => this.#endTransaction('rollback', signal),
-      inTransaction: async () => this.#txActive,
+      // Oracle never refuses a COMMIT with an aborted-transaction state: the flag is the server's or ours.
+      status: async () => ({ open: this.#txActive, aborted: false }),
     }
     this.facets = {
       continuation: this.continuation, transaction: this.transaction, catalog: this.catalog,
@@ -233,10 +263,7 @@ export class OracleSession implements DriverSession {
       const columns = meta.map((entry, index) => columnMetadataFromOracleMeta(entry, index))
       if (columns.length === 0) {
         if (result.resultSet !== undefined) await result.resultSet.close().catch(() => undefined)
-        return {
-          columns: [], rows: [], affectedRows: result.rowsAffected ?? 0,
-          hasMore: false, continuation: false,
-        }
+        return { results: [statusOutcome(sql, result.rowsAffected)] }
       }
       if (useCursor && result.resultSet !== undefined) {
         const resultSet = result.resultSet
@@ -251,23 +278,21 @@ export class OracleSession implements DriverSession {
         if (rawRows.length <= maxRows) {
           this.#resultSet = resultSet
           try { await this.#closeCursor() } catch (error) { this.#markBrokenIfFatal(error); throw error }
-          return { columns, rows: rawRows.map((row) => this.#decodeRow(row, columns)), hasMore: false, continuation: false }
+          return { results: [rowsOutcome(sql, columns, rawRows.map((row) => this.#decodeRow(row, columns)), false)] }
         }
         const rows = rawRows.slice(0, maxRows).map((row) => this.#decodeRow(row, columns))
         this.#resultSet = resultSet
         this.#cursorColumns = columns
         this.#pendingRawRow = rawRows[maxRows] as unknown[]
-        return { columns, rows, hasMore: true, continuation: true }
+        return { results: [rowsOutcome(sql, columns, rows, true)] }
       }
       if (result.resultSet !== undefined) await result.resultSet.close().catch(() => undefined)
       const rawRows = Array.isArray(result.rows) ? result.rows as unknown[][] : []
+      // `hasMore` is a data fact: the page was cut at maxRows and the server still has rows. Only a
+      // continuable read leaves a cursor with the continuation facet that could act on that fact.
       const hasMore = rawRows.length > maxRows
       const rows = (hasMore ? rawRows.slice(0, maxRows) : rawRows).map((row) => this.#decodeRow(row, columns))
-      return {
-        columns, rows,
-        ...(typeof result.rowsAffected === 'number' ? { affectedRows: result.rowsAffected } : {}),
-        hasMore, continuation: false,
-      }
+      return { results: [rowsOutcome(sql, columns, rows, hasMore)] }
     } catch (error) {
       if (error !== undefined) this.#markBrokenIfFatal(error)
       this.#syncAfterError()
@@ -357,13 +382,28 @@ export class OracleSession implements DriverSession {
     })()
   }
 
-  async #begin(signal: AbortSignal): Promise<void> {
+  /**
+   * Oracle has no `BEGIN` statement: `SET TRANSACTION` is the first statement of the transaction
+   * (a second one is ORA-01453), so a requested isolation level replaces the default READ WRITE
+   * statement instead of preceding it. A read-only transaction is serializable by definition, so
+   * READ ONLY (the connection's access mode or the `readOnly` option) also satisfies that request.
+   * Isolation levels Oracle lacks are refused as `transaction.managed` being unsupported.
+   */
+  async #begin(signal: AbortSignal, options?: TransactionBeginOptions): Promise<void> {
     this.#assertIdle('begin a transaction')
     if (this.#managed && this.#txActive) throw fault('protocol', 'DC-TX-ACTIVE', 'A managed transaction is already active on this session.')
     if (signal.aborted) throw cancelledFault()
+    const isolation = options?.isolation
+    const level = isolation === undefined ? undefined : ISOLATION_SQL[isolation]
+    if (isolation !== undefined && level === undefined) {
+      throw featureFault('transaction.managed', 'DC-ISOLATION-UNSUPPORTED', `Oracle has no isolation level "${isolation}": a transaction is read committed or serializable.`)
+    }
     this.#managed = true
     try {
-      const statement = this.#env.readOnly ? 'SET TRANSACTION READ ONLY' : 'SET TRANSACTION READ WRITE'
+      const readOnly = this.#env.readOnly || options?.readOnly === true
+      const statement = readOnly ? 'SET TRANSACTION READ ONLY'
+        : level !== undefined ? `SET TRANSACTION ISOLATION LEVEL ${level}`
+          : 'SET TRANSACTION READ WRITE'
       try {
         await this.#internalQuery(statement, [], signal)
       } catch (error) {

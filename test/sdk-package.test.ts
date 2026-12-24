@@ -28,49 +28,67 @@ function run(command: string, args: readonly string[], cwd: string): string {
 }
 
 const CONSUMER_SOURCE = `
-import { driverId, productId, type ColumnMetadata, type DriverManifest, type ProductManifest } from '@dsh-data-center/driver-sdk/wire'
+import { driverId, productId, type ColumnMetadata, type DriverManifest, type ProductManifest, type TransactionStatus } from '@dsh-data-center/driver-sdk/wire'
 import {
   validateManifest, type ConnectRequest, type DialectRuntime, type DriverContribution, type DriverError, type DriverSession,
-  type DriverSessionFacets, type ExecuteRequest, type ProbeResult, type ProductRuntime, type StatementOutcome, type ValueCodec,
+  type DriverSessionFacets, type ExecuteRequest, type ProbeResult, type ProductRuntime, type StatementOutcome, type TransactionFacet, type ValueCodec,
 } from '@dsh-data-center/driver-sdk/runtime'
 import { splitSqlBoundaries } from '@dsh-data-center/driver-sdk/sql'
 
 const authoring: ProductManifest['authoring'] = {
-  version: 1, editorLanguageId: 'plain', identifierQuote: '"', stringQuote: "'", stringEscape: 'standard',
-  lineComments: ['--'], blockComments: [{ start: '/*', end: '*/' }], supportsDollarQuote: false,
-  statementCategories: { SELECT: 'read' }, keywords: ['SELECT'],
-  literals: { booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text' },
+  version: 2, editorLanguageId: 'plain', identifierQuote: '"', stringQuote: "'", extraStringQuotes: [], stringEscape: 'standard', escapeStringPrefixes: [],
+  lineComments: ['--'], lineCommentRequiresWhitespace: false, blockComments: [{ start: '/*', end: '*/', nested: false }], executableComments: [],
+  supportsDollarQuote: false, batchTerminator: '', blockOpeners: ['BEGIN', 'CASE', 'LOOP', 'IF'],
+  statementCategories: { SELECT: 'read' }, lockingReadPatterns: [], writingReadPatterns: [], implicitCommitKeywords: [], keywords: ['SELECT'],
+  literals: { booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text', timestampLiteral: 'bare', timestamptzLiteral: 'bare', intervalLiteral: 'unit-text', jsonLiteral: 'text' },
 }
 const product: ProductManifest = {
   id: productId('sdk-fixture'), label: 'SDK Fixture', namespaces: [], fields: [], secretSlots: [], authoring,
-  features: { 'query.execute': { available: true }, 'query.cancel': { available: true } },
+  features: {
+    'query.execute': { available: true }, 'query.cancel': { available: true },
+    'transaction.managed': { available: true, limits: { isolations: ['read-committed'], savepoints: false, readOnlyBegin: false } },
+  },
 }
 export const manifest: DriverManifest = {
-  apiVersion: 2, id: driverId('sdk-fixture'), version: '1.0.0', label: 'SDK Fixture', products: [product],
+  apiVersion: 3, id: driverId('sdk-fixture'), version: '1.0.0', label: 'SDK Fixture', products: [product],
 }
 const column: ColumnMetadata = {
   name: 'n', ordinal: 0, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false,
-}
-class FixtureSession implements DriverSession {
-  readonly facets: DriverSessionFacets = {}
-  async probe(_signal: AbortSignal): Promise<ProbeResult> {
-    return {
-      serverVersion: '1.0.0',
-      features: { 'query.execute': { state: 'supported' }, 'query.cancel': { state: 'supported' } },
-      facts: { readOnlyEnforcement: 'policy-only', stringEscapes: 'standard' },
-    }
-  }
-  async execute(_request: ExecuteRequest): Promise<StatementOutcome> {
-    return { columns: [column], rows: [[{ kind: 'int64', value: '1' }]], hasMore: false, continuation: false }
-  }
-  async cancel(): Promise<void> { /* nothing to stop */ }
-  async close(): Promise<void> { /* nothing to close */ }
 }
 const dialect: DialectRuntime = {
   quoteIdentifier: (name) => '"' + name.replaceAll('"', '""') + '"',
   qualify: (ref) => [...ref.namespace, ref.name].join('.'),
   placeholder: (index) => '$' + String(index + 1),
-  literal: (value) => (value.kind === 'text' ? "'" + value.value.replaceAll("'", "''") + "'" : 'NULL'),
+  literal: (value) => (value.kind === 'text' ? "'" + value.value.replaceAll("'", "''") + "'" : value.kind === 'null' ? 'NULL' : undefined),
+}
+class FixtureSession implements DriverSession {
+  readonly dialect = dialect
+  readonly facets: DriverSessionFacets
+  #open = false
+  constructor() {
+    const transaction: TransactionFacet = {
+      begin: async () => { this.#open = true },
+      commit: async () => { this.#open = false; return { commandTag: 'COMMIT' } },
+      rollback: async () => { this.#open = false },
+      status: async (): Promise<TransactionStatus> => ({ open: this.#open, aborted: false }),
+    }
+    this.facets = { transaction }
+  }
+  async probe(_signal: AbortSignal): Promise<ProbeResult> {
+    return {
+      serverVersion: '1.0.0',
+      features: {
+        'query.execute': { state: 'supported' }, 'query.cancel': { state: 'supported' },
+        'transaction.managed': { state: 'supported', limits: { isolations: ['read-committed'], savepoints: false, readOnlyBegin: false } },
+      },
+      facts: { readOnlyEnforcement: 'policy-only', stringEscapes: 'standard' },
+    }
+  }
+  async execute(_request: ExecuteRequest): Promise<StatementOutcome> {
+    return { results: [{ kind: 'rows', columns: [column], rows: [[{ kind: 'int64', value: '1' }]], hasMore: false, commandTag: 'SELECT 1', warnings: [] }] }
+  }
+  async cancel(): Promise<void> { /* nothing to stop */ }
+  async close(): Promise<void> { /* nothing to close */ }
 }
 const valueCodec: ValueCodec = {
   decode: () => ({ kind: 'null' }),
@@ -79,7 +97,7 @@ const valueCodec: ValueCodec = {
 const runtime: ProductRuntime = {
   validateConnection: async () => [],
   connect: async (_request: ConnectRequest): Promise<DriverSession> => new FixtureSession(),
-  dialect, valueCodec,
+  valueCodec,
   classifyError: (error: unknown): DriverError => ({ kind: 'unknown', message: error instanceof Error ? error.message : String(error), retryable: false }),
 }
 export const contribution: DriverContribution = { manifest, load: async () => runtime }
@@ -153,10 +171,10 @@ test('packed SDK: empty-directory install registers a DriverPack, typechecks and
     const output = run(process.execPath, ['run.mjs'], consumer).trim().split('\n').at(-1) ?? ''
     const summary = JSON.parse(output) as { registered: number; apiVersion: number; statements: number; products: string[]; features: string[] }
     assert.equal(summary.registered, 1)
-    assert.equal(summary.apiVersion, 2)
+    assert.equal(summary.apiVersion, 3)
     assert.equal(summary.statements, 2, 'the published SQL scanner runs from the installed tarball')
     assert.deepEqual(summary.products, ['sdk-fixture'])
-    assert.deepEqual(summary.features, ['query.execute:present:true', 'query.cancel:present:false'])
+    assert.deepEqual(summary.features, ['query.execute:present:true', 'query.cancel:present:false', 'transaction.managed:present:true'])
   } finally {
     rmSync(workspace, { recursive: true, force: true })
   }

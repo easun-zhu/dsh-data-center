@@ -6,13 +6,17 @@
  * Markdown / HTML / XML write the same tables the old in-page exporters did, one row at a time.
  */
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
-import { clipboardValue } from '@dsh-data-center/driver-sdk/cells'
+import { clipboardValue, parseJsonCell } from '@dsh-data-center/driver-sdk/cells'
 import type { ExportTaskRequest } from '../../shared/types.ts'
 import { DomainError } from '../errors.ts'
 
 export type ExportFormat = ExportTaskRequest['format']
 
-/** The dialect facts an INSERT export needs: identifier quoting and safely rendered literals. */
+/**
+ * The dialect facts an INSERT export needs: identifier quoting and safely rendered literals. A
+ * resolver defers the choice until the first row, so a task created before its run holds a lease can
+ * use the run's session-bound dialect.
+ */
 export interface ExportWriterDialect {
   readonly quoteIdentifier: (name: string) => string
   /** `undefined` when the value has no literal form; the INSERT writer then writes NULL and reports the column. */
@@ -43,7 +47,8 @@ export interface ExportWriter {
 
 export const DEFAULT_ROWS_PER_INSERT = 100
 
-export function createExportWriter(format: ExportFormat, dialect: ExportWriterDialect, options: ExportWriterOptions = {}): ExportWriter {
+export function createExportWriter(format: ExportFormat, source: ExportWriterDialect | (() => ExportWriterDialect), options: ExportWriterOptions = {}): ExportWriter {
+  const d = (): ExportWriterDialect => typeof source === 'function' ? source() : source
   switch (format) {
     case 'csv':
       return {
@@ -101,12 +106,11 @@ export function createExportWriter(format: ExportFormat, dialect: ExportWriterDi
       if (table === undefined || table === '') throw new DomainError('database/bad-request', 'An INSERT export needs the target table name.')
       const targetParts = table.split('.').map((part) => part.trim())
       const rowsPerStatement = Math.max(1, Math.min(1000, Math.trunc(options.rowsPerInsert ?? DEFAULT_ROWS_PER_INSERT)))
-      const target = targetParts.some((part) => part === '') ? undefined : `INSERT INTO ${targetParts.map((part) => dialect.quoteIdentifier(part)).join('.')}`
       // The writer is created just before TaskCenter enters its guarded work block. Surface a bad target
       // on first use so it is recorded as a failed task and the task slot is released normally.
       const targetSql = (): string => {
-        if (target === undefined) throw new DomainError('database/bad-request', 'An INSERT export target table must not contain empty identifier parts.')
-        return target
+        if (targetParts.some((part) => part === '')) throw new DomainError('database/bad-request', 'An INSERT export target table must not contain empty identifier parts.')
+        return `INSERT INTO ${targetParts.map((part) => d().quoteIdentifier(part)).join('.')}`
       }
       // A value the dialect cannot render (opaque type, truncated LOB, a special float the product has
       // no literal for) is written as NULL and counted per column; the tail lists every affected column.
@@ -116,6 +120,7 @@ export function createExportWriter(format: ExportFormat, dialect: ExportWriterDi
         head: (columns) => { targetSql(); return `-- ${rowsPerStatement} row(s) per statement\n` },
         row: (row, columns, rowIndex) => {
           const insertTarget = targetSql()
+          const dialect = d()
           const inStatement = rowIndex % rowsPerStatement
           const prefix = inStatement === 0 ? `${insertTarget} (${columns.map((column) => dialect.quoteIdentifier(column.name)).join(', ')}) VALUES\n` : ',\n'
           const values = row.map((cell, index) => {
@@ -182,10 +187,12 @@ function statementLine(statement: string | undefined): string {
   return first.length > 120 ? `${first.slice(0, 119)}…` : first
 }
 
+/** A JSON cell as a value for JSON-family exports: parsed when the text is valid, kept as text otherwise. */
 function jsonValue(cell: CellValue): unknown {
   switch (cell.kind) {
     case 'null': return null
-    case 'bool': case 'number': case 'int64': case 'decimal': case 'text': case 'temporal': case 'json': case 'float-special': return cell.value
+    case 'bool': case 'number': case 'int64': case 'decimal': case 'text': case 'temporal': case 'float-special': return cell.value
+    case 'json': { const parsed = parseJsonCell(cell); return parsed.ok ? parsed.value : cell.raw }
     case 'bytes': return clipboardValue(cell)
     case 'array': return cell.value.map(jsonValue)
     case 'opaque': return cell.display
@@ -200,7 +207,7 @@ function plainCell(cell: CellValue): string | number | boolean | null {
     case 'number': return Number.isFinite(cell.value) ? cell.value : String(cell.value)
     case 'float-special': case 'int64': case 'decimal': case 'text': case 'temporal': return cell.value
     case 'bytes': return clipboardValue(cell)
-    case 'json': return JSON.stringify(cell.value)
+    case 'json': return cell.raw
     case 'array': return JSON.stringify(cell.value.map(jsonValue))
     case 'opaque': return cell.display
   }
