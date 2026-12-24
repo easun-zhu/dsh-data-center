@@ -558,7 +558,7 @@ test('postgres catalog: metadata queries bind every namespace/name/search/limit 
   assert.deepEqual(calls.at(-1)!.values, ["o'brien"])
   assert.ok(!calls.at(-1)!.sql.includes("o'brien"))
   await assert.rejects(() => catalog.routineSource!({ namespace: ['pub"lic'], name: "weird'name" }, SIGNAL),
-    (error: unknown) => /not found/.test((error as DriverError).message))
+    (error: unknown) => /not found/.test((error as DriverError).message) && (error as DriverError).kind === 'not-found' && (error as DriverError).driverCode === 'DC_OBJECT_NOT_FOUND')
   assert.deepEqual(calls.at(-1)!.values, ['pub"lic', "weird'name", null])
   assert.ok(!calls.at(-1)!.sql.includes("weird'name"))
   const found = await catalog.search!('50%_\\', ['pub"lic'], 25, SIGNAL)

@@ -8,7 +8,8 @@ import type { EditBuildRequest, ProductManifest } from '@dsh-data-center/driver-
 import type {
   PostgresClientConfig, PostgresClientLike, PostgresCursorFactory, PostgresCursorLike, PostgresQueryConfig, PostgresQueryResult,
 } from '../../packages/driver-postgres/src/client.ts'
-import { createPostgresProductRuntime, parsePostgresOptions, sslOption } from '../../packages/driver-postgres/src/runtime.ts'
+import { createPostgresProductRuntime, parsePostgresOptions, sslOption, statementTimeoutMs } from '../../packages/driver-postgres/src/runtime.ts'
+import { classifyError } from '../../packages/driver-postgres/src/errors.ts'
 import { PostgresSession } from '../../packages/driver-postgres/src/session.ts'
 import { contribution } from '../../packages/driver-postgres/src/index.ts'
 import { postgresQueryTypes } from '../../packages/driver-postgres/src/codec.ts'
@@ -78,12 +79,13 @@ function fakeCursorFactory(client: FakeClient, log: string[] = []): PostgresCurs
 
 function makeSession(
   client: PostgresClientLike,
-  options: { pid?: number; access?: 'read-only' | 'read-write'; createCancelClient?: () => PostgresClientLike; createCursor?: PostgresCursorFactory } = {},
+  options: { pid?: number; access?: 'read-only' | 'read-write'; createCancelClient?: () => PostgresClientLike; createCursor?: PostgresCursorFactory; statementTimeoutMs?: number } = {},
 ): PostgresSession {
   return new PostgresSession({
     client, pid: options.pid ?? 42, access: options.access ?? 'read-write', defaultNamespace: ['public'],
     createCancelClient: options.createCancelClient ?? (() => { throw new Error('no cancel client expected') }),
     createCursor: options.createCursor ?? (client instanceof FakeClient ? fakeCursorFactory(client) : undefined),
+    ...(options.statementTimeoutMs === undefined ? {} : { statementTimeoutMs: options.statementTimeoutMs }),
   })
 }
 
@@ -535,7 +537,7 @@ test('postgres runtime connect: pg.Client config, PID query, read-only server se
   })
   assert.equal(clients[0]!.connectCalls, 1)
   assert.deepEqual(clients[0]!.queries.map((query) => query.text), [
-    'SELECT pg_backend_pid()', 'SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY', 'SET search_path TO "public"',
+    'SELECT pg_backend_pid()', 'SET statement_timeout = 1000', 'SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY', 'SET search_path TO "public"',
   ])
   assert.equal(clients[0]!.queries[0]!.rowMode, 'array')
   assert.equal(clients[0]!.queries[0]!.queryMode, 'extended')
@@ -549,7 +551,7 @@ test('postgres runtime connect: pg.Client config, PID query, read-only server se
     createClient: (config) => { const client = new FakeClient((query) => query.text === 'SELECT pg_backend_pid()' ? result([[77]]) : emptyResult()); rwClients.push(client); return client },
   })
   const rw = await rwRuntime.connect(connectRequest({ access: 'read-write', namespace: [], options: { host: 'h', port: 6543, user: 'u', database: 'd', ssl: 'disabled' } }))
-  assert.deepEqual(rwClients[0]!.queries.map((query) => query.text), ['SELECT pg_backend_pid()'])
+  assert.deepEqual(rwClients[0]!.queries.map((query) => query.text), ['SELECT pg_backend_pid()', 'SET statement_timeout = 1000'])
   assert.equal((rwClients[0] as unknown as { lastConfig?: unknown }).lastConfig, undefined)
   await rw.close()
 
@@ -559,16 +561,99 @@ test('postgres runtime connect: pg.Client config, PID query, read-only server se
     createClient: () => { const client = new FakeClient((query) => query.text === 'SELECT pg_backend_pid()' ? result([[79]]) : emptyResult()); nsClients.push(client); return client },
   })
   const ns = await nsRuntime.connect(connectRequest({ access: 'read-write', namespace: ['app "quoted"'] }))
-  assert.deepEqual(nsClients[0]!.queries.map((query) => query.text), ['SELECT pg_backend_pid()', 'SET search_path TO "app ""quoted"""'])
+  assert.deepEqual(nsClients[0]!.queries.map((query) => query.text), ['SELECT pg_backend_pid()', 'SET statement_timeout = 1000', 'SET search_path TO "app ""quoted"""'])
   await ns.close()
   const plainClients: FakeClient[] = []
   const plainRuntime = createPostgresProductRuntime({ createClient: () => { const client = new FakeClient((query) => query.text === 'SELECT pg_backend_pid()' ? result([[80]]) : emptyResult()); plainClients.push(client); return client } })
   const plain = await plainRuntime.connect(connectRequest({ access: 'read-write', namespace: [] }))
-  assert.deepEqual(plainClients[0]!.queries.map((query) => query.text), ['SELECT pg_backend_pid()'], 'no namespace: the server default search_path applies')
+  assert.deepEqual(plainClients[0]!.queries.map((query) => query.text), ['SELECT pg_backend_pid()', 'SET statement_timeout = 1000'], 'no namespace: the server default search_path applies')
   await plain.close()
   assert.deepEqual(sslOption('prefer'), { rejectUnauthorized: false })
   assert.equal(sslOption('disabled'), false)
   assert.equal(sslOption('require'), true)
+})
+
+test('postgres runtime: the server-side statement timeout follows timeouts.statementMs; a refused setting keeps the Host timer', async () => {
+  assert.equal(statementTimeoutMs(60_000), 60_000)
+  assert.equal(statementTimeoutMs(0), undefined)
+  assert.equal(statementTimeoutMs(-5), undefined)
+  assert.equal(statementTimeoutMs(Number.NaN), undefined)
+  assert.equal(statementTimeoutMs(3_000_000_000), undefined, 'statement_timeout is a signed 32-bit millisecond GUC')
+
+  const clients: FakeClient[] = []
+  const runtime = createPostgresProductRuntime({
+    createClient: () => { const client = new FakeClient((query) => query.text === 'SELECT pg_backend_pid()' ? result([[7]]) : emptyResult()); clients.push(client); return client },
+  })
+  const bounded = await runtime.connect(connectRequest({ access: 'read-write', namespace: [], timeouts: { connectMs: 1000, statementMs: 60_000 } }))
+  try {
+    assert.deepEqual(clients[0]!.queries.map((query) => query.text), ['SELECT pg_backend_pid()', 'SET statement_timeout = 60000'])
+    assert.equal((await bounded.probe(SIGNAL)).facts.statementTimeout, 'server')
+  } finally { await bounded.close() }
+  const unbounded = await runtime.connect(connectRequest({ access: 'read-write', namespace: [], timeouts: { connectMs: 1000, statementMs: 0 } }))
+  try {
+    assert.deepEqual(clients[1]!.queries.map((query) => query.text), ['SELECT pg_backend_pid()'], '0 disables the bound: the Host timer is the only one')
+    assert.equal((await unbounded.probe(SIGNAL)).facts.statementTimeout, 'host')
+  } finally { await unbounded.close() }
+
+  // A server that refuses the setting (an old proxy, a restricted role) still connects; only the bound is lost.
+  const refusing = createPostgresProductRuntime({
+    createClient: () => new FakeClient((query) => {
+      if (query.text === 'SELECT pg_backend_pid()') return result([[8]])
+      if (query.text.startsWith('SET statement_timeout')) throw Object.assign(new Error('permission denied to set parameter "statement_timeout"'), { code: '42501' })
+      return emptyResult()
+    }),
+  })
+  const refused = await refusing.connect(connectRequest())
+  try {
+    assert.equal((await refused.probe(SIGNAL)).facts.statementTimeout, 'host')
+  } finally { await refused.close() }
+
+  // 57014 is the user's cancel, or the server enforcing statement_timeout / lock_timeout.
+  assert.equal(classifyError(Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' })).kind, 'timeout')
+  assert.equal(classifyError(Object.assign(new Error('canceling statement due to lock timeout'), { code: '57014' })).kind, 'timeout')
+  const user = classifyError(Object.assign(new Error('canceling statement due to user request'), { code: '57014' }))
+  assert.equal(user.kind, 'cancelled')
+  assert.equal(user.retryable, false)
+  assert.equal(statementTimeoutMs(2_147_483_647), 2_147_483_647)
+})
+
+test('postgres session: a portal that stays open lifts statement_timeout and the bound returns when the portal closes', async () => {
+  const client = new FakeClient((query) => (query.text === 'SELECT g FROM series' ? result([[1], [2], [3], [4], [5]], [{ name: 'g', dataTypeID: 23 }]) : emptyResult()))
+  const log: string[] = []
+  const session = makeSession(client, { createCursor: fakeCursorFactory(client, log), statementTimeoutMs: 1000 })
+  const sets = (): string[] => client.queries.map((query) => query.text).filter((text) => text.startsWith('SET statement_timeout'))
+  assert.equal((await session.probe(SIGNAL)).facts.statementTimeout, 'server')
+
+  // Continuable read with more pages: lifted before the portal opens, untouched while it stays open.
+  const first = await session.execute(executeRequest('SELECT g FROM series', { maxRows: 2 }))
+  assert.equal(first.continuation, true)
+  assert.deepEqual(sets(), ['SET statement_timeout = 0'])
+  assert.equal(client.queries[client.queries.length - 2]?.text, 'SET statement_timeout = 0', 'the lift precedes the portal on the wire')
+  assert.equal(client.queries[client.queries.length - 1]?.text, 'SELECT g FROM series')
+  assert.equal((await session.facets.continuation!.fetch({ maxRows: 2, fetchSize: 2, signal: SIGNAL })).hasMore, true)
+  assert.deepEqual(sets(), ['SET statement_timeout = 0'], 'no housekeeping while the portal is open (the client is busy behind it)')
+  assert.equal((await session.facets.continuation!.fetch({ maxRows: 2, fetchSize: 2, signal: SIGNAL })).hasMore, false)
+  assert.deepEqual(sets(), ['SET statement_timeout = 0', 'SET statement_timeout = 1000'], 'the bound returns once the portal is exhausted')
+
+  // A new statement closes the previous portal first and restores the bound before it runs.
+  assert.equal((await session.execute(executeRequest('SELECT g FROM series', { maxRows: 2 }))).continuation, true)
+  assert.deepEqual(sets(), ['SET statement_timeout = 0', 'SET statement_timeout = 1000', 'SET statement_timeout = 0'])
+  assert.equal((await session.execute(executeRequest('SELECT 1 AS n', { continuable: false }))).hasMore, false)
+  assert.deepEqual(sets(), ['SET statement_timeout = 0', 'SET statement_timeout = 1000', 'SET statement_timeout = 0', 'SET statement_timeout = 1000'])
+  assert.deepEqual(client.queries.slice(-2).map((query) => query.text), ['SET statement_timeout = 1000', 'SELECT 1 AS n'])
+
+  // A single-page continuable read and a non-continuable read: the former lifts and restores at once, the latter never lifts.
+  const before = sets().length
+  await session.execute(executeRequest('SELECT g FROM series', { maxRows: 10 }))
+  assert.deepEqual(sets().slice(before), ['SET statement_timeout = 0', 'SET statement_timeout = 1000'])
+  await session.execute(executeRequest('SELECT g FROM series', { maxRows: 2, continuable: false }))
+  assert.equal(sets().length, before + 2, 'a non-continuable read is bounded on the server and needs no lift')
+  // Without a server bound (statementMs 0 or refused) nothing is issued.
+  const plain = new FakeClient((query) => (query.text === 'SELECT g FROM series' ? result([[1], [2], [3]], [{ name: 'g', dataTypeID: 23 }]) : emptyResult()))
+  const plainSession = makeSession(plain)
+  assert.equal((await plainSession.execute(executeRequest('SELECT g FROM series', { maxRows: 2 }))).continuation, true)
+  assert.equal((await plainSession.probe(SIGNAL)).facts.statementTimeout, 'host')
+  assert.deepEqual(plain.queries.map((query) => query.text).filter((text) => text.startsWith('SET statement_timeout')), [])
 })
 
 test('postgres runtime: option validation, defaults, connect timeout and pre-aborted signal', async () => {

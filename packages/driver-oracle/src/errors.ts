@@ -66,7 +66,8 @@ export function classifyOracleError(error: unknown): DriverError {
   if (/PLS-00201\b|must be declared/i.test(message)) return make('unsupported')
   if (/^NJS-5\d\d\b/.test(code ?? '') || /^NJS-5\d\d\b/.test(message)) return make('disconnect')
   if (/not connected|connection.*(?:closed|lost|reset)|end-of-file on communication channel/i.test(message)) return make('disconnect')
-  if ((code ?? '') !== '' && /^NJS-/i.test(code ?? '') && /timeout/i.test(message)) return make('timeout')
+  // NJS-123: the connection's own call timeout expired (the Host asked for it through timeouts.statementMs).
+  if ((code ?? '') !== '' && /^NJS-/i.test(code ?? '') && /timeout/i.test(message)) return make('timeout', true)
   return make('unknown')
 }
 

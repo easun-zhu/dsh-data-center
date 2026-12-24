@@ -33,7 +33,7 @@ function relationKind(relkind: string): ObjectKind {
 }
 function notFound(ref: ObjectRef, schema: string | undefined): DriverError {
   const label = `${schema !== undefined && schema !== '' ? `${schema}.` : ''}${ref.name}`
-  return makeDriverError('unknown', `The relation "${label}" was not found, or the account cannot see it.`, { driverCode: 'DC_OBJECT_NOT_FOUND' })
+  return makeDriverError('not-found', `The relation "${label}" was not found, or the account cannot see it.`, { driverCode: 'DC_OBJECT_NOT_FOUND' })
 }
 
 interface RelationHead { readonly oid: number; readonly relkind: string; readonly comment: string; readonly schema: string; readonly name: string }
@@ -229,7 +229,7 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
     )).rows
     const row = rows[0]
     if (row === undefined) {
-      throw makeDriverError('unknown', `The routine "${ref.name}" was not found, or the account cannot see it.`, { driverCode: 'DC_OBJECT_NOT_FOUND' })
+      throw makeDriverError('not-found', `The routine "${ref.name}" was not found, or the account cannot see it.`, { driverCode: 'DC_OBJECT_NOT_FOUND' })
     }
     const kind = String(row[1] ?? '') === 'p' ? 'procedure' as const : 'function' as const
     return {

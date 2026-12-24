@@ -415,7 +415,7 @@ function contractSession(product: ProductManifest, version: string): DriverSessi
     query: async (options: { sql: string; rowsAsArray?: boolean }) => respond(options),
   }
   return new MysqlSession(fake as never, {
-    host: 'localhost', port: 3306, user: 'root', tls: 'disabled', connectTimeout: 1000, readOnly: false,
+    host: 'localhost', port: 3306, user: 'root', tls: 'disabled', connectTimeout: 1000, statementMs: 0, readOnly: false,
   }, MYSQL_PROFILES[product.id as keyof typeof MYSQL_PROFILES], {} as never)
 }
 

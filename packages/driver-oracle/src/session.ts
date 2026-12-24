@@ -21,6 +21,8 @@ export interface OracleSessionEnvironment {
   readonly defaultSchema: string
   readonly readOnly: boolean
   readonly selfSid?: number
+  /** Whether node-oracledb's `callTimeout` took effect at connect; the Host's timer remains either way. */
+  readonly statementTimeout?: 'server' | 'host'
 }
 
 const IMPLICIT_COMMIT = new Set(['CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'RENAME', 'GRANT', 'REVOKE', 'ANALYZE', 'AUDIT', 'COMMENT', 'PURGE'])
@@ -418,7 +420,7 @@ export class OracleSession implements DriverSession {
     if (product === undefined) throw fault('protocol', 'DC-PRODUCT-MISMATCH', `No manifest product matches profile "${profile.id}".`)
     return {
       serverVersion, features: deriveFeatureStates(product, overrides),
-      facts: { readOnlyEnforcement: 'policy-only', stringEscapes: 'standard', thin: true, cancelMode: 'protocol' },
+      facts: { readOnlyEnforcement: 'policy-only', stringEscapes: 'standard', thin: true, cancelMode: 'protocol', statementTimeout: this.#env.statementTimeout ?? 'host' },
     }
   }
 

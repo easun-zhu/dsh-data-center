@@ -21,7 +21,7 @@ import type { MysqlConnectConfig } from './config.ts'
 import { declaredFeatures } from './manifest.ts'
 import type { MysqlProductProfile } from './profiles.ts'
 import { isPaginateCandidate, isTruthyFlag, mysqlTransactionEffect, paginateRead } from './sql.ts'
-import { planOutcomeFromText } from './planner.ts'
+import { planOutcomeFromAnalyzeText, planOutcomeFromText } from './planner.ts'
 
 type ObjectRow = Record<string, unknown>
 type RawResult = readonly [unknown, readonly FieldLike[] | undefined]
@@ -207,6 +207,7 @@ export class MysqlSession {
   #manualInTransaction = false
   #inTransactionProbe: 'unknown' | 'server' | 'unavailable' = 'unknown'
   #readOnlyVerified = false
+  #statementTimeout: 'server' | 'host' = 'host'
   #routinesAvailable: boolean | undefined
   readonly #createSecondary: (options: ConnectionOptions) => Promise<MysqlConnection>
 
@@ -278,6 +279,7 @@ export class MysqlSession {
 
   async initialize(signal: AbortSignal): Promise<void> {
     if (this.#config.readOnly) await this.#establishReadOnly(signal)
+    await this.#applyStatementTimeout(signal)
   }
 
   /** What the last `cancel()` did; `already-finished` means the target statement had ended before the kill was issued. */
@@ -560,6 +562,26 @@ export class MysqlSession {
     }
   }
 
+  /**
+   * Bounds SELECT statements on the server itself from `timeouts.statementMs`, so a statement ends even
+   * when the KILL QUERY path is slow (the killer has to dial first). A server without the variable
+   * (MariaDB, 5.7 before 5.7.8) or without the privilege keeps the Host's timer as the only bound; the
+   * refusal is not a connection problem.
+   */
+  async #applyStatementTimeout(signal?: AbortSignal): Promise<void> {
+    if (this.#profile.statementTimeout !== 'max_execution_time') return
+    const ms = this.#config.statementMs
+    // max_execution_time is an unsigned 32-bit millisecond value; DML, DDL and calls are not covered by it.
+    if (!(ms > 0) || ms > 4_294_967_295) return
+    try {
+      await this.#command(`SET SESSION max_execution_time = ${ms}`, undefined, signal)
+      this.#statementTimeout = 'server'
+    } catch (error) {
+      if (signal?.aborted === true || isDriverError(error) || isConnectionFatal(error)) throw error
+      this.#statementTimeout = 'host'
+    }
+  }
+
   async probe(signal: AbortSignal): Promise<ProbeResult> {
     this.#assertOpen()
     const versionRows = await this.#rows('SELECT VERSION() AS version', undefined, signal)
@@ -638,7 +660,7 @@ export class MysqlSession {
     const features = deriveFeatureStates({ features: declaredFeatures() }, {
       'catalog.routines': routines, 'planner.estimated': estimated, 'planner.analyze': analyze,
     })
-    return { serverVersion, features, facts: { readOnlyEnforcement, stringEscapes } }
+    return { serverVersion, features, facts: { readOnlyEnforcement, stringEscapes, statementTimeout: this.#statementTimeout } }
   }
 
   #databaseFor(namespace: readonly string[]): string {
@@ -685,7 +707,7 @@ export class MysqlSession {
     )
     const head = headRows[0]
     if (head === undefined) {
-      throw new DriverFault('unknown', `Table "${name}" was not found in database "${database}", or the account cannot see it.`, { driverCode: 'DC_OBJECT_NOT_FOUND' })
+      throw new DriverFault('not-found', `Table "${name}" was not found in database "${database}", or the account cannot see it.`, { driverCode: 'DC_OBJECT_NOT_FOUND' })
     }
     const kind = objectKindOf(String(head.type ?? ''))
     const columnRows = await this.#rows(
@@ -746,7 +768,7 @@ export class MysqlSession {
       'SELECT TABLE_TYPE AS type FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?', [database, ref.name], signal,
     )
     if (typeRows[0] === undefined) {
-      throw new DriverFault('unknown', `Table "${ref.name}" was not found in database "${database}", or the account cannot see it.`, { driverCode: 'DC_OBJECT_NOT_FOUND' })
+      throw new DriverFault('not-found', `Table "${ref.name}" was not found in database "${database}", or the account cannot see it.`, { driverCode: 'DC_OBJECT_NOT_FOUND' })
     }
     const view = ref.kind === 'view' || String(typeRows[0]!.type ?? '').toUpperCase().includes('VIEW')
     const rows = await this.#rows(
@@ -849,7 +871,7 @@ export class MysqlSession {
     this.#assertOpen()
     if (analyze) {
       const text = await this.#planText(`EXPLAIN ANALYZE ${sql}`, signal)
-      return { format: 'text', text }
+      return planOutcomeFromAnalyzeText(text)
     }
     try {
       return planOutcomeFromText(await this.#planText(`EXPLAIN FORMAT=JSON ${sql}`, signal))

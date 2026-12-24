@@ -12,6 +12,12 @@ export interface MysqlProductProfile {
   readonly analyzeGate:
     | { readonly kind: 'version'; readonly minimum: readonly [number, number, number] }
     | { readonly kind: 'probe' }
+  /**
+   * How the pack bounds a statement on the server from `timeouts.statementMs`. MySQL's
+   * `max_execution_time` (milliseconds) covers top-level SELECT statements only; OceanBase's timeout
+   * variables are not verified against a live tenant, so there the Host's own timer is the only bound.
+   */
+  readonly statementTimeout: 'max_execution_time' | 'none'
 }
 
 export const MYSQL_PRODUCT_IDS: readonly MysqlProductId[] = Object.freeze(['mysql', 'oceanbase-mysql'])
@@ -23,6 +29,7 @@ export const MYSQL_PROFILES: Readonly<Record<MysqlProductId, MysqlProductProfile
     description: 'MySQL（5.7 / 8.x）数据库连接。',
     defaultOptions: { port: 3306, tls: 'prefer' },
     analyzeGate: { kind: 'version', minimum: [8, 0, 18] },
+    statementTimeout: 'max_execution_time',
   },
   'oceanbase-mysql': {
     productId: 'oceanbase-mysql',
@@ -30,6 +37,7 @@ export const MYSQL_PROFILES: Readonly<Record<MysqlProductId, MysqlProductProfile
     description: 'OceanBase 数据库 MySQL 兼容模式（经 MySQL 协议连接；部分版本不支持的探测项会在能力探测时降级）。',
     defaultOptions: { port: 3306, tls: 'prefer' },
     analyzeGate: { kind: 'probe' },
+    statementTimeout: 'none',
   },
 })
 

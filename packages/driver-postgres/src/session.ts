@@ -27,6 +27,12 @@ export interface PostgresSessionOptions {
   readonly defaultNamespace?: readonly string[]
   readonly createCancelClient: () => PostgresClientLike
   readonly cancelTimeoutMs?: number
+  /**
+   * The server-side statement bound that took effect at connect (`SET statement_timeout`, milliseconds).
+   * The Host's timer remains either way; a portal that stays open across pages lifts the bound (see
+   * `#liftStatementTimeout`) because the server's timer keeps running while a portal is suspended.
+   */
+  readonly statementTimeoutMs?: number
   /** Test seam: replaces pg-cursor; production always uses the portal implementation. */
   readonly createCursor?: PostgresCursorFactory
 }
@@ -80,6 +86,9 @@ export class PostgresSession implements DriverSession {
   readonly #defaultNamespace: readonly string[]
   readonly #createCancelClient: () => PostgresClientLike
   readonly #cancelTimeoutMs: number
+  readonly #statementTimeoutMs: number | undefined
+  /** True while a continuable portal is open and `statement_timeout` is lifted to 0 for it. */
+  #statementTimeoutLifted = false
   readonly #createCursor: PostgresCursorFactory
   #closed = false
   #closePromise: Promise<void> | undefined
@@ -100,6 +109,7 @@ export class PostgresSession implements DriverSession {
     this.#defaultNamespace = options.defaultNamespace === undefined ? [] : [...options.defaultNamespace]
     this.#createCancelClient = options.createCancelClient
     this.#cancelTimeoutMs = options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS
+    this.#statementTimeoutMs = options.statementTimeoutMs
     this.#createCursor = options.createCursor ?? createPgCursor
     this.continuation = {
       fetch: (request) => this.#fetchContinuation(request),
@@ -178,6 +188,35 @@ export class PostgresSession implements DriverSession {
     return rows.map((row) => columns.map((column, index) => decodeCell(row[index], column)))
   }
 
+  /** Housekeeping SET; the Host's timer bounds the statement either way, so only a dead session propagates. */
+  async #setStatementTimeout(ms: number): Promise<void> {
+    try {
+      await this.#rawQuery(`SET statement_timeout = ${ms}`)
+    } catch (error) {
+      const kind = classifyError(error).kind
+      if (kind === 'disconnect' || kind === 'protocol' || kind === 'cancelled' || kind === 'timeout') throw error
+    }
+  }
+
+  /**
+   * A portal that stays open across pages (the workbench's "next page", a streamed export) must not be
+   * bounded by statement_timeout: the server's timer keeps running while the portal is suspended, so a
+   * page read after the bound would fail. The bound is lifted before the portal opens and restored when it
+   * closes; non-cursor statements (DML, DDL, EXPLAIN, catalog reads) keep the bound with no extra round trip.
+   */
+  async #liftStatementTimeout(signal: AbortSignal): Promise<void> {
+    if (this.#statementTimeoutMs === undefined || this.#statementTimeoutLifted) return
+    await this.#setStatementTimeout(0)
+    this.#statementTimeoutLifted = true
+  }
+
+  async #restoreStatementTimeout(): Promise<void> {
+    if (!this.#statementTimeoutLifted) return
+    this.#statementTimeoutLifted = false
+    const ms = this.#statementTimeoutMs
+    if (ms !== undefined) await this.#setStatementTimeout(ms)
+  }
+
   async #rawQuery(text: string, values: readonly unknown[] = [], signal?: AbortSignal): Promise<PostgresQueryResult> {
     this.#assertUsable()
     // A suspended portal is the pg client's active query: another client.query() would sit in its
@@ -233,6 +272,7 @@ export class PostgresSession implements DriverSession {
       await state.cursor.close()
     } finally {
       this.#refreshTransaction()
+      await this.#restoreStatementTimeout()
     }
   }
 
@@ -266,12 +306,14 @@ export class PostgresSession implements DriverSession {
    * skip/duplicate rows when the data changes. maxRows+1 is the look-ahead that detects hasMore.
    */
   async #executeCursor(sql: string, values: readonly unknown[], maxRows: number, continuable: boolean, signal: AbortSignal): Promise<StatementOutcome> {
+    if (continuable) await this.#liftStatementTimeout(signal)
     const cursor = this.#createCursor(this.#client, sql, values)
     let rawRows: unknown[][]
     try {
       rawRows = await this.#readCursor(cursor, sql, maxRows + 1, signal)
     } catch (error) {
       await cursor.close().catch(() => undefined)
+      await this.#restoreStatementTimeout()
       this.#settleTransaction(sql, false)
       throw error
     }
@@ -281,7 +323,7 @@ export class PostgresSession implements DriverSession {
     const rows = this.#decodeRows(rawRows.slice(0, maxRows), columns)
     if (!hasMore || !continuable) {
       // A single page (or a non-continuable request) must not leave the portal open on the wire.
-      try { await cursor.close() } finally { this.#refreshTransaction() }
+      try { await cursor.close() } finally { this.#refreshTransaction(); await this.#restoreStatementTimeout() }
       return { columns, rows, hasMore, continuation: false }
     }
     this.#cursor = { sql, limit: maxRows, columns, cursor, pending: rawRows[maxRows]! }
@@ -308,6 +350,7 @@ export class PostgresSession implements DriverSession {
         // A cancelled or failed fetch kills the portal with the statement; drop it either way.
         if (this.#cursor === state) this.#cursor = undefined
         await state.cursor.close().catch(() => undefined)
+        await this.#restoreStatementTimeout()
         this.#refreshTransaction()
         throw error
       }
@@ -318,7 +361,7 @@ export class PostgresSession implements DriverSession {
         state.pending = all[limit]!
       } else {
         if (this.#cursor === state) this.#cursor = undefined
-        try { await state.cursor.close() } finally { this.#refreshTransaction() }
+        try { await state.cursor.close() } finally { this.#refreshTransaction(); await this.#restoreStatementTimeout() }
       }
       return { rows: this.#decodeRows(page, state.columns), hasMore }
     } finally {
@@ -439,6 +482,7 @@ export class PostgresSession implements DriverSession {
     const facts: EffectiveCapabilities['facts'] = {
       readOnlyEnforcement,
       stringEscapes: standardConforming === 'on' ? 'standard' : standardConforming === 'off' ? 'backslash' : 'unknown',
+      statementTimeout: this.#statementTimeoutMs === undefined ? 'host' : 'server',
       serverVersion: shortVersion || 'unknown',
       ...(versionNumber === undefined ? {} : { serverVersionNum: versionNumber }),
       serverMajorVersion: major,

@@ -5,6 +5,7 @@ import type { MysqlConnectConfig } from '../../packages/driver-mysql/src/config.
 import { DriverFault } from '../../packages/driver-mysql/src/errors.ts'
 import { MYSQL_PROFILES } from '../../packages/driver-mysql/src/profiles.ts'
 import { MysqlSession } from '../../packages/driver-mysql/src/session.ts'
+import { isDriverError } from '@dsh-data-center/driver-sdk/runtime'
 
 interface ExecOptions { sql: string; values?: unknown[]; rowsAsArray?: boolean }
 type Responder = (options: ExecOptions) => [unknown, FieldLike[] | undefined] | Promise<[unknown, FieldLike[] | undefined]>
@@ -32,7 +33,7 @@ class FakeMysql {
 }
 
 const CONFIG: MysqlConnectConfig = {
-  host: 'localhost', port: 3306, user: 'root', tls: 'disabled', connectTimeout: 1000, readOnly: false,
+  host: 'localhost', port: 3306, user: 'root', tls: 'disabled', connectTimeout: 1000, statementMs: 0, readOnly: false,
 }
 
 function sessionWith(fake: FakeMysql, config: MysqlConnectConfig = CONFIG): MysqlSession {
@@ -86,6 +87,50 @@ test('session execute: SELECT is wrapped with LIMIT+1, capped, and continues by 
   await session.continuation!.close()
   await session.continuation!.close()
   await assert.rejects(session.continuation!.fetch({ maxRows: 2, fetchSize: 2, signal }), (error: unknown) => error instanceof DriverFault && error.kind === 'unsupported')
+})
+
+test('session initialize: MySQL bounds SELECT statements on the server from timeouts.statementMs; OceanBase and refusals keep the Host timer', async () => {
+  const signal = new AbortController().signal
+  const version = (fake: FakeMysql): FakeMysql => { fake.respond((options) => (options.sql.startsWith('SELECT VERSION()') ? [[{ version: '8.0.36' }], []] : [[], []])); return fake }
+
+  const bounded = version(new FakeMysql())
+  const session = new MysqlSession(bounded as never, { ...CONFIG, statementMs: 60_000 }, MYSQL_PROFILES.mysql, {} as never)
+  await session.initialize(signal)
+  assert.deepEqual(bounded.calls.map((call) => call.sql), ['SET SESSION max_execution_time = 60000'])
+  assert.equal((await session.probe(signal)).facts.statementTimeout, 'server')
+
+  // OceanBase's timeout variables are not verified against a live tenant: nothing is set there.
+  const oceanbase = version(new FakeMysql())
+  const obSession = new MysqlSession(oceanbase as never, { ...CONFIG, statementMs: 60_000 }, MYSQL_PROFILES['oceanbase-mysql'], {} as never)
+  await obSession.initialize(signal)
+  assert.deepEqual(oceanbase.calls, [])
+  assert.equal((await obSession.probe(signal)).facts.statementTimeout, 'host')
+
+  // 0 disables the bound; a value the unsigned 32-bit variable cannot hold is not attempted.
+  for (const statementMs of [0, 5_000_000_000]) {
+    const fake = new FakeMysql()
+    await new MysqlSession(fake as never, { ...CONFIG, statementMs }, MYSQL_PROFILES.mysql, {} as never).initialize(signal)
+    assert.deepEqual(fake.calls, [])
+  }
+
+  // MariaDB and 5.7 before 5.7.8 answer "unknown system variable": not a connection problem.
+  const refusing = version(new FakeMysql())
+  refusing.respond((options) => {
+    if (options.sql.startsWith('SET SESSION max_execution_time')) throw Object.assign(new Error("Unknown system variable 'max_execution_time'"), { errno: 1193, code: 'ER_UNKNOWN_SYSTEM_VARIABLE' })
+    return options.sql.startsWith('SELECT VERSION()') ? [[{ version: '5.7.44-log' }], []] : [[], []]
+  })
+  const refused = new MysqlSession(refusing as never, { ...CONFIG, statementMs: 60_000 }, MYSQL_PROFILES.mysql, {} as never)
+  await refused.initialize(signal)
+  assert.equal((await refused.probe(signal)).facts.statementTimeout, 'host')
+  assert.deepEqual(refusing.calls.map((call) => call.sql).filter((sql) => sql.startsWith('SET SESSION')), ['SET SESSION max_execution_time = 60000'])
+})
+
+test('session catalog: a missing object is a data error (not-found), never a session-level unknown', async () => {
+  const fake = new FakeMysql(() => [[], []])
+  await assert.rejects(
+    sessionWith(fake).catalog!.describe({ namespace: ['shop'], name: 'missing' }, new AbortController().signal),
+    (error: unknown) => isDriverError(error) && error.kind === 'not-found' && error.driverCode === 'DC_OBJECT_NOT_FOUND',
+  )
 })
 
 test('session execute: non-continuable reads cap rows but leave no cursor; non-SELECT and parameterised SQL run directly', async () => {

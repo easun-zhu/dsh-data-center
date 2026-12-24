@@ -44,7 +44,7 @@ export function unsupportedError(message: string, driverCode = 'DC_UNSUPPORTED')
 }
 
 export function objectNotFoundError(name: string): DriverFault {
-  return new DriverFault('unknown', `SQLite object "${name}" was not found.`, {
+  return new DriverFault('not-found', `SQLite object "${name}" was not found.`, {
     driverCode: 'SQLITE_NOTFOUND', retryable: false,
   })
 }

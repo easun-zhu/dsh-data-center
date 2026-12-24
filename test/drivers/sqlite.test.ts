@@ -11,7 +11,7 @@ import { createSqliteRuntime } from '../../packages/driver-sqlite/src/runtime.ts
 import { sqliteDialect } from '../../packages/driver-sqlite/src/dialect.ts'
 import { sqliteValueCodec } from '../../packages/driver-sqlite/src/values.ts'
 import { checkOutcome, runContractSuite } from '@dsh-data-center/driver-sdk/contract'
-import { validateManifest, type ConnectRequest, type DriverSession, type ExecuteRequest, type ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
+import { isDriverError, validateManifest, type ConnectRequest, type DriverSession, type ExecuteRequest, type ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import { driverId, driverManifestSchema, productId } from '@dsh-data-center/driver-sdk/wire'
 import type { SqliteSession } from '../../packages/driver-sqlite/src/session.ts'
 import { resolveRunnerScript } from '../../packages/driver-sqlite/src/runner-client.ts'
@@ -503,8 +503,11 @@ test('catalog browse, describe indexes/foreign keys/generated columns, ddl and b
 
     const ddl = await session.catalog.ddl({ namespace: ['main'], name: 'users' }, SIGNAL)
     assert.match(ddl, /^CREATE TABLE users/)
-    await assert.rejects(session.catalog.describe({ namespace: ['main'], name: 'missing_table' }, SIGNAL))
-    await assert.rejects(session.catalog.ddl({ namespace: ['main'], name: 'missing_table' }, SIGNAL))
+    // A missing object is a data error (not-found), never a session-level unknown that the Host treats as fatal.
+    await assert.rejects(session.catalog.describe({ namespace: ['main'], name: 'missing_table' }, SIGNAL),
+      (error: unknown) => isDriverError(error) && error.kind === 'not-found' && error.driverCode === 'SQLITE_NOTFOUND')
+    await assert.rejects(session.catalog.ddl({ namespace: ['main'], name: 'missing_table' }, SIGNAL),
+      (error: unknown) => isDriverError(error) && error.kind === 'not-found')
 
     const found = await session.catalog.search('user', ['main'], 10, SIGNAL)
     assert.ok(found.some((object) => object.name === 'users'))

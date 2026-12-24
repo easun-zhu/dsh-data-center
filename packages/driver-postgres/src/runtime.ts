@@ -82,6 +82,14 @@ function connectTimeoutError(connectMs: number): DriverFault {
   return makeDriverError('timeout', `Connecting to PostgreSQL timed out after ${connectMs} ms.`, { driverCode: 'DC_CONNECT_TIMEOUT', retryable: true })
 }
 
+/**
+ * The server-side statement bound from `timeouts.statementMs`. `statement_timeout` is a signed 32-bit
+ * millisecond GUC; a value it cannot hold (or 0 = disabled) leaves the Host's timer as the only bound.
+ */
+export function statementTimeoutMs(value: number | undefined): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 2_147_483_647 ? Math.trunc(value) : undefined
+}
+
 async function setupQuery(
   client: PostgresClientLike, text: string, values: readonly unknown[], signal: AbortSignal, deadline: number,
 ): Promise<PostgresQueryResult> {
@@ -132,6 +140,19 @@ export function createPostgresProductRuntime(deps: PostgresRuntimeDeps = {}): Pr
       const pidResult = await setupQuery(client, 'SELECT pg_backend_pid()', [], request.signal, deadline)
       const pid = Number(pidResult.rows[0]?.[0])
       if (!Number.isInteger(pid) || pid <= 0) throw makeDriverError('protocol', 'PostgreSQL did not return a backend PID.', { driverCode: 'DC_NO_BACKEND_PID', retryable: false })
+      // Bound every statement on the server itself: a statement then ends even when the cancel path (a second
+      // dial plus pg_cancel_backend) is slow or refused. A server that rejects the setting keeps the Host timer.
+      let boundedStatementMs: number | undefined
+      const statementMs = statementTimeoutMs(request.timeouts?.statementMs)
+      if (statementMs !== undefined) {
+        try {
+          await setupQuery(client, `SET statement_timeout = ${statementMs}`, [], request.signal, deadline)
+          boundedStatementMs = statementMs
+        } catch (error) {
+          const kind = classifyError(error).kind
+          if (request.signal.aborted || kind === 'cancelled' || kind === 'timeout' || kind === 'disconnect' || kind === 'protocol') throw error
+        }
+      }
       if (request.access === 'read-only') {
         await setupQuery(client, 'SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY', [], request.signal, deadline)
       }
@@ -146,6 +167,7 @@ export function createPostgresProductRuntime(deps: PostgresRuntimeDeps = {}): Pr
       return new PostgresSession({
         client, pid, access: request.access, defaultNamespace: request.namespace, createCancelClient,
         ...(deps.cancelTimeoutMs === undefined ? {} : { cancelTimeoutMs: deps.cancelTimeoutMs }),
+        ...(boundedStatementMs === undefined ? {} : { statementTimeoutMs: boundedStatementMs }),
       })
     } catch (error) {
       destroyClientStream(client)

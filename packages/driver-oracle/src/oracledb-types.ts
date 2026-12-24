@@ -37,6 +37,8 @@ export interface OraConnection {
   close(): Promise<void>
   break(): Promise<void>
   readonly transactionInProgress?: boolean
+  /** Milliseconds a single round trip may take; node-oracledb breaks the call and throws NJS-123 past it. */
+  callTimeout?: number
 }
 
 export interface OraGetConnectionOptions {

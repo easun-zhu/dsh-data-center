@@ -13,6 +13,15 @@ function connectTimeoutMs(value: number): number {
   return Number.isFinite(value) && value > 0 ? Math.max(1, Math.trunc(value)) : 15_000
 }
 
+/**
+ * The per-call bound from `timeouts.statementMs`, applied through node-oracledb's `callTimeout` (each
+ * round trip, so a cursor is bounded per batch). 0 or a non-positive value leaves the Host's timer as
+ * the only bound.
+ */
+function statementTimeoutMs(value: number | undefined): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : undefined
+}
+
 export interface OracleRuntimeDeps {
   /** Test seam: replaces `oracledb.getConnection`; never used in production code. */
   readonly getConnection?: OracleModule['getConnection']
@@ -103,6 +112,13 @@ function createRuntime(profile: OracleProfile, deps: OracleRuntimeDeps): Product
         throw error
       }
       try {
+        // Bound every round trip on the connection itself: a statement then ends (NJS-123, broken like a
+        // cancel) even if the Host's signal arrives late. A connection without the attribute keeps the Host timer.
+        let statementTimeout: 'server' | 'host' = 'host'
+        const statementMs = statementTimeoutMs(request.timeouts?.statementMs)
+        if (statementMs !== undefined) {
+          try { conn.callTimeout = statementMs; statementTimeout = 'server' } catch { /* not supported: the Host timer remains */ }
+        }
         const info = await setupConnection(conn, profile)
         if (request.signal.aborted) throw fault('cancelled', 'DC-CONNECT-CANCELLED', 'Connecting was cancelled.')
         const requestedNamespace = request.namespace[0]?.trim()
@@ -114,6 +130,7 @@ function createRuntime(profile: OracleProfile, deps: OracleRuntimeDeps): Product
         return new OracleSession(conn, {
           profile, config, defaultSchema, readOnly: request.access === 'read-only',
           ...(info.sid === undefined ? {} : { selfSid: info.sid }),
+          statementTimeout,
         })
       } catch (error) {
         await conn.close().catch(() => undefined)

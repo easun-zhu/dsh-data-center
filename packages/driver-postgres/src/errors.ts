@@ -31,8 +31,9 @@ export const cancelledError = (): DriverFault =>
 
 interface CodeMapping { readonly kind: DriverError['kind']; readonly retryable: boolean; readonly sqlState?: boolean }
 
-function codeMapping(code: string): CodeMapping | undefined {
-  if (code === '57014') return { kind: 'cancelled', retryable: false }
+function codeMapping(code: string, message: string): CodeMapping | undefined {
+  // 57014 (query_canceled) is the user's cancel, but also the server enforcing statement_timeout / lock_timeout.
+  if (code === '57014') return /statement timeout|lock timeout/i.test(message) ? { kind: 'timeout', retryable: true } : { kind: 'cancelled', retryable: false }
   if (code.startsWith('28')) return { kind: 'auth', retryable: false }
   if (code === '42501' || code === '25006') return { kind: 'permission', retryable: false }
   if (NOT_FOUND_SQLSTATES.has(code)) return { kind: 'not-found', retryable: false }
@@ -59,7 +60,7 @@ export function classifyError(error: unknown): DriverError {
   const code = rawCode !== undefined && rawCode !== '' ? rawCode : undefined
   const message = typeof shape.message === 'string' && shape.message !== '' ? shape.message : String(error)
   const name = typeof shape.name === 'string' ? shape.name : ''
-  const mapping = code === undefined ? undefined : codeMapping(code)
+  const mapping = code === undefined ? undefined : codeMapping(code, message)
   if (mapping !== undefined) {
     return makeDriverError(mapping.kind, message, {
       driverCode: code, ...(code !== undefined && isSqlState(code) ? { sqlState: code } : {}), retryable: mapping.retryable,

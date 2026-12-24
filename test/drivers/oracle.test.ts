@@ -195,6 +195,10 @@ test('error classification maps Oracle numbers to SDK kinds', () => {
   }
 for (const num of [900, 905, 906, 933, 934]) assert.equal(classifyOracleError(make(num)).kind, 'syntax')
 for (const num of [904, 2289]) assert.equal(classifyOracleError(make(num)).kind, 'not-found', `ORA-${String(num).padStart(5, '0')} is a missing object, not a dead session`)
+  // NJS-123: node-oracledb broke the call because the connection's own call timeout (timeouts.statementMs) expired.
+  const callTimeout = classifyOracleError({ code: 'NJS-123', message: 'NJS-123: call timeout of 1000 ms exceeded' })
+  assert.equal(callTimeout.kind, 'timeout')
+  assert.equal(callTimeout.retryable, true)
   const unknown = classifyOracleError({ message: 'something odd' })
   assert.equal(unknown.kind, 'unknown')
   assert.equal(unknown.retryable, false)
@@ -312,6 +316,7 @@ class FakeConnection implements OraConnection {
   calls: { sql: string; binds: unknown; options: OraExecuteOptions | undefined }[] = []
   handler: Handler = () => ({})
   transactionInProgress = false
+  callTimeout?: number
   breaks = 0
   commits = 0
   rolls = 0
@@ -669,10 +674,27 @@ test('oracle runtime connect: the target schema becomes CURRENT_SCHEMA of the se
   })
   const narrowed = await runtime.connect(request(['app "q"']))
   assert.ok(conns[0]!.calls.some((call) => call.sql === 'ALTER SESSION SET CURRENT_SCHEMA = "app ""q"""'), conns[0]!.calls.map((call) => call.sql).join(' | '))
+  // node-oracledb's callTimeout bounds every round trip on the connection itself: timeouts.statementMs in milliseconds.
+  assert.equal(conns[0]!.callTimeout, 1000)
+  assert.equal((await narrowed.probe(new AbortController().signal)).facts.statementTimeout, 'server')
   await narrowed.close()
   const plain = await runtime.connect(request([]))
   assert.equal(conns[1]!.calls.some((call) => call.sql.includes('CURRENT_SCHEMA') && call.sql.startsWith('ALTER')), false, 'no namespace: the login default schema applies')
   await plain.close()
+
+  // 0 leaves the Host's timer as the only bound; a connection without the attribute connects all the same.
+  const unbounded = await runtime.connect({ ...request([]), timeouts: { connectMs: 1000, statementMs: 0 } })
+  assert.equal(conns[2]!.callTimeout, undefined)
+  assert.equal((await unbounded.probe(new AbortController().signal)).facts.statementTimeout, 'host')
+  await unbounded.close()
+  const legacyConn = new FakeConnection()
+  Object.defineProperty(legacyConn, 'callTimeout', {
+    get: () => undefined,
+    set: () => { throw new Error('call timeouts are not supported on this connection') },
+  })
+  const legacy = createOracleRuntime('oracle', { getConnection: async () => legacyConn })
+  const legacySession = await legacy.connect(request([]))
+  try { assert.equal((await legacySession.probe(new AbortController().signal)).facts.statementTimeout, 'host') } finally { await legacySession.close() }
 })
 
 test('driver contract suite: both products honour their manifest and exercise the shared Oracle plan path', async () => {

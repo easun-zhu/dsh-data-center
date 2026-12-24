@@ -23,6 +23,8 @@ export interface MysqlConnectConfig {
   readonly database?: string
   readonly tls: TlsMode
   readonly connectTimeout: number
+  /** Server-side statement bound in milliseconds; 0 leaves the Host's timer as the only bound. */
+  readonly statementMs: number
   readonly readOnly: boolean
 }
 
@@ -69,8 +71,10 @@ export function resolveConnectConfig(request: Pick<ConnectRequest, 'options' | '
   const password = request.secrets?.password
   const connectMs = request.timeouts?.connectMs
   const connectTimeout = typeof connectMs === 'number' && Number.isFinite(connectMs) && connectMs > 0 ? Math.trunc(connectMs) : 10_000
+  const requestedStatementMs = request.timeouts?.statementMs
+  const statementMs = typeof requestedStatementMs === 'number' && Number.isFinite(requestedStatementMs) && requestedStatementMs > 0 ? Math.trunc(requestedStatementMs) : 0
   return {
-    host, port, user, tls, connectTimeout,
+    host, port, user, tls, connectTimeout, statementMs,
     readOnly: request.access === 'read-only',
     ...(typeof password === 'string' ? { password } : {}),
     ...(database === undefined ? {} : { database }),
