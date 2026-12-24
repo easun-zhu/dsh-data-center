@@ -222,7 +222,7 @@ export class FakeSession implements DriverSession {
       },
     }
     this.edit = {
-      build: async (build: EditBuildRequest): Promise<EditPlan> => buildFakeEdit(build, this.dialect()),
+      build: async (build: EditBuildRequest): Promise<EditPlan> => buildFakeEdit(build, this.dialectOf()),
     }
     this.sessions = {
       list: async () => [...(behavior.serverSessions ?? [
@@ -236,7 +236,7 @@ export class FakeSession implements DriverSession {
       planner: this.planner, sessions: this.sessions, edit: this.edit,
     }
   }
-  dialect() { return (this as unknown as { _dialect?: DialectRuntime })._dialect }
+  dialectOf() { return (this as unknown as { _dialect?: DialectRuntime })._dialect }
   value(index: number): CellValue { return { kind: 'int64', value: String(index) } }
   async probe(_signal: AbortSignal): Promise<ProbeResult> {
     if (this.behavior.invalidProbe === true) return {} as unknown as ProbeResult

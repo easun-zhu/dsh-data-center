@@ -18,7 +18,8 @@ export const oracleAuthoring: SqlAuthoringProfile = {
   stringQuote: "'",
   stringEscape: 'standard',
   lineComments: ['--'],
-  blockComments: [{ start: '/*', end: '*/' }],
+  // Oracle block comments nest (`/* a /* b */ c */` is one comment).
+  blockComments: [{ start: '/*', end: '*/', nested: true }],
   supportsDollarQuote: false,
   supportsQQuote: true,
   anonymousBlock: true,

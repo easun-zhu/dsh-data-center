@@ -236,7 +236,8 @@ test('dialect: quoting, placeholders and safe literal previews', () => {
   assert.equal(literal(text('a\\b\nc')), "'a\\\\b\\nc'")
   assert.equal(literal({ kind: 'bytes', base64: 'aGk=', length: 2 }), "X'6869'")
   assert.equal(literal({ kind: 'json', value: { a: 1 } }), `'{"a":1}'`)
-  assert.throws(() => literal({ kind: 'opaque', typeName: 'X', display: 'x' }))
+  assert.equal(literal({ kind: 'opaque', typeName: 'X', display: 'x' }), undefined)
+  assert.equal(literal({ kind: 'float-special', value: 'Infinity' }), undefined)
 })
 
 test('edit build: parameterised INSERT/UPDATE/DELETE with literal previews and JSON-safe comparisons', async () => {

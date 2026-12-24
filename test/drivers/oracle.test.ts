@@ -56,7 +56,7 @@ test('manifest: first-party Oracle DriverPack with both products', () => {
     assert.equal(a.supportsDollarQuote, false)
     assert.equal(a.batchSeparator, undefined)
     assert.deepEqual(a.lineComments, ['--'])
-    assert.deepEqual(a.blockComments, [{ start: '/*', end: '*/' }])
+    assert.deepEqual(a.blockComments, [{ start: '/*', end: '*/', nested: true }])
     assert.equal(a.statementCategories.SELECT, 'read')
     assert.equal(a.statementCategories.EXPLAIN, 'explain')
     assert.equal(a.statementCategories.WITH, 'read')
@@ -174,7 +174,8 @@ test('dialect: identifiers, placeholders, safe previews and pagination', () => {
   assert.equal(oracleDialect.literal({ kind: 'temporal', subtype: 'date', value: '2026-12-21' }), "DATE '2026-12-21'")
   assert.equal(oracleDialect.literal({ kind: 'temporal', subtype: 'timestamp', value: '2026-12-21 19:52:05' }), "TIMESTAMP '2026-12-21 19:52:05'")
   assert.equal(oracleDialect.literal({ kind: 'json', value: { note: "it's" } }), "'{\"note\":\"it''s\"}'")
-  assert.throws(() => oracleDialect.literal({ kind: 'opaque', typeName: 'XMLTYPE', display: '<x/>' }), (error: unknown) => isDriverError(error))
+  assert.equal(oracleDialect.literal({ kind: 'opaque', typeName: 'XMLTYPE', display: '<x/>' }), undefined)
+  assert.equal(oracleDialect.literal({ kind: 'float-special', value: '-Infinity' }), undefined)
   assert.equal(oracleDialect.paginateRead, undefined, 'Oracle continues with a real cursor and does not re-query by offset')
 })
 

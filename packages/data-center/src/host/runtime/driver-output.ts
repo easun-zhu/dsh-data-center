@@ -89,14 +89,16 @@ function validCell(cell: unknown, depth = 0): boolean {
     case 'null': return true
     case 'bool': return typeof cell.value === 'boolean'
     case 'number': return typeof cell.value === 'number' && Number.isFinite(cell.value)
+    case 'float-special': return cell.value === 'NaN' || cell.value === 'Infinity' || cell.value === '-Infinity'
     case 'int64': return typeof cell.value === 'string' && INT64.test(cell.value)
     case 'decimal':
       return typeof cell.value === 'string' && DECIMAL.test(cell.value)
         && (cell.scale === undefined || (typeof cell.scale === 'number' && Number.isInteger(cell.scale) && cell.scale >= 0))
-    case 'text': return typeof cell.value === 'string'
+    case 'text': return typeof cell.value === 'string' && (cell.truncated === undefined || cell.truncated === true)
     case 'bytes':
       return typeof cell.base64 === 'string' && BASE64.test(cell.base64)
         && typeof cell.length === 'number' && Number.isInteger(cell.length) && cell.length >= 0
+        && (cell.truncated === undefined || cell.truncated === true)
     case 'temporal':
       return typeof cell.subtype === 'string' && TEMPORAL_SUBTYPES.has(cell.subtype) && typeof cell.value === 'string'
         && (cell.precision === undefined || (typeof cell.precision === 'number' && Number.isInteger(cell.precision) && cell.precision >= 0 && cell.precision <= 9))
@@ -104,7 +106,10 @@ function validCell(cell: unknown, depth = 0): boolean {
     case 'array':
       return (cell.elementType === undefined || typeof cell.elementType === 'string')
         && Array.isArray(cell.value) && cell.value.every((item) => validCell(item, depth + 1))
-    case 'opaque': return typeof cell.typeName === 'string' && typeof cell.display === 'string'
+    case 'opaque':
+      return typeof cell.typeName === 'string' && typeof cell.display === 'string'
+        && (cell.reason === undefined || cell.reason === 'unsupported-type' || cell.reason === 'lob-truncated')
+        && (cell.fullLength === undefined || (typeof cell.fullLength === 'number' && Number.isInteger(cell.fullLength) && cell.fullLength >= 0))
     default: return false
   }
 }

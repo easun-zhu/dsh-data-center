@@ -14,7 +14,7 @@ function qualify(ref: ObjectRef): string {
 
 const DECIMAL = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
 
-function literal(value: CellValue): string {
+function literal(value: CellValue): string | undefined {
   switch (value.kind) {
     case 'null': return 'NULL'
     case 'bool': return value.value ? '1' : '0'
@@ -31,8 +31,8 @@ function literal(value: CellValue): string {
       return `'${text}'`
     }
     case 'json': return `'${JSON.stringify(value.value).replaceAll("'", "''")}'`
-    case 'array': case 'opaque':
-      throw fault('unsupported', 'DC-LITERAL-UNSUPPORTED', `A ${value.kind} value cannot be rendered as an Oracle SQL literal.`)
+    // No faithful literal for arrays, opaque native values or the IEEE specials: the exporter skips them.
+    case 'float-special': case 'array': case 'opaque': return undefined
   }
 }
 

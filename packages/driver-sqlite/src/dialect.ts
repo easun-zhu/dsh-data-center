@@ -15,7 +15,7 @@ function literalText(value: string): string {
   return `'${value.replaceAll("'", "''")}'`
 }
 
-export function literal(value: CellValue, _column?: ColumnMetadata): string {
+export function literal(value: CellValue, _column?: ColumnMetadata): string | undefined {
   if (value === null || typeof value !== 'object' || typeof (value as { kind?: unknown }).kind !== 'string') {
     throw unsupportedError('Cannot render a non-CellValue as a SQLite literal.', 'DC_BAD_CELL')
   }
@@ -39,7 +39,8 @@ export function literal(value: CellValue, _column?: ColumnMetadata): string {
     case 'temporal': return literalText(value.value)
     case 'json': return literalText(JSON.stringify(value.value))
     case 'array': return literalText(JSON.stringify(value.value.map(cellToPlainJson)))
-    case 'opaque': throw unsupportedError('An opaque value cannot be rendered as a SQLite literal.', 'DC_OPAQUE_LITERAL')
+    // SQLite has no literal for opaque native values or the IEEE specials; the exporter writes NULL and reports it.
+    case 'float-special': case 'opaque': return undefined
     default: throw unsupportedError(`Cannot render CellValue kind "${String((value as { kind?: unknown }).kind)}".`, 'DC_BAD_CELL')
   }
 }

@@ -139,7 +139,8 @@ test('dialect, ValueCodec and error classification', () => {
   const bytes = Buffer.from([0, 255, 16])
   assert.equal(sqliteDialect.literal({ kind: 'bytes', base64: bytes.toString('base64'), length: bytes.length }), "X'00ff10'")
   assert.equal(sqliteDialect.literal({ kind: 'temporal', subtype: 'date', value: '2026-01-02' }), "'2026-01-02'")
-  assert.throws(() => sqliteDialect.literal({ kind: 'opaque', typeName: 'X', display: 'x' }), (error: unknown) => runtime.classifyError(error).kind === 'unsupported')
+  assert.equal(sqliteDialect.literal({ kind: 'opaque', typeName: 'X', display: 'x' }), undefined)
+  assert.equal(sqliteDialect.literal({ kind: 'float-special', value: 'NaN' }), undefined)
 
   // Runtime type, never a string prefix, decides the canonical value.
   assert.deepEqual(sqliteValueCodec.decode(9007199254740993n, { nativeType: 'INTEGER', logicalType: 'integer' }), { kind: 'int64', value: '9007199254740993' })

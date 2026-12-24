@@ -19,6 +19,7 @@ export function errorMessage(error: unknown): string {
 
 const DRIVER_KIND_TO_CODE: Readonly<Record<DriverError['kind'], ErrorCode>> = {
   auth: 'database/driver', permission: 'database/permission-denied', syntax: 'database/driver', constraint: 'database/driver',
+  data: 'database/driver',
   cancelled: 'database/cancelled', timeout: 'database/timeout', disconnect: 'database/driver',
   transient: 'database/driver', unsupported: 'database/unsupported', protocol: 'database/driver', 'not-found': 'database/not-found', unknown: 'database/driver',
 }
@@ -29,6 +30,7 @@ export function driverFailure(error: DriverError, context?: string): DomainError
     kind: error.kind, driverCode: error.driverCode, sqlState: error.sqlState, retryable: error.retryable,
     // Design §12.1: an unsupported feature error carries { featureId, reason } so the UI can explain it.
     ...(error.featureId === undefined ? {} : { featureId: error.featureId, reason: 'unsupported' }),
+    ...(error.details === undefined ? {} : { details: error.details }),
   })
 }
 

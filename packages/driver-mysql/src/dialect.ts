@@ -27,7 +27,7 @@ function quoteString(value: string): string {
   return `'${escaped}'`
 }
 
-export function literal(value: CellValue, column?: ColumnMetadata): string {
+export function literal(value: CellValue, column?: ColumnMetadata): string | undefined {
   void column
   switch (value.kind) {
     case 'null': return 'NULL'
@@ -35,6 +35,8 @@ export function literal(value: CellValue, column?: ColumnMetadata): string {
     case 'number':
       if (!Number.isFinite(value.value)) throw new RangeError('A non-finite number has no SQL literal.')
       return String(value.value)
+    // MySQL has no literal for the IEEE specials; the exporter writes NULL and reports the column.
+    case 'float-special': return undefined
     case 'int64':
       if (!/^-?\d+$/.test(value.value)) throw new RangeError('Invalid int64 value.')
       return value.value
@@ -46,7 +48,7 @@ export function literal(value: CellValue, column?: ColumnMetadata): string {
     case 'temporal': return quoteString(value.value)
     case 'json': return quoteString(JSON.stringify(value.value))
     case 'array': return quoteString(JSON.stringify(value.value.map(cellToPlainJson)))
-    case 'opaque': throw new Error(`An opaque value of type "${value.typeName}" cannot be rendered as a literal.`)
+    case 'opaque': return undefined
   }
 }
 

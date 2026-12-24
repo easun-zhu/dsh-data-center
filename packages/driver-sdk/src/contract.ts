@@ -8,15 +8,21 @@
  * schema exported next to its wire type.
  */
 import type { z } from 'zod'
-import type { CellValue, DriverError, EditBuildRequest, FeatureState, ObjectRef, ProductManifest, StatementOutcome } from './wire.ts'
+import type {
+  CellValue, DriverError, DriverErrorKind, EditBuildRequest, FeatureState, ObjectRef, ProductManifest, ResultSet,
+  SqlAuthoringProfile, StatementOutcome,
+} from './wire.ts'
 import {
-  cellValueSchema, driverErrorSchema, editPlanSchema, namespaceInfoSchema, objectDescriptionSchema, objectInfoSchema, planOutcomeSchema,
-  probeResultSchema, routineInfoSchema, routineSourceSchema, rowsChunkSchema, scan, serverSessionSchema, statementOutcomeSchema,
+  cellValueSchema, diagnosticsSchema, driverErrorSchema, editPlanSchema, namespaceInfoSchema, objectDescriptionSchema, objectInfoSchema,
+  planOutcomeSchema, probeResultSchema, resultSetSchema, routineInfoSchema, routineSourceSchema, rowsChunkSchema, scan, serverSessionSchema,
+  statementOutcomeSchema, transactionStatusSchema,
 } from './wire.ts'
 import type { DriverContribution, DriverSession, DriverSessionFacets } from './runtime.ts'
-import { asDriverError, defaultRetryable, isDriverError, validateManifest } from './runtime.ts'
+import { asDriverError, retryableByKind, isDriverError, validateManifest } from './runtime.ts'
+import { SqlBoundaryError, splitSqlBoundaries } from './sql-boundaries.ts'
+import { hasServerCode } from './errors.ts'
 
-export { defaultRetryable, isDriverError }
+export { retryableByKind, isDriverError }
 
 export function assertNever(value: never, message = 'Unexpected value'): never { throw new Error(`${message}: ${String(value)}`) }
 
@@ -49,6 +55,30 @@ export function checkOutcome(outcome: StatementOutcome): string[] {
   return problems
 }
 
+/** Checks one apiVersion 3 result set: shape, row width, `hasMore` only with columns, non-negative counters. */
+export function checkResultSet(result: unknown, label = 'result set'): string[] {
+  const problems = checkShape(resultSetSchema, result, label)
+  if (problems.length > 0) return problems
+  const set = result as ResultSet
+  if (set.kind === 'rows') {
+    const width = set.columns.length
+    for (const [index, row] of set.rows.entries()) {
+      if (row.length !== width) problems.push(`${label}: row ${index} has ${row.length} cells; expected ${width}`)
+      for (const [cellIndex, cell] of row.entries()) problems.push(...checkShape(cellValueSchema, cell, `${label} row ${index} cell ${cellIndex}`))
+    }
+    if (set.hasMore && width === 0) problems.push(`${label}: hasMore is true without columns`)
+  }
+  return problems
+}
+
+export function checkDiagnostics(value: unknown, label = 'diagnostics'): string[] {
+  return checkShape(diagnosticsSchema, value, label)
+}
+
+export function checkTransactionStatus(value: unknown, label = 'transaction status'): string[] {
+  return checkShape(transactionStatusSchema, value, label)
+}
+
 export function checkRowsChunk(chunk: unknown, label = 'rows chunk'): string[] {
   const problems = checkShape(rowsChunkSchema, chunk, label)
   if (problems.length > 0) return problems
@@ -69,11 +99,74 @@ export function checkProbeResult(probe: unknown, label = 'probe'): string[] {
   return checkShape(probeResultSchema, probe, label)
 }
 
-/** A driver failure must be a `DriverError`: known kind, string message, boolean retry flag, optional codes and featureId. */
+/** A driver failure must be a `DriverError`: known kind, string message, boolean retry flag, optional codes, featureId and details. */
 export function checkDriverError(error: unknown, label = 'error'): string[] {
   const plain = asDriverError(error)
   if (plain === undefined) return [`${label}: not a DriverError (${describeFailure(error)})`]
   return checkShape(driverErrorSchema, plain, label)
+}
+
+/* -------------------------------------------------------------------------- */
+/* Sample tables: error classification and lexical boundaries                  */
+/* -------------------------------------------------------------------------- */
+
+/** One native error and the kind its classifier must produce. `retryable` pins the flag when given. */
+export interface ErrorSample {
+  readonly label: string
+  readonly error: unknown
+  readonly kind: DriverErrorKind
+  readonly retryable?: boolean
+  readonly sqlState?: string
+  readonly details?: Partial<DriverError['details']>
+}
+
+/**
+ * Runs a product's `classifyError` over its error sample table. A sample fails when the kind (or
+ * the pinned retry flag / SQLSTATE / detail fields) differs, and — the contract every driver owes —
+ * when a failure that carries a server code is classified `unknown`.
+ */
+export function checkErrorSamples(
+  classifier: (error: unknown) => DriverError, samples: readonly ErrorSample[], label = 'error samples',
+): string[] {
+  const problems: string[] = []
+  for (const sample of samples) {
+    const prefix = `${label}[${sample.label}]`
+    let classified: DriverError | undefined
+    try { classified = asDriverError(classifier(sample.error)) } catch (error) { problems.push(`${prefix}: classifier threw ${describeFailure(error)}`); continue }
+    if (classified === undefined) { problems.push(`${prefix}: not a DriverError`); continue }
+    problems.push(...checkShape(driverErrorSchema, classified, prefix))
+    if (classified.kind !== sample.kind) problems.push(`${prefix}: expected kind ${sample.kind}, got ${classified.kind}`)
+    if (classified.kind === 'unknown' && hasServerCode(sample.error)) problems.push(`${prefix}: a failure with a server code must never be unknown`)
+    if (sample.retryable !== undefined && classified.retryable !== sample.retryable) problems.push(`${prefix}: expected retryable ${String(sample.retryable)}`)
+    if (sample.sqlState !== undefined && classified.sqlState !== sample.sqlState) problems.push(`${prefix}: expected sqlState ${sample.sqlState}, got ${String(classified.sqlState)}`)
+    if (sample.details !== undefined) {
+      for (const [key, expected] of Object.entries(sample.details)) {
+        if (expected === undefined) continue
+        const actual = classified.details?.[key as keyof NonNullable<DriverError['details']>]
+        if (actual !== expected) problems.push(`${prefix}: expected details.${key} ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
+      }
+    }
+  }
+  return problems
+}
+
+/** A script and the exact statements the splitter must produce, in order. */
+export interface LexicalSample { readonly sql: string; readonly statements: readonly string[] }
+
+/** Runs the SQL splitter over a product's lexical sample table; any difference in count or text is a problem. */
+export function checkLexicalSamples(profile: SqlAuthoringProfile, samples: readonly LexicalSample[], label = 'lexical samples'): string[] {
+  const problems: string[] = []
+  for (const [index, sample] of samples.entries()) {
+    let actual: string[]
+    try { actual = splitSqlBoundaries(sample.sql, profile).map((range) => range.sql) } catch (error) {
+      problems.push(`${label}[${index}]: ${error instanceof SqlBoundaryError ? error.message : describeFailure(error)}`)
+      continue
+    }
+    if (actual.length !== sample.statements.length || actual.some((statement, at) => statement !== sample.statements[at])) {
+      problems.push(`${label}[${index}]: expected ${JSON.stringify(sample.statements)}, got ${JSON.stringify(actual)}`)
+    }
+  }
+  return problems
 }
 
 /* -------------------------------------------------------------------------- */

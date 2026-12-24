@@ -94,7 +94,7 @@ export function sqlLiteralOf(cell: CellValue, dialect: CopyDialect = STANDARD_SQ
       if (spec.kind === 'function') return `${spec.name}('${digits}')`
       return `X'${digits}'`
     }
-    case 'text': case 'temporal': return quoteString(cell.value, dialect)
+    case 'text': case 'temporal': case 'float-special': return quoteString(cell.value, dialect)
     case 'json': return quoteString(JSON.stringify(cell.value), dialect)
     case 'array': {
       const items = cell.value.map(jsonValueOf)

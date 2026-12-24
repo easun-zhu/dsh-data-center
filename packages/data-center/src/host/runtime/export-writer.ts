@@ -15,7 +15,8 @@ export type ExportFormat = ExportTaskRequest['format']
 /** The dialect facts an INSERT export needs: identifier quoting and safely rendered literals. */
 export interface ExportWriterDialect {
   readonly quoteIdentifier: (name: string) => string
-  readonly literal: (cell: CellValue, column?: ColumnMetadata) => string
+  /** `undefined` when the value has no literal form; the INSERT writer then writes NULL and reports the column. */
+  readonly literal: (cell: CellValue, column?: ColumnMetadata) => string | undefined
 }
 
 export interface ExportWriterOptions {
@@ -107,6 +108,9 @@ export function createExportWriter(format: ExportFormat, dialect: ExportWriterDi
         if (target === undefined) throw new DomainError('database/bad-request', 'An INSERT export target table must not contain empty identifier parts.')
         return target
       }
+      // A value the dialect cannot render (opaque type, truncated LOB, a special float the product has
+      // no literal for) is written as NULL and counted per column; the tail lists every affected column.
+      const unrenderable = new Map<string, number>()
       return {
         format, extension: 'sql', mime: 'text/plain;charset=utf-8',
         head: (columns) => { targetSql(); return `-- ${rowsPerStatement} row(s) per statement\n` },
@@ -114,12 +118,26 @@ export function createExportWriter(format: ExportFormat, dialect: ExportWriterDi
           const insertTarget = targetSql()
           const inStatement = rowIndex % rowsPerStatement
           const prefix = inStatement === 0 ? `${insertTarget} (${columns.map((column) => dialect.quoteIdentifier(column.name)).join(', ')}) VALUES\n` : ',\n'
-          const values = row.map((cell, index) => (cell.kind === 'null' ? 'NULL' : dialect.literal(cell, columns[index]))).join(', ')
+          const values = row.map((cell, index) => {
+            if (cell.kind === 'null') return 'NULL'
+            const rendered = dialect.literal(cell, columns[index])
+            if (rendered === undefined) {
+              const name = columns[index]?.name ?? `#${String(index)}`
+              unrenderable.set(name, (unrenderable.get(name) ?? 0) + 1)
+              return 'NULL'
+            }
+            return rendered
+          }).join(', ')
           const suffix = inStatement === rowsPerStatement - 1 ? ';\n' : ''
           return `${prefix}(${values})${suffix}`
         },
-        // The last statement may be short: close whatever the final row left open.
-        tail: (rowsWritten) => (rowsWritten % rowsPerStatement === 0 ? '' : ';\n'),
+        // The last statement may be short: close whatever the final row left open, then report the NULLs.
+        tail: (rowsWritten) => {
+          const close = rowsWritten % rowsPerStatement === 0 ? '' : ';\n'
+          if (unrenderable.size === 0) return close
+          const lines = [...unrenderable].map(([name, count]) => `-- ${name}: ${count} value(s) had no literal form and were written as NULL`)
+          return `${close}${lines.join('\n')}\n`
+        },
       }
     }
   }
@@ -167,7 +185,7 @@ function statementLine(statement: string | undefined): string {
 function jsonValue(cell: CellValue): unknown {
   switch (cell.kind) {
     case 'null': return null
-    case 'bool': case 'number': case 'int64': case 'decimal': case 'text': case 'temporal': case 'json': return cell.value
+    case 'bool': case 'number': case 'int64': case 'decimal': case 'text': case 'temporal': case 'json': case 'float-special': return cell.value
     case 'bytes': return clipboardValue(cell)
     case 'array': return cell.value.map(jsonValue)
     case 'opaque': return cell.display
@@ -180,7 +198,7 @@ function plainCell(cell: CellValue): string | number | boolean | null {
     case 'null': return null
     case 'bool': return cell.value
     case 'number': return Number.isFinite(cell.value) ? cell.value : String(cell.value)
-    case 'int64': case 'decimal': case 'text': case 'temporal': return cell.value
+    case 'float-special': case 'int64': case 'decimal': case 'text': case 'temporal': return cell.value
     case 'bytes': return clipboardValue(cell)
     case 'json': return JSON.stringify(cell.value)
     case 'array': return JSON.stringify(cell.value.map(jsonValue))

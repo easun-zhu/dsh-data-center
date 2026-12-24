@@ -4,46 +4,48 @@
  */
 import type { SqlAuthoringProfile } from './wire.ts'
 
-/** Quotes one identifier with the dialect's quote character, doubling occurrences of it inside the name. */
-export function quoteIdentifier(name: string, quote: '"' | '`'): string {
+/** Quotes one identifier with the dialect's quote character, doubling occurrences of it inside the name (`[name]]x]` for brackets). */
+export function quoteIdentifier(name: string, quote: '"' | '`' | '['): string {
   if (typeof name !== 'string') throw new TypeError('An identifier must be a string.')
+  if (quote === '[') return `[${name.replaceAll(']', ']]')}]`
   return `${quote}${name.replaceAll(quote, `${quote}${quote}`)}${quote}`
 }
 
 export type SqlTriviaSyntax = Pick<SqlAuthoringProfile, 'lineComments' | 'blockComments'>
+  & Pick<SqlAuthoringProfile, 'lineCommentRequiresWhitespace' | 'executableComments'>
 
 export interface LeadingTokenOptions {
   /** Skip leading `(` before the keyword (dialects whose reads may open with a parenthesis). */
   readonly skipParentheses?: boolean
 }
 
-/** Index of the first character that is not whitespace or a comment. Block comments nest. */
-export function skipLeadingTrivia(sql: string, syntax: SqlTriviaSyntax, options: LeadingTokenOptions = {}): number {
-  let index = 0
-  const n = sql.length
-  while (index < n) {
-    const ch = sql[index]!
-    if (/\s/.test(ch) || (options.skipParentheses === true && ch === '(')) { index += 1; continue }
-    const line = syntax.lineComments.find((marker) => sql.startsWith(marker, index))
-    if (line !== undefined) {
-      const rest = /[\n\r]/.exec(sql.slice(index + line.length))
-      index = rest === null ? n : index + line.length + rest.index + 1
-      continue
+/** Index just past the comment at `index`, or -1 when none starts there. Nested only when the profile says so. */
+export function skipCommentAt(syntax: SqlTriviaSyntax, sql: string, index: number): number {
+  const line = syntax.lineComments.find((marker) => sql.startsWith(marker, index))
+  if (line !== undefined) {
+    if (syntax.lineCommentRequiresWhitespace === true) {
+      const after = sql[index + line.length]
+      if (after !== undefined && after !== ' ' && after !== '\t' && after !== '\r' && after !== '\n') return -1
     }
-    const block = syntax.blockComments.find((marker) => sql.startsWith(marker.start, index))
-    if (block !== undefined) {
-      index += block.start.length
-      let depth = 1
-      while (index < n && depth > 0) {
-        if (sql.startsWith(block.start, index)) { depth += 1; index += block.start.length }
-        else if (sql.startsWith(block.end, index)) { depth -= 1; index += block.end.length }
-        else index += 1
-      }
-      continue
-    }
-    break
+    const rest = /[\n\r]/.exec(sql.slice(index + line.length))
+    return rest === null ? sql.length : index + line.length + rest.index + 1
   }
-  return index
+  const block = syntax.blockComments.find((marker) => sql.startsWith(marker.start, index))
+  if (block !== undefined) {
+    index += block.start.length
+    if (block.nested !== true) {
+      const end = sql.indexOf(block.end, index)
+      return end < 0 ? sql.length : end + block.end.length
+    }
+    let depth = 1
+    while (index < sql.length && depth > 0) {
+      if (sql.startsWith(block.start, index)) { depth += 1; index += block.start.length }
+      else if (sql.startsWith(block.end, index)) { depth -= 1; index += block.end.length }
+      else index += 1
+    }
+    return index
+  }
+  return -1
 }
 
 /** First SQL keyword, upper-cased, after whitespace and comments; undefined for literals and other tokens. */
@@ -55,6 +57,20 @@ export function leadingKeyword(sql: string, syntax: SqlTriviaSyntax, options: Le
 /** SQL text after leading trivia, original case preserved (for statement-level regexes). */
 export function leadingStatement(sql: string, syntax: SqlTriviaSyntax, options: LeadingTokenOptions = {}): string {
   return sql.slice(skipLeadingTrivia(sql, syntax, options))
+}
+
+/** Index of the first character that is not whitespace or a comment (every comment, executable ones included, is trivia here). */
+export function skipLeadingTrivia(sql: string, syntax: SqlTriviaSyntax, options: LeadingTokenOptions = {}): number {
+  let index = 0
+  const n = sql.length
+  while (index < n) {
+    const ch = sql[index]!
+    if (/\s/.test(ch) || (options.skipParentheses === true && ch === '(')) { index += 1; continue }
+    const next = skipCommentAt(syntax, sql, index)
+    if (next < 0) break
+    index = next
+  }
+  return index
 }
 
 /**

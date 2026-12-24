@@ -6,12 +6,17 @@
  *
  * Rules:
  * - `;` outside strings, quoted identifiers, comments, dollar quotes, Oracle q-quotes and parentheses
- *   ends a statement; leading whitespace and batch-separator lines (Oracle `/`) are never part of one.
+ *   ends a statement; leading whitespace and batch-separator lines (Oracle `/`, SQL Server `GO`) are
+ *   never part of one. A `batchTerminator` line ends the statement before it and is itself no statement.
  * - A block — an Oracle anonymous block (`BEGIN/DECLARE … END;`) or a `CREATE <routine>` body written
  *   with `BEGIN … END` nesting — is one piece ending at the `;` after its outermost `END`. A block
  *   whose nesting never closes extends to the end of the text rather than being cut at an inner `;`.
+ *   The openers are the profile's `blockOpeners` (default BEGIN CASE LOOP IF REPEAT); `END <word>`
+ *   closes the level of that word, a bare `END` closes the innermost one.
  * - Text the splitter cannot read with certainty (an unterminated comment or literal, a full-width
  *   `；`) throws `SqlBoundaryError`; callers never fall back to splitting on `;`.
+ *
+ * Version 1 profiles keep their behaviour: every optional field below falls back to the version 1 rule.
  */
 import type { SqlAuthoringProfile } from './wire.ts'
 
@@ -36,31 +41,155 @@ export interface LexicalScan {
   readonly closed: boolean
 }
 
+const DEFAULT_BLOCK_OPENERS: readonly string[] = Object.freeze(['BEGIN', 'CASE', 'LOOP', 'IF', 'REPEAT'])
+
+function isWordChar(ch: string | undefined): boolean { return ch !== undefined && (/[A-Za-z0-9_$]/.test(ch)) }
+
+/** The profile's block openers, upper-cased; the version 1 default when none is declared. */
+export function blockOpenersOf(profile: SqlAuthoringProfile): ReadonlySet<string> {
+  return new Set((profile.blockOpeners ?? DEFAULT_BLOCK_OPENERS).map((word) => word.toUpperCase()))
+}
+
+/** Words whose `END <word>` closes a nesting level: the openers plus LOOP/CASE/IF/REPEAT/WHILE spellings. */
+function endKindsOf(profile: SqlAuthoringProfile): ReadonlySet<string> {
+  return new Set([...blockOpenersOf(profile), 'LOOP', 'CASE', 'IF', 'REPEAT', 'WHILE'])
+}
+
+/** True when `at` is the first non-blank character of its line. */
+function atLineStart(sql: string, at: number): boolean {
+  for (let i = at - 1; i >= 0; i -= 1) {
+    const ch = sql[i]!
+    if (ch === '\n') return true
+    if (ch !== ' ' && ch !== '\t' && ch !== '\r') return false
+  }
+  return true
+}
+
+interface BatchTerminator { readonly text: string; readonly upper: string; readonly alphabetic: boolean }
+function batchTerminators(profile: SqlAuthoringProfile): readonly BatchTerminator[] {
+  const out: BatchTerminator[] = []
+  for (const text of [profile.batchTerminator, profile.batchSeparator]) {
+    if (text === undefined || text === '') continue
+    if (out.some((entry) => entry.text === text)) continue
+    out.push({ text, upper: text.toUpperCase(), alphabetic: /^[A-Za-z]+$/.test(text) })
+  }
+  return out
+}
+
+/**
+ * End index (exclusive, before the line break) of a batch terminator line starting at `from`, or -1.
+ * An alphabetic terminator may be followed by a repeat count (`GO 5`); a symbol terminator (`/`) must
+ * be alone on its line.
+ */
+function batchTerminatorLineEnd(sql: string, from: number, terminator: BatchTerminator): number {
+  if (!sql.startsWith(terminator.text, from)) return -1
+  let i = from + terminator.text.length
+  const eol = sql.indexOf('\n', i)
+  const lineEnd = eol < 0 ? sql.length : eol
+  // A word terminator must not be the prefix of a longer word (GOES).
+  if (terminator.alphabetic && i < lineEnd && isWordChar(sql[i])) return -1
+  while (i < lineEnd && (sql[i] === ' ' || sql[i] === '\t' || sql[i] === '\r')) i += 1
+  if (i < lineEnd) {
+    if (!terminator.alphabetic) return -1
+    const rest = sql.slice(i, lineEnd).trim()
+    if (!/^\d+$/.test(rest)) return -1
+  }
+  return eol < 0 ? sql.length : eol + 1
+}
+
+/** Index just past a comment starting at `from`, or -1 when none does. */
 export function scanComment(profile: SqlAuthoringProfile, sql: string, from: number): LexicalScan | undefined {
-  const line = profile.lineComments.find((marker) => sql.startsWith(marker, from))
-  if (line !== undefined) { const eol = sql.indexOf('\n', from + line.length); return { end: eol < 0 ? sql.length : eol + 1, closed: true } }
+  for (const marker of profile.lineComments) {
+    if (!sql.startsWith(marker, from)) continue
+    if (profile.lineCommentRequiresWhitespace === true) {
+      const after = sql[from + marker.length]
+      if (after !== undefined && after !== ' ' && after !== '\t' && after !== '\r' && after !== '\n') continue
+    }
+    const eol = sql.indexOf('\n', from + marker.length)
+    return { end: eol < 0 ? sql.length : eol + 1, closed: true }
+  }
   const block = profile.blockComments.find((candidate) => sql.startsWith(candidate.start, from))
   if (block !== undefined) {
+    if (block.nested === true) {
+      let depth = 1
+      let i = from + block.start.length
+      while (i < sql.length && depth > 0) {
+        if (sql.startsWith(block.start, i)) { depth += 1; i += block.start.length }
+        else if (sql.startsWith(block.end, i)) { depth -= 1; i += block.end.length }
+        else i += 1
+      }
+      return { end: i, closed: depth === 0 }
+    }
     const end = sql.indexOf(block.end, from + block.start.length)
     return { end: end < 0 ? sql.length : end + block.end.length, closed: end >= 0 }
   }
   return undefined
 }
 
-export function scanQuoted(profile: SqlAuthoringProfile, sql: string, from: number): LexicalScan | undefined {
-  const ch = sql[from]
-  if (ch !== profile.stringQuote && ch !== profile.identifierQuote) return undefined
-  const backslash = ch === profile.stringQuote && profile.stringEscape === 'backslash'
+/**
+ * An executable comment (MySQL `/*!` … `*` `/`, optionally with a 5–6 digit version after the
+ * marker) starting at `from`: the body is SQL the server runs. The comment is one lexical run for
+ * boundaries; the statement skeleton keeps its body (see `executableCommentBody`).
+ */
+export function scanExecutableComment(profile: SqlAuthoringProfile, sql: string, from: number): LexicalScan & { readonly body: readonly [number, number] } | undefined {
+  const opener = profile.executableComments?.find((candidate) => sql.startsWith(candidate, from))
+  if (opener === undefined) return undefined
+  const block = profile.blockComments.find((candidate) => candidate.start.length <= opener.length && opener.startsWith(candidate.start))
+    ?? { start: opener, end: '*/' }
+  const end = sql.indexOf(block.end, from + opener.length)
+  const bodyStart = from + opener.length
+  return { end: end < 0 ? sql.length : end + block.end.length, closed: end >= 0, body: [bodyStart, end < 0 ? sql.length : end] }
+}
+
+/** Body of the executable comment at `from` with the opener and an optional version number stripped; undefined when none. */
+export function executableCommentBody(profile: SqlAuthoringProfile, sql: string, from: number): string | undefined {
+  const scan = scanExecutableComment(profile, sql, from)
+  if (scan === undefined) return undefined
+  return sql.slice(scan.body[0], scan.body[1]).replace(/^\d{5,6}/, '').trim()
+}
+
+function scanBracketIdentifier(sql: string, from: number): LexicalScan {
   let i = from + 1
   while (i < sql.length) {
-    if (sql[i] === ch) {
-      if (sql[i + 1] === ch) { i += 2; continue }
+    if (sql[i] === ']') {
+      if (sql[i + 1] === ']') { i += 2; continue }
+      return { end: i + 1, closed: true }
+    }
+    i += 1
+  }
+  return { end: sql.length, closed: false }
+}
+
+function scanQuotedBody(sql: string, from: number, quote: string, backslash: boolean): LexicalScan {
+  let i = from + 1
+  while (i < sql.length) {
+    if (sql[i] === quote) {
+      if (sql[i + 1] === quote) { i += 2; continue }
       return { end: i + 1, closed: true }
     }
     if (backslash && sql[i] === '\\') { i += 2; continue }
     i += 1
   }
   return { end: sql.length, closed: false }
+}
+
+/**
+ * The string / quoted-identifier run starting at `from`: the string quote, extra string quotes,
+ * the identifier quote (`` ` ``, `"`, or a bracketed `[name]`), and escape-prefixed strings
+ * (`E'…'`, `n'…'`) whose body always takes backslash escapes.
+ */
+export function scanQuoted(profile: SqlAuthoringProfile, sql: string, from: number): LexicalScan | undefined {
+  const ch = sql[from]
+  if (ch === undefined) return undefined
+  if (ch === '[' && profile.identifierQuote === '[') return scanBracketIdentifier(sql, from)
+  const prefix = profile.escapeStringPrefixes?.find((candidate) => candidate.length > 0 && sql.startsWith(candidate, from))
+  if (prefix !== undefined && sql[from + prefix.length] === profile.stringQuote && !isWordChar(sql[from - 1])) {
+    return scanQuotedBody(sql, from + prefix.length, profile.stringQuote, true)
+  }
+  const isString = ch === profile.stringQuote || profile.extraStringQuotes?.includes(ch) === true
+  if (isString) return scanQuotedBody(sql, from, ch, profile.stringEscape === 'backslash')
+  if (ch === profile.identifierQuote) return scanQuotedBody(sql, from, ch, false)
+  return undefined
 }
 
 export function scanDollar(profile: SqlAuthoringProfile, sql: string, from: number): LexicalScan | undefined {
@@ -98,10 +227,8 @@ export interface SqlToken {
   readonly depth: number
 }
 
-const BLOCK_OPENERS = new Set(['BEGIN', 'CASE', 'LOOP', 'IF', 'REPEAT'])
 /** `AS` of a package or type body header: the wrapper's `AS … END` is a nesting level of its own. */
 const HEADER_OPENERS = new Set(['AS'])
-const END_KINDS = new Set(['IF', 'LOOP', 'CASE', 'REPEAT'])
 // `IF` opens a block only at a statement start; MySQL's `IF(a, b, c)` function is an expression.
 const IF_STATEMENT_STARTS = new Set(['THEN', 'ELSE', 'DO', 'LOOP', 'BEGIN', 'WHEN', 'REPEAT'])
 // `REPEAT` opens a loop only as a statement; MySQL's `REPEAT('x', 3)` function is an expression.
@@ -121,14 +248,26 @@ function opensBlock(word: string, previous: SqlToken | undefined): boolean {
 }
 
 function isWordStart(ch: string): boolean { return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_' }
-function isWordChar(ch: string): boolean { return isWordStart(ch) || (ch >= '0' && ch <= '9') || ch === '$' }
 
 /** Words and top-level-relevant symbols with their parenthesis depth; throws on unterminated runs. */
 export function tokenizeSql(profile: SqlAuthoringProfile, sql: string): SqlToken[] {
   const tokens: SqlToken[] = []
-  let depth = 0
+  const depth = { current: 0 }
+  const terminators = batchTerminators(profile)
   let i = 0
   while (i < sql.length) {
+    if (terminators.length > 0 && atLineStart(sql, i)) {
+      let lineEnd = -1
+      for (const terminator of terminators) {
+        lineEnd = batchTerminatorLineEnd(sql, i, terminator)
+        if (lineEnd >= 0) break
+      }
+      if (lineEnd >= 0) {
+        tokens.push({ kind: 'semi', start: i, end: lineEnd, upper: ';', depth: depth.current })
+        i = lineEnd
+        continue
+      }
+    }
     const scan = scanLexicalRun(profile, sql, i)
     if (scan !== undefined) {
       if (!scan.closed) throw new SqlBoundaryError('Unterminated comment or literal: the statement boundaries cannot be known.', i)
@@ -139,13 +278,13 @@ export function tokenizeSql(profile: SqlAuthoringProfile, sql: string): SqlToken
     if (ch === '\uFF1B') {
       throw new SqlBoundaryError('A full-width "；" is not a statement separator; switch the input method to ASCII and retry.', i)
     }
-    if (ch === ';') { tokens.push({ kind: 'semi', start: i, end: i + 1, upper: ';', depth }); i += 1; continue }
-    if (ch === '(') { depth += 1; i += 1; continue }
-    if (ch === ')') { depth = Math.max(0, depth - 1); i += 1; continue }
+    if (ch === ';') { tokens.push({ kind: 'semi', start: i, end: i + 1, upper: ';', depth: depth.current }); i += 1; continue }
+    if (ch === '(') { depth.current += 1; i += 1; continue }
+    if (ch === ')') { depth.current = Math.max(0, depth.current - 1); i += 1; continue }
     if (isWordStart(ch)) {
       let j = i + 1
-      while (j < sql.length && isWordChar(sql[j]!)) j += 1
-      tokens.push({ kind: 'word', start: i, end: j, upper: sql.slice(i, j).toUpperCase(), depth })
+      while (j < sql.length && isWordChar(sql[j])) j += 1
+      tokens.push({ kind: 'word', start: i, end: j, upper: sql.slice(i, j).toUpperCase(), depth: depth.current })
       i = j
       continue
     }
@@ -179,9 +318,11 @@ function trimStatement(raw: string, batchSeparator: string | undefined): { reado
 export function splitSqlBoundaries(sql: string, profile: SqlAuthoringProfile): SqlStatementRange[] {
   const tokens = tokenizeSql(profile, sql)
   const routineWords = new Set((profile.routineObjectKeywords ?? []).map((word) => word.toUpperCase()))
+  const openers = blockOpenersOf(profile)
+  const endKinds = endKindsOf(profile)
   const ranges: SqlStatementRange[] = []
   const push = (from: number, to: number): void => {
-    const trimmed = trimStatement(sql.slice(from, to), profile.batchSeparator)
+    const trimmed = trimStatement(sql.slice(from, to), profile.batchTerminator ?? profile.batchSeparator)
     if (trimmed === undefined) return
     const start = from + trimmed.start
     ranges.push({ sql: trimmed.text, start, end: start + trimmed.text.length })
@@ -283,7 +424,7 @@ export function splitSqlBoundaries(sql: string, profile: SqlAuthoringProfile): S
           if (!anonymous && !bodyStarted && !declaring && stack.length === 0 && (word === 'IS' || word === 'AS' || word === 'DECLARE')) { declaring = true; continue }
           if (word === 'END') {
             const next = tokens[k + 1]
-            if (next !== undefined && next.kind === 'word' && END_KINDS.has(next.upper)) {
+            if (next !== undefined && next.kind === 'word' && endKinds.has(next.upper)) {
               k += 1
               if (stack[stack.length - 1] === next.upper) stack.pop()
             } else {
@@ -298,7 +439,7 @@ export function splitSqlBoundaries(sql: string, profile: SqlAuthoringProfile): S
             stack.push('BEGIN')
             continue
           }
-          if (BLOCK_OPENERS.has(word)) {
+          if (openers.has(word)) {
             const previous = tokens[k - 1]
             if (!opensBlock(word, previous)) continue
             stack.push(word)
@@ -315,7 +456,7 @@ export function splitSqlBoundaries(sql: string, profile: SqlAuthoringProfile): S
             continue
           }
           if (token.kind !== 'word' || token.depth !== 0) continue
-          if (BLOCK_OPENERS.has(token.upper)) {
+          if (openers.has(token.upper)) {
             const previous = tokens[k - 1]
             if (!opensBlock(token.upper, previous)) continue
             stack.push(token.upper); opened = true; continue
@@ -325,9 +466,9 @@ export function splitSqlBoundaries(sql: string, profile: SqlAuthoringProfile): S
           if (wrapper && stack.length === 0 && HEADER_OPENERS.has(token.upper)) { stack.push(token.upper); opened = true; continue }
           if (token.upper === 'END') {
             const next = tokens[k + 1]
-            // `END IF` / `END LOOP` / `END CASE` / `END REPEAT` close that kind; an `IF (…)` condition
-            // that was not counted leaves the stack holding BEGIN, which the final bare `END` closes.
-            if (next !== undefined && next.kind === 'word' && END_KINDS.has(next.upper)) {
+            // `END IF` / `END LOOP` / `END CASE` / `END REPEAT` / `END WHILE` close that kind; an `IF (…)`
+            // condition that was not counted leaves the stack holding BEGIN, which the final bare `END` closes.
+            if (next !== undefined && next.kind === 'word' && endKinds.has(next.upper)) {
               k += 1
               if (stack[stack.length - 1] === next.upper) stack.pop()
             } else stack.pop()

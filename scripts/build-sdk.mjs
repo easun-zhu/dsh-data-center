@@ -12,7 +12,8 @@ await esbuild.build({
     'sql-boundaries': 'packages/driver-sdk/src/sql-boundaries.ts',
   },
   outdir, bundle: true, format: 'esm', platform: 'neutral', target: 'es2022',
-  external: ['zod'], sourcemap: true, logLevel: 'warning',
+  // zod is a peer of every consumer; node builtins belong to the sidecar client (host only) and stay unbundled.
+  external: ['zod', 'node:*'], sourcemap: true, logLevel: 'warning',
 })
 
 // Declarations are emitted per source module into lib/ so the published package carries its own

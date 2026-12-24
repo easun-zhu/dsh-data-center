@@ -82,7 +82,8 @@ const authoring: SqlAuthoringProfile = {
   stringQuote: "'",
   stringEscape: 'standard',
   lineComments: ['--'],
-  blockComments: [{ start: '/*', end: '*/' }],
+  // PostgreSQL block comments nest (`/* a /* b */ c */` is one comment).
+  blockComments: [{ start: '/*', end: '*/', nested: true }],
   supportsDollarQuote: true,
   // Most bodies live in dollar quotes; `BEGIN ATOMIC` (SQL-standard) bodies do not.
   routineObjectKeywords: ['PROCEDURE', 'FUNCTION', 'TRIGGER'],

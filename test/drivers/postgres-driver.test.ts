@@ -76,7 +76,7 @@ test('postgres manifest: authoring facts and statement categories', () => {
   assert.equal(authoring.stringQuote, "'")
   assert.equal(authoring.stringEscape, 'standard')
   assert.deepEqual(authoring.lineComments, ['--'])
-  assert.deepEqual(authoring.blockComments, [{ start: '/*', end: '*/' }])
+  assert.deepEqual(authoring.blockComments, [{ start: '/*', end: '*/', nested: true }])
   assert.equal(authoring.supportsDollarQuote, true)
   const categories = authoring.statementCategories
   assert.equal(categories.WITH, 'read')
@@ -245,7 +245,8 @@ test('postgres dialect: identifiers, placeholders, cursor-eligible reads and saf
   assert.equal(literal({ kind: 'temporal', subtype: 'date', value: '2024-01-01' }), "'2024-01-01'")
   assert.equal(literal({ kind: 'bytes', base64: 'AP8B', length: 3 }), "decode('00ff01', 'hex')")
   assert.equal(literal({ kind: 'array', value: [intCell('1'), textCell('a b')] }), `'{"1","a b"}'`)
-  assert.throws(() => literal({ kind: 'opaque', typeName: 'point', display: 'x' }), /opaque/i)
+  assert.equal(literal({ kind: 'opaque', typeName: 'point', display: 'x' }), undefined)
+  assert.equal(literal({ kind: 'float-special', value: 'NaN' }), `'NaN'::float8`)
 })
 
 test('postgres error classification: auth, permission, syntax, constraint, cancel, disconnect, transient, unsupported', () => {

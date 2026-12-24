@@ -71,6 +71,7 @@ export function pgArrayLiteralFromCells(values: readonly CellValue[]): string {
     switch (cell.kind) {
       case 'bool': text = cell.value ? 't' : 'f'; break
       case 'number': text = String(cell.value); break
+      case 'float-special': text = cell.value; break
       case 'int64': case 'decimal': case 'text': case 'temporal': text = cell.value; break
       case 'json': text = JSON.stringify(cell.value); break
       case 'bytes': text = `\\x${bytesHex(cell)}`; break
@@ -86,20 +87,22 @@ export function pgArrayLiteralFromCells(values: readonly CellValue[]): string {
  * preview is complete SQL. Standard-conforming string literals ('' quoting, literal backslashes),
  * which matches the manifest's `stringEscape: 'standard'` and PG's modern default.
  */
-export function literal(value: CellValue, column?: { readonly logicalType?: string }): string {
+export function literal(value: CellValue, column?: { readonly logicalType?: string }): string | undefined {
   switch (value.kind) {
     case 'null': return 'NULL'
     case 'bool': return value.value ? 'TRUE' : 'FALSE'
     case 'number':
       if (!Number.isFinite(value.value)) throw new TypeError('Cannot render a non-finite number literal.')
       return String(value.value)
+    // PostgreSQL spells the IEEE specials as float8 text.
+    case 'float-special': return `'${value.value}'::float8`
     case 'int64': case 'decimal': return value.value
     case 'text': return quoteString(value.value)
     case 'bytes': return `decode('${bytesHex(value)}', 'hex')`
     case 'temporal': return quoteString(value.value)
     case 'json': return quoteString(JSON.stringify(value.value))
     case 'array': return quoteString(pgArrayLiteralFromCells(value.value))
-    case 'opaque': throw new TypeError(`Cannot render an opaque value as a PostgreSQL literal (${value.typeName}).`)
+    case 'opaque': return undefined
   }
   void column
 }

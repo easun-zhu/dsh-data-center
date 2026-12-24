@@ -149,26 +149,42 @@ export type LogicalType =
   | 'bool' | 'integer' | 'number' | 'decimal' | 'text' | 'bytes' | 'date' | 'time' | 'timestamp'
   | 'timestamptz' | 'interval' | 'json' | 'array' | 'unknown'
 
+/**
+ * Canonical typed cell values.
+ *
+ * - `number` is always finite; the IEEE specials arrive as `float-special` so nothing downstream has to
+ *   guess whether `null` meant NULL or NaN.
+ * - `text` / `bytes` carry `truncated: true` when the driver cut them at the request's `maxCellBytes`.
+ * - `opaque` carries `reason` (`unsupported-type` or `lob-truncated`) and `fullLength` when known.
+ */
 export type CellValue =
   | { readonly kind: 'null' }
   | { readonly kind: 'bool'; readonly value: boolean }
   | { readonly kind: 'number'; readonly value: number }
+  | { readonly kind: 'float-special'; readonly value: 'NaN' | 'Infinity' | '-Infinity' }
   | { readonly kind: 'int64'; readonly value: string }
   | { readonly kind: 'decimal'; readonly value: string; readonly scale?: number }
-  | { readonly kind: 'text'; readonly value: string }
-  | { readonly kind: 'bytes'; readonly base64: string; readonly length: number }
+  | { readonly kind: 'text'; readonly value: string; readonly truncated?: true }
+  | { readonly kind: 'bytes'; readonly base64: string; readonly length: number; readonly truncated?: true }
   | { readonly kind: 'temporal'; readonly subtype: 'date' | 'time' | 'timestamp' | 'timestamptz' | 'interval'; readonly value: string; readonly precision?: number }
   | { readonly kind: 'json'; readonly value: JsonValue }
   | { readonly kind: 'array'; readonly elementType?: string; readonly value: readonly CellValue[] }
-  | { readonly kind: 'opaque'; readonly typeName: string; readonly display: string }
+  | { readonly kind: 'opaque'; readonly typeName: string; readonly display: string; readonly reason?: OpaqueReason; readonly fullLength?: number }
+
+export type OpaqueReason = 'unsupported-type' | 'lob-truncated'
+export type FloatSpecial = 'NaN' | 'Infinity' | '-Infinity'
 
 const nullCellSchema = z.object({ kind: z.literal('null') })
 const boolCellSchema = z.object({ kind: z.literal('bool'), value: z.boolean() })
 const numberCellSchema = z.object({ kind: z.literal('number'), value: z.number().finite() })
+const floatSpecialCellSchema = z.object({ kind: z.literal('float-special'), value: z.enum(['NaN', 'Infinity', '-Infinity']) })
 const int64CellSchema = z.object({ kind: z.literal('int64'), value: z.string().regex(/^-?\d+$/) })
 const decimalCellSchema = z.object({ kind: z.literal('decimal'), value: z.string().regex(/^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/), scale: z.number().int().nonnegative().optional() })
-const textCellSchema = z.object({ kind: z.literal('text'), value: z.string() })
-const bytesCellSchema = z.object({ kind: z.literal('bytes'), base64: z.string().regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/), length: z.number().int().nonnegative() })
+const textCellSchema = z.object({ kind: z.literal('text'), value: z.string(), truncated: z.literal(true).optional() })
+const bytesCellSchema = z.object({
+  kind: z.literal('bytes'), base64: z.string().regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/),
+  length: z.number().int().nonnegative(), truncated: z.literal(true).optional(),
+})
 const temporalCellSchema = z.object({
   kind: z.literal('temporal'),
   subtype: z.enum(['date', 'time', 'timestamp', 'timestamptz', 'interval']),
@@ -178,10 +194,13 @@ const jsonCellSchema: z.ZodType<{ kind: 'json'; value: JsonValue }> = z.object({
 const arrayCellSchema: z.ZodType<{ kind: 'array'; elementType?: string; value: readonly CellValue[] }> = z.lazy(() => z.object({
   kind: z.literal('array'), elementType: z.string().optional(), value: z.array(cellValueSchema),
 }))
-const opaqueCellSchema = z.object({ kind: z.literal('opaque'), typeName: z.string(), display: z.string() })
+const opaqueCellSchema = z.object({
+  kind: z.literal('opaque'), typeName: z.string(), display: z.string(),
+  reason: z.enum(['unsupported-type', 'lob-truncated']).optional(), fullLength: z.number().int().nonnegative().optional(),
+})
 
 export const cellValueSchema: z.ZodType<CellValue> = z.lazy(() => z.union([
-  nullCellSchema, boolCellSchema, numberCellSchema, int64CellSchema, decimalCellSchema, textCellSchema,
+  nullCellSchema, boolCellSchema, numberCellSchema, floatSpecialCellSchema, int64CellSchema, decimalCellSchema, textCellSchema,
   bytesCellSchema, temporalCellSchema, jsonCellSchema, arrayCellSchema, opaqueCellSchema,
 ]))
 
@@ -189,8 +208,14 @@ export const cellValueSchema: z.ZodType<CellValue> = z.lazy(() => z.union([
 /* Column metadata, objects and plans                                         */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * One result or table column. `precision` / `scale` / `length` follow the server's declaration
+ * (typmod, DECIMAL(p,s), NUMBER(p,s), VARCHAR(n)); `unsigned` for products that have it.
+ */
 export interface ColumnMetadata {
   readonly name: string
+  /** Display label when it differs from `name` (an alias). */
+  readonly label?: string
   readonly ordinal: number
   readonly nativeType: string
   readonly logicalType: LogicalType
@@ -198,21 +223,43 @@ export interface ColumnMetadata {
   readonly editable: boolean
   readonly generated: boolean
   readonly identity: boolean
+  readonly precision?: number
+  readonly scale?: number
+  readonly length?: number
+  readonly unsigned?: boolean
+  /** Column DEFAULT expression as the server spells it (table columns only). */
+  readonly defaultValue?: string
+  readonly comment?: string
+  /** Which table column a result column comes from (JDBC getTableName/getColumnName); omitted when unknown. */
+  readonly source?: { readonly namespace?: string; readonly table?: string; readonly column?: string }
 }
 export const columnMetadataSchema: z.ZodType<ColumnMetadata> = z.object({
-  name: z.string(), ordinal: z.number().int().nonnegative(), nativeType: z.string(),
+  name: z.string(), label: z.string().optional(), ordinal: z.number().int().nonnegative(), nativeType: z.string(),
   logicalType: z.enum(['bool', 'integer', 'number', 'decimal', 'text', 'bytes', 'date', 'time', 'timestamp', 'timestamptz', 'interval', 'json', 'array', 'unknown']),
   nullable: z.boolean(), editable: z.boolean(), generated: z.boolean(), identity: z.boolean(),
+  precision: z.number().int().optional(), scale: z.number().int().optional(), length: z.number().int().nonnegative().optional(),
+  unsigned: z.boolean().optional(), defaultValue: z.string().optional(), comment: z.string().optional(),
+  source: z.object({ namespace: z.string().optional(), table: z.string().optional(), column: z.string().optional() }).optional(),
 })
 
-export type ObjectKind = 'table' | 'view' | 'materialized-view' | 'procedure' | 'function' | 'other'
+/**
+ * Catalog object kinds. `table` covers base, partitioned, temporary and foreign-product tables that
+ * report themselves as tables; `foreign-table` and `materialized-view` are first-class where the
+ * product distinguishes them. `package` / `package-body` are Oracle-style; `type`, `sequence`,
+ * `trigger` and `synonym` exist where the product has them.
+ */
+export const OBJECT_KINDS = ['table', 'view', 'materialized-view', 'foreign-table', 'sequence', 'trigger', 'type', 'synonym',
+  'procedure', 'function', 'package', 'package-body', 'other'] as const
+export type ObjectKind = (typeof OBJECT_KINDS)[number]
+export type RoutineKind = Extract<ObjectKind, 'procedure' | 'function' | 'package' | 'package-body'>
+export const routineKindSchema = z.enum(['procedure', 'function', 'package', 'package-body'])
 export interface ObjectRef {
   readonly namespace: readonly string[]
   readonly name: string
   readonly kind?: ObjectKind
 }
-export const objectRefSchema = z.object({
-  namespace: z.array(z.string()), name: z.string().min(1), kind: z.enum(['table', 'view', 'materialized-view', 'procedure', 'function', 'other']).optional(),
+export const objectRefSchema: z.ZodType<ObjectRef> = z.object({
+  namespace: z.array(z.string()), name: z.string().min(1), kind: z.enum(OBJECT_KINDS).optional(),
 }) as z.ZodType<ObjectRef>
 
 export interface NamespaceInfo { readonly name: string; readonly isDefault?: boolean }
@@ -224,31 +271,47 @@ export interface ObjectInfo {
   readonly comment?: string
   /** Planner/statistics row estimate when the product exposes one (never an exact count). */
   readonly rowsEstimate?: number
+  /** Product-specific extras the Client may show (Oracle `type` of a sequence, trigger table, …). */
+  readonly details?: JsonObject
 }
 export const namespaceInfoSchema: z.ZodType<NamespaceInfo> = z.object({ name: z.string(), isDefault: z.boolean().optional() })
 export const objectInfoSchema: z.ZodType<ObjectInfo> = z.object({
-  name: z.string(), kind: z.string(), schema: z.string().optional(),
-  comment: z.string().optional(), rowsEstimate: z.number().nonnegative().optional(),
+  name: z.string(), kind: z.enum(OBJECT_KINDS), schema: z.string().optional(),
+  comment: z.string().optional(), rowsEstimate: z.number().nonnegative().optional(), details: jsonObjectSchema.optional(),
 }) as z.ZodType<ObjectInfo>
 
 export interface KeyInfo { readonly name: string; readonly columns: readonly string[] }
 export interface ForeignKeyInfo extends KeyInfo {
   readonly references: { readonly namespace: readonly string[]; readonly table: string; readonly columns: readonly string[] }
+  /** Referential action as the server spells it (`CASCADE`, `SET NULL`, `RESTRICT`, `NO ACTION`, `SET DEFAULT`). */
+  readonly onDelete?: string
+  readonly onUpdate?: string
 }
 export const foreignKeyInfoSchema: z.ZodType<ForeignKeyInfo> = z.object({
   name: z.string(), columns: z.array(z.string()),
   references: z.object({ namespace: z.array(z.string()), table: z.string(), columns: z.array(z.string()) }),
+  onDelete: z.string().optional(), onUpdate: z.string().optional(),
 })
+export type IndexKind = 'primary' | 'unique' | 'nonUnique' | 'fulltext' | 'spatial'
+export interface IndexColumn {
+  readonly name: string
+  readonly position: number
+  /** Sort direction when the index declares one; `none` for products whose indexes are unordered. */
+  readonly direction?: 'asc' | 'desc' | 'none'
+}
 export interface IndexInfo {
   readonly name: string
-  readonly kind: 'primary' | 'unique' | 'nonUnique' | 'fulltext' | 'spatial'
+  readonly kind: IndexKind
   readonly columns: readonly string[]
   readonly partial?: boolean
   readonly method?: string
+  /** Ordered columns with direction; when present it lists the same names as `columns`. */
+  readonly columnDetails?: readonly IndexColumn[]
 }
 export const indexInfoSchema: z.ZodType<IndexInfo> = z.object({
   name: z.string(), kind: z.enum(['primary', 'unique', 'nonUnique', 'fulltext', 'spatial']),
   columns: z.array(z.string()), partial: z.boolean().optional(), method: z.string().optional(),
+  columnDetails: z.array(z.object({ name: z.string(), position: z.number().int().nonnegative(), direction: z.enum(['asc', 'desc', 'none']).optional() })).optional(),
 })
 export interface RowIdentity {
   readonly columns: readonly string[]
@@ -270,6 +333,19 @@ export const uniqueKeyCandidateSchema: z.ZodType<UniqueKeyCandidate> = z.object(
   index: z.string().min(1), columns: z.array(z.string().min(1)).min(1),
 })
 
+export interface CheckConstraintInfo { readonly name: string; readonly expression: string }
+export const checkConstraintInfoSchema = z.object({ name: z.string(), expression: z.string() })
+/** One trigger on the object; `timing` and `event` are the server's words (`BEFORE`, `AFTER`, `INSTEAD OF`; `INSERT`, `UPDATE`, `DELETE`). */
+export interface TriggerSummary { readonly name: string; readonly timing: string; readonly event: string }
+export const triggerSummarySchema = z.object({ name: z.string(), timing: z.string(), event: z.string() })
+export interface PartitionInfo {
+  /** Partitioning strategy as the server spells it (`RANGE`, `LIST`, `HASH`, …). */
+  readonly strategy: string
+  /** Partition key expression / column list as text. */
+  readonly key?: string
+}
+export const partitionInfoSchema = z.object({ strategy: z.string(), key: z.string().optional() })
+
 export interface ObjectDescription {
   readonly ref: ObjectRef
   readonly kind: ObjectKind
@@ -279,23 +355,41 @@ export interface ObjectDescription {
   readonly rowIdentity: RowIdentity
   /** Keys the owner may choose when there is no primary key / trusted rowid. */
   readonly rowIdentityCandidates?: readonly UniqueKeyCandidate[]
+  /** Table-level CHECK constraints (column CHECKs are part of the column definition text). */
+  readonly checkConstraints?: readonly CheckConstraintInfo[]
+  readonly triggers?: readonly TriggerSummary[]
+  /** Present for partitioned tables. */
+  readonly partition?: PartitionInfo
   readonly comment?: string
 }
 const indexInfoWireSchema = z.object({
   name: z.string(), kind: z.string() as z.ZodType<IndexInfo['kind']>, columns: z.array(z.string()),
-  partial: z.boolean().optional(), method: z.string().optional(),
+  partial: z.boolean().optional(), method: z.string().optional(), columnDetails: z.array(z.object({
+    name: z.string(), position: z.number().int().nonnegative(), direction: z.enum(['asc', 'desc', 'none']).optional(),
+  })).optional(),
 })
 export const objectDescriptionSchema: z.ZodType<ObjectDescription> = z.object({
-  ref: objectRefSchema, kind: z.string() as z.ZodType<ObjectKind>, columns: z.array(columnMetadataSchema),
+  ref: objectRefSchema, kind: z.enum(OBJECT_KINDS) as z.ZodType<ObjectKind>, columns: z.array(columnMetadataSchema),
   indexes: z.array(indexInfoWireSchema),
   foreignKeys: z.array(foreignKeyInfoSchema) as z.ZodType<readonly ForeignKeyInfo[]>,
-  rowIdentity: rowIdentitySchema, rowIdentityCandidates: z.array(uniqueKeyCandidateSchema).optional(), comment: z.string().optional(),
+  rowIdentity: rowIdentitySchema, rowIdentityCandidates: z.array(uniqueKeyCandidateSchema).optional(),
+  checkConstraints: z.array(checkConstraintInfoSchema).optional(), triggers: z.array(triggerSummarySchema).optional(),
+  partition: partitionInfoSchema.optional(), comment: z.string().optional(),
 }) as z.ZodType<ObjectDescription>
 
-export interface RoutineInfo { readonly namespace: readonly string[]; readonly name: string; readonly kind: 'procedure' | 'function'; readonly signature?: string }
+export interface RoutineInfo {
+  readonly namespace: readonly string[]
+  readonly name: string
+  readonly kind: RoutineKind
+  /** Argument types (and names where the server reports them) so overloads can be told apart: `(integer, text)`. */
+  readonly signature?: string
+  /** For packages: whether the body exists. */
+  readonly hasBody?: boolean
+}
+/** `ref.name` may carry the signature (`name(signature)`) to pick one overload; `ref` returned is the one matched. */
 export interface RoutineSource { readonly ref: ObjectRef; readonly source: string }
 export const routineInfoSchema: z.ZodType<RoutineInfo> = z.object({
-  namespace: z.array(z.string()), name: z.string(), kind: z.enum(['procedure', 'function']), signature: z.string().optional(),
+  namespace: z.array(z.string()), name: z.string(), kind: routineKindSchema, signature: z.string().optional(), hasBody: z.boolean().optional(),
 })
 export const routineSourceSchema: z.ZodType<RoutineSource> = z.object({ ref: objectRefSchema, source: z.string() })
 
@@ -362,12 +456,21 @@ export interface ServerSession {
   readonly elapsedSeconds?: number
   readonly statement?: string | null
   readonly self?: boolean
+  /** What the session is waiting on (PG `wait_event`, MySQL `PROCESSLIST.STATE`, V$SESSION.EVENT). */
+  readonly waitEvent?: string | null
+  /** Session ids holding locks this session waits for, when the product can resolve them. */
+  readonly blockedBy?: readonly (string | number)[]
 }
 export const serverSessionSchema: z.ZodType<ServerSession> = z.object({
   id: z.union([z.string(), z.number()]), user: z.string().optional(), host: z.string().optional(),
   namespace: z.string().nullable().optional(), command: z.string().optional(), state: z.string().nullable().optional(),
   elapsedSeconds: z.number().optional(), statement: z.string().nullable().optional(), self: z.boolean().optional(),
+  waitEvent: z.string().nullable().optional(), blockedBy: z.array(z.union([z.string(), z.number()])).optional(),
 })
+export type SessionKillMode = 'cancel' | 'terminate'
+export interface SessionKillOptions { readonly mode: SessionKillMode }
+/** `limits` of `session.kill`: which modes the product supports (`cancel` = stop the statement, `terminate` = end the session). */
+export interface SessionKillLimits { readonly modes: readonly SessionKillMode[] }
 
 /* -------------------------------------------------------------------------- */
 /* Data editing                                                               */
@@ -409,9 +512,12 @@ export const editPlanSchema: z.ZodType<EditPlan> = z.object({ statements: z.arra
 /* Manifest and SQL authoring facts                                           */
 /* -------------------------------------------------------------------------- */
 
-export type StatementCategory =
-  | 'read' | 'insert' | 'update' | 'delete' | 'create' | 'alter' | 'drop' | 'grant' | 'call'
-  | 'maintain' | 'transaction' | 'explain' | 'unknown'
+export const STATEMENT_CATEGORIES = ['read', 'read-lock', 'insert', 'update', 'delete', 'create', 'alter', 'drop', 'grant', 'call',
+  'maintain', 'transaction', 'explain', 'unknown'] as const
+export type StatementCategory = (typeof STATEMENT_CATEGORIES)[number]
+
+/** How a product spells a timestamp literal: bare text (`'2024-01-01 00:00:00'`), typed (`TIMESTAMP '…'`) or a function call. */
+export type TimestampLiteral = 'bare' | 'typed' | { readonly function: string }
 
 /** How a product spells literal values in generated SQL (INSERT export, previews). Pure data for the Client. */
 export interface SqlLiteralProfile {
@@ -421,18 +527,44 @@ export interface SqlLiteralProfile {
     | { readonly kind: 'backslash-hex'; readonly cast?: string } // '\xabcd'::bytea — PostgreSQL
     | { readonly kind: 'function'; readonly name: string }       // HEXTORAW('abcd') — Oracle
   readonly arrayLiteral: 'json-text' | 'brace-list'              // '[1,2]' — '{1,2}'
+  /** `timestamp` without time zone; default `bare`. */
+  readonly timestampLiteral?: TimestampLiteral
+  /** `timestamptz`: `typed` renders `TIMESTAMP '2024-01-01 00:00:00 +08:00'` (Oracle `TIMESTAMP '… TZH:TZM'`); default `bare`. */
+  readonly timestamptzLiteral?: TimestampLiteral
+  /** `interval`: PG text (`interval '1 day 02:03:04'`) or ISO 8601 duration (`INTERVAL 'P1DT2H3M4S'`); default `postgres-text`. */
+  readonly intervalLiteral?: 'postgres-text' | 'iso-8601'
+  /** `json`: text (`'{"a":1}'`) or a function (`JSON('…')`); default `text`. */
+  readonly jsonLiteral?: 'text' | { readonly function: string }
 }
+const timestampLiteralSchema = z.union([z.literal('bare'), z.literal('typed'), z.object({ function: z.string().min(1) })])
 
+export interface BlockCommentSyntax { readonly start: string; readonly end: string; readonly nested?: boolean }
+
+/**
+ * Lexical and classification facts of one product's SQL. Version 1 profiles keep working: every
+ * field added for version 2 is optional and the scanner falls back to the version 1 behaviour.
+ */
 export interface SqlAuthoringProfile {
-  readonly version: 1
+  readonly version: 1 | 2
   readonly editorLanguageId: string
-  readonly identifierQuote: '"' | '`'
+  readonly identifierQuote: '"' | '`' | '['
   readonly stringQuote: "'"
+  /** Additional characters that open a string literal (MySQL `"`, `"` in some sql modes; SQL Server N-prefixed is covered by escape prefixes). */
+  readonly extraStringQuotes?: readonly string[]
   readonly stringEscape: 'standard' | 'backslash'
+  /** Letters before the quote that open a string with backslash escapes regardless of `stringEscape` (PG `E'…'`). */
+  readonly escapeStringPrefixes?: readonly string[]
   readonly lineComments: readonly string[]
-  readonly blockComments: readonly { readonly start: string; readonly end: string }[]
+  /** `true` when a line comment needs whitespace (or end of line) after the marker, so `5--3` is `5 - (-3)` (MySQL). */
+  readonly lineCommentRequiresWhitespace?: boolean
+  readonly blockComments: readonly BlockCommentSyntax[]
+  /** Comment openers whose body the server executes (MySQL `/*!`): the marker is stripped and the body enters the statement skeleton. */
+  readonly executableComments?: readonly string[]
   readonly supportsDollarQuote: boolean
+  /** Retired spelling of `batchTerminator`; a version 2 profile uses `batchTerminator`. */
   readonly batchSeparator?: string
+  /** A line on its own (`GO`, `/`) that ends the statement before it and is not part of any statement. */
+  readonly batchTerminator?: string
   /** Oracle `q'[…]'` literals: the body may contain quotes and semicolons. */
   readonly supportsQQuote?: boolean
   /** `BEGIN … END` / `DECLARE … BEGIN … END` at statement start is one PL/SQL block, never split at an inner `;`. */
@@ -442,19 +574,38 @@ export interface SqlAuthoringProfile {
    * body's inner `;` never ends the statement. Bodies written inside dollar quotes need no entry.
    */
   readonly routineObjectKeywords?: readonly string[]
+  /**
+   * Words that open a nesting level closed by a named `END <word>` or a bare `END` (BEGIN / CASE / LOOP / IF / REPEAT /
+   * WHILE). `WHILE` belongs here only for products that close it with `END WHILE`; PL/SQL closes its loops with `END LOOP`.
+   * Default: BEGIN CASE LOOP IF REPEAT.
+   */
+  readonly blockOpeners?: readonly string[]
   /** Lexical classification facts. Policy and risk decisions stay in core. */
   readonly statementCategories: Readonly<Record<string, StatementCategory>>
+  /** Regexes (case-insensitive, tested against the statement skeleton) that make a read statement lock rows (`FOR UPDATE`). */
+  readonly lockingReadPatterns?: readonly string[]
+  /** Regexes (tested against the skeleton) that make a read statement write (`INTO OUTFILE`, `INTO TEMP`). */
+  readonly writingReadPatterns?: readonly string[]
+  /** Leading keywords of statements that implicitly commit an open transaction (MySQL / Oracle DDL). */
+  readonly implicitCommitKeywords?: readonly string[]
   /** Extra words for syntax highlight, upper-case. */
   readonly keywords: readonly string[]
   readonly literals: SqlLiteralProfile
 }
 export const sqlAuthoringProfileSchema: z.ZodType<SqlAuthoringProfile> = z.object({
-  version: z.literal(1), editorLanguageId: z.string().min(1),
-  identifierQuote: z.enum(['"', '`']), stringQuote: z.literal("'"), stringEscape: z.enum(['standard', 'backslash']),
-  lineComments: z.array(z.string()), blockComments: z.array(z.object({ start: z.string(), end: z.string() })),
-  supportsDollarQuote: z.boolean(), batchSeparator: z.string().optional(),
+  version: z.union([z.literal(1), z.literal(2)]), editorLanguageId: z.string().min(1),
+  identifierQuote: z.enum(['"', '`', '[']), stringQuote: z.literal("'"), stringEscape: z.enum(['standard', 'backslash']),
+  extraStringQuotes: z.array(z.string().min(1)).optional(), escapeStringPrefixes: z.array(z.string().min(1)).optional(),
+  lineComments: z.array(z.string()),
+  lineCommentRequiresWhitespace: z.boolean().optional(),
+  blockComments: z.array(z.object({ start: z.string(), end: z.string(), nested: z.boolean().optional() })),
+  executableComments: z.array(z.string().min(1)).optional(),
+  supportsDollarQuote: z.boolean(), batchSeparator: z.string().optional(), batchTerminator: z.string().optional(),
   supportsQQuote: z.boolean().optional(), anonymousBlock: z.boolean().optional(), routineObjectKeywords: z.array(z.string().min(1)).optional(),
-  statementCategories: z.record(z.string(), z.enum(['read', 'insert', 'update', 'delete', 'create', 'alter', 'drop', 'grant', 'call', 'maintain', 'transaction', 'explain', 'unknown'])),
+  blockOpeners: z.array(z.string().min(1)).optional(),
+  statementCategories: z.record(z.string(), z.enum(STATEMENT_CATEGORIES)),
+  lockingReadPatterns: z.array(z.string().min(1)).optional(), writingReadPatterns: z.array(z.string().min(1)).optional(),
+  implicitCommitKeywords: z.array(z.string().min(1)).optional(),
   keywords: z.array(z.string()),
   literals: z.object({
     booleanLiteral: z.enum(['keywords', 'integers']),
@@ -464,12 +615,15 @@ export const sqlAuthoringProfileSchema: z.ZodType<SqlAuthoringProfile> = z.objec
       z.object({ kind: z.literal('function'), name: z.string().min(1) }),
     ]),
     arrayLiteral: z.enum(['json-text', 'brace-list']),
+    timestampLiteral: timestampLiteralSchema.optional(), timestamptzLiteral: timestampLiteralSchema.optional(),
+    intervalLiteral: z.enum(['postgres-text', 'iso-8601']).optional(),
+    jsonLiteral: z.union([z.literal('text'), z.object({ function: z.string().min(1) })]).optional(),
   }),
 })
 
 export type FieldKind = 'text' | 'integer' | 'boolean' | 'enum' | 'path' | 'url' | 'keyValue'
 /** Semantic hint for generic display (connection summaries, @mentions); never a authorisation or routing input. */
-export type FieldRole = 'host' | 'port' | 'user' | 'database' | 'service' | 'path'
+export type FieldRole = 'host' | 'port' | 'user' | 'database' | 'service' | 'path' | 'charset' | 'timezone' | 'sessionVariables'
 export interface FieldOption { readonly value: string; readonly label: LocalizedText }
 export interface FieldSpec {
   readonly key: string
@@ -477,6 +631,8 @@ export interface FieldSpec {
   readonly kind: FieldKind
   readonly role?: FieldRole
   readonly required?: boolean
+  /** True for values shown masked (client key, token); never a substitute for a secret slot. */
+  readonly sensitive?: boolean
   readonly default?: JsonValue
   readonly options?: readonly FieldOption[]
   readonly min?: number
@@ -489,8 +645,8 @@ export interface FieldSpec {
 }
 export const fieldSpecSchema: z.ZodType<FieldSpec> = z.object({
   key: z.string().regex(/^[a-z][a-zA-Z0-9]*$/), label: localizedTextSchema, kind: z.enum(['text', 'integer', 'boolean', 'enum', 'path', 'url', 'keyValue']),
-  role: z.enum(['host', 'port', 'user', 'database', 'service', 'path']).optional(),
-  required: z.boolean().optional(), default: jsonValueSchema.optional(),
+  role: z.enum(['host', 'port', 'user', 'database', 'service', 'path', 'charset', 'timezone', 'sessionVariables']).optional(),
+  required: z.boolean().optional(), sensitive: z.boolean().optional(), default: jsonValueSchema.optional(),
   options: z.array(z.object({ value: z.string(), label: localizedTextSchema })).optional(),
   min: z.number().optional(), max: z.number().optional(), pattern: z.string().optional(),
   placeholder: z.string().optional(), help: localizedTextSchema.optional(), section: localizedTextSchema.optional(),
@@ -578,17 +734,94 @@ export interface DriverRegistrar {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Diagnostics, transactions and result sets                                  */
+/* -------------------------------------------------------------------------- */
+
+export type DiagnosticLevel = 'info' | 'notice' | 'warning'
+/** A server message attached to a statement: PG NOTICE, MySQL warning, PL/SQL compiler warning. */
+export interface Diagnostic { readonly level: DiagnosticLevel; readonly code?: string; readonly sqlState?: string; readonly message: string }
+export const diagnosticSchema = z.object({
+  level: z.enum(['info', 'notice', 'warning']), code: z.string().optional(), sqlState: z.string().optional(), message: z.string(),
+})
+export const diagnosticsSchema = z.array(diagnosticSchema)
+
+export type IsolationLevel = 'read-uncommitted' | 'read-committed' | 'repeatable-read' | 'serializable' | 'snapshot'
+export const isolationLevelSchema = z.enum(['read-uncommitted', 'read-committed', 'repeatable-read', 'serializable', 'snapshot'])
+export interface TransactionBeginOptions { readonly isolation?: IsolationLevel; readonly readOnly?: boolean; readonly immediate?: boolean }
+/**
+ * Server truth after every statement: `open` false means an implicit commit ended the transaction
+ * (MySQL / Oracle DDL); `aborted` true means only ROLLBACK is accepted (PG in_failed_sql_transaction).
+ */
+export interface TransactionStatus { readonly open: boolean; readonly aborted: boolean; readonly isolation?: IsolationLevel }
+export const transactionStatusSchema = z.object({
+  open: z.boolean(), aborted: z.boolean(), isolation: isolationLevelSchema.optional(),
+})
+/** `limits` of `transaction.managed`. */
+export interface TransactionLimits {
+  readonly isolations: readonly IsolationLevel[]
+  readonly savepoints: boolean
+  readonly readOnlyBegin: boolean
+}
+export const transactionLimitsSchema = z.object({
+  isolations: z.array(isolationLevelSchema), savepoints: z.boolean(), readOnlyBegin: z.boolean(),
+})
+
+export type ParamMode = 'in' | 'out' | 'inout'
+export const paramModeSchema = z.enum(['in', 'out', 'inout'])
+
+/**
+ * One result of a statement. A read yields `rows` with a server command tag; a DML / DDL statement
+ * yields `status` with the tag and `affectedRows` (matched rows; `changedRows` separately where the
+ * product reports it). `hasMore` is the only continuation switch.
+ */
+export type ResultSet =
+  | {
+    readonly kind: 'rows'
+    readonly columns: readonly ColumnMetadata[]
+    readonly rows: readonly (readonly CellValue[])[]
+    /** true ⇒ the continuation facet owns an open cursor for this result set. */
+    readonly hasMore: boolean
+    /** Server command tag: PG verbatim (`SELECT 3`, `ROLLBACK`); other products synthesise (`SELECT`, `INSERT`). */
+    readonly commandTag: string
+    readonly warnings: readonly Diagnostic[]
+  }
+  | {
+    readonly kind: 'status'
+    readonly commandTag: string
+    readonly affectedRows: number
+    readonly changedRows?: number
+    readonly insertId?: string
+    readonly warnings: readonly Diagnostic[]
+  }
+export const resultSetSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('rows'), columns: z.array(columnMetadataSchema), rows: z.array(z.array(cellValueSchema)),
+    hasMore: z.boolean(), commandTag: z.string(), warnings: diagnosticsSchema,
+  }),
+  z.object({
+    kind: z.literal('status'), commandTag: z.string(), affectedRows: z.number().int().nonnegative(),
+    changedRows: z.number().int().nonnegative().optional(), insertId: z.string().optional(), warnings: diagnosticsSchema,
+  }),
+])
+
+/* -------------------------------------------------------------------------- */
 /* Execution and result wire shapes                                           */
 /* -------------------------------------------------------------------------- */
 
 export interface ExecuteRequest {
   readonly sql: string
   readonly params?: readonly CellValue[]
+  /** Same length as `params`; absent means all `in`. Only products declaring `query.execute` limits `paramModes` see other modes. */
+  readonly paramModes?: readonly ParamMode[]
   readonly maxRows: number
   readonly fetchSize: number
   readonly offset: number
   /** Core asks for a continuable source only for the final statement of an autocommit run. */
   readonly continuable: boolean
+  /** Bound of this one statement (JDBC setQueryTimeout); absent uses the session's `statementMs`. */
+  readonly timeoutMs?: number
+  /** Per-LOB byte limit; a longer value arrives truncated. Absent means no truncation. */
+  readonly maxCellBytes?: number
   readonly signal: AbortSignal
 }
 
@@ -609,22 +842,28 @@ export const statementOutcomeSchema: z.ZodType<StatementOutcome> = z.object({
 export interface ContinueRequest {
   readonly maxRows: number
   readonly fetchSize: number
+  readonly maxCellBytes?: number
   readonly signal: AbortSignal
 }
 export interface RowsChunk {
   readonly rows: readonly (readonly CellValue[])[]
   readonly hasMore: boolean
+  readonly warnings?: readonly Diagnostic[]
 }
-export const rowsChunkSchema: z.ZodType<RowsChunk> = z.object({ rows: z.array(z.array(cellValueSchema)), hasMore: z.boolean() })
+export const rowsChunkSchema: z.ZodType<RowsChunk> = z.object({ rows: z.array(z.array(cellValueSchema)), hasMore: z.boolean(), warnings: diagnosticsSchema.optional() })
 
 export interface ConnectionIssue { readonly path: string; readonly message: string; readonly code?: string }
 
 // The error vocabulary lives in a zod-free module so `./cells` (browser-safe) can raise DriverFaults.
 import { DRIVER_ERROR_KINDS } from './kinds.ts'
-export { DRIVER_ERROR_KINDS, type DriverError, type DriverErrorKind } from './kinds.ts'
+export { DRIVER_ERROR_KINDS, type DriverError, type DriverErrorKind, type DriverErrorDetails } from './kinds.ts'
 export const driverErrorSchema = z.object({
   kind: z.enum(DRIVER_ERROR_KINDS), driverCode: z.string().optional(), sqlState: z.string().optional(),
   message: z.string(), retryable: z.boolean(), featureId: z.string().optional(),
+  details: z.object({
+    constraint: z.string().optional(), table: z.string().optional(), column: z.string().optional(),
+    hint: z.string().optional(), position: z.number().int().positive().optional(),
+  }).optional(),
 })
 
 export type ScanResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: string }
