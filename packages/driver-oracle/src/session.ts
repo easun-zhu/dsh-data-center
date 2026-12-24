@@ -11,7 +11,8 @@ import { oracle as oracledb } from './oracledb.ts'
 import { classifyOracleError, fault, isUnknownStatementError, oraNumber } from './errors.ts'
 import { columnMetadataFromOracleMeta, oracleValueCodec } from './values.ts'
 import { oracleEditFacet } from './dialect.ts'
-import { createCatalogFacet, createPlannerFacet, createSessionsFacet, rowValue, type OracleQuery, type OracleRow } from './catalog.ts'
+import { createCatalogFacet, createSessionsFacet, rowValue, type OracleQuery, type OracleRow } from './catalog.ts'
+import { createPlannerFacet, explainOracleActualPlan } from './planner.ts'
 import { oracleAuthoring, oracleManifest } from './manifest.ts'
 
 export interface OracleSessionEnvironment {
@@ -387,10 +388,7 @@ export class OracleSession implements DriverSession {
     this.#assertIdle('probe capabilities')
     const serverVersion = await this.#probeVersion(signal)
     const profile = this.#env.profile
-    const overrides: Record<string, FeatureState> = {
-      // Declared absent in the manifest; the message tells the owner why instead of a bare "unsupported".
-      'planner.analyze': { state: 'unavailable', reason: 'unsupported', message: 'Actual-plan analysis is not implemented by the Oracle DriverPack.' },
-    }
+    const overrides: Record<string, FeatureState> = {}
     if (profile.minimumMajor !== undefined) {
       const major = Number(/^(\d+)/.exec(serverVersion)?.[1])
       if (Number.isFinite(major) && major > 0 && major < profile.minimumMajor) {
@@ -406,6 +404,10 @@ export class OracleSession implements DriverSession {
     overrides['planner.estimated'] = planProbe.ok
       ? { state: 'supported' }
       : { state: 'unavailable', reason: planProbe.reason, message: `PLAN_TABLE is not usable for EXPLAIN PLAN: ${planProbe.message}` }
+    // An actual plan runs the statement with the GATHER_PLAN_STATISTICS hint and reads V$ through
+    // DBMS_XPLAN.DISPLAY_CURSOR; the probe runs that whole path once on a trivial read so a tenant
+    // without the catalog role degrades here instead of failing at first use.
+    overrides['planner.analyze'] = await this.#probeActualPlan(signal)
     const sessionsProbe = await this.#optionalProbe('SELECT 1 AS ok FROM v$session WHERE ROWNUM = 1', signal)
     if (!sessionsProbe.ok) {
       const unavailableState: FeatureState = { state: 'unavailable', reason: sessionsProbe.reason, message: `V$SESSION is not readable: ${sessionsProbe.message}` }
@@ -417,6 +419,27 @@ export class OracleSession implements DriverSession {
     return {
       serverVersion, features: deriveFeatureStates(product, overrides),
       facts: { readOnlyEnforcement: 'policy-only', stringEscapes: 'standard', thin: true, cancelMode: 'protocol' },
+    }
+  }
+
+  /** Runs the actual-plan path end to end on `SELECT 1 FROM dual`; a missing privilege degrades, a broken session propagates. */
+  async #probeActualPlan(signal: AbortSignal): Promise<FeatureState> {
+    const query: OracleQuery = (sql, binds, s, maxRows) => this.#internalQuery(sql, binds ?? [], s, maxRows ?? 0)
+    try {
+      await explainOracleActualPlan(query, 'SELECT 1 AS ok FROM dual', signal)
+      return { state: 'supported' }
+    } catch (error) {
+      if (signal.aborted) throw error
+      const classified = classifyOracleError(error)
+      if (classified.kind === 'disconnect' || classified.kind === 'cancelled' || classified.kind === 'protocol') throw error
+      const num = oraNumber(error) ?? Number(/-(\d+)/.exec(classified.driverCode ?? '')?.[1])
+      const privilege = classified.kind === 'permission' || num === 942 || num === 1031 || num === 1039
+      return {
+        state: 'unavailable', reason: privilege ? 'privilege' : 'probe-failed',
+        message: privilege
+          ? `Actual plans need readable V$ views for DBMS_XPLAN.DISPLAY_CURSOR: ${classified.message}`
+          : `Actual plans are not usable on this server: ${classified.message}`,
+      }
     }
   }
 

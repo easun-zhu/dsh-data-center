@@ -87,3 +87,94 @@ export function planOutcomeFromText(text: string): PlanOutcome {
   }
   return { format: 'text', text }
 }
+
+/**
+ * EXPLAIN ANALYZE (tree format, MySQL 8.0.18+): one iterator per line, four spaces of indentation per
+ * level, `-> <operation>` followed by the optimizer's `(cost=A[..B] rows=N)` and the runtime statistics
+ * `(actual time=T1..T2 rows=N loops=L)`, or `(never executed)` for an iterator that was never started.
+ * The shapes below were read from MySQL 8.4.13 (times may be scientific notation such as `717e-6`,
+ * rows may be a per-loop average such as `0.945`); a trailing group of an unknown shape stays part of
+ * the operation text and is never an error.
+ */
+const ACTUAL_GROUP = /\(actual time=(\S+?)\.\.(\S+?) rows=(\S+) loops=(\d+)\)\s*$/
+const NEVER_GROUP = /\(never executed\)\s*$/
+/**
+ * A statistic group: two spaces separate the first one from the operation, one space separates the
+ * groups from each other. The separator is matched (not captured) so the operation keeps its own text.
+ */
+const STAT_GROUP = /(?:\s{2}|\)\s)(\([^()]*\))\s*$/
+const COST_STAT = /^cost=(\S+?)(?:\.\.(\S+?))? rows=(\S+)$/
+/** The access paths that name a table; `<temporary>` is not one and joins / sorts / aggregates name none. */
+const ACCESS = /^(?:Table scan|(?:Covering |Single-row covering |Single-row )?Index (?:range scan|skip scan|lookup|subquery lookup|scan)|Full text index lookup) on (?!<temporary>)(\S+?)(?: using ([^\s(]+))?(?:\s|$)/i
+
+export function normalizeMysqlAnalyzePlan(text: string): PlanTree | undefined {
+  const plan = planNormalizer()
+  for (const rawLine of text.split('\n')) {
+    if (plan.isFull()) break
+    const line = rawLine.trimEnd()
+    const trimmed = line.trimStart()
+    if (!trimmed.startsWith('-> ')) continue
+    const depth = Math.floor((line.length - trimmed.length) / 4)
+    let operation = trimmed.slice(3).trimEnd()
+    let actualRows: number | undefined
+    let actualTimeMs: number | undefined
+    let estimatedRows: number | undefined
+    let cost: number | undefined
+    const actual = ACTUAL_GROUP.exec(operation)
+    const hasStatistics = actual !== null || NEVER_GROUP.test(operation)
+    if (actual !== null) {
+      operation = operation.slice(0, actual.index).trimEnd()
+      actualTimeMs = numberish(actual[2])
+      actualRows = numberish(actual[3])
+    } else if (hasStatistics) {
+      operation = operation.slice(0, operation.length - '(never executed)'.length).trimEnd()
+      actualRows = 0
+    }
+    // Only a statistics line carries groups: the operation's own parentheses follow a single space.
+    while (hasStatistics) {
+      const group = STAT_GROUP.exec(operation)
+      if (group === null) break
+      operation = operation.slice(0, operation.length - group[1]!.length).trimEnd()
+      const estimate = COST_STAT.exec(group[1]!.slice(1, -1))
+      if (estimate !== null) {
+        // `cost=A..B`: A is the cost to the first row, B the cost to all rows; the total is the comparable one.
+        cost = numberish(estimate[2] ?? estimate[1])
+        estimatedRows = numberish(estimate[3])
+      }
+      // Any other group (a newer server's extra statistic) is dropped, never an error.
+    }
+    if (operation === '') continue
+    const access = ACCESS.exec(operation)
+    const table = access === null || access[1] === '' ? undefined : access[1]
+    const index = access === null ? undefined : access[2]
+    if (!plan.addNode({
+      depth, operation,
+      ...(table === undefined ? {} : { table }), ...(index === undefined ? {} : { index }),
+      ...(estimatedRows === undefined ? {} : { estimatedRows }), ...(actualRows === undefined ? {} : { actualRows }),
+      ...(cost === undefined ? {} : { cost }), ...(actualTimeMs === undefined ? {} : { actualTimeMs }),
+    })) break
+    if (table !== undefined) {
+      plan.addTable({ name: table, ...(index === undefined ? {} : { index }), ...(estimatedRows === undefined ? {} : { estimatedRows }), ...(actualRows === undefined ? {} : { actualRows }) })
+    }
+  }
+  return plan.tree()
+}
+
+/** One line about the root iterator: what the optimizer expected and what really ran. */
+function analyzeSummary(tree: PlanTree | undefined): PlanSummary | undefined {
+  const root = tree?.nodes[0]
+  if (root === undefined) return undefined
+  return {
+    ...(root.cost === undefined ? {} : { totalCost: root.cost }),
+    ...(root.estimatedRows === undefined ? {} : { estimatedRows: root.estimatedRows }),
+    ...(root.actualRows === undefined ? {} : { actualRows: root.actualRows }),
+    ...(root.actualTimeMs === undefined ? {} : { actualTimeMs: root.actualTimeMs }),
+    text: 'Actual plan: the statement really ran (EXPLAIN ANALYZE); rows and time are measured, cost and estimated rows are optimizer estimates.',
+  }
+}
+
+export function planOutcomeFromAnalyzeText(text: string): PlanOutcome {
+  const tree = normalizeMysqlAnalyzePlan(text)
+  const summary = analyzeSummary(tree)
+  return { format: 'text', text, ...(tree === undefined ? {} : { tree }), ...(summary === undefined ? {} : { summary }) }
+}

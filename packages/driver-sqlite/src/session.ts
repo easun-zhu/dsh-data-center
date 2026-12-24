@@ -1,6 +1,6 @@
 /** Host-side SQLite DriverSession: one child-process runner, true cancel, cursor and facets. */
 import type {
-  ContinuationFacet, ContinueRequest, DialectRuntime, DriverSession, DriverSessionFacets, EditFacet, ExecuteRequest, PlannerFacet, ProbeResult,
+  ContinuationFacet, ContinueRequest, DialectRuntime, DriverSession, DriverSessionFacets, EditFacet, ExecuteRequest, ProbeResult,
   RowsChunk, StatementOutcome, TransactionFacet, ValueCodec,
 } from '@dsh-data-center/driver-sdk/runtime'
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
@@ -18,7 +18,6 @@ import {
 } from './errors.ts'
 import { createCatalogFacet, type CatalogQuery, type SqliteCatalogFacet } from './catalog.ts'
 import { createEditFacet } from './edit.ts'
-import { createSqlitePlannerFacet } from './planner.ts'
 import { productManifest } from './manifest.ts'
 
 export interface SqliteSessionOptions {
@@ -53,7 +52,6 @@ export class SqliteSession implements DriverSession {
   readonly continuation: ContinuationFacet
   readonly transaction: TransactionFacet
   readonly catalog: SqliteCatalogFacet
-  readonly planner: PlannerFacet
   readonly edit: EditFacet
   readonly facets: DriverSessionFacets
   readonly #client: RunnerClient
@@ -86,10 +84,8 @@ export class SqliteSession implements DriverSession {
       query: (sql, params, signal) => this.#query(sql, params, signal),
     })
     this.edit = createEditFacet(this.#dialect)
-    this.planner = createSqlitePlannerFacet((sql, signal) => this.#query(sql, [], signal))
     this.facets = {
-      continuation: this.continuation, transaction: this.transaction, catalog: this.catalog,
-      planner: this.planner, edit: this.edit,
+      continuation: this.continuation, transaction: this.transaction, catalog: this.catalog, edit: this.edit,
     }
     this.#client.onUnexpectedExit = (error) => { this.#handleUnexpectedExit(error) }
     if (this.#client.dead) this.#handleUnexpectedExit(this.#client.failure ?? sessionClosedError('The SQLite runner stopped.'))
@@ -311,14 +307,8 @@ export class SqliteSession implements DriverSession {
       stringEscapes: 'standard',
     }
     // Every declared feature is implemented; the table comes from the manifest so the two cannot
-    // drift. The estimated planner is exercised once so a broken build reports it as unavailable.
+    // drift.
     const features = deriveFeatureStates(productManifest)
-    try {
-      await this.#query('EXPLAIN QUERY PLAN SELECT 1', [], signal)
-    } catch (error) {
-      if (signal.aborted) throw error
-      features['planner.estimated'] = { state: 'unavailable', reason: 'probe-failed' }
-    }
     return { serverVersion, facts, features }
   }
 

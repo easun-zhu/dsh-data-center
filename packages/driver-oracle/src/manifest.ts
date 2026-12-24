@@ -92,13 +92,20 @@ const sharedFeatures: Readonly<Record<string, DeclaredFeature>> = {
   'session.list': { available: true },
   'session.kill': { available: true },
   'data.edit': { available: true },
-  'planner.analyze': { available: false },
 }
 
-/** Both products share the Oracle-protocol EXPLAIN PLAN path; per-tenant usability is decided by probe(). */
+/**
+ * Both products share the Oracle-protocol plan paths: `EXPLAIN PLAN` + `DBMS_XPLAN.DISPLAY` for the
+ * estimated plan, and for the actual plan a real execution of the statement wrapped in
+ * `FETCH FIRST 1000 ROWS ONLY` under the `GATHER_PLAN_STATISTICS` hint, read back through
+ * `DBMS_XPLAN.DISPLAY_CURSOR` after locating the cursor by `V$SESSION.PREV_SQL_ID` (see planner.ts for
+ * why neither `STATISTICS_LEVEL = ALL` nor a client-truncated cursor works). Per-tenant usability
+ * (PLAN_TABLE, the V$ catalog) is decided by probe().
+ */
 const protocolFeatures: Readonly<Record<string, DeclaredFeature>> = {
   ...sharedFeatures,
   'planner.estimated': { available: true },
+  'planner.analyze': { available: true },
 }
 
 function product(id: OracleProductId, label: ProductManifest['label'], description: ProductManifest['description'], features: Readonly<Record<string, DeclaredFeature>>): ProductManifest {

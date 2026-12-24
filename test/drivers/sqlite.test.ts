@@ -76,12 +76,13 @@ test('manifest, contribution, plugin registration and connection validation', as
   assert.equal(product.authoring.statementCategories['END'], 'transaction')
   assert.equal(product.authoring.statementCategories['EXPLAIN'], 'explain')
 
-  for (const id of ['query.execute', 'query.cancel', 'result.continue', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.search', 'planner.estimated', 'data.edit']) {
+  for (const id of ['query.execute', 'query.cancel', 'result.continue', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.search', 'data.edit']) {
     assert.equal(product.features[id]?.available, true, `${id} should be declared available`)
   }
   assert.deepEqual(product.features['query.cancel']?.limits, { mode: 'destroy-session' })
   assert.deepEqual(product.features['result.continue']?.limits, { mode: 'cursor' })
-  for (const id of ['planner.analyze', 'session.list', 'session.kill', 'catalog.routines']) {
+  // An embedded file database gets no execution plans in this pack (neither estimated nor actual).
+  for (const id of ['planner.estimated', 'planner.analyze', 'session.list', 'session.kill', 'catalog.routines']) {
     assert.equal(product.features[id], undefined, `${id} must not be declared`)
   }
 
@@ -617,56 +618,6 @@ test('data.edit builds parameterised insert/update/delete, safe previews and row
   }
 })
 
-test('planner: EXPLAIN QUERY PLAN returns text, raw rows and a parent-id tree; ANALYZE is refused as unsupported', async () => {
-  const { dir, path } = tempDatabase((db) => {
-    db.exec('CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL)')
-    db.exec('CREATE INDEX idx_people_name ON people (name)')
-    db.exec('CREATE TABLE orders (id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL, total INTEGER NOT NULL)')
-    db.exec("INSERT INTO people (name) VALUES ('Ada'), ('Grace')")
-  })
-  const runtime = createSqliteRuntime()
-  let session: SqliteSession | undefined
-  try {
-    session = await connect(runtime, path)
-    const plan = await session.planner.explain("SELECT id FROM people WHERE name = 'Ada'", { analyze: false, signal: SIGNAL })
-    assert.equal(plan.format, 'text')
-    assert.match(plan.text, /SEARCH people USING (?:COVERING )?INDEX idx_people_name/i)
-    assert.ok(Array.isArray(plan.raw), 'the raw EXPLAIN QUERY PLAN rows are preserved')
-    assert.notEqual(plan.tree, undefined)
-    const nodes = plan.tree!.nodes
-    assert.ok(nodes.length >= 1)
-    assert.equal(nodes[0]!.operation, plan.text.split('\n')[0], 'the node keeps the raw SQLite detail line')
-    assert.equal(nodes[0]!.table, 'people')
-    assert.equal(nodes[0]!.index, 'idx_people_name')
-    assert.ok(plan.tree!.tables.some((table) => table.name === 'people' && table.index === 'idx_people_name'))
-
-    const nested = await session.planner.explain('SELECT * FROM people WHERE id IN (SELECT person_id FROM orders)', { analyze: false, signal: SIGNAL })
-    assert.ok(nested.tree !== undefined && nested.tree.nodes.length >= 3, 'multi-step plans map every step')
-    assert.ok(nested.tree!.nodes.some((node) => node.depth > 0), 'subquery steps keep a depth derived from parent ids')
-
-    await assert.rejects(
-      () => session!.planner.explain('SELECT id FROM people', { analyze: true, signal: SIGNAL }),
-      (error: unknown) => {
-        const classified = runtime.classifyError(error)
-        return classified.kind === 'unsupported' && classified.featureId === 'planner.analyze'
-      },
-    )
-    const aborted = new AbortController()
-    aborted.abort()
-    await assert.rejects(
-      () => session!.planner.explain('SELECT id FROM people', { analyze: false, signal: aborted.signal }),
-      (error: unknown) => runtime.classifyError(error).kind === 'cancelled',
-    )
-    await assert.rejects(
-      () => session!.planner.explain('SELECT * FROM missing_table', { analyze: false, signal: SIGNAL }),
-      (error: unknown) => runtime.classifyError(error).kind === 'not-found',
-    )
-  } finally {
-    await session?.close().catch(() => undefined)
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
 test('probe reflects access mode, read-only is enforced by SQLite, and :memory: is per-session', async () => {
   const { dir, path } = tempDatabase((db) => { db.exec("CREATE TABLE items (v TEXT); INSERT INTO items VALUES ('one')") })
   const runtime = createSqliteRuntime()
@@ -685,7 +636,7 @@ test('probe reflects access mode, read-only is enforced by SQLite, and :memory: 
       assert.equal(declared.available, true)
       if (declared.limits !== undefined) assert.deepEqual((state as { limits?: unknown }).limits, declared.limits)
     }
-    assert.notEqual((rw as DriverSession).facets.planner, undefined)
+    assert.equal((rw as DriverSession).facets.planner, undefined)
     assert.equal((rw as DriverSession).facets.sessions, undefined)
     assert.equal(rw.catalog.routines, undefined)
     assert.equal(rw.catalog.routineSource, undefined)
@@ -735,7 +686,6 @@ test('driver contract suite: manifest, probe and facets agree on a real file dat
         describe: { namespace: ['main'], name: 'people' },
         ddl: { namespace: ['main'], name: 'people' },
         search: { text: 'peo', namespace: ['main'], limit: 5 },
-        explain: "SELECT id, name FROM people WHERE name = 'Ada'",
         edit: {
           table: { namespace: ['main'], name: 'people' },
           columns: [{ name: 'id', ordinal: 1, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: true, generated: false, identity: false }],
@@ -752,11 +702,11 @@ test('driver contract suite: manifest, probe and facets agree on a real file dat
       assert.equal(feature.facet, 'present', feature.id)
       assert.equal(feature.probeState, 'supported', feature.id)
     }
-    for (const id of ['query.execute', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.search', 'planner.estimated', 'data.edit']) {
+    for (const id of ['query.execute', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.search', 'data.edit']) {
       assert.equal(report[0]!.features.find((feature) => feature.id === id)?.exercised, true, `${id} should be exercised`)
     }
     // Declared-absent facets stay absent; the suite never invents them.
-    assert.notEqual((sessions[0] as DriverSession).facets.planner, undefined)
+    assert.equal((sessions[0] as DriverSession).facets.planner, undefined)
     assert.equal((sessions[0] as DriverSession).facets.sessions, undefined)
   } finally {
     for (const session of sessions) await session.close().catch(() => undefined)

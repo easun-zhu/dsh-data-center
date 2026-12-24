@@ -93,9 +93,9 @@ export const authoring: SqlAuthoringProfile = Object.freeze({
 })
 
 /**
- * Features with a real implementation and a matching probe result. The estimated planner is
- * `EXPLAIN QUERY PLAN` (text + parent-id tree). Actual plans, server-session administration and
- * routines are intentionally absent: SQLite has none of those in this pack.
+ * Features with a real implementation and a matching probe result. Execution plans, server-session
+ * administration and routines are intentionally absent: an embedded file database has no DBA use for
+ * them in this pack.
  */
 export const featureDeclarations: Readonly<Record<string, DeclaredFeature>> = Object.freeze({
   'query.execute': Object.freeze({ available: true }),
@@ -105,7 +105,6 @@ export const featureDeclarations: Readonly<Record<string, DeclaredFeature>> = Ob
   'catalog.browse': Object.freeze({ available: true }),
   'catalog.ddl': Object.freeze({ available: true }),
   'catalog.search': Object.freeze({ available: true }),
-  'planner.estimated': Object.freeze({ available: true }),
   'data.edit': Object.freeze({ available: true }),
 })
 

@@ -137,6 +137,15 @@ for (const target of TARGETS) {
         )
         assert.ok(plan.text.trim().length > 0)
       }
+      if (probeFeature('planner.analyze')) {
+        // The actual plan really executes the read: the normalized tree must carry runtime statistics.
+        const plan = await session.facets.planner!.explain(
+          target.kind === 'oracle' ? 'SELECT 1 AS n FROM dual' : 'SELECT 1 AS n',
+          { analyze: true, signal: new AbortController().signal },
+        )
+        assert.ok(plan.text.trim().length > 0)
+        assert.ok(plan.tree !== undefined && plan.tree.nodes.some((node) => node.actualRows !== undefined), `actual rows on the plan tree: ${plan.text.slice(0, 200)}`)
+      }
       if (probeFeature('catalog.routines') && session.facets.catalog?.routines !== undefined) {
         const namespaces = await session.facets.catalog.namespaces(new AbortController().signal)
         const pick = namespaces.find((namespace) => namespace.isDefault === true) ?? namespaces[0]

@@ -12,6 +12,7 @@ import { oracleValueCodec, logicalTypeForNativeType } from '../../packages/drive
 import { OracleSession, type OracleSessionEnvironment } from '../../packages/driver-oracle/src/session.ts'
 import { ORACLE_PROFILES, profileOf } from '../../packages/driver-oracle/src/profile.ts'
 import { readOracleConfig } from '../../packages/driver-oracle/src/config.ts'
+import { ACTUAL_PLAN_ROW_CAP, actualPlanStatement } from '../../packages/driver-oracle/src/planner.ts'
 import { oracle } from '../../packages/driver-oracle/src/oracledb.ts'
 import type { OraConnection, OraExecuteOptions, OraResult, OraResultSet } from '../../packages/driver-oracle/src/oracledb-types.ts'
 
@@ -33,7 +34,7 @@ test('manifest: first-party Oracle DriverPack with both products', () => {
     assert.equal(product.features['transaction.managed']?.available, true)
     assert.equal(product.features['catalog.browse']?.available, true)
     assert.equal(product.features['data.edit']?.available, true)
-    assert.equal(product.features['planner.analyze']?.available, false)
+    assert.equal(product.features['planner.analyze']?.available, true)
     assert.deepEqual(product.namespaces, [{ key: 'schema', label: { zh: '模式', en: '模式' } }])
     assert.deepEqual(product.secretSlots.map((slot) => [slot.key, slot.required]), [['password', false]])
     const fields = Object.fromEntries(product.fields.map((field) => [field.key, field]))
@@ -71,6 +72,8 @@ test('manifest: first-party Oracle DriverPack with both products', () => {
   }
   assert.equal(oracleManifest.products[0]?.features['planner.estimated']?.available, true)
   assert.equal(oracleManifest.products[1]?.features['planner.estimated']?.available, true)
+  assert.equal(oracleManifest.products[0]?.features['planner.analyze']?.available, true)
+  assert.equal(oracleManifest.products[1]?.features['planner.analyze']?.available, true)
 })
 
 test('plugin entry registers through dataCenterDrivers and loads lazily', async () => {
@@ -518,19 +521,25 @@ test('session: probe reports policy-only read-only and degrades optional privile
   const session = new OracleSession(conn, baseEnv)
   const probe = await session.probe(signal())
   assert.equal(probe.serverVersion, '19.3.0.0.0')
-  assert.equal(probe.facts.readOnlyEnforcement, 'policy-only')
-  assert.equal(probe.facts.stringEscapes, 'standard')
-  assert.equal(probe.features['query.execute']?.state, 'supported')
-  assert.deepEqual(probe.features['query.cancel'], { state: 'supported', limits: { mode: 'protocol' } })
-  assert.deepEqual(probe.features['result.continue'], { state: 'supported', limits: { mode: 'cursor' } })
-  assert.equal(probe.features['planner.estimated']?.state, 'unavailable')
-  assert.equal(probe.features['planner.estimated']?.state === 'unavailable' ? probe.features['planner.estimated']?.reason : '', 'privilege')
-  assert.equal(probe.features['session.list']?.state, 'unavailable')
-  await session.close()
+      assert.equal(probe.facts.readOnlyEnforcement, 'policy-only')
+      assert.equal(probe.facts.stringEscapes, 'standard')
+      assert.equal(probe.features['query.execute']?.state, 'supported')
+      assert.deepEqual(probe.features['query.cancel'], { state: 'supported', limits: { mode: 'protocol' } })
+      assert.deepEqual(probe.features['result.continue'], { state: 'supported', limits: { mode: 'cursor' } })
+      assert.equal(probe.features['planner.estimated']?.state, 'unavailable')
+      assert.equal(probe.features['planner.estimated']?.state === 'unavailable' ? probe.features['planner.estimated']?.reason : '', 'privilege')
+      // The unreadable catalog also denies the V$SESSION lookup behind DBMS_XPLAN.DISPLAY_CURSOR:
+      // the actual plan degrades to privilege here instead of failing at first use.
+      assert.equal(probe.features['planner.analyze']?.state, 'unavailable')
+      assert.equal(probe.features['planner.analyze']?.state === 'unavailable' ? probe.features['planner.analyze']?.reason : '', 'privilege')
+      assert.equal(probe.features['session.list']?.state, 'unavailable')
+      await session.close()
 
   const okConn = new FakeConnection()
   okConn.handler = (sql) => {
     if (sql.includes('product_component_version')) return { rows: [{ V: '11.2.0.4.0' }] }
+    if (sql.includes('prev_sql_id')) return { rows: [{ SQL_ID: 'abcdefgh1', CHILD_NUMBER: 0 }] }
+    if (sql.includes('DISPLAY_CURSOR')) return { rows: [{ P: ACTUAL_PLAN_TEXT }] }
     return { rows: [{ OK: 1 }] }
   }
   const oldSession = new OracleSession(okConn, baseEnv)
@@ -538,7 +547,10 @@ test('session: probe reports policy-only read-only and degrades optional privile
   assert.equal(oldProbe.serverVersion, '11.2.0.4.0')
   assert.deepEqual(oldProbe.features['query.execute']?.state === 'unavailable' ? oldProbe.features['query.execute']?.reason : '', 'version')
   assert.equal(oldProbe.features['planner.estimated']?.state, 'supported')
+  assert.equal(oldProbe.features['planner.analyze']?.state, 'supported')
   assert.equal(oldProbe.features['session.list']?.state, 'supported')
+  // The probe ran the wrapped read, found its cursor and read it back.
+  assert.deepEqual(okConn.calls.filter((call) => call.sql === PROBE_STATEMENT || call.sql === PREV_CURSOR_SQL || call.sql === DISPLAY_ACTUAL).map((call) => call.sql), [PROBE_STATEMENT, PREV_CURSOR_SQL, DISPLAY_ACTUAL])
   await oldSession.close()
 })
 
@@ -605,6 +617,22 @@ const PLAN_TEXT = [
   '--------------------------------------------------------------------',
 ].join('\n')
 
+/** What DBMS_XPLAN.DISPLAY_CURSOR answers for the probe's `SELECT 1 AS ok FROM dual` (shape from Oracle 23ai). */
+const ACTUAL_PLAN_TEXT = [
+  'SQL_ID  241k3u7hh7yfq, child number 0',
+  '-------------------------------------',
+  'SELECT 1 AS OK FROM DUAL',
+  '',
+  'Plan hash value: 1388734953',
+  '',
+  '---------------------------------------------------------------------------',
+  '| Id  | Operation        | Name | Starts | E-Rows | Cost (%CPU)| A-Rows | A-Time |',
+  '---------------------------------------------------------------------------',
+  '|   0 | SELECT STATEMENT |      |      1 |      1 |     2   (0)|      1 |00:00:0|',
+  '|   1 |  FAST DUAL       |      |      1 |      1 |     2   (0)|      1 |00:00:0|',
+  '---------------------------------------------------------------------------',
+].join('\n')
+
 /** A FakeConnection answering everything the contract suite asks for one product. */
 function contractConnection(version: string): FakeConnection {
   const conn = new FakeConnection()
@@ -619,6 +647,8 @@ function contractConnection(version: string): FakeConnection {
       ] }
     }
     if (sql.includes("constraint_type = 'P'")) return { rows: [{ COLUMN_NAME: 'ID', POSITION: 1 }] }
+    if (sql.includes('prev_sql_id')) return { rows: [{ SQL_ID: 'abcdefgh1', CHILD_NUMBER: 0 }] }
+    if (sql.includes('DISPLAY_CURSOR')) return { rows: [{ P: ACTUAL_PLAN_TEXT }] }
     if (sql.includes('DBMS_XPLAN')) return { rows: [{ P: PLAN_TEXT }] }
     if (sql.includes('all_users') || sql.includes('all_indexes') || sql.includes("constraint_type = 'R'") || sql.includes('all_source') || sql.includes('v$session')) return { rows: [] }
     if (sql.includes('all_tab_comments')) return { rows: [{ COMMENTS: 'items' }] }
@@ -666,12 +696,14 @@ test('driver contract suite: both products honour their manifest and exercise th
   assert.deepEqual(report.map((entry) => entry.productId), ['oracle', 'oceanbase-oracle'])
   const oracle = report[0]!.features
   const oceanbase = report[1]!.features
-  assert.equal(oracle.find((feature) => feature.id === 'planner.analyze')?.probeState, 'unavailable')
+  assert.equal(oracle.find((feature) => feature.id === 'planner.analyze')?.probeState, 'supported')
   assert.equal(oracle.find((feature) => feature.id === 'planner.estimated')?.probeState, 'supported')
   assert.equal(oracle.find((feature) => feature.id === 'planner.estimated')?.exercised, true)
   assert.equal(oceanbase.find((feature) => feature.id === 'planner.estimated')?.probeState, 'supported')
   assert.equal(oceanbase.find((feature) => feature.id === 'planner.estimated')?.exercised, true)
-  assert.equal(oceanbase.find((feature) => feature.id === 'planner.analyze')?.probeState, 'unavailable')
+  assert.equal(oceanbase.find((feature) => feature.id === 'planner.analyze')?.probeState, 'supported')
+  // The contract suite never executes an actual plan itself; the probe already ran the path once.
+  assert.equal(oracle.find((feature) => feature.id === 'planner.analyze')?.exercised, false)
   for (const product of report) {
     assert.equal(product.features.length, 13, product.productId)
     for (const feature of product.features) {
@@ -714,7 +746,7 @@ test('planner: an unreadable PLAN_TABLE degrades estimated plans to privilege on
     const conn = new FakeConnection()
     conn.handler = (sql) => {
       if (sql.includes('ob_version') || sql.includes('product_component_version') || sql.includes('v$version')) return { rows: [{ V: '19.3.0.0.0' }] }
-      if (sql.includes('plan_table')) throw Object.assign(new Error('ORA-00942: table or view does not exist'), { errorNum: 942, code: 'ORA-00942' })
+      if (sql.includes('plan_table') || sql.includes('prev_sql_id')) throw Object.assign(new Error('ORA-00942: table or view does not exist'), { errorNum: 942, code: 'ORA-00942' })
       return { rows: [{ OK: 1 }] }
     }
     const session = new OracleSession(conn, { ...baseEnv, profile })
@@ -722,24 +754,131 @@ test('planner: an unreadable PLAN_TABLE degrades estimated plans to privilege on
       const probe = await session.probe(signal())
       assert.equal(probe.features['planner.estimated']?.state, 'unavailable', profile.id)
       assert.equal(probe.features['planner.estimated']?.state === 'unavailable' ? probe.features['planner.estimated']?.reason : '', 'privilege', profile.id)
+      // The same missing catalog denies DBMS_XPLAN.DISPLAY_CURSOR (its plan_table_output column), so the actual plan degrades too.
+      assert.equal(probe.features['planner.analyze']?.state === 'unavailable' ? probe.features['planner.analyze']?.reason : '', 'privilege', profile.id)
     } finally {
       await session.close()
     }
   }
 })
 
-test('planner.analyze is refused on both products with a DriverError carrying its featureId', async () => {
+const DISPLAY_ACTUAL = "SELECT t.plan_table_output AS p FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR(:1, :2, 'ALLSTATS LAST +COST')) t"
+const PREV_CURSOR_SQL = "SELECT prev_sql_id AS sql_id, prev_child_number AS child_number FROM v$session WHERE audsid = SYS_CONTEXT('USERENV', 'SESSIONID')"
+const PROBE_STATEMENT = `SELECT /*+ GATHER_PLAN_STATISTICS */ * FROM (SELECT 1 AS ok FROM dual\n) FETCH FIRST ${ACTUAL_PLAN_ROW_CAP} ROWS ONLY`
+const CURSOR = { SQL_ID: 'abcdefgh1', CHILD_NUMBER: 0 }
+const ora942 = (): Error => Object.assign(new Error('ORA-00942: table or view does not exist'), { errorNum: 942, code: 'ORA-00942' })
+const planCalls = (conn: FakeConnection): string[] => conn.calls.map((call) => (call.sql === PREV_CURSOR_SQL ? 'PREV' : call.sql === DISPLAY_ACTUAL ? 'DISPLAY' : call.sql))
+
+test('planner.analyze: both products run the wrapped read, identify the session cursor and read the statistics back', async () => {
   for (const profile of Object.values(ORACLE_PROFILES)) {
     const conn = contractConnection('19.3.0.0.0')
     const session = new OracleSession(conn, { ...baseEnv, profile })
     try {
-      await assert.rejects(session.planner!.explain('SELECT 1 FROM dual', { analyze: true, signal: signal() }),
-        (error: unknown) => isDriverError(error) && error.kind === 'unsupported' && error.featureId === 'planner.analyze')
-      // The refusal survives classification and a serialisation round trip.
-      const classified = classifyOracleError(fault('unsupported', 'DC-FEATURE', 'nope'))
-      assert.equal(classified.kind, 'unsupported')
+      const probe = await session.probe(signal())
+      assert.equal(probe.features['planner.analyze']?.state, 'supported', profile.id)
+      assert.deepEqual(planCalls(conn).filter((sql) => sql === PROBE_STATEMENT || sql === 'PREV' || sql === 'DISPLAY'), [PROBE_STATEMENT, 'PREV', 'DISPLAY'], `${profile.id}: the probe runs the whole actual-plan path`)
+      conn.calls.length = 0
+      const plan = await session.planner!.explain('SELECT 1 AS ok FROM dual', { analyze: true, signal: signal() })
+      assert.equal(plan.format, 'text')
+      assert.match(plan.text, /A-Rows/)
+      assert.deepEqual(plan.tree?.nodes.map((node) => [node.depth, node.operation, node.estimatedRows, node.actualRows, node.cost]), [
+        [0, 'SELECT STATEMENT', 1, 1, 2],
+        [1, 'FAST DUAL', 1, 1, 2],
+      ])
+      assert.deepEqual(plan.summary, { totalCost: 2, estimatedRows: 1, actualRows: 1, actualTimeMs: 0, text: plan.summary?.text })
+      assert.match(plan.summary?.text ?? '', /FETCH FIRST 1000 ROWS ONLY/)
+      assert.deepEqual(planCalls(conn), [PROBE_STATEMENT, 'PREV', 'DISPLAY'], profile.id)
+      assert.equal(conn.calls[0]?.options?.maxRows, ACTUAL_PLAN_ROW_CAP + 1, `${profile.id}: one row above the server-side limit, so the cursor ends naturally`)
+      assert.deepEqual(conn.calls[1]?.binds, [], `${profile.id}: the cursor comes from the session, never from a text match`)
+      assert.deepEqual(conn.calls[2]?.binds, [CURSOR.SQL_ID, CURSOR.CHILD_NUMBER], `${profile.id}: DISPLAY_CURSOR names the sql_id and child`)
+      assert.equal(conn.calls.some((call) => call.sql.includes('STATISTICS_LEVEL')), false, `${profile.id}: the session statistics level is never touched`)
     } finally {
       await session.close()
     }
+  }
+})
+
+test('planner.analyze: a failing statement propagates, a missing cursor and a plan without runtime statistics are refused', async () => {
+  const conn = contractConnection('19.3.0.0.0')
+  const inner = conn.handler
+  let lookup: 'cursor' | 'none' = 'cursor'
+  conn.handler = (sql, binds, options) => {
+    if (sql.includes('FROM (SELECT * FROM missing')) throw ora942()
+    if (sql === PREV_CURSOR_SQL) return lookup === 'cursor' ? inner(sql, binds, options) : { rows: [] }
+    if (sql === DISPLAY_ACTUAL) return { rows: [{ P: PLAN_TEXT }] }
+    return inner(sql, binds, options)
+  }
+  const session = new OracleSession(conn, baseEnv)
+  try {
+    await assert.rejects(session.planner!.explain('SELECT * FROM missing', { analyze: true, signal: signal() }),
+      (error: unknown) => classifyOracleError(error).kind === 'permission')
+    assert.equal(conn.calls.length, 1, 'nothing is looked up after a failed statement')
+    lookup = 'none'
+    await assert.rejects(session.planner!.explain('SELECT 1 FROM dual', { analyze: true, signal: signal() }),
+      (error: unknown) => isDriverError(error) && error.driverCode === 'DC-PLAN-EMPTY')
+    // A server that ignored the hint reports an estimated plan: that is not an actual plan, so it is refused by name.
+    lookup = 'cursor'
+    await assert.rejects(session.planner!.explain('SELECT 1 FROM dual', { analyze: true, signal: signal() }),
+      (error: unknown) => isDriverError(error) && error.driverCode === 'DC-PLAN-NO-STATS')
+    // The refusal survives classification and a serialisation round trip.
+    assert.equal(classifyOracleError(fault('unsupported', 'DC-FEATURE', 'nope')).kind, 'unsupported')
+  } finally {
+    await session.close()
+  }
+})
+
+test('planner.analyze: a tenant without the V$ catalog degrades to privilege while estimated plans stay supported', async () => {
+  for (const failing of [PREV_CURSOR_SQL, DISPLAY_ACTUAL]) {
+    for (const profile of Object.values(ORACLE_PROFILES)) {
+      const conn = contractConnection('19.3.0.0.0')
+      const inner = conn.handler
+      conn.handler = (sql, binds, options) => {
+        if (sql === failing) throw ora942()
+        return inner(sql, binds, options)
+      }
+      const session = new OracleSession(conn, { ...baseEnv, profile })
+      try {
+        const probe = await session.probe(signal())
+        assert.equal(probe.features['planner.estimated']?.state, 'supported', profile.id)
+        const analyze = probe.features['planner.analyze']
+        assert.equal(analyze?.state, 'unavailable', `${profile.id}: ${failing}`)
+        assert.equal(analyze?.reason, 'privilege', `${profile.id}: ${failing}`)
+      assert.match(String(analyze?.message ?? ''), /DBMS_XPLAN\.DISPLAY_CURSOR/, profile.id)
+      } finally {
+        await session.close()
+      }
+    }
+  }
+})
+
+test('planner.analyze: the wrapper limits rows on the server, keeps the user text and hints inside and survives a trailing line comment', () => {
+  assert.equal(ACTUAL_PLAN_ROW_CAP, 1000)
+  assert.equal(actualPlanStatement('SELECT 1 FROM dual'), 'SELECT /*+ GATHER_PLAN_STATISTICS */ * FROM (SELECT 1 FROM dual\n) FETCH FIRST 1000 ROWS ONLY')
+  assert.equal(actualPlanStatement('SELECT /*+ INDEX(t i) */ * FROM t -- trailing note'), 'SELECT /*+ GATHER_PLAN_STATISTICS */ * FROM (SELECT /*+ INDEX(t i) */ * FROM t -- trailing note\n) FETCH FIRST 1000 ROWS ONLY')
+  assert.equal(actualPlanStatement('WITH x AS (SELECT 1 FROM dual) SELECT * FROM x'), 'SELECT /*+ GATHER_PLAN_STATISTICS */ * FROM (WITH x AS (SELECT 1 FROM dual) SELECT * FROM x\n) FETCH FIRST 1000 ROWS ONLY')
+})
+
+test('planner.analyze: a cancelled statement is reported as cancelled and nothing is read back afterwards', async () => {
+  const conn = contractConnection('19.3.0.0.0')
+  const inner = conn.handler
+  let started: (() => void) | undefined
+  const began = new Promise<void>((resolve) => { started = resolve })
+  conn.handler = (sql, binds, options) => (sql.includes('FROM (SELECT slow FROM dual')
+    ? new Promise<OraResult>((_resolve, reject) => {
+      conn.onBreak = () => reject(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013, code: 'ORA-01013' }))
+      started?.()
+    })
+    : inner(sql, binds, options))
+  const session = new OracleSession(conn, baseEnv)
+  try {
+    const controller = new AbortController()
+    const pending = session.planner!.explain('SELECT slow FROM dual', { analyze: true, signal: controller.signal })
+    await began
+    controller.abort()
+    await assert.rejects(pending, (error: unknown) => classifyOracleError(error).kind === 'cancelled')
+    assert.equal(conn.breaks, 1)
+    assert.deepEqual(planCalls(conn), ['SELECT /*+ GATHER_PLAN_STATISTICS */ * FROM (SELECT slow FROM dual\n) FETCH FIRST 1000 ROWS ONLY'])
+  } finally {
+    await session.close()
   }
 })

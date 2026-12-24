@@ -1,9 +1,9 @@
 import type {
   CatalogFacet, ColumnMetadata, ObjectDescription, ObjectInfo, ObjectKind,
-  ObjectRef, PlanOutcome, PlannerFacet, RoutineInfo, RoutineSource, ServerSession, SessionAdminFacet,
+  ObjectRef, RoutineInfo, RoutineSource, ServerSession, SessionAdminFacet,
 } from '@dsh-data-center/driver-sdk/runtime'
-import type { ForeignKeyInfo, IndexInfo, NamespaceInfo, PlanTree } from '@dsh-data-center/driver-sdk/wire'
-import { deriveRowIdentity, groupRows, planNormalizer, quoteIdentifier as quoteWith, unsupportedFeature } from '@dsh-data-center/driver-sdk/runtime'
+import type { ForeignKeyInfo, IndexInfo, NamespaceInfo } from '@dsh-data-center/driver-sdk/wire'
+import { deriveRowIdentity, groupRows, quoteIdentifier as quoteWith } from '@dsh-data-center/driver-sdk/runtime'
 import type { OracleProfile } from './profile.ts'
 import { fault, isUnknownIdentifierError, notFoundFault } from './errors.ts'
 import { logicalTypeForNativeType } from './values.ts'
@@ -353,95 +353,6 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
     },
   }
   return catalog
-}
-
-let planSequence = 0
-
-function planNumber(cell: string | undefined): number | undefined {
-  if (cell === undefined) return undefined
-  const match = /[-+]?(?:\d[\d,]*(?:\.\d+)?|\.\d+)/.exec(cell)
-  if (match === null) return undefined
-  const value = Number(match[0].replaceAll(',', ''))
-  return Number.isFinite(value) ? value : undefined
-}
-
-/**
- * BASIC +ROWS +COST text is still a tree via indentation. Normalize only the facts that are present;
- * a Predicate Information section, notes or an unfamiliar table simply yield no extra nodes.
- */
-export function normalizeOraclePlan(text: string): PlanTree | undefined {
-  const lines = text.split(/\r?\n/)
-  const headerLine = lines.find((line) => line.includes('|') && /\|\s*Id\s*\|/.test(line) && /\bOperation\b/.test(line))
-  if (headerLine === undefined) return undefined
-  const header = headerLine.split('|').map((cell) => cell.trim())
-  const idAt = header.findIndex((cell) => cell === 'Id')
-  const operationAt = header.findIndex((cell) => cell === 'Operation')
-  const nameAt = header.findIndex((cell) => cell === 'Name')
-  const rowsAt = header.findIndex((cell) => cell === 'Rows')
-  const costAt = header.findIndex((cell) => cell.startsWith('Cost'))
-  if (idAt < 0 || operationAt < 0) return undefined
-  const plan = planNormalizer()
-  for (const line of lines) {
-    if (plan.isFull()) break
-    const trimmed = line.trim()
-    if (!trimmed.startsWith('|')) continue
-    const cells = trimmed.split('|').map((cell) => cell.trimEnd())
-    const id = (cells[idAt] ?? '').replaceAll('*', '').trim()
-    if (!/^\d+$/.test(id)) continue
-    const rawOperation = cells[operationAt] ?? ''
-    const operation = rawOperation.trim()
-    if (operation === '') continue
-    const leading = rawOperation.length - rawOperation.trimStart().length
-    const depth = Math.max(0, leading - 1)
-    const name = nameAt >= 0 ? (cells[nameAt] ?? '').trim() : ''
-    const upper = operation.toUpperCase()
-    const isTable = name !== '' && (upper.includes('TABLE ACCESS') || upper.startsWith('TABLE'))
-    const isIndex = name !== '' && !isTable && upper.includes('INDEX')
-    const table = isTable ? name : undefined
-    const index = isIndex ? name : undefined
-    const estimatedRows = rowsAt >= 0 ? planNumber(cells[rowsAt]) : undefined
-    const cost = costAt >= 0 ? planNumber(cells[costAt]) : undefined
-    plan.addNode({
-      depth, operation,
-      ...(table === undefined ? {} : { table }), ...(index === undefined ? {} : { index }),
-      ...(estimatedRows === undefined ? {} : { estimatedRows }), ...(cost === undefined ? {} : { cost }),
-    })
-    if (table !== undefined) plan.addTable({ name: table, ...(estimatedRows === undefined ? {} : { estimatedRows }), ...(index === undefined ? {} : { index }) })
-  }
-  return plan.tree()
-}
-
-export function createPlannerFacet(ctx: OracleQueryContext): PlannerFacet {
-  return {
-    async explain(sql: string, options: { analyze: boolean; signal: AbortSignal }): Promise<PlanOutcome> {
-      if (options.analyze) {
-        throw unsupportedFeature('planner.analyze', 'Actual-plan analysis is not implemented by the Oracle DriverPack.')
-      }
-      if (sql.trim() === '') throw fault('protocol', 'DC-EMPTY-SQL', 'Cannot explain an empty statement.')
-      planSequence += 1
-      const statementId = `DC_${Date.now().toString(36)}_${planSequence.toString(36)}`.toUpperCase().slice(0, 30)
-      let primaryError: unknown
-      try {
-        await ctx.query(`EXPLAIN PLAN SET STATEMENT_ID = '${statementId}' FOR ${sql}`, [], options.signal)
-        const rows = await ctx.query(
-          `SELECT plan_table_output AS p FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, '${statementId}', 'BASIC +ROWS +COST +PREDICATE')) t`,
-          [], options.signal,
-        )
-        const text = rows.map((row) => String(rowValue(row, 'P') ?? '')).join('\n').replace(/\s+$/, '')
-        if (text === '') throw fault('unknown', 'DC-PLAN-EMPTY', 'The server returned an empty execution plan.')
-        const tree = normalizeOraclePlan(text)
-        return { format: 'text', text, ...(tree === undefined ? {} : { tree }) }
-      } catch (error) {
-        primaryError = error
-        throw error
-      } finally {
-        // PLAN_TABLE is a real table; clean our own row. Cleanup failure never hides the plan error.
-        if (primaryError === undefined || (primaryError as { driverError?: { kind?: string } })?.driverError?.kind !== 'cancelled') {
-          try { await ctx.query('DELETE FROM plan_table WHERE statement_id = :1', [statementId]) } catch { /* best effort */ }
-        }
-      }
-    },
-  }
 }
 
 export function createSessionsFacet(ctx: OracleQueryContext): SessionAdminFacet {
