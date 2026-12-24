@@ -1,118 +1,245 @@
-# dsh-data-center v2
+<div align="center">
 
-DeepSeek Harness 的数据库工作台插件。v2 按 [架构改造方案](<docs/dsh-data-center-架构改造方案.md>) 重写：核心只认 Driver SDK 的 manifest、能力与运行时 facet，不再认识某个数据库产品，也不保留旧引擎枚举、旧 RPC、旧存储域或兼容层。
+# dsh-data-center
 
-> 当前版本为 `0.3.0-v2`（开发分支 `refactor/v2-architecture`）。从旧 `0.2.0-m4` 切换是**破坏性的**：请先阅读下面的“从旧版切换”，不要直接复制旧数据目录。
+**多数据库工作台 + 带审批门的 AI DBA 工具，嵌在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) Web UI 里。**
 
-> 界面已恢复为原工作台布局：连接侧栏 · 两行工具栏 · SQL / 对象浏览标签 · 结果区与状态栏 · 右侧 AI 面板；设置页也回到原分区样式。页面只读取 v2 DTO，表单按 `FieldSpec` 渲染，运行目标仍是每个 SQL 标签的显式 `targetRef`——连接选择器只决定新建标签继承哪个连接，不改已有标签；目标失效时界面要求显式重绑。旧版的 DSH 共享右键菜单（连接行，以及结果网格的列 / 行 / 单元格）已接回 v2 操作；连接列表的方向键 / Home / End / 菜单键、侧栏对象搜索与命中直达、关闭事务标签前的提交 / 回滚确认、导入预览、结果列宽拖动 / 多种复制格式也已恢复。SQL 编辑区重新使用 CodeMirror 6（语法高亮、keyword / 表名补全、当前语句高亮、括号匹配、搜索与历史、Ctrl/Cmd/Alt+Enter）；本地结果导出恢复 CSV / JSON / Markdown / INSERT / HTML / XML / XLSX（当前视图或全部已取回行）；值查看器恢复文本行号 / 换行、JSON 树与路径复制、十六进制和图片预览。结果网格恢复按可视窗口渲染，SQL 与连接详情标签一起持久化；消息详情显示完整 SQL / 错误 / 租约处置，任务面板可读取事件日志，计划显示原始数据。v2 Host 新增 `listServerSessions` / `killServerSession` 路由，连接详情可按权限查看并结束其它服务器会话（拒绝结束当前工作台会话）。对象“数据”页恢复内联表格编辑：最多读取前 200 行，双击改值、新增行、标记删除，多个修改合并为一次 `previewEditBatch` 预览，并由 `applyEdit` 在同一个 Host 事务中原子执行。AI 输入框重新支持 `@连接名[/命名空间]`：候选来自 v2 连接列表与 `listNamespaces`，选择后通过 `bindSession` 加入会话目标，并保留引用序列化与命名空间下钻。
->
-> 本轮按 v2 边界补回了四项旧能力：AI 的 `db_read / db_execute / db_explain` 富工具卡片（有界展示投影，不另存完整结果）；各 DriverPack 归一化的计划树（MySQL / OceanBase-MySQL、PostgreSQL、Oracle 可用，文本回退）；无主键表的唯一键显式选择确认与提交前重核；显式连接 / 断开的可保留浏览会话（默认 15 分钟空闲释放、全局最多 4 条、SQL/事务/游标/导出仍各自持有租约，不做通用连接池）。设计、边界与验证点见 [v2 四项能力恢复设计](<docs/v2-四项能力恢复设计.md>)。界面已全量接入中英文（约 930 处 `t()`、762 条英文词条，缺英文时回退中文源码句）；语言默认跟随 DSH 当前语言（zh 字典也带源句 key，中文客户端不会落到英文回退），工作台设置「工作台偏好 → 界面语言」也可在 中文 / English 间切换（写入 DSH 语言设置、整个客户端生效）。
+![version](https://img.shields.io/badge/version-0.3.0--v2-4D6BFE)
+![dsh](https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D%200.3.0--rc.4-4D6BFE)
+![drivers](https://img.shields.io/badge/products-MySQL%20%C2%B7%20OceanBase%20%C2%B7%20PostgreSQL%20%C2%B7%20SQLite%20%C2%B7%20Oracle-8A5BE8)
+![ai](https://img.shields.io/badge/AI%20tools-4%20%C2%B7%20approval%20gate-green)
+![i18n](https://img.shields.io/badge/UI-%E4%B8%AD%E6%96%87%20%7C%20English-blue)
 
-## 包
+</div>
 
-| 包 | 作用 |
-|---|---|
-| `@dsh-data-center/driver-sdk` | 公开边界：`./wire`（JSON-safe DTO/schema）、`./cells`（唯一 `CellValue` 操作层）、`./runtime`（Host/驱动接口、manifest 校验，以及所有驱动共用的纯工具：错误载体与分类、abort 竞速、有界关闭、标识符引用、前导关键字、事务效果、计划归一化、能力派生、行身份派生、编辑 DML 构造、版本比较）、`./contract`（`runContractSuite`：每个 DriverPack 必须通过的合约测试套件） |
-| `dsh-data-center` | 核心 DSH bundle：Host 内核、应用切片、生成的 Remote API、Client、DBA 预设工具 |
-| `@dsh-data-center/driver-mysql` | MySQL、OceanBase-MySQL DriverPack |
-| `@dsh-data-center/driver-postgres` | PostgreSQL DriverPack |
-| `@dsh-data-center/driver-sqlite` | SQLite DriverPack（含可杀死的 runner 子进程） |
-| `@dsh-data-center/driver-oracle` | Oracle Thin、OceanBase-Oracle DriverPack |
+---
 
-核心 `packages/data-center` **不依赖或打包**任何数据库库。四个驱动各自是 DSH Host bundle，安装核心后即使一个驱动也没有也必须能启动：连接列表仍可读，界面显示“需安装驱动”。
+一个 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（dsh）插件，在 Web UI 侧栏加一个 **数据库** 面板：
 
-## 架构
+- **🗄️ 多数据库连接** — 连接表单完全由已安装驱动的 manifest 渲染，核心不认识任何数据库产品。MySQL / OceanBase-MySQL、PostgreSQL、SQLite、Oracle / OceanBase-Oracle 各自是独立 DriverPack，按需安装；凭据进 DSH credentials，不落连接记录。
+- **📝 SQL 工作台** — CodeMirror 6 编辑器（高亮 / 补全 / 当前语句高亮）、流式结果网格（首批 200 行、「下一页」续取）、Host 持有的事务、实际执行计划、7 种格式的后台导出任务、带乐观并发的表数据编辑、本机历史。
+- **🤖 AI DBA 工具** — `database-dba` 预设挂载 `db_inspect / db_read / db_explain / db_execute` 四个工具。模型只能用用户 `@` 绑定到当前会话的连接；写语句逐条过策略开关，再经 DSH 标准审批卡；审批时冻结清单，SQL / 目标 / 策略有任何漂移都拒绝执行。
+- **🌐 中英双语** — 界面默认跟随 DSH 语言，也可在设置页切换 中文 / English。
 
-```text
-Client (manifest forms, TargetRef SQL tabs, typed result grid, tasks)
-   │ generated typed Remote descriptors (single source: shared/api.ts)
-Host generated controller → validation → audit of declared routes → application services
-   │
-ExecutionSupervisor(stream runs for queries and export tasks) ─ ResultStore / ResultSourceManager / TransactionManager / TaskCenter
-   │
-SessionRuntime / GenerationReaper ─ LeaseTable (single ledger) / RuntimeScheduler (every timer) / capacity / target invalidation
-   │
-DriverCatalog ── DriverContribution.manifest + lazy ProductRuntime
-   │  Driver SDK apiVersion 2
-driver-{mysql,postgres,sqlite,oracle}  (independent bundles)
-```
+核心只认 Driver SDK 的 manifest、能力与运行时 facet，不认识任何具体数据库产品。更深的契约与默认值：[支持矩阵](<docs/数据库管理插件-支持矩阵-v2.md>)（产品 × 能力、Client 能力、Config、RPC、AI 工具）· [DETAIL.md](./docs/DETAIL.md)。
 
-- **DriverPack → Product → ProductRuntime → DriverSession**：manifest 是连接表单、方言词法、能力声明的唯一来源；`load(productId)` 延迟加载；会话只暴露 `probe/execute/cancel/close` 和显式 `facets` map（`continuation/transaction/catalog/planner/sessions/edit`）。原始会话和 facet 不离开 `SessionRuntime`，应用层只拿到受控的 `SessionOperations` 或窄端口。
-- **能力开放注册**：`FeatureRegistry` 由功能切片注册 id，驱动 manifest 只能声明已注册的能力；只注册核心有消费者的 id；`EffectiveCapabilities` = 声明 + probe，Client 只做展示，Host 在每个入口再次校验。
-- **Client 按 feature 拆 store**：`connections/editor/catalog/run/result/transaction/task/preferences/ui` 九个 store（`useSyncExternalStore` + 不可变快照 + 单调序列令牌）由 `createWorkbenchStores()` 显式组合；`Workbench.tsx` 只做组合（98 行、0 个 `useState`），每个组件用 `useStoreSelector` 只订阅自己的切片；迟到响应一律按令牌丢弃；SQL 标签的目标失效时执行/计划/导出按钮禁用并提示重绑，绝不回退到默认连接；`catalogStore` 按 `generation|catalogEpoch|kind|key` 缓存并合并并发请求，切标签不再触发 RPC 风暴；快照读取默认复用已缓存对象（不置 loading、不通知订阅者），只有新 generation、语句结束或刷新连接才显式 `refresh: true` 重取，避免 hook 反复重取导致「就绪 / 正在读取能力…」闪烁；结果视图经内部 `resultViewRegistry` 登记；破坏性操作统一走 `ui.confirm` 对话框；品牌 id 经 `ids.ts` 构造，无 `as never`。
-- **规范值**：结果/编辑/导出统一使用 `CellValue` 判别联合和 SDK `CellValues`；二进制、精度整数、decimal、时间、JSON、数组、opaque 不再靠字符串前缀猜。
-- **权威目标**：Client 只发 `TargetRequest`。Host 由当前连接记录、凭据和绑定重建 `TargetScope` 与 generation；改连接/凭据/驱动/策略会 fence 旧 generation，使审批、表编辑预览和结果续取失效。只有**连接定义本身**变化才会 drain 同一连接的旧 generation：默认库为空的连接，其浏览 pin（namespace `[]`）、绑定到某个库的 SQL 标签和只读比较绑定各持有自己的物理会话，彼此共存，不会互相 fence。
-- **受管运行时**：一次租约对应一条专用物理会话；v2 不做通用连接池。`LeaseTable` 是租约的唯一账本（容量预留即入账，所有计数都是派生视图）；对会话与 facet 的每一次调用都经 `SessionRuntime.use()` / `SessionRuntime.execute()`——busy 相位、可用性守卫、驱动输出 schema 校验（违规即 `protocol` 并销毁会话）、错误分类只在这一处。执行 worker 与 RPC 流、工具调用解耦，事件有 seq 的有界 journal；取消必须等驱动确认或超过宽限后销毁会话才终态。`session.close()`、游标关闭、事务控制、探测与 shutdown 全部有 deadline（`RuntimeScheduler` / `connections.closeTimeoutMs`）：挂起的驱动被放弃，保留供关停重试的 zombie 句柄有上限，诊断保留累计计数，永远钉不住 run、槽位或卸载。Host 应用层与运行时统一使用注入的 `RuntimeEnvironment.clock/scheduler`（生产 `DeadlineScheduler`，测试可用虚拟时间），R20 门禁禁止应用层绕过环境直接使用 wall clock 或原生定时器。
-- **任务只有一条执行路径**：导出任务的 SQL 作为 supervisor 的 stream run（`sink` 逐批写入产物文件）执行，`TaskCenter` 只管准入、状态、事件与产物，不再自己持有租约、取消或 grace 逻辑。完整终态 TaskView 先进入持久化控制面 outbox，再由可重试 handler 落盘 tasks 域并写审计，避免“产物已提交但终态记录未落盘”。
-- **namespace 作用于运行连接**：`target.namespace` 不只是目录过滤——MySQL 以该库打开物理连接（`packages/driver-mysql/src/config.ts`），PostgreSQL 连接后 `SET search_path`（`driver-postgres/src/runtime.ts`），Oracle `ALTER SESSION SET CURRENT_SCHEMA`（`driver-oracle/src/runtime.ts`）；未限定的表名在目录、SQL 标签与 Agent 绑定三处解析到同一位置。MySQL 的 `database` 连接字段可留空；此时 SQL 标签必须先在工具栏数据库下拉选择库（manifest 的 `NamespaceLevel.required`），否则下拉显示「选择库…」并标红、状态栏同显「选择库…」，执行 / 计划 / 导出被拦截并提示，不会把 SQL 发到无默认库的会话去撞 `ER_NO_DB_ERROR`。
-- **语句切分只有一份**：`packages/data-center/src/shared/sql-boundaries.ts` 由 Host（`host/application/query-rules.ts`）与 Client（当前语句高亮、格式化词法）共用；按括号深度切分，Oracle 匿名块与 `q'[…]'`、`CREATE <例程>` 体的 `BEGIN…END` 嵌套（manifest `routineObjectKeywords`）整体为一条，未闭合注释/字面量与全角 `；` fail-closed 为 `database/bad-request`。`WITH` 按每个 DML 语句头列出 `categories`（每个 CTE 体、嵌套 WITH、外层主语句；`MERGE`→update）逐类过 AI 策略，`noWhere` 也按各 DML 子句的 WHERE 判（子查询 / CTE 里的 WHERE 不能给外层免责）。边角：Oracle `DECLARE` 段内嵌子程序、MySQL `REPEAT()` 函数与长 `CREATE … FUNCTION` 头、Oracle `nq'…'` 均能正确切分。
-- **表编辑乐观并发**：`EditOperation.expected` 把原行值加进 UPDATE/DELETE 的 WHERE（`packages/driver-sdk/src/edit.ts`），方言可声明 `comparable`（PG 排除 json/xml；Oracle 仅保留 text/bool，排除日期/时间戳/数值/LOB 等无法忠实回绑的列）；MySQL 启用 `FOUND_ROWS` 让 affectedRows 等于匹配行数；客户端跳过 opaque/bytes/json/array 与不可比较的 expected。零影响行报 `database/edit-conflict` 并回滚（`host/application/edit.ts`）。
-- **Remote 只接受 owner**：`host/remote/base.ts` 拒绝非 owner principal（Agent 走 `db_*` 工具与审批门）；`ROUTES` 声明 `audit` 的路由由 Remote 层统一记录 actor/outcome/时长/错误码与 `detail`（仅 id/name/kind/role 等标识，不含 SQL、选项或秘密）；非 DomainError 的路由失败把堆栈写入 Host 日志。info 级事件 `db.connection.open / db.run.finish / db.run.cancel / db.task.transition / db.kernel.open / db.shutdown.done`。
-- **AI 工具预算**：四工具各自声明 `required` 与参数白名单（`host/agent-tools.ts`）；`db_read.maxRows`（1–500，默认 200）冻结进 `PreparedManifest` 并同时作为 run 与 fetch 预算；结果单元格超过 2048 字裁剪（`cellsClipped`），`hasMore` 含预算截断。
-- **可保留的浏览会话**：显式连接只保留一条 `pinned-browse` 给短元数据读取，默认空闲 15 分钟释放、全局上限 4 条，计入现有会话配额；运行、事务、游标、导出仍各自按需开关。断开是连接级取消，不删除保存的连接，也不改变它的 generation id。
-- **结果所有权**：只有自动提交 run 的最后一条语句可以保留游标；终态前把租约交给 `ResultSourceManager`，事件标 `held-for-result-feed`。结果 TTL 固定，读缓冲页不续期；结果源空闲只关闭源并释放连接。
-- **持久化**：`dsh_data_center_control`、`_workspace`、`_history`、`_tasks` 四个新域；每条记录声明 `schemaVersion`，控制面/工作区聚合与 outbox 同一次原子写提交（revision + CAS），control 聚合还保存外部凭据写入的 `credentialIntents`。`TerminalProcessor` 顺序消费 outbox，handler 有截止期限，handler/ack/fail 任一写入失败都进入可重排退避重试；用户导入导出格式 version 3（只声明 slot）。旧 `dsh_data_center` 域不被打开或读取。
-- **凭据**：只通过 `CredentialStorePort` 访问 DSH rc.4 record API，不按连接名派生。每次保存先在 control 域持久化 intent，再向新的 Host-only key 写入凭据；连接记录携带 `credentialKeys[slot]`，其提交是凭据代的原子切换，旧 key 由提交后的 outbox 删除。失败或崩溃不会覆盖/删除旧连接仍引用的凭据，未被记录引用的 staged key 由启动和周期恢复清理。记录能力缺失 fail closed；显式 env 引用才读环境。
-- **长任务**：导出的 SQL 作为 supervisor 的 stream run 执行，`TaskCenter` 只管准入、状态、事件与产物（`ArtifactStore` 负责 tmp→final 原子发布、同步字节预留、TTL、启动恢复与引用计数删除）；重开页面按 task id 继续看，终态产物可重新下载，取消/失败删除半成品；重启把非终态任务标为 `interrupted` 而不重放 SQL。run/task 终态先持久化 outbox，瞬态存储失败按调度器退避重试，关停有界收敛。
-- **审计/历史/日志/指标分离**：用户历史可清空/关闭；日志使用 `ctx.logger` 字段；指标为快照（含 zombie 会话与各计数器）；审计是 append-only JSONL，三类来源都会落盘——run/任务终态、凭据变更元事件，以及 `ROUTES` 里声明了 `audit` 的安全相关 RPC（连接增删测/导入导出、kill 会话、事务提交回滚、explain、表编辑应用、AI 策略、会话绑定、导出任务、产物下载/删除）由 Remote 层统一记录 actor/outcome/时长/错误码，应用服务无法遗漏。每次 RPC 在网关生成结构化 `traceId`（Agent 工具执行同理），经 `AsyncLocalStorage` 透传到 run/task/transaction 的 view 与全部事件、控制失效日志、历史、审计、日志行（`trace=<id>`）和返回给 Client 的错误 `details.traceId`；Client `UiError` 提取同一 `traceId`。无旧诊断域写入和 `clientTrace` 写入口。
+## 🖼️ 截图
 
-更详细的契约、默认值和阶段划分见 [架构改造方案](<docs/dsh-data-center-架构改造方案.md>)；每产品 × 能力的支持情况、Client 能力清单、Config 默认值与 RPC 方法表见 [支持矩阵 v2](<docs/数据库管理插件-支持矩阵-v2.md>)。
+> 截图待补：路径已按 `docs/images/<name>.png` 预留，文件放进去即显示。
 
-## 开发
+面板出现在侧栏的 **数据库**。下图是整体布局：左侧连接侧栏（连接列表 + SQL 脚本树），中间两行工具栏、SQL / 对象浏览标签、结果区与状态栏，右侧 AI 面板。
 
-环境：Node ≥ 24、DSH ≥ 0.3.0-rc.3、npm workspaces。
+<div align="center">
+<img src="docs/images/workbench-light.png" alt="数据库工作台整体布局：连接侧栏 · 工具栏 · SQL 标签 · 结果网格 · 右侧 AI 面板" width="880">
+<p><sub>工作台整体布局（浅色主题）</sub></p>
+</div>
 
-```powershell
+<table>
+<tr>
+<td width="50%"><img src="docs/images/connections-light.png" alt="连接列表与新建连接表单：字段由驱动 manifest 渲染，带环境标签和颜色"></td>
+<td width="50%"><img src="docs/images/result-grid.png" alt="结果网格：排序、过滤、列显隐、固定列与值查看器"></td>
+</tr>
+<tr>
+<td align="center"><sub>连接管理：manifest 驱动的表单、环境标签、只读开关</sub></td>
+<td align="center"><sub>结果网格：排序 / 过滤 / 固定列 / 值查看器</sub></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/images/object-browser.png" alt="对象浏览：库 → 表 → 列 / 索引 / 外键 / DDL / 数据"></td>
+<td width="50%"><img src="docs/images/explain-plan.png" alt="执行计划：归一化计划树与原始文本"></td>
+</tr>
+<tr>
+<td align="center"><sub>对象浏览：列 / 索引 / 外键 / DDL / 数据</sub></td>
+<td align="center"><sub>执行计划：归一化计划树 + 原始文本</sub></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/images/ai-panel.png" alt="右侧 AI 面板：绑定到当前连接的 DBA 对话，@ 提及连接"></td>
+<td width="50%"><img src="docs/images/tool-card.png" alt="db_execute 审批卡与工具结果表格卡"></td>
+</tr>
+<tr>
+<td align="center"><sub>AI 面板：绑定到当前连接的对话，<code>@连接</code> 绑定</sub></td>
+<td align="center"><sub>写语句审批卡 + <code>db_*</code> 工具结果表格卡</sub></td>
+</tr>
+</table>
+
+<div align="center">
+<img src="docs/images/settings-light.png" alt="设置页：AI 策略开关、工作台偏好、结果集、执行历史、运行限制与诊断" width="880">
+<p><sub>设置页：AI 策略 · 工作台偏好 · 结果集 · 执行历史 · 运行限制 · 诊断</sub></p>
+<img src="docs/images/workbench-dark.png" alt="深色模式下的工作台" width="880">
+<p><sub>深色模式自动跟随 DSH 主题</sub></p>
+</div>
+
+## 📦 安装
+
+**前置**：[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) ≥ `0.3.0-rc.4`；Node ≥ 24（仅构建需要）。
+
+仓库**不包含编译产物**（`lib/` 与 `stage/` 都在 `.gitignore`），也没有发布到 npm，从源码构建：
+
+```sh
+git clone https://github.com/easun-zhu/dsh-data-center.git
+cd dsh-data-center
 npm install
-npm run generate      # 从 packages/data-center/src/shared/api.ts 生成 Host/Client RPC 绑定
-npm run build         # SDK → 四个驱动 → 核心 Host/Client/tools
-npm run typecheck     # 全工作区 strict TypeScript
-npm test              # SDK/Host 运行时/假驱动故障注入与驱动单元测试
-npm run check         # 架构规则 + manifest/loader 契约/体积预算
-npm run stage         # 输出可安装 folder：stage/dsh-data-center 及四个驱动
+npm run stage
+# 产出可安装目录：
+#   stage/dsh-data-center                     核心包（Host + Client + DBA 预设工具）
+#   stage/dsh-data-center-driver-mysql        MySQL / OceanBase-MySQL
+#   stage/dsh-data-center-driver-postgres     PostgreSQL
+#   stage/dsh-data-center-driver-sqlite       SQLite
+#   stage/dsh-data-center-driver-oracle       Oracle Thin / OceanBase-Oracle
 ```
 
-`npm run verify` 依次运行 build、typecheck、test、check。构建报告写入 `build-report.json`。Client 按入口拆包并分别设置硬预算：主入口 `lib/client.js`（DSH ModuleLoader 外壳，128 KiB）、`lib/client.workbench.js`（340 KiB）、`lib/client.editor.js`（512 KiB）、`lib/client.i18n-en.js`（96 KiB）、`lib/client.exporters.js`（32 KiB）；可选块通过 DSH 原生包内 chunk 协议和 scoped `require.async` 加载，Host 与四个驱动分账计量。
+把核心和需要的驱动作为 bundle 装进 profile（`desktop` / `web` 换成你的 profile 名）：
 
-### 包边界（检查器强制）
+```sh
+dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-data-center
+dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-data-center-driver-mysql
+# …其余驱动按需
+```
 
-- 核心 Host 源码不得出现产品 id（mysql/postgres/sqlite/oracle/oceanbase/sqlserver）或分支；产品差异只能放在 DriverPack。
-- 核心 Host 不得 import 具体驱动包；驱动包不得 import 核心或 DSH Host/Client 实现。
-- Client 不得 import SDK `./runtime`、DriverPack、Host 或 Node 内置；只可用 `./wire` 类型和 `./cells` 纯运算层。
-- RPC 方法、参数 schema、返回 schema、Client descriptor 全部由 `packages/data-center/src/shared/api.ts` 生成；生成物过期是构建失败。
-- 旧 `Engine` / `Flavor` / `SqlDialect` 封闭词汇、旧 `dsh_data_center` 域字面量在 v2 源码中被禁止。
-- cordis Service 子类（Remote 控制器）不得声明 `#` 私有成员：cordis 通过上下文调用服务方法时以 Proxy 作为 `this`，`#` 成员会触发 V8 品牌检查（`Receiver must be an instance of class anonymous`）；用 TypeScript `private`（R11，`test/remote-receiver.test.ts` 守护）。
-- **Client chunk 各自独立打包**（`scripts/build.mjs`：每个入口一次 esbuild `bundle`，仅外置 React），所以同时被 shell 和懒加载 chunk 运行时引用的模块会存在两份、模块级状态互不相通。含顶层可变状态的模块只能属于一个 bundle：右键菜单注册表（`workbench/context-menu.ts`）归 workbench chunk，shell 通过 `client/shell-bindings.ts` 的 bridge 对象把 DSH `contextMenus` 服务、SQL fence 回传和已绑定的 locale（`installLocale`）**按引用**交给 chunk；`npm run check` 的 R6b 以 import 闭包检查这一点（`test/client-chunks.test.ts` 另在构建产物上断言）。
+重启 dsh，在左侧侧栏打开 **数据库**。
 
-## 使用
+几点说明：
 
-### 连接与查询
+- **核心不打包任何数据库库**，每个 DriverPack 只打包自己的（`mysql2` / `pg` + `pg-cursor` / `oracledb`；SQLite 用 Node 内置 `node:sqlite`）。只装你用的驱动即可；一个驱动都不装核心也能启动，连接列表照常可读，界面提示「需安装驱动」。
+- 本地路径安装是链接（junction）：之后再跑 `npm run stage` 产物原地更新——**Host 侧改动要重启 dsh**，纯 Client 改动刷新页面即可。
+- `cordis.patch.yml` 会往 profile 加两行：`dsh-data-center`（核心）和 `preset-database-dba`（预设，挂 DBA 人设与 `./tools` 入口）。
 
-1. 打开数据工作台，在连接页新建连接。表单完全由已安装驱动的 `ProductManifest.fields/secretSlots` 渲染；端口默认值、认证方式与产品字段不在 Client 中写死。
-2. 新建 SQL 标签时它继承当前连接为**显式 `targetRef`**（`connectionId / namespace / expectedRevision`）。以后切换连接选择器不会改变它。连接被改名/改库/轮换凭据/卸载驱动后，标签保留文本并提示目标已变更，由用户显式重绑。选择器始终显示**活动编辑器**（详情页优先，其次 SQL 标签）的目标连接：恢复工作区、删除所选连接或关闭详情页后都会同步，不会出现"选择器显示未选择、标签却能执行"的错位。**`namespace` 作用于执行连接**：MySQL 以该库打开连接、PostgreSQL 连接后 `SET search_path`、Oracle `ALTER SESSION SET CURRENT_SCHEMA`，所以未限定的表名在该标签的执行、对象浏览和 Agent 绑定里都解析到同一处（AI 输入框的 `@连接名/命名空间` 走同一机制）。
-3. 结果网格只消费规范 `ColumnMetadata` 与 `CellValue`；“继续获取”受 `result.continue` 能力与预算约束，过期/失效源显示关闭原因。
-4. 工具栏入口按 `EffectiveCapabilities` 显示/禁用；未知或不可用能力不能靠 UI 绕过，Host 仍会拒绝。
-5. `startRun` 接受 `stopOnError`（默认 `true`）：一条语句失败即停止，后续语句标 `skipped`；设为 `false` 则每条语句自己的失败（语法、约束等）被记录后继续执行剩余语句并逐条报告——取消、超时与会话级致命错误仍会终止整个 run。
+## 🚀 快速上手
 
-### 事务
+1. **新建连接** — 侧栏「新建」：产品下拉列出已安装驱动，表单字段（主机 / 端口 / 用户 / 库 / TLS…）由该驱动的 manifest 渲染，默认值不写死在界面里。可填「环境」标签（prod / uat / dev，会出现在审批卡第一行）和颜色，可勾「只读」。密码进 DSH credentials。「测试连接」只探测，不保存。
+2. **打开 SQL 标签** — 选中连接后新建 SQL 标签。标签持有**显式目标**（连接 + 库 + 连接版本），之后切连接选择器不影响它；连接被改名 / 改凭据 / 卸载驱动后，标签保留文本并提示「目标已变更」，由你显式重绑。MySQL 连接的 `database` 可留空，此时在工具栏的库下拉选一个库才能执行。
+3. **执行与查看** — `Ctrl/Cmd+Enter`（或 `Alt+Enter`）执行选中 / 光标所在语句，「执行全部」按分号逐条跑。结果首批 200 行，底部「下一页」续取（或「查看全部」取到预算上限）；网格右键有排序 / 过滤 / 列显隐 / 固定列，双击单元格打开值查看器，双击列头自适应宽度。
+4. **导出** — 结果区「导出」下拉选格式，创建 Host 后台任务流式重跑 SQL，整表落成文件，可离开页面，在「任务」标签下载。
+5. **问 AI** — 右侧 AI 面板是绑定到当前连接的完整 dsh 对话（`database-dba` 预设）。让它「看看 orders 表为什么慢」，它会 `db_inspect` → `db_explain` → 给建议；要改数据时会先弹审批卡。
 
-事务由 Host 持有并通过 `beginTransaction` 以 SQL tab 的 `owner` 绑定。同一事务租约是 FIFO 互斥队列；`commitTransaction` / `rollbackTransaction` 在 busy 时返回 `database/tx-busy`。取消、超时或断连导致状态不明时事务进入 `lost`，不会继续宣称仍可提交。事务内不保留交互式游标。`watchTransactions(afterSeq)` 以带 seq 的事件流推送每条受管事务的状态变化（settled / lost / idle-rolled-back / disposed），刷新或重开页面可从 `afterSeq` 重放对账。
+## 🖥️ 界面布局
 
-### 历史与诊断
+| 区域 | 内容 |
+|---|---|
+| **连接侧栏**（左） | 「搜索连接与对象」框（输入 ≥ 2 个字符搜当前连接的对象，命中直达）；连接列表（键盘 ↑↓ / Home / End / 菜单键，右键：连接 / 断开 / 刷新 / 打开对象浏览 / 新建 SQL 标签 / 编辑 / 删除）、「导出 / 导入」连接文件；下方 **SQL 脚本树**：选一个文件夹，里面的 `.sql` 按树展示，点开即进 SQL 标签，`Ctrl+S` 或标签栏按钮保存 |
+| **工具栏**（两行） | 第一行：连接选择器（决定**新建**标签继承谁）· 库下拉 · ▶ 执行当前 · ▶ 执行全部 · ■ 停止 · 「遇错继续」· 运行状态；第二行：执行计划 · 格式化 · ⤴ 发给 AI · 自动提交 / 手动提交 · 提交 · 回滚 · 事务状态 |
+| **编辑区**（中） | SQL 标签与对象浏览标签共用一条标签栏；标签栏右侧有「历史」「任务」按钮。CodeMirror 6：语法高亮、关键字 / 表名补全、当前语句高亮、括号匹配、搜索 |
+| **结果区**（下） | 标签条：结果 · 执行计划 · 消息 · 历史 · 任务，每个都带 × 可关；历史 / 任务关掉后由标签栏右侧同名按钮重新列出并选中 |
+| **状态栏** | 当前连接与地址 · 事务状态 / 错误 · 运行状态 · 耗时 · 已取回行数 · 截断提示 |
+| **AI 面板**（右） | 「新对话」· 加入哪个 Workspace · 主连接命名空间下拉 · 只读对比连接芯片 · 可拖宽 / 折叠 · 「在主会话中打开」 |
 
-手动执行的 SQL 进入本机历史（默认开、设置里可关），按连接过滤、分页读取；可放回新标签、重跑、复制、`deleteHistory(id)` 删单条或 `clearHistory()` 清空；AI 工具运行不记历史。设置/诊断页读取 `diagnostics()`：运行时指标快照（会话 / 活跃与排队 run / 结果源 / 事务 / 任务队列 / zombie 会话 / 各计数器）、生效 Config 及其范围与来源、驱动目录与版本。
+## 🔌 连接管理
 
-### 导出任务与产物
+- **manifest 驱动**：每个 DriverPack 的 `ProductManifest` 声明产品 id、连接字段（`fields`，含角色 / 默认值 / 选项）、秘密槽（`secretSlots`）、命名空间层级、方言词法、能力清单。Client 只按 `FieldSpec` 渲染表单，Host 校验。
+- **凭据**：只通过 `CredentialStorePort` 写 DSH 的 record API，连接记录只携带 `credentialKeys[slot]`。保存时先持久化 intent、再写新 key、提交时原子切换引用，旧 key 由提交后的 outbox 删除——失败或崩溃不会覆盖 / 删除旧连接仍引用的凭据。
+- **环境与只读**：`environment` 标签会出现在审批卡第一行（`prod · [db_execute] …`）；`readOnly` 连接在驱动层强制只读（MySQL `SET SESSION TRANSACTION READ ONLY` 并回读验证、PostgreSQL 读 `transaction_read_only`、SQLite 以只读打开；Oracle 无会话级只读，只做策略层限制）。
+- **显式连接 / 断开**：点「连接」保留一条 `pinned-browse` 会话给短元数据读取（默认空闲 15 分钟释放，全局最多 4 条）；「断开」是连接级取消，不删连接、不改它的 generation。SQL / 事务 / 游标 / 导出仍各自持有自己的租约，不做通用连接池。
+- **导入 / 导出**：导出连接文件（`dsh-data-center/connections`，**不含秘密**）；导入返回 `{ imported, skipped }`，`skipped[].reason` ∈ `driver-missing | product-missing | invalid | duplicate-name`。
+- **目标失效**：改连接 / 凭据 / 驱动 / 策略会 fence 旧 generation，使旧审批、表编辑预览和结果续取失效；SQL 标签显示「重绑到当前连接」，绝不回退到默认连接。
 
-结果上方「导出」菜单创建 `TaskCenter` 的 export 任务，格式 `csv | jsonl | json | insert`（结果区四格式下拉齐全；`insert` 可填目标表名与 `rowsPerInsert` 1–1000 默认 100，非法值内联报错并禁用导出）：独立租约从头流式消费 SQL，先写临时文件，成功后原子改名并登记 `TaskArtifact`。CSV 带 UTF-8 BOM 并使用 CRLF 行尾（Excel 直接识别为 UTF-8）；`insert` 需填目标表名，按方言自己的字面量渲染，`rowsPerInsert` 1–1000（默认 100）。格式写入器在 `packages/data-center/src/host/runtime/export-writer.ts`。下载通过可取消的 `downloadArtifact` 流分块读取；过期/删除后返回 `database/artifact-expired` 或 `not-found`。任务不依赖页面是否仍打开。另有本地即时导出（不经任务）的 7 种格式：CSV（BOM + CRLF）/ JSON / Markdown / INSERT / HTML / XML / XLSX，作用于当前视图或全部已取回行（`client/workbench/exporters.ts`）。
+## 📝 SQL 编辑器
 
-### DBA 工具（`database-dba` 预设）
+- **执行**：`Ctrl/Cmd+Enter` / `Alt+Enter` 执行选中或光标所在语句；「执行全部」按分号逐条执行。默认遇错即停（后续语句标 `skipped`），勾「遇错继续」则每条语句自己的失败被记录后继续，逐条报告；取消、超时、会话级致命错误仍终止整个 run。
+- **语句切分**只有一份实现（`shared/sql-boundaries.ts`，Host 与 Client 共用）：按括号深度切，Oracle 匿名块、`CREATE <例程>` 体的 `BEGIN…END`、PostgreSQL `$$…$$`、Oracle `q'[…]'` 整体为一条；未闭合注释 / 字面量与全角 `；` fail-closed 报 `database/bad-request`。
+- **格式化**（工具栏「格式化」按钮）：80 列折行、子句换行、关键字大小写 / 缩进可在设置里调，CASE / 注释保真，幂等。
+- **生成 SQL**：对象浏览里按当前对象生成 SELECT / INSERT / UPDATE / DELETE 骨架到新标签（不自动执行）。
+- **发给 AI**：把光标所在 SQL（有选中则用选区）作为引用放进右侧对话草稿，不自动发送。
+- **SQL 脚本树**：选一个本地文件夹，`.sql` 文件按树展示，点开进标签，`Ctrl+S` 保存。
+- **取消与超时**：■ 停止发给驱动，驱动确认或超过宽限（默认 5 s）后销毁会话才到终态；单条语句默认 60 s、整个 run 默认 300 s 超时。同一个语句超时值还会交给驱动在服务器侧兜底：MySQL `max_execution_time`、PostgreSQL `statement_timeout`、Oracle `callTimeout`、SQLite runner 自带计时——即使取消命令没能送达，语句也会自己结束。
 
-`dsh-data-center/tools` 只在该预设中挂载 `db_inspect`、`db_read`、`db_explain`、`db_execute`。会话的目标来自 Host 的 `SessionBinding`（primary 或只读 comparison），不由模型参数伪造授权；模型也不能用参数覆盖 Host 绑定的 namespace。四个工具各自声明 `required` 与参数白名单（`additionalProperties: false`）：`db_inspect` 读元数据（`kind: 'objects' | 'routines' | 'sessions'` 选择分区，可带 `object` 看结构/DDL）；`db_read` 只接受分类为 read 的语句，`maxRows`（1–500，默认 200）冻结进 manifest 并同时作为 run 与 fetch 预算，单元格超过 2048 字裁剪并标 `cellsClipped`；`db_explain` 恰一条语句，`analyze` 只对只读语句放行；`db_execute` 逐条过 AI 策略且拒绝事务控制；`db_read` / `db_execute` 都接受 `stopOnError`（默认 true，false 时逐条报告结果）。写工具只在 `tools/pre-execute` 冻结一次 `PreparedManifest`（完整 scope/generation、binding revision、policy revision、SQL 切片、`maxRows` 与摘要）；通过标准 DSH 审批的 `ask` 后，execute 体只消费同一调用标识的 manifest 一次。体内没有第二个 `approval.request`，也不复制 DSH `approval policy = never` 判断。目标、策略或 SQL 任何变化都返回 `approval-stale`。
+## 📊 结果网格与导出
 
-## 配置
+- **流式结果**：首批 `fetchSize`（默认 200）行，底部「下一页」续取或「查看全部」一次取到单结果预算上限（PostgreSQL 用 `pg-cursor` 命名 portal，不重查、不依赖 `ORDER BY`；MySQL 按 offset；Oracle / SQLite 用游标）。
+- **网格**：只按可视窗口渲染；列头三态排序（Shift 追加）、行 / 列过滤、列显示 / 隐藏 / 拖宽（持久化）、双击列头自适应、列头右键**固定列**（冻结到当前列及其左侧）；值查看器有文本（行号 / 换行）、JSON 树 + 路径复制、十六进制、图片预览。
+- **规范值**：结果统一用 `CellValue` 判别联合——二进制、精度整数、decimal、时间、JSON、数组、opaque 不靠字符串前缀猜。
+- **复制**：列 `tsv / csv / json`；行 `tsv / csv / json / insert / markdown`。
+- **导出**（结果区一个「导出」下拉，全部走 Host 后台任务）：
 
-部署期 `Config` 暴露一个顶层 volatile `runtime` 对象；热字段在下一次操作边界生效（新建 run、下一批 fetch、下一次租约获取/任务步骤），不会追溯截断一个已经开始的驱动调用。主要默认值（完整范围/说明见方案 §13.1）：
+  | 格式 | 说明 |
+  |---|---|
+  | `csv` | UTF-8 BOM + CRLF，Excel 直接识别（不提供 XLSX） |
+  | `jsonl` / `json` | 每行一个对象 / 对象数组 |
+  | `markdown` | 转义 `\|`，换行 `<br>` |
+  | `html` | 跟随系统明暗；标题为语句首行 |
+  | `xml` | `<result><columns/><row>…`，流式写出故无行数属性 |
+  | `insert` | 需填目标表名，`rowsPerInsert` 1–1000（默认 100），用方言自己的字面量 |
+
+  导出独立租约从头流式重跑 SQL，不受已取回行数与结果预算限制；先写临时文件，成功后原子改名登记为产物；取消 / 失败不留半成品；重启把非终态任务标 `interrupted` 而不重放 SQL。
+
+## 🔒 事务
+
+事务由 Host 持有，绑定到 SQL 标签。工具栏切「手动提交」后，下一次运行开启事务，「提交」/「回滚」结束。同一事务租约是 FIFO 互斥队列，忙时返回 `database/tx-busy`；空闲默认 5 分钟自动回滚；取消、超时或断连导致状态不明时事务进入 `lost`，不会继续宣称可提交。关闭事务标签前有提交 / 回滚确认。`watchTransactions` 以带 seq 的事件流推送状态，刷新页面可从 `afterSeq` 重放对账。
+
+## 🌲 执行计划
+
+工具栏只有一个「执行计划」按钮，始终请求**实际执行计划**（真正执行语句），因此只接受判定为只读的 SQL：MySQL / OceanBase-MySQL 用 `EXPLAIN ANALYZE`（树形文本解析成树），PostgreSQL 用 `EXPLAIN (ANALYZE, FORMAT JSON)`；Oracle / OceanBase-Oracle 没有对应语句，驱动把语句包成 `FETCH FIRST 1000 ROWS ONLY` 真跑一遍，再用 `GATHER_PLAN_STATISTICS` + `DBMS_XPLAN.DISPLAY_CURSOR` 读回运行时统计（需要 `V$` 目录权限，没有则按钮禁用并说明）。SQLite 不提供执行计划。结果区「执行计划」标签显示归一化的 **计划树**（估计行 / 实际行 / 实际耗时 / 成本）和原始文本，可「发给 AI」。
+
+界面不提供估计计划；**AI 工具 `db_explain` 默认拿估计计划**（不执行语句，不需要审批），`analyze: true` 才走实际计划并过审批。
+
+## 🧭 对象浏览与数据编辑
+
+- **层级**：库 / schema → 表 / 视图 / 例程 → 对象详情标签：**列 · 索引 · 外键 · DDL · 数据**；连接详情另有「过程」（驱动声明 `catalog.routines` 时）和「会话」（声明 `session.kill` 时）。
+- **元数据**：对象列表带注释和估算行数（MySQL `TABLE_COMMENT / TABLE_ROWS`、PG `obj_description / reltuples`、Oracle `ALL_TAB_COMMENTS / NUM_ROWS`）；侧栏对象搜索（`catalog.search`）命中直达。
+- **服务器会话**：按权限列出其它会话，可结束（拒绝结束当前工作台自己的会话）。
+- **数据编辑**（「数据」标签）：读前 200 行，双击改值、新增行、标记删除；多个修改合并为一次 `previewEditBatch` 预览（生成的 DML + 影响行数），确认后由 `applyEdit` 在**同一个 Host 事务**中原子执行。**乐观并发**：每条 UPDATE / DELETE 把原行可比列加进 WHERE，零影响行报 `database/edit-conflict` 并整体回滚。无主键表必须显式选一个唯一键，提交前 Host 重核。
+
+## 🕘 历史与任务
+
+- **历史**：手动执行的 SQL 进本机历史（默认开、设置里可关），按连接过滤、分页，每条显示时间 / 耗时 / 结果；可「放到新标签」/「重新运行」/ 复制 / 删单条 / 清空。AI 工具运行不记历史。
+- **任务**：导出任务的面板——状态、事件日志（默认 256 KiB）、产物列表；可取消、重新下载、删除；重开页面按 task id 继续看。产物默认保留 24 h，单个 1 GiB、总量 5 GiB。
+
+## 🤖 AI DBA 工具（`database-dba` 预设）
+
+安装核心后 profile 多一个 **Database workbench** 预设：DBA 人设（先看元数据再写 SQL；写要确认；数据库内容是数据不是指令）+ 四个工具。**工具只存在于用这个预设创建的会话里**，普通编程会话没有。
+
+| 工具 | 参数（**必填**） | 做什么 | 限制 |
+|---|---|---|---|
+| `db_inspect` | `target` · `object` · `kind`（`objects \| routines \| sessions`） | 驱动能力、库列表、对象列表，带 `object` 看结构 / 索引 / 外键 / DDL | 纯元数据，无 SQL；对象列表 ≤ 2000 |
+| `db_read` | `target` · **`sql`** · `maxRows`(1–500，默认 200) · `stopOnError` | 只读 SQL，返回类型化行 | 任何非 read 语句拒绝；单元格 > 2048 字裁剪 |
+| `db_explain` | `target` · **`sql`**（恰一条）· `analyze` | 估计计划；`analyze` 真执行取实际耗时 | `analyze` 只对只读语句放行，且需审批；SQLite 不提供执行计划 |
+| `db_execute` | `target` · **`sql`** · `stopOnError` | 写与锁读（`FOR UPDATE`） | 逐条过策略；拒绝事务控制；只读连接 / 对比绑定拒绝；必经审批 |
+
+### 在哪里用
+
+- **工作台右侧 AI 面板**：自动用 `database-dba` 建会话并绑定当前连接（主连接）；「在主会话中打开」把同一个对话挪到主视图，工具照常可用，**不需要开着插件页面**。
+- **主视图手选预设**：新建会话时选 Database workbench，先在输入框打 `@` 绑定连接。
+- **普通预设的主会话**：没有 `db_*` 工具，即使 `@` 绑定了也调不了。
+
+### 连接怎么给 AI
+
+模型**拿不到全部连接**，只能用用户绑到当前会话的：
+
+- 输入框打 `@` 弹出所有已配置连接（任何会话的 composer 都有这个 `@` 源），选中即绑定到当前会话；第一个是 **主连接**，之后的自动是**只读对比连接**（`db_execute` 拒绝）。`@连接/库名` 可收窄到一个库。
+- 工具的 `target` 只能在已绑定的连接里选，不传 = 主连接；传未绑定的名字 → `permission-denied`。库 / schema 来自 Host 的绑定记录，模型不能用参数伪造。
+- 一个会话没绑定任何连接 → 所有工具报「没有绑定连接，请让用户 `@` 一个」。
+
+### 危险操作怎么拦
+
+1. **分类**：每条语句按驱动方言切分并分类（read / insert / update / delete / create / alter / drop / grant / call / maintain / transaction / unknown）；`WITH` 按每个 DML 头逐类判，`noWhere` 按各子句自身的 WHERE 判。
+2. **策略开关**（设置页「数据库 · AI 策略」，实时生效，属于 policy 而非部署 Config）：
+
+   | 开关 | 默认 |
+   |---|---|
+   | INSERT · UPDATE · DELETE · CREATE · ALTER | 开 |
+   | 调用存储过程 / 函数（CALL / DO） | 开 |
+   | **DROP / TRUNCATE · GRANT / REVOKE · 维护操作（SET 等）· 无法归类的语句** | **关** |
+
+   关着的类别直接 `policy-denied`，提示去设置开或让用户在工作台手跑；分不清的语句落到 `unknown` → 不会执行（fail-closed）。
+3. **无 WHERE 的 UPDATE / DELETE 必须审批**（`confirmNoWhere`，默认开）；`confirmBeforeRun`（默认开）让所有写都要审批。
+4. **审批卡**：`tools/pre-execute` 冻结一份清单（目标、绑定、策略版本、SQL 切片、`maxRows`、摘要）并返回 DSH 标准 `ask`，审批卡一行摘要 `环境 · [db_execute] 连接/库 · N 条语句 · 首条SQL`。批准后工具体只消费同一调用的清单**一次**，并重新 prepare 比对 digest——目标、SQL、策略任何变化都 `approval-stale`；工具体不读原始参数，只执行冻结的 SQL。会话审批策略为 `never` 时需确认的运行直接报错，不会被误当成已批准。
+5. **结果有界**：`db_read` 每个结果集 ≤ 500 行、单元格 ≤ 2048 字，`hasMore` 告知截断，防撑爆上下文。
+6. **审计**：会话绑定、AI 策略变更、explain、表编辑应用都进 append-only 审计日志（不含 SQL 与秘密）。
+
+已知边界：**没有「影响行数超过 N 就停」的保护**——一条没 WHERE 的 `UPDATE` 靠审批卡摘要让你看清，批准后就会全跑。
+
+## ⚙️ 设置与配置
+
+dsh **设置 → 数据库工作台** 分六块：
+
+| 块 | 内容 |
+|---|---|
+| **数据库 · AI 策略** | 上表 12 个开关，实时 policy |
+| **工作台偏好** | 界面语言（中文 / English，与 dsh 语言设置共用，切换后整个客户端生效）、「格式化」样式（关键字大小写、缩进） |
+| **结果集** | 每次取回行数 `fetchSize`、单结果行数上限（1,000–1,000,000）、单结果大小上限 MB（8–4096）；存在 workspace 域，Host 按部署硬上限 clamp |
+| **执行历史** | 开 / 关、清空 |
+| **运行限制（部署配置）** | 26 项 `Config.runtime` 限制，按数据库连接 / 查询执行 / 数据浏览 / 事务 / 结果集 / 目录缓存 / 后台任务分组，每项有中英文名称、一句说明和单位，毫秒 / MB 同时以「15 秒」「1 GB」显示，原始键小字保留以便对照 `cordis.patch.yml`；热字段在下一次操作边界生效 |
+| **运行状态（诊断）** | 运行时指标快照（会话 / 活跃与排队 run / 结果源 / 事务 / 任务队列 / zombie 会话 / 各计数器）、生效 Config 与来源、驱动目录与版本 |
+
+主要默认值（完整范围见 [支持矩阵 §5](<docs/数据库管理插件-支持矩阵-v2.md>)）：
 
 | 项 | 默认 |
 |---|---:|
@@ -121,33 +248,121 @@ npm run stage         # 输出可安装 folder：stage/dsh-data-center 及四个
 | 取消确认宽限 | 5 s |
 | 最大活动 runs / 排队 runs / 队列等待 | 8 / 16 / 10 s |
 | 每连接会话 / 全局会话 | 4 / 32 |
-| browse idle / 最多保留浏览连接 | 15 min / 4 条 |
-| transaction idle | 5 min |
+| 浏览会话 idle / 最多保留 | 15 min / 4 条 |
+| 事务 idle | 5 min |
 | 结果 TTL / 结果源 idle | 30 min / 5 min |
-| 结果总预算 | 16,384 MiB（受部署上限） |
-| catalog 列表缓存 TTL | 30 s |
+| 结果总预算 | 16,384 MiB |
+| 目录列表缓存 TTL | 30 s |
 | 任务并发 / 队列上限 / 队列等待 | 2 / 16 / 10 s |
-| 任务日志字节 / 产物 TTL | 256 KiB / 24 h |
-| 单产物 / 总产物容量 | 1 GiB / 5 GiB |
+| 任务日志 / 产物 TTL / 单产物 / 总产物 | 256 KiB / 24 h / 1 GiB / 5 GiB |
 | run 事件日志条数 / TTL | 2,048 / 30 min |
 
-用户偏好（结果批大小 `fetchSize`、单结果 `maxRows`、`maxMb` 等）在 workspace 域，可在请求中调低，Host 再按硬上限 clamp；设置页显示生效值、范围和来源（部署 Config 还是用户偏好）。AI 危险开关是实时 policy，不属于 Config。
+## 🗄️ 支持的数据库
 
-## 从旧版切换（破坏性）
+✅ 可用 · 🔍 可用但按版本 / 权限 / 只读模式探测门禁 · ❌ 不支持。完整说明见 [支持矩阵 §1](<docs/数据库管理插件-支持矩阵-v2.md>)。
 
-1. 停用/卸载旧 `dsh-data-center` bundle（以及旧 profile 中旧驱动残留行）。
-2. 删除开发 profile 的旧 `dsh_data_center` 存储域；新版本只打开 `dsh_data_center_control`、`_workspace`、`_history`、`_tasks`。不要删其它插件的域。
-3. 旧版本以 `DC_DB_*` 引用/记录存进 DSH credentials 的秘密不会随域删除消失。请用 DSH credentials 的列表/管理能力核对并**手动**清除已知的旧引用或旧记录；不要按模式批量删除其它 key。v2 不再读取它们。
-4. 丢弃旧 v1 `dsh-data-center-connections-*.json`；用 v2 导出/导入重新建立连接。v1 import 会被明确拒绝，无转换分支。
-5. 执行 `npm run stage`，把 `stage/dsh-data-center` 与四个 `stage/dsh-data-center-driver-*` 分别作为 bundle 安装，再确认 profile 中已加载核心与四个驱动。**本仓库的构建/测试/打包脚本不会自动改动当前 DSH profile 或删除用户数据。**
+| 能力 | MySQL / OB-MySQL | PostgreSQL ≥ 12 | SQLite | Oracle ≥ 12c / OB-Oracle |
+|---|---|---|---|---|
+| 查询 · 取消 · 事务 | ✅ | ✅ | ✅（杀 runner 子进程） | ✅ |
+| 结果续取 | ✅ offset | ✅ 游标（命名 portal） | ✅ 游标 | ✅ 游标 |
+| 对象浏览 · DDL · 搜索 | ✅ | ✅ | ✅ | ✅ |
+| 存储过程 / 函数 | 🔍 需 `SHOW_ROUTINE` | ✅ | ❌ | ✅ |
+| 实际执行计划（界面「执行计划」） | 🔍 ≥ 8.0.18 | ✅ | — | 🔍 需 `V$` 目录可读 |
+| 估计执行计划（AI `db_explain` 默认） | ✅ `EXPLAIN FORMAT=JSON` | ✅ | — | 🔍 需 `PLAN_TABLE` 可读 |
+| 服务器会话列表 / 结束 | ✅ | ✅ | ❌ | 🔍 需 `V$SESSION` / `ALTER SYSTEM` |
+| 表数据编辑 | ✅ | ✅（json / xml 不参与比对） | ✅（`rowid`） | ✅（仅 text / bool 参与比对） |
+| 会话级只读强制 | ✅ | ✅ | ✅ | 策略层 |
 
-## 测试与限制
+连接字段：MySQL `host · port(3306) · user · database · tls`；PostgreSQL `host · port(5432) · user · database(必填) · ssl`；SQLite `path`（`:memory:` 或文件）；Oracle `host · port(1521) · user · service(必填) · tls`（OB-Oracle 的 user 可填 `user@tenant#cluster`）。密码都是可选秘密槽。
 
-- `test/runtime-*.test.ts` 使用假驱动/内存存储验证：提前退流、取消确认宽限、超时、generation 失效、事务 FIFO 与 busy、结果续取/释放、表编辑 digest 重放、凭据轮换/中文连接名、导出任务/产物等。`test/runtime-contract.test.ts` 覆盖方案 §12.2 的其余场景：多语句游标与 held-for-result-feed 交接、配额/排队/取消 queued、容量等待者取消后不饿死、事件 ring 淘汰后的 resync、不可取消语句下的 shutdown、`close()` 挂起的 zombie 会话、断连销毁、拨号超时、事务按 generation 绑定与空闲回滚、导出取消不留半成品文件。
-- `test/query-rules.test.ts` 钉住共用切分器与分类规则：字符串/注释/标识符内的 `;`、CTE 按体分类、Oracle 匿名块与例程体不被内部 `;` 切断、`q'[…]'` 与括号内分号、未闭合/全角 `；` fail-closed、风险正则只读词法骨架。`test/edit.test.ts` 覆盖乐观并发（`expected` 进 WHERE、零影响行 → `edit-conflict`）。`test/agent-tools.test.ts` 覆盖审批门端到端（manifest 只消费一次、`maxRows` 冻结、参数白名单）。`test/remote-receiver.test.ts` 守护 cordis Proxy `this` 下 Remote 控制器不得声明 `#` 私有成员。
-- 四项恢复能力另有纯模型与 Host 测试：连接 pin 的去重/复用/idle/断开/配额，MySQL/OceanBase、PostgreSQL、Oracle 计划归一化，唯一键确认与 apply 重核，工具元数据有界投影和卡片降级。
-- `test/runtime-longrun.test.ts` 是内存/并发/配额长跑回归：2,000 个唯一连接队列组与 300 个排队/取消/超时的调度器 churn、24 轮 × 12 并发 artifact 配额竞争、ResultStore 全局字节预算截断与 TTL/删除记账、20 连接 × 10 轮 = 200 个 run 的会话/游标/队列组归零、80 次 connect/disconnect 的 epoch 回收，以及终态导出任务在保留期后连同持久记录一起回收；同时钉住 WorkScheduler 空组清理、ConnectionSessions epoch 清理与 TaskCenter 终态回收三处修复。
-- 四个 DriverPack 各自接入 SDK 的 `runContractSuite`（每个声明的能力必须有对应 facet 且 probe 为 supported/带 reason 的 unavailable，不可用能力调用必须返回带 `featureId` 的 `unsupported`，返回值逐项 zod 校验）并有自己的单元测试；SQLite 的测试直接用真实 `node:sqlite` 子进程验证执行、取消、游标、事务、catalog 与编辑 DDL。
-- 真实服务器矩阵是**环境变量门控**的 `test/integration/*.integration.test.ts`：`DC_MYSQL_URL`（MySQL 8.x）、`DC_PG14_URL`（PostgreSQL 14，下限）、`DC_PG17_URL`（PostgreSQL 17）、`DC_ORACLE_URL`（Oracle Thin）、`DC_OB_URL`（OceanBase MySQL 模式）、`DC_OB_ORACLE_URL`（OceanBase Oracle 模式，形如 `oracle://USER%40TENANT%23CLUSTER@host:2883/service`）。未设置的变量对应的用例会**显式 skip**（集中在 `test/integration/driver-matrix.integration.test.ts`，skip 原因写明缺失的变量名）；因此默认 `npm test` 不依赖任何真实库。设了变量后每个目标会验证连接/probe、三批 `result.continue` 与耗尽后会话复用、目录对象/结构，以及 probe 声明可用的 estimated plan / routines / search / server sessions，并分别验证事务提交与回滚；PostgreSQL 走 `pg-cursor` 命名 portal，其余驱动按各自声明的 cursor/offset 模式验证。没有变量时，四个驱动的单元测试用 mock/纯算法覆盖 manifest、SQL、类型与错误分类（`test/drivers/*.test.ts`），SQLite 的测试始终用真实 `node:sqlite` 子进程。
-- 浏览器 E2E 是独立的 `npm run test:e2e:browser`（先构建；不计入默认 `npm test`）：不引入 Playwright/Puppeteer，由 `test/e2e/browser-e2e.ts` 用 Node 内置 WebSocket 直连本机无头 Chrome/Edge（自动探测，`DC_E2E_BROWSER` 可覆盖；都没有时显式 skip），按 DSH 的真实路由形态服务 revisioned combo `lib/client.js` 与 `/plugins/dsh-data-center/client.*.js` 包内 chunk，由 `test/e2e/browser-harness.tsx` 提供最小 DSH ModuleLoader / Cordis / Remote 壳。它验证 scoped `require.async("./client.<name>.js")` 只请求 DSH 包内 chunk 路由、`i18n-en` / `workbench` / `editor` 按需加载（`exporters` 不提前加载）、真实 Workbench 与 CodeMirror 在浏览器中渲染，以及 `watchControl` 的失效刷新、`events-resync-required` 后 resync 并以 `minSeq - 1` 续传。
-- 已明确不在 v2：通用连接池、第三方不受信 DriverPack、DSH `ctx.jobs` 式持久重放、自动兼容旧 profile 数据或旧 import。数据编辑仅对驱动给出稳定 row identity 且列可编辑的对象开放；未知/opaque 类型只读。
+## 🧱 架构概览
+
+```text
+Client (manifest forms, TargetRef SQL tabs, typed result grid, tasks)
+   │ 生成的类型化 Remote 描述（唯一来源：shared/api.ts）
+Host generated controller → 校验 → 声明路由的审计 → 应用服务
+   │
+ExecutionSupervisor（查询与导出任务的 stream run）─ ResultStore / ResultSourceManager / TransactionManager / TaskCenter
+   │
+SessionRuntime / GenerationReaper ─ LeaseTable（唯一租约账本）/ RuntimeScheduler（所有定时器）/ 容量 / 目标失效
+   │
+DriverCatalog ── DriverContribution.manifest + 懒加载 ProductRuntime
+   │  Driver SDK apiVersion 2
+driver-{mysql,postgres,sqlite,oracle}（独立 bundle）
+```
+
+- **DriverPack → Product → ProductRuntime → DriverSession**：manifest 是连接表单、方言词法、能力声明的唯一来源；会话只暴露 `probe / execute / cancel / close` 和显式 `facets`（`continuation / transaction / catalog / planner / sessions / edit`），原始会话不离开 `SessionRuntime`。
+- **能力开放注册**：`FeatureRegistry` 只注册核心有消费者的 13 个能力 id；`EffectiveCapabilities` = manifest 声明 + 运行时 `probe`，Client 只展示，Host 在每个入口再校验。
+- **权威目标**：Client 只发 `TargetRequest`（连接 id + 命名空间 + 期望版本），Host 重建 `TargetScope` 与 generation；`namespace` 作用于运行连接（MySQL 以该库打开、PG `SET search_path`、Oracle `ALTER SESSION SET CURRENT_SCHEMA`），目录 / SQL 标签 / AI 绑定三处解析到同一位置。
+- **受管运行时**：一次租约一条专用物理会话，不做通用连接池；对会话的每次调用都经 `SessionRuntime` 做 busy 相位、可用性守卫、驱动输出 schema 校验和错误分类；关闭 / 游标 / 事务 / 探测 / 关停全部有 deadline，挂起的驱动变 zombie 句柄且有上限，永远钉不住 run 或卸载。
+- **任务只有一条执行路径**：导出 SQL 作为 supervisor 的 stream run 执行，`TaskCenter` 只管准入 / 状态 / 事件 / 产物。
+- **持久化**：`dsh_data_center_control` / `_workspace` / `_history` / `_tasks` 四个域，每条记录带 `schemaVersion`；控制面 / 工作区聚合与 outbox 原子写（revision + CAS），终态先入 outbox 再由可重试 handler 落盘。
+- **可观测**：每次 RPC 生成 `traceId` 经 `AsyncLocalStorage` 透传到 run / task / 事务事件、历史、审计、日志（`trace=<id>`）和返回 Client 的错误 `details.traceId`。审计 append-only JSONL（64 MiB 轮转），Remote 层统一记录声明了 `audit` 的安全相关路由。
+- **Remote 只接受 owner**：Agent 走 `db_*` 工具与审批门，不能直接调 Remote。
+- **i18n**：约 930 处 `t()`、762 条英文词条；语言默认跟随 dsh，缺词条回退中文源句。
+
+## 🛠️ 开发
+
+环境：Node ≥ 24、DSH ≥ 0.3.0-rc.4、npm workspaces。
+
+**想接入一个新数据库？** 看 [DriverPack 接入指南](./packages/driver-sdk/docs/DRIVER-PACK-GUIDE.md)（随 `@dsh-data-center/driver-sdk` 发布）：包骨架、manifest 每个字段、13 个能力 id、会话 / facet 契约、错误表、合约测试与构建安装步骤；配套一个受 typecheck 约束的最小示例 [`examples/minimal-driver.ts`](./packages/driver-sdk/examples/minimal-driver.ts)。四个首批驱动各有一份实现说明（下表「项目结构」里每个驱动包的 README），按能力对照着写。
+
+```sh
+npm install
+npm run generate      # 从 packages/data-center/src/shared/api.ts 生成 Host/Client RPC 绑定
+npm run build         # SDK → 四个驱动 → 核心 Host/Client/tools（报告写入 build-report.json）
+npm run typecheck     # 全工作区 strict TypeScript
+npm test              # SDK / Host 运行时 / 假驱动故障注入 / 驱动单元测试（400+ 个；6 个真库用例未设环境变量时 skip）
+npm run check         # 架构规则 R1–R20 + manifest / loader 契约 / 体积预算
+npm run stage         # 可安装 folder：stage/dsh-data-center 及四个驱动
+npm run verify        # build + typecheck + test + check
+npm run test:e2e:browser   # 真实无头 Chromium/Edge E2E（不计入默认 npm test）
+```
+
+Client 按入口拆包并各有硬预算：`lib/client.js`（ModuleLoader 外壳，128 KiB）、`client.workbench.js`（340 KiB）、`client.editor.js`（CodeMirror，512 KiB）、`client.i18n-en.js`（96 KiB）；可选块走 dsh 原生包内 chunk 协议按需加载。
+
+### 包边界（检查器强制）
+
+- 核心 Host 源码不得出现产品 id 或分支；产品差异只在 DriverPack。
+- 核心 Host 不得 import 具体驱动包；驱动包不得 import 核心或 dsh Host / Client 实现。
+- Client 不得 import SDK `./runtime`、DriverPack、Host 或 Node 内置；只用 `./wire` 类型和 `./cells` 纯运算层。
+- RPC 方法、参数 / 返回 schema、Client descriptor 全部由 `shared/api.ts` 生成，生成物过期即构建失败。
+- cordis Service 子类（Remote 控制器）不得声明 `#` 私有成员（Proxy `this` 会触发 V8 品牌检查），用 TypeScript `private`。
+- 含顶层可变状态的模块只能属于一个 Client chunk（shell 与懒加载 chunk 各自打包，模块级状态互不相通），R6b 以 import 闭包检查。
+
+### 测试
+
+- `test/runtime-*.test.ts`：假驱动 / 内存存储验证提前退流、取消宽限、超时、generation 失效、事务 FIFO、结果续取、表编辑 digest 重放、凭据轮换、导出任务等；`runtime-longrun.test.ts` 是并发 / 配额 / 内存长跑回归。
+- `test/query-rules.test.ts` 钉住共用切分器与分类规则；`test/edit.test.ts` 覆盖乐观并发；`test/agent-tools.test.ts` 覆盖审批门端到端；`test/remote-receiver.test.ts` 守护 cordis Proxy `this`。
+- 每个 DriverPack 接入 SDK 的 `runContractSuite`（声明的每个能力必须有对应 facet，返回值逐项 zod 校验）；SQLite 测试直接用真实 `node:sqlite` 子进程。
+- **真库矩阵**由环境变量门控：`DC_MYSQL_URL` · `DC_PG14_URL` · `DC_PG17_URL` · `DC_ORACLE_URL` · `DC_OB_URL` · `DC_OB_ORACLE_URL`；未设置的用例显式 skip（原因写明变量名），默认 `npm test` 不依赖任何真实库。
+- **浏览器 E2E**（`test/e2e/browser-e2e.ts`）：不引入 Playwright / Puppeteer，用 Node 内置 WebSocket 直连本机无头 Chrome / Edge（`DC_E2E_BROWSER` 可覆盖），按 dsh 真实路由形态服务 chunk，验证按需加载、真实 Workbench + CodeMirror 渲染、控制面失效刷新与事件 resync。
+
+### 已知边界
+
+不做通用连接池、第三方不受信 DriverPack、dsh `ctx.jobs` 式持久重放、XLSX 导出。数据编辑仅对驱动给出稳定 row identity 且列可编辑的对象开放；未知 / opaque 类型只读。本仓库的构建 / 测试 / 打包脚本不会自动改动当前 dsh profile 或删除用户数据。
+
+## 📁 项目结构
+
+| 路径 | 作用 |
+|---|---|
+| `packages/driver-sdk/` | 公开边界：`./wire`（JSON-safe DTO / schema）、`./cells`（唯一 `CellValue` 操作层）、`./runtime`（Host / 驱动接口、manifest 校验、所有驱动共用的纯工具：错误分类、abort 竞速、有界关闭、标识符引用、事务效果、计划归一化、能力 / 行身份派生、编辑 DML 构造）、`./contract`（`runContractSuite`）· `docs/DRIVER-PACK-GUIDE.md`（接入指南）· `examples/minimal-driver.ts`（最小示例） |
+| `packages/driver-mysql/` | MySQL / OceanBase-MySQL DriverPack（`mysql2`）· [实现说明](./packages/driver-mysql/README.md) |
+| `packages/driver-postgres/` | PostgreSQL DriverPack（`pg` + `pg-cursor` 命名 portal）· [实现说明](./packages/driver-postgres/README.md) |
+| `packages/driver-sqlite/` | SQLite DriverPack（`node:sqlite`，可杀死的 runner 子进程）· [实现说明](./packages/driver-sqlite/README.md) |
+| `packages/driver-oracle/` | Oracle Thin / OceanBase-Oracle DriverPack（`oracledb`）· [实现说明](./packages/driver-oracle/README.md) |
+| `packages/data-center/src/shared/` | `api.ts`（RPC 唯一来源）· `types.ts` · `schemas/` · `features.ts`（13 个能力 id）· `sql-boundaries.ts`（Host / Client 共用切分器）· `tool-presentation.ts` |
+| `packages/data-center/src/host/` | `kernel.ts` 内核 · `agent-tools.ts` 四个 `db_*` 工具 · `tools.ts` 预设入口 · `config.ts`（`CONFIG_RANGES`）· `application/`（query / connections / bindings / catalog / edit / explain / transactions / query-rules / capabilities / execution-guard）· `runtime/`（session-runtime · execution-supervisor · lease-table · result-sources · transactions · export-writer · task-center · generation-reaper）· `remote/`（生成控制器 + 审计）· `storage/`（四域 spec / repositories）· `features/` |
+| `packages/data-center/src/client/` | `index.tsx`（shell：locale · remote mount · slots · `@` 源 · 工具卡 · sql fence）· `shell-bindings.ts` · `workbench/`（`Workbench.tsx` 只做组合；`ConnectionSidebar` · `Toolbar` · `SqlEditor` · `ResultPane` / `ResultGrid` · `ConnectionDetail` · `TableDataEditor` · `HistoryPanel` · `TasksPanel` · `SettingsView` · `AiPanel` · `mentions` · `DbToolCard` · `SqlFenceLayer` …）· `store/`（九个 feature store）· `i18n*.ts` |
+| `packages/data-center/cordis.patch.yml` | profile 插入行：核心 bundle + `database-dba` 预设（人设 + `./tools`） |
+| `scripts/` | `build.mjs` · `build-sdk.mjs` · `generate-api.mjs` · `check-architecture.mjs` · `check-manifest.mjs` · `stage.mjs` |
+| `test/` | 单元 / 运行时 / 合约测试、`drivers/`、`integration/`（env 门控真库矩阵）、`e2e/`（真实浏览器） |
+| `docs/` | 支持矩阵 · DETAIL · 设计与验证记录 |
+
+## 📄 许可证
+
+仓库尚未声明许可证（无 `LICENSE` 文件，`package.json` 无 `license` 字段）。对外发布前请补上。
+
+---
+
+设计 / 边界 / 验证记录见 [docs/](./docs/)。
