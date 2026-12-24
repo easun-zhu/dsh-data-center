@@ -31,3 +31,25 @@ test('ui notice: fades after the TTL, a sticky notice stays, and a newer notice 
   ui.setSidebarQuery('prod')
   assert.equal(ui.store.get().sidebarQuery, 'prod', 'the sidebar filter lives in the store, so a remount keeps it')
 })
+
+test('ui overlay: a closed history / tasks tab stays closed until a button selects it again', () => {
+  const ui = createUiStore()
+  ui.closeView('history')
+  ui.closeView('history')
+  assert.deepEqual(ui.store.get().closedViews, ['history'], 'closing twice is remembered once')
+  ui.closeView('tasks')
+  assert.deepEqual(ui.store.get().closedViews, ['history', 'tasks'])
+
+  // The header button: a press lists and selects the tab, a second press only collapses it.
+  ui.toggleOverlay('tasks')
+  assert.equal(ui.store.get().overlay, 'tasks')
+  assert.deepEqual(ui.store.get().closedViews, ['history'], 'selecting a view lists its tab again')
+  ui.toggleOverlay('tasks')
+  assert.equal(ui.store.get().overlay, undefined)
+  assert.deepEqual(ui.store.get().closedViews, ['history'], 'collapsing keeps the tab listed')
+
+  ui.setOverlay('history')
+  assert.deepEqual(ui.store.get().closedViews, [], 'setOverlay also re-lists the tab it selects')
+  ui.setOverlay(undefined)
+  assert.equal(ui.store.get().overlay, undefined)
+})

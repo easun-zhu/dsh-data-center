@@ -592,7 +592,7 @@ export interface TaskStatusView {
 export interface ExportTaskRequest {
   readonly target: TargetRequest
   readonly sql: string
-  readonly format: 'csv' | 'jsonl' | 'json' | 'insert'
+  readonly format: 'csv' | 'jsonl' | 'json' | 'markdown' | 'html' | 'xml' | 'insert'
   readonly filename?: string
   readonly maxRows?: number
   /** INSERT target as typed by the user; required when `format` is `insert`. */

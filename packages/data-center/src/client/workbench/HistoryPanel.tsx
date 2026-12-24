@@ -14,7 +14,8 @@ function timeOf(at: number): string {
 }
 function firstLineOf(sql: string): string { return sql.split('\n').find((line) => line.trim() !== '')?.trim().slice(0, 180) ?? '' }
 
-export function HistoryPanel({ onClose }: { readonly onClose: () => void }): ReactNode {
+/** `onClose` runs after "放到新标签" / "重新运行" moved the user on (the result pane leaves the history tab). */
+export function HistoryPanel({ onClose }: { readonly onClose?: () => void }): ReactNode {
   const { commands, stores } = useWorkbench()
   const { connections, editor, runs, preferences } = stores
   const connectionList = useStoreSelector(connections.store, (state) => state.connections)
@@ -71,7 +72,6 @@ export function HistoryPanel({ onClose }: { readonly onClose: () => void }): Rea
           <option value="">{t('全部连接')}</option>{connectionList.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select>
         <button type="button" className="dc-btn dc-btn-danger" disabled={entries.length === 0} onClick={() => setConfirming(true)} data-dc-history-clear="">{t('清空历史')}</button>
-        {onClose !== undefined && <button type="button" className="dc-btn dc-btn-ghost" onClick={onClose} aria-label={t('关闭历史')}>×</button>}
       </div>
       {prefs !== undefined && !prefs.preferences.historyEnabled && <div className="dc-muted" style={{ padding: '4px 10px', flex: 'none' }} data-dc-history-disabled="">{t('执行历史已关闭（设置里可重新开启）；下面是关闭前留下的记录。')}</div>}
       {error !== undefined && <div className="dc-error" style={{ padding: '4px 10px', flex: 'none' }} role="alert" data-dc-history-error="">{errorText(error)}</div>}
@@ -86,8 +86,8 @@ export function HistoryPanel({ onClose }: { readonly onClose: () => void }): Rea
               <span className="dc-muted">{entry.connectionName} · </span><span className="dc-mono">{firstLineOf(entry.sql)}</span>{entry.truncated === true && <span className="dc-muted">{t('（SQL 已截断）')}</span>}
             </span>
             <span style={{ display: 'flex', gap: 2, whiteSpace: 'nowrap' }}>
-              <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => { editor.openSqlInTab(entry.sql, undefined, entry.connectionId); onClose() }} data-dc-history-open="">{t('放到新标签')}</button>
-              <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => { runs.rerun(entry.connectionId, entry.sql); onClose() }} data-dc-history-rerun="">{t('重新运行')}</button>
+              <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => { editor.openSqlInTab(entry.sql, undefined, entry.connectionId); onClose?.() }} data-dc-history-open="">{t('放到新标签')}</button>
+              <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => { runs.rerun(entry.connectionId, entry.sql); onClose?.() }} data-dc-history-rerun="">{t('重新运行')}</button>
               <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => void copy(entry)} data-dc-history-copy="">{copied === entry.id ? t('已复制') : t('复制')}</button>
               <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => setDeleting(entry)} data-dc-history-delete="" title={t('只删除这一条历史记录（不影响其他记录与审计）')}>{t('删除')}</button>
             </span>

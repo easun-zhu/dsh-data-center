@@ -30,7 +30,6 @@ export interface PlanView {
   readonly text: string
   readonly summary?: string
   readonly tree?: PlanTree
-  readonly analyze: boolean
   readonly at: number
   readonly raw?: unknown
 }

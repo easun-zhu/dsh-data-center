@@ -557,7 +557,7 @@ export function secretSlotIssues(slots: readonly SecretSlotSpec[], draft: Secret
 /* ------------------------------ plan → AI ------------------------------ */
 
 /** What a plan tab quotes into the AI draft: the statement, the compact tree, then the server's text (capped so the draft stays editable). */
-export function planQuoteText(sql: string, analyze: boolean, tree: PlanTree | undefined, raw: string, cap = 8000): string {
+export function planQuoteText(sql: string, tree: PlanTree | undefined, raw: string, cap = 8000): string {
   const nodes = tree?.nodes ?? []
   const lines = nodes.map((node) => {
     const rows = node.actualRows ?? node.estimatedRows
@@ -565,7 +565,7 @@ export function planQuoteText(sql: string, analyze: boolean, tree: PlanTree | un
   })
   const statement = sql.trim()
   const body = raw.length > cap ? `${raw.slice(0, cap)}\n…` : raw
-  return [t('执行计划（{kind}）', { kind: analyze ? t('实际') : t('估计') }), statement === '' ? '' : t('SQL：{sql}', { sql: statement }), lines.length === 0 ? '' : t('计划树：\n{lines}', { lines: lines.join('\n') }), t('服务器原文：\n{text}', { text: body })]
+  return [t('实际执行计划'), statement === '' ? '' : t('SQL：{sql}', { sql: statement }), lines.length === 0 ? '' : t('计划树：\n{lines}', { lines: lines.join('\n') }), t('服务器原文：\n{text}', { text: body })]
     .filter((part) => part !== '')
     .join('\n\n')
 }

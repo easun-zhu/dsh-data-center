@@ -134,10 +134,14 @@ export function registerDataCenterMenus(menus: ContextMenusLike): () => void {
       const grid = gridMenuActionsFor(target.tabKey)
       if (grid === undefined) return []
       const direction = grid.sortDirection(target.column)
+      const boundary = grid.pinBoundary()
       return [
         { id: 'sort-asc', label: `${mark(direction === 'asc')}${t('ui.menu.sortAsc')}`, run: () => grid.sort(target.column, 'asc') },
         { id: 'sort-desc', label: `${mark(direction === 'desc')}${t('ui.menu.sortDesc')}`, run: () => grid.sort(target.column, 'desc') },
         ...(direction === null ? [] : [{ id: 'sort-none', label: t('ui.menu.sortNone'), run: () => grid.sort(target.column, null) }]),
+        // Freezing: this column and every visible column left of it stop scrolling sideways.
+        { id: 'pin', label: `${mark(boundary === target.column)}${t('ui.menu.pinThrough')}`, separatorBefore: true, run: () => grid.pinThrough(target.column) },
+        ...(boundary === undefined ? [] : [{ id: 'unpin', label: t('ui.menu.unpinColumns'), run: () => grid.unpin() }]),
         { id: 'filter', label: t('ui.menu.filter'), separatorBefore: true, run: () => grid.filter(target.column) },
         { id: 'autofit', label: t('ui.menu.autofit'), run: () => grid.autofit(target.column) },
         { id: 'hide', label: t('ui.menu.hide'), run: () => grid.hide(target.column) },
@@ -194,6 +198,11 @@ export interface GridMenuActions {
   showAllColumns(): void
   autofit(column: string): void
   openColumnList(): void
+  /** The freeze boundary column, or undefined while nothing is pinned. */
+  pinBoundary(): string | undefined
+  /** Freezes `column` and every visible column left of it; the same boundary again is a no-op. */
+  pinThrough(column: string): void
+  unpin(): void
   copyColumn(column: string, format: CopyFormat): Promise<void>
   copyRow(rowIndex: number, format: CopyFormat): Promise<void>
   viewCell(rowIndex: number, column: string): void

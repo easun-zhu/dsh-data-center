@@ -16,6 +16,8 @@
     "menu.autofit": "Auto-fit column",
     "menu.hide": "Hide this column",
     "menu.columns": "Columns…",
+    "menu.pinThrough": "Freeze through this column (with the columns on its left)",
+    "menu.unpinColumns": "Unfreeze columns",
     "menu.viewValue": "View value…",
     "menu.copy": "Copy as {format}",
     "menu.copyInsert": "Copy as INSERT statement…"

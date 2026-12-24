@@ -8,7 +8,7 @@ import { useWorkbench } from './bridge.ts'
 import { formatBytes, formatClock, formatDuration, shortId } from './helpers.ts'
 import { errorText } from './ui.tsx'
 
-export function TasksPanel({ onClose }: { readonly onClose: () => void }): ReactNode {
+export function TasksPanel(): ReactNode {
   const { stores } = useWorkbench()
   const { tasks, ui } = stores
   const taskList = useStoreSelector(tasks.store, (state) => state.tasks)
@@ -59,7 +59,6 @@ export function TasksPanel({ onClose }: { readonly onClose: () => void }): React
         <span className="dc-muted">{t('任务由 Host 拥有，关闭页面不会取消；成功后产物可再次下载。')}</span>
         <span style={{ flex: 1 }} />
         <button type="button" className="dc-btn dc-btn-ghost" onClick={() => void tasks.reload().then(() => ui.notify(t('任务列表已刷新。')))}>{t('刷新')}</button>
-        <button type="button" className="dc-btn dc-btn-ghost" onClick={onClose} aria-label={t('关闭任务')}>×</button>
       </div>
       {tasksError !== undefined && <div className="dc-error" role="alert" style={{ padding: '4px 10px' }} data-dc-tasks-error="">{errorText(tasksError)}</div>}
       <div style={{ overflow: 'auto', flex: 1, minHeight: 0, padding: '6px 10px', display: 'flex', flexDirection: 'column', gap: 8 }}>

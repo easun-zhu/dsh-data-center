@@ -3,6 +3,7 @@
  * `tail`, so the task sink streams batches into the artifact file without buffering the result.
  * CSV carries a UTF-8 BOM and CRLF line endings (what makes Excel on Windows read it as UTF-8);
  * INSERT renders values through the product dialect's own `literal`, never through a core template.
+ * Markdown / HTML / XML write the same tables the old in-page exporters did, one row at a time.
  */
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
 import { clipboardValue } from '@dsh-data-center/driver-sdk/cells'
@@ -22,6 +23,10 @@ export interface ExportWriterOptions {
   readonly table?: string
   /** Rows per INSERT statement for `insert` (1–1000, default 100). */
   readonly rowsPerInsert?: number
+  /** The exported statement; its first line captions the HTML table. */
+  readonly statement?: string
+  /** Export time for the HTML caption (tests pass a fixed clock). */
+  readonly now?: Date
 }
 
 export interface ExportWriter {
@@ -61,6 +66,35 @@ export function createExportWriter(format: ExportFormat, dialect: ExportWriterDi
         row: (row, columns, rowIndex) => `${rowIndex > 0 ? ',\n' : ''}${JSON.stringify(objectOf(row, columns), null, 2).split('\n').map((line) => `  ${line}`).join('\n')}`,
         tail: () => '\n]\n',
       }
+    case 'markdown':
+      return {
+        format, extension: 'md', mime: 'text/markdown;charset=utf-8',
+        head: (columns) => `| ${columns.map((column) => mdCell(column.name)).join(' | ')} |\n| ${columns.map(() => '---').join(' | ')} |\n`,
+        row: (row, columns) => `| ${columns.map((_column, index) => mdCell(clipboardValue(cellAt(row, index)))).join(' | ')} |\n`,
+        tail: () => '',
+      }
+    case 'html': {
+      const caption = [statementLine(options.statement), (options.now ?? new Date()).toISOString()].filter((part) => part !== '').join(' · ')
+      return {
+        format, extension: 'html', mime: 'text/html;charset=utf-8',
+        head: (columns) => [
+          '<!DOCTYPE html>', '<html lang="en">', '<head>', '<meta charset="utf-8">', `<title>${escapeHtml('Query result')}</title>`, '<style>', ...HTML_STYLE, '</style>', '</head>', '<body>', '<table>',
+          `<caption>${escapeHtml(caption)}</caption>`, '<thead>', `  <tr>${columns.map((column) => `<th scope="col">${escapeHtml(column.name)}${typeOf(column) === '' ? '' : ` <small>${escapeHtml(typeOf(column))}</small>`}</th>`).join('')}</tr>`, '</thead>', '<tbody>',
+        ].join('\n') + '\n',
+        row: (row, columns) => `  <tr>${columns.map((_column, index) => htmlCell(plainCell(cellAt(row, index)))).join('')}</tr>\n`,
+        tail: () => '</tbody></table></body></html>\n',
+      }
+    }
+    case 'xml':
+      return {
+        format, extension: 'xml', mime: 'application/xml;charset=utf-8',
+        head: (columns) => [
+          '<?xml version="1.0" encoding="UTF-8"?>', `<result columns="${columns.length}">`,
+          ...columns.map((column) => `  <column name="${xmlAttribute(column.name)}" type="${xmlAttribute(typeOf(column))}"/>`),
+        ].join('\n') + '\n',
+        row: (row, columns) => `  <row>\n${columns.map((_column, index) => xmlCell(plainCell(cellAt(row, index)))).join('\n')}\n  </row>\n`,
+        tail: () => '</result>\n',
+      }
     case 'insert': {
       const table = options.table?.trim()
       if (table === undefined || table === '') throw new DomainError('database/bad-request', 'An INSERT export needs the target table name.')
@@ -97,6 +131,83 @@ function objectOf(row: readonly CellValue[], columns: readonly ColumnMetadata[])
   return object
 }
 
+const NULL_CELL: CellValue = { kind: 'null' }
+/** A short row (fewer cells than columns) reads its missing cells as NULL, like the grid does. */
+function cellAt(row: readonly CellValue[], index: number): CellValue { return row[index] ?? NULL_CELL }
+
 function csvCell(value: string): string {
   return /[",\r\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value
+}
+
+function mdCell(text: string): string { return text.replaceAll('|', '\\|').replace(/\r?\n/g, '<br>') }
+
+const HTML_STYLE: readonly string[] = [
+  ':root { color-scheme: light dark; }',
+  'body { margin: 2em; font-family: system-ui, sans-serif; color: CanvasText; background: Canvas; }',
+  'table { border-collapse: collapse; }',
+  'caption { margin-bottom: 0.75em; color: GrayText; text-align: start; overflow-wrap: anywhere; }',
+  'th, td { border: 1px solid ButtonBorder; padding: 0.25em 0.75em; text-align: start; vertical-align: top; }',
+  'th { font-weight: 600; }',
+  'th small { color: GrayText; font-weight: normal; margin-left: 0.5em; }',
+  'td.dc-num { text-align: end; font-variant-numeric: tabular-nums; }',
+  'td.dc-null { background: color-mix(in srgb, GrayText 15%, Canvas); }',
+]
+
+function escapeHtml(text: string): string {
+  return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;')
+}
+
+function typeOf(column: ColumnMetadata): string { return column.nativeType || column.logicalType }
+
+function statementLine(statement: string | undefined): string {
+  const first = statement?.split(/\r?\n/).find((line) => line.trim() !== '')?.trim() ?? ''
+  return first.length > 120 ? `${first.slice(0, 119)}…` : first
+}
+
+function jsonValue(cell: CellValue): unknown {
+  switch (cell.kind) {
+    case 'null': return null
+    case 'bool': case 'number': case 'int64': case 'decimal': case 'text': case 'temporal': case 'json': return cell.value
+    case 'bytes': return clipboardValue(cell)
+    case 'array': return cell.value.map(jsonValue)
+    case 'opaque': return cell.display
+  }
+}
+
+/** The cell as a plain JS value for HTML / XML: booleans and finite numbers stay typed, everything else is text. */
+function plainCell(cell: CellValue): string | number | boolean | null {
+  switch (cell.kind) {
+    case 'null': return null
+    case 'bool': return cell.value
+    case 'number': return Number.isFinite(cell.value) ? cell.value : String(cell.value)
+    case 'int64': case 'decimal': case 'text': case 'temporal': return cell.value
+    case 'bytes': return clipboardValue(cell)
+    case 'json': return JSON.stringify(cell.value)
+    case 'array': return JSON.stringify(cell.value.map(jsonValue))
+    case 'opaque': return cell.display
+  }
+}
+
+function htmlCell(value: string | number | boolean | null): string {
+  if (value === null) return '<td class="dc-null" title="NULL"></td>'
+  const text = escapeHtml(String(value))
+  return typeof value === 'number' ? `<td class="dc-num">${text}</td>` : `<td>${text}</td>`
+}
+
+const XML_INVALID = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g
+function escapeXml(text: string): string {
+  return text.replace(XML_INVALID, '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll('\r', '&#13;')
+}
+function xmlText(text: string): string { return escapeXml(text) }
+function xmlAttribute(text: string): string { return escapeXml(text).replaceAll('\t', '&#9;').replaceAll('\n', '&#10;') }
+
+function exportCellKind(value: string | number | boolean | null): 'string' | 'number' | 'boolean' | 'null' {
+  if (value === null) return 'null'
+  if (typeof value === 'number') return Number.isFinite(value) ? 'number' : 'string'
+  return typeof value === 'boolean' ? 'boolean' : 'string'
+}
+
+function xmlCell(value: string | number | boolean | null): string {
+  const kind = exportCellKind(value)
+  return kind === 'null' ? '    <cell null="true"/>' : `    <cell type="${kind}">${xmlText(String(value))}</cell>`
 }

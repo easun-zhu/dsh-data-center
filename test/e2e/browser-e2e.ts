@@ -1,16 +1,34 @@
 /**
- * Browser E2E for the built client. No browser automation dependency: it serves the real
- * `packages/data-center/lib/client.js` + package-local `lib/client.*.js` over HTTP, drives a local
- * headless Chrome/Edge through the DevTools protocol, and lets the harness in
- * `browser-harness.tsx` mount the real shell. Asserts that:
+ * Browser E2E for the client. No browser automation dependency: it drives a local headless
+ * Chrome/Edge through the DevTools protocol against pages served over HTTP, and each harness
+ * (`browser-harness.tsx`, `grid-harness.tsx`) reports what happened on a `window` key.
+ *
+ * The shell test serves the real built `packages/data-center/lib/client.js` + package-local
+ * `lib/client.*.js`, lets the harness mount the real shell, and asserts that:
  *   - DSH registers the shell in a revisioned combo URL and serves package-local chunks only at
  *     `/plugins/dsh-data-center/client.<name>.js?rev=<artifact revision>`;
  *   - the client loads chunks through the scoped `require.async`, so URLs are never guessed from
  *     `document.currentScript`;
- *   - i18n-en, workbench and editor are fetched lazily (exporters stays unloaded) and the real
- *     Workbench + CodeMirror render;
+ *   - i18n-en, workbench and editor are fetched lazily and the real Workbench + CodeMirror render;
+ *     the result area stays hidden on a fresh tab, opens on a run attempt and closes through its
+ *     own button;
  *   - watchControl starts at 0, an invalidation refreshes connections, and an evicted-journal gap
  *     resyncs and resumes at minSeq - 1.
+ *
+ * The grid test bundles the real `ResultGrid` from source with the production stylesheet and checks
+ * the frozen-column geometry after scrolling: the row-number column and the columns up to the
+ * freeze boundary keep their places while everything right of it scrolls.
+ *
+ * The settings test bundles the real `SettingsView` from source with the production stylesheet and
+ * checks that "全部限制项" describes every deployment limit in Chinese and, after the language
+ * switch, in English: readable names and hints, grouped rows, the config key in small print and
+ * durations / sizes in a readable form.
+ *
+ * The result-pane test bundles the real `ResultPane` (with the builtin result views and a real run
+ * store) and checks that a plan delivered for the active tab selects the plan tab: on the first
+ * explain, after the user moved to a result tab, and after the plan tab was closed (which must drop
+ * the plan, not just hide the tab); and that history / tasks are tabs of the same strip.
+ *
  * Skips with an explicit reason when no Chromium-family executable is installed; set
  * DC_E2E_BROWSER to point at one. `npm run test:e2e:browser` builds first.
  */
@@ -24,6 +42,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
+import { CONFIG_RANGES } from '../../packages/data-center/src/host/config.ts'
 
 interface HarnessState {
   done: boolean
@@ -35,10 +54,53 @@ interface HarnessState {
   checks: Record<string, boolean>
 }
 
+interface GridGeometry {
+  scrollLeft: number
+  leftOf: Record<string, number>
+  headerLeftOf: Record<string, number>
+  widthOf: Record<string, number>
+}
+interface GridHarnessState {
+  done: boolean
+  phase: string
+  errors: string[]
+  checks: Record<string, boolean>
+  geometry?: { readonly pinned: GridGeometry; readonly lifted: GridGeometry }
+}
+
+interface SettingsHarnessState {
+  done: boolean
+  phase: string
+  errors: string[]
+  checks: Record<string, boolean>
+  zh?: { readonly groups: string[]; readonly rows: ReadonlyArray<{ readonly key: string; readonly label: string; readonly hint: string; readonly shownKey: string }> }
+  en?: { readonly groups: string[]; readonly rows: ReadonlyArray<{ readonly key: string; readonly label: string; readonly hint: string; readonly shownKey: string }> }
+}
+
+interface ResultPaneHarnessState {
+  done: boolean
+  phase: string
+  errors: string[]
+  checks: Record<string, boolean>
+  steps: Record<string, { readonly tabs: string[]; readonly selected: string | undefined; readonly planVisible: boolean; readonly planStored: boolean }>
+}
+
+interface PageState {
+  readonly done: boolean
+  readonly phase: string
+  readonly errors: string[]
+}
+
+interface Route { readonly status: number; readonly type: string; readonly body: string | Buffer }
+type ExtraRoutes = (url: URL) => Route | undefined
+
 const ROOT = fileURLToPath(new URL('../../', import.meta.url))
 const CLIENT_LIB = join(ROOT, 'packages', 'data-center', 'lib')
 const SHELL = join(CLIENT_LIB, 'client.js')
 const HARNESS = fileURLToPath(new URL('./browser-harness.tsx', import.meta.url))
+const GRID_HARNESS = fileURLToPath(new URL('./grid-harness.tsx', import.meta.url))
+const SETTINGS_HARNESS = fileURLToPath(new URL('./settings-harness.tsx', import.meta.url))
+const RESULT_PANE_HARNESS = fileURLToPath(new URL('./result-pane-harness.tsx', import.meta.url))
 const SHELL_URL = '/plugins/??dsh-data-center/client.js&rev=e2e-combo'
 
 function findBrowser(): string | undefined {
@@ -102,130 +164,194 @@ async function stopBrowser(child: ChildProcess): Promise<void> {
 }
 
 const browser = findBrowser()
+const SKIP = browser === undefined ? 'no Chromium/Edge executable found; set DC_E2E_BROWSER to run the browser E2E' : false
+
+/**
+ * Bundles `harness` for the browser, serves it (plus `routes` for anything beyond `/` and
+ * `/harness.js`), opens it in headless Chromium and polls `window[stateKey]` until the harness
+ * reports `done`. Returns the final state and every request the page made.
+ */
+async function runInBrowser<S extends PageState>(harness: string, stateKey: string, routes: ExtraRoutes): Promise<{ snapshot: S; requests: string[] }> {
+  const tempDir = mkdtempSync(join(tmpdir(), 'dsh-dc-e2e-'))
+  const harnessOut = join(tempDir, 'harness.js')
+  let server: ReturnType<typeof createServer> | undefined
+  let child: ChildProcess | undefined
+  let cdp: Cdp | undefined
+  try {
+    await build({
+      entryPoints: [harness], bundle: true, format: 'iife', platform: 'browser', target: 'es2022', jsx: 'automatic',
+      outfile: harnessOut, define: { 'process.env.NODE_ENV': '"production"' }, loader: { '.css': 'text' }, logLevel: 'silent',
+    })
+    const requests: string[] = []
+    server = createServer((request, response) => {
+      const url = new URL(request.url ?? '/', 'http://127.0.0.1')
+      requests.push(url.pathname + url.search)
+      const send = (status: number, type: string, body: string | Buffer): void => {
+        response.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' })
+        response.end(body)
+      }
+      if (url.pathname === '/' || url.pathname === '/index.html') {
+        send(200, 'text/html; charset=utf-8', '<!doctype html><html><head><meta charset="utf-8"><title>dsh-data-center browser E2E</title></head><body><div id="root"></div><script src="/harness.js"></script></body></html>')
+        return
+      }
+      if (url.pathname === '/harness.js') { send(200, 'application/javascript; charset=utf-8', readFileSync(harnessOut)); return }
+      if (url.pathname === '/favicon.ico') { send(204, 'image/x-icon', ''); return }
+      const route = routes(url)
+      if (route !== undefined) { send(route.status, route.type, route.body); return }
+      send(404, 'text/plain; charset=utf-8', 'not found')
+    })
+    await new Promise<void>((resolve, reject) => {
+      server!.once('error', reject)
+      server!.listen(0, '127.0.0.1', () => resolve())
+    })
+    const port = (server.address() as AddressInfo).port
+    child = spawn(browser!, [
+      '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-extensions',
+      '--disable-background-networking', '--disable-component-update', '--disable-sync', '--metrics-recording-only', '--mute-audio',
+      '--no-sandbox', '--disable-dev-shm-usage', '--remote-debugging-port=0', `--user-data-dir=${join(tempDir, 'profile')}`,
+      '--window-size=1280,900', 'about:blank',
+    ], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true })
+    const browserWs = await new Promise<string>((resolve, reject) => {
+      let buffer = ''
+      const timer = setTimeout(() => reject(new Error(`browser did not expose DevTools within 15s: ${buffer.slice(-500)}`)), 15_000)
+      child!.stderr!.on('data', (chunk: Buffer) => {
+        buffer += chunk.toString()
+        const match = /DevTools listening on (ws:\/\/\S+)/.exec(buffer)
+        if (match !== null) { clearTimeout(timer); resolve(match[1]!) }
+      })
+      child!.once('exit', (code) => { clearTimeout(timer); reject(new Error(`browser exited early (${String(code)}): ${buffer.slice(-500)}`)) })
+    })
+    const debugOrigin = browserWs.replace(/^ws:/, 'http:').replace(/\/devtools\/browser\/.*$/, '')
+    const pageUrl = `http://127.0.0.1:${port}/`
+    const opened = await fetch(`${debugOrigin}/json/new?${encodeURIComponent(pageUrl)}`, { method: 'PUT' })
+    if (!opened.ok) throw new Error(`could not open the E2E page through DevTools: HTTP ${opened.status}`)
+    const target = await opened.json() as { webSocketDebuggerUrl?: string }
+    if (target.webSocketDebuggerUrl === undefined) throw new Error('DevTools did not return a page WebSocket URL')
+    cdp = connectCdp(target.webSocketDebuggerUrl)
+    await cdp.ready
+    await cdp.send('Runtime.enable')
+
+    let snapshot: S | undefined
+    const deadline = Date.now() + 45_000
+    while (Date.now() < deadline) {
+      try {
+        const evaluated = await cdp.send('Runtime.evaluate', { expression: `JSON.stringify(window[${JSON.stringify(stateKey)}] ?? null)`, returnByValue: true })
+        const value = (evaluated.result as { value?: unknown } | undefined)?.value
+        if (typeof value === 'string' && value !== 'null') {
+          snapshot = JSON.parse(value) as S
+          if (snapshot.done) break
+        }
+      } catch { /* the execution context may still be starting while the page loads */ }
+      await delay(100)
+    }
+    if (snapshot === undefined) throw new Error(`the harness never reported state; requests so far: ${requests.join(', ')}`)
+    return { snapshot, requests }
+  } finally {
+    cdp?.close()
+    if (child !== undefined) await stopBrowser(child)
+    if (server !== undefined) await new Promise<void>((resolve) => server!.close(() => resolve()))
+    try { rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) } catch { /* the browser may still hold its profile briefly */ }
+  }
+}
 
 test('browser E2E: built shell loads versioned lazy chunks and the control watch in a real Chromium page',
-  { skip: browser === undefined ? 'no Chromium/Edge executable found; set DC_E2E_BROWSER to run the browser E2E' : false },
+  { skip: SKIP },
   async () => {
     assert.ok(existsSync(SHELL), 'run npm run build (or npm run test:e2e:browser) before the browser E2E')
-    const tempDir = mkdtempSync(join(tmpdir(), 'dsh-dc-e2e-'))
-    const harnessOut = join(tempDir, 'harness.js')
-    let server: ReturnType<typeof createServer> | undefined
-    let child: ChildProcess | undefined
-    let cdp: Cdp | undefined
-    try {
-      await build({
-        entryPoints: [HARNESS], bundle: true, format: 'iife', platform: 'browser', target: 'es2022', jsx: 'automatic',
-        outfile: harnessOut, define: { 'process.env.NODE_ENV': '"production"' }, logLevel: 'silent',
-      })
-      const requests: string[] = []
-      server = createServer((request, response) => {
-        const url = new URL(request.url ?? '/', 'http://127.0.0.1')
-        requests.push(url.pathname + url.search)
-        const send = (status: number, type: string, body: string | Buffer): void => {
-          response.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' })
-          response.end(body)
-        }
-        if (url.pathname === '/' || url.pathname === '/index.html') {
-          send(200, 'text/html; charset=utf-8', '<!doctype html><html><head><meta charset="utf-8"><title>dsh-data-center browser E2E</title></head><body><div id="root"></div><script src="/harness.js"></script></body></html>')
-          return
-        }
-        if (url.pathname === '/harness.js') { send(200, 'application/javascript; charset=utf-8', readFileSync(harnessOut)); return }
-        if (url.pathname === '/plugins/' && url.search === '??dsh-data-center/client.js&rev=e2e-combo') {
-          send(200, 'application/javascript; charset=utf-8', readFileSync(SHELL))
-          return
-        }
-        const chunk = /^\/plugins\/dsh-data-center\/(client\.[a-z0-9-]+\.js)$/.exec(url.pathname)
-        if (chunk !== null && url.search === '?rev=e2e-package') {
-          const file = join(CLIENT_LIB, chunk[1]!)
-          if (existsSync(file)) { send(200, 'application/javascript; charset=utf-8', readFileSync(file)); return }
-        }
-        if (url.pathname === '/favicon.ico') { send(204, 'image/x-icon', ''); return }
-        send(404, 'text/plain; charset=utf-8', 'not found')
-      })
-      await new Promise<void>((resolve, reject) => {
-        server!.once('error', reject)
-        server!.listen(0, '127.0.0.1', () => resolve())
-      })
-      const port = (server.address() as AddressInfo).port
-      child = spawn(browser!, [
-        '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-extensions',
-        '--disable-background-networking', '--disable-component-update', '--disable-sync', '--metrics-recording-only', '--mute-audio',
-        '--no-sandbox', '--disable-dev-shm-usage', '--remote-debugging-port=0', `--user-data-dir=${join(tempDir, 'profile')}`,
-        '--window-size=1280,900', 'about:blank',
-      ], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true })
-      const browserWs = await new Promise<string>((resolve, reject) => {
-        let buffer = ''
-        const timer = setTimeout(() => reject(new Error(`browser did not expose DevTools within 15s: ${buffer.slice(-500)}`)), 15_000)
-        child!.stderr!.on('data', (chunk: Buffer) => {
-          buffer += chunk.toString()
-          const match = /DevTools listening on (ws:\/\/\S+)/.exec(buffer)
-          if (match !== null) { clearTimeout(timer); resolve(match[1]!) }
-        })
-        child!.once('exit', (code) => { clearTimeout(timer); reject(new Error(`browser exited early (${String(code)}): ${buffer.slice(-500)}`)) })
-      })
-      const debugOrigin = browserWs.replace(/^ws:/, 'http:').replace(/\/devtools\/browser\/.*$/, '')
-      const pageUrl = `http://127.0.0.1:${port}/`
-      const opened = await fetch(`${debugOrigin}/json/new?${encodeURIComponent(pageUrl)}`, { method: 'PUT' })
-      if (!opened.ok) throw new Error(`could not open the E2E page through DevTools: HTTP ${opened.status}`)
-      const target = await opened.json() as { webSocketDebuggerUrl?: string }
-      if (target.webSocketDebuggerUrl === undefined) throw new Error('DevTools did not return a page WebSocket URL')
-      cdp = connectCdp(target.webSocketDebuggerUrl)
-      await cdp.ready
-      await cdp.send('Runtime.enable')
-
-      let snapshot: HarnessState | undefined
-      const deadline = Date.now() + 45_000
-      while (Date.now() < deadline) {
-        try {
-          const evaluated = await cdp.send('Runtime.evaluate', { expression: 'JSON.stringify(window.__dshE2e ?? null)', returnByValue: true })
-          const value = (evaluated.result as { value?: unknown } | undefined)?.value
-          if (typeof value === 'string' && value !== 'null') {
-            snapshot = JSON.parse(value) as HarnessState
-            if (snapshot.done) break
-          }
-        } catch { /* the execution context may still be starting while the page loads */ }
-        await delay(100)
+    const javascript = 'application/javascript; charset=utf-8'
+    const { snapshot, requests } = await runInBrowser<HarnessState>(HARNESS, '__dshE2e', (url) => {
+      if (url.pathname === '/plugins/' && url.search === '??dsh-data-center/client.js&rev=e2e-combo') return { status: 200, type: javascript, body: readFileSync(SHELL) }
+      const chunk = /^\/plugins\/dsh-data-center\/(client\.[a-z0-9-]+\.js)$/.exec(url.pathname)
+      if (chunk !== null && url.search === '?rev=e2e-package') {
+        const file = join(CLIENT_LIB, chunk[1]!)
+        if (existsSync(file)) return { status: 200, type: javascript, body: readFileSync(file) }
       }
-      if (snapshot === undefined) throw new Error(`the harness never reported state; requests so far: ${requests.join(', ')}`)
-      assert.deepEqual(snapshot.errors, [], `page errors: ${snapshot.errors.join(' | ')}`)
-      assert.equal(snapshot.done, true, `harness did not finish (phase=${snapshot.phase})`)
-      assert.equal(snapshot.phase, 'done')
-      assert.equal(snapshot.checks.workbenchRendered, true, 'the real Workbench component should render')
-      assert.equal(snapshot.checks.editorRendered, true, 'CodeMirror should mount after opening a SQL tab')
-      assert.equal(snapshot.checks.dom, true)
-      assert.equal(snapshot.checks.watchStarted, true, 'watchControl should start at cursor 0')
-      assert.equal(snapshot.checks.invalidationRefreshed, true, 'a connection invalidation should refresh the connection list')
-      assert.equal(snapshot.checks.resyncRefreshed, true, 'a resync should refresh tasks as well as connections')
-      assert.equal(snapshot.checks.watchResumedAtMinSeq, true, 'an events-resync-required gap should resume at minSeq-1')
-      assert.deepEqual(snapshot.watchCursors.slice(0, 2), [0, 4])
-      assert.equal(snapshot.checks.remountKeptTab, true, 'a panel switch unmounts the workbench; the shell-held bundle must bring the SQL tab back')
-      assert.equal(snapshot.checks.remountSkippedBootstrap, true, 'a remount must reuse the open bundle instead of bootstrapping the Host again')
+      return undefined
+    })
+    assert.deepEqual(snapshot.errors, [], `page errors: ${snapshot.errors.join(' | ')}`)
+    assert.equal(snapshot.phase, 'done')
+    assert.equal(snapshot.checks.workbenchRendered, true, 'the real Workbench component should render')
+    assert.equal(snapshot.checks.editorRendered, true, 'CodeMirror should mount after opening a SQL tab')
+    assert.equal(snapshot.checks.resultsHiddenWhenEmpty, true, 'a fresh SQL tab should not show the result area')
+    assert.equal(snapshot.checks.overlaysReachableWhenHidden, true, 'history / tasks toggles should live in the editor header while the result area is hidden')
+    assert.equal(snapshot.checks.resultsShownAfterRun, true, 'a run attempt should open the result area (its refusal is shown there)')
+    assert.equal(snapshot.checks.resultsClosedByIcon, true, 'the result area close button should hide it again')
+    assert.equal(snapshot.checks.dom, true)
+    assert.equal(snapshot.checks.watchStarted, true, 'watchControl should start at cursor 0')
+    assert.equal(snapshot.checks.invalidationRefreshed, true, 'a connection invalidation should refresh the connection list')
+    assert.equal(snapshot.checks.resyncRefreshed, true, 'a resync should refresh tasks as well as connections')
+    assert.equal(snapshot.checks.watchResumedAtMinSeq, true, 'an events-resync-required gap should resume at minSeq-1')
+    assert.deepEqual(snapshot.watchCursors.slice(0, 2), [0, 4])
+    assert.equal(snapshot.checks.remountKeptTab, true, 'a panel switch unmounts the workbench; the shell-held bundle must bring the SQL tab back')
+    assert.equal(snapshot.checks.remountSkippedBootstrap, true, 'a remount must reuse the open bundle instead of bootstrapping the Host again')
 
-      assert.ok(requests.includes(SHELL_URL), `the versioned shell URL should be requested: ${requests.join(', ')}`)
-      for (const name of ['i18n-en', 'workbench', 'editor']) {
-        assert.ok(requests.includes(`/plugins/dsh-data-center/client.${name}.js?rev=e2e-package`),
-          `${name} should load through DSH's package-local chunk route: ${requests.join(', ')}`)
-      }
-      assert.equal(requests.some((url) => url.includes('/client.exporters.js')), false, 'the exporters chunk must stay lazy')
-      assert.equal(requests.some((url) => url.includes('/client-chunks/') || url.includes('/lib/client.')), false,
-        'chunks must never be guessed from document.currentScript or loaded from the wrong route')
-      assert.ok(requests.includes('/harness.js'))
-      assert.ok((snapshot.calls.listConnections ?? 0) >= 2, 'invalidation + resync should refresh connections')
-      assert.ok((snapshot.calls.listConnectionSessions ?? 0) >= 1)
-      assert.ok((snapshot.calls.listTasks ?? 0) >= 1, 'resync should reload tasks')
-      // The shell only bridges DSH's contextMenus service; the mounted workbench chunk registers the
-      // contributions (a module shared by both bundles would exist twice with separate state).
-      // Each mount owns its contributions (and withdraws them on unmount), so the remount registers them once more.
-      const menus = [...new Set(snapshot.logs.filter((line) => line.startsWith('menu:')).map((line) => line.slice(5)))].sort()
-      assert.deepEqual(menus, [
-        'dcConnection/dsh-data-center.connection', 'dcGridCell/dsh-data-center.gridCell',
-        'dcGridColumn/dsh-data-center.gridColumn', 'dcGridRow/dsh-data-center.gridRow',
-      ], 'the workbench registers every context-menu family once the service is bridged')
-      assert.deepEqual(snapshot.logs.filter((line) => line.startsWith('unexpected:')) , [])
-    } finally {
-      cdp?.close()
-      if (child !== undefined) await stopBrowser(child)
-      if (server !== undefined) await new Promise<void>((resolve) => server!.close(() => resolve()))
-      try { rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) } catch { /* the browser may still hold its profile briefly */ }
+    assert.ok(requests.includes(SHELL_URL), `the versioned shell URL should be requested: ${requests.join(', ')}`)
+    for (const name of ['i18n-en', 'workbench', 'editor']) {
+      assert.ok(requests.includes(`/plugins/dsh-data-center/client.${name}.js?rev=e2e-package`),
+        `${name} should load through DSH's package-local chunk route: ${requests.join(', ')}`)
     }
+    assert.equal(requests.some((url) => url.includes('/client-chunks/') || url.includes('/lib/client.')), false,
+      'chunks must never be guessed from document.currentScript or loaded from the wrong route')
+    assert.ok(requests.includes('/harness.js'))
+    assert.ok((snapshot.calls.listConnections ?? 0) >= 2, 'invalidation + resync should refresh connections')
+    assert.ok((snapshot.calls.listConnectionSessions ?? 0) >= 1)
+    assert.ok((snapshot.calls.listTasks ?? 0) >= 1, 'resync should reload tasks')
+    // The shell only bridges DSH's contextMenus service; the mounted workbench chunk registers the
+    // contributions (a module shared by both bundles would exist twice with separate state).
+    // Each mount owns its contributions (and withdraws them on unmount), so the remount registers them once more.
+    const menus = [...new Set(snapshot.logs.filter((line) => line.startsWith('menu:')).map((line) => line.slice(5)))].sort()
+    assert.deepEqual(menus, [
+      'dcConnection/dsh-data-center.connection', 'dcGridCell/dsh-data-center.gridCell',
+      'dcGridColumn/dsh-data-center.gridColumn', 'dcGridRow/dsh-data-center.gridRow',
+    ], 'the workbench registers every context-menu family once the service is bridged')
+    assert.deepEqual(snapshot.logs.filter((line) => line.startsWith('unexpected:')), [])
+  })
+
+test('browser E2E: frozen result-grid columns stay put while the columns right of them scroll',
+  { skip: SKIP },
+  async () => {
+    assert.ok(existsSync(join(ROOT, 'packages', 'driver-sdk', 'lib', 'cells.js')), 'run npm run build (or npm run test:e2e:browser) before the browser E2E')
+    const { snapshot, requests } = await runInBrowser<GridHarnessState>(GRID_HARNESS, '__dcGridE2e', () => undefined)
+    assert.deepEqual(snapshot.errors, [], `page errors: ${snapshot.errors.join(' | ')}`)
+    assert.equal(snapshot.phase, 'done')
+    assert.ok(requests.includes('/harness.js'))
+    const expected = ['frozenClasses', 'frozenColumnsStay', 'liftedNothingFrozen', 'liftedScrolled', 'restScrolls', 'rowNumberFrozen', 'scrolled']
+    assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every geometry check ran')
+    for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify(snapshot.geometry)}`)
+  })
+
+test('browser E2E: the settings limits table describes every deployment limit in Chinese and English',
+  { skip: SKIP },
+  async () => {
+    assert.ok(existsSync(SHELL), 'run npm run build (or npm run test:e2e:browser) before the browser E2E')
+    const { snapshot, requests } = await runInBrowser<SettingsHarnessState>(SETTINGS_HARNESS, '__dcSettingsE2e', () => undefined)
+    assert.deepEqual(snapshot.errors, [], `page errors: ${snapshot.errors.join(' | ')}`)
+    assert.equal(snapshot.phase, 'done')
+    assert.ok(requests.includes('/harness.js'))
+    const expected = ['enCommonHints', 'enGroups', 'enHint', 'enReadable', 'enRowsDescribed', 'languageSelectZh', 'tableFitsPanel', 'zhCommonHints', 'zhGroups', 'zhReadable', 'zhRowsDescribed']
+    assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every settings check ran')
+    for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify({ zh: snapshot.zh?.groups, en: snapshot.en?.groups })}`)
+    const keys = Object.keys(CONFIG_RANGES)
+    assert.equal(snapshot.zh?.rows.length, keys.length, 'every CONFIG_RANGES key gets a row')
+    for (const [index, key] of keys.entries()) {
+      assert.equal(snapshot.zh?.rows[index]?.key, key)
+      assert.equal(snapshot.zh?.rows[index]?.shownKey, key, 'the config key stays on screen in small print')
+      assert.notEqual(snapshot.zh?.rows[index]?.label, key, `${key} must show a description, not the config key`)
+      assert.notEqual(snapshot.en?.rows[index]?.label, key)
+    }
+  })
+
+test('browser E2E: the result pane selects a delivered plan tab and lists history / tasks as tabs of the same strip',
+  { skip: SKIP },
+  async () => {
+    assert.ok(existsSync(SHELL), 'run npm run build (or npm run test:e2e:browser) before the browser E2E')
+    const { snapshot, requests } = await runInBrowser<ResultPaneHarnessState>(RESULT_PANE_HARNESS, '__dcResultPaneE2e', () => undefined)
+    assert.deepEqual(snapshot.errors, [], `page errors: ${snapshot.errors.join(' | ')}`)
+    assert.equal(snapshot.phase, 'done')
+    assert.ok(requests.includes('/harness.js'))
+    const expected = ['closeDropsPlan', 'firstPlanSelected', 'headerButtonCollapses', 'headerButtonRelistsClosedTab', 'headerToggleCloses', 'headerToggleOpensHiddenArea',
+      'historyCloseHidesTab', 'historyTabShowsPanel', 'planAfterCloseSelected', 'resultSelectedInitially', 'resultTabReturns', 'secondPlanSelected', 'stripListsFixedTabs',
+      'tasksCloseHidesTab', 'tasksTabShowsPanel', 'userPickKept']
+    assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every result-pane check ran')
+    for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify(snapshot.steps)}`)
   })

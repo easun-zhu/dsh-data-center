@@ -75,9 +75,12 @@ export interface RunStore {
   readonly store: StateStore<RunStoreState>
   execute(tabId: string, scope?: RunScopeMode, sqlOverride?: string): Promise<void>
   cancel(tabId: string): Promise<void>
-  explain(tabId: string, analyze: boolean): Promise<void>
+  /** The actual plan (EXPLAIN ANALYZE): runs the statement, so the Host only accepts reads; the driver must support `planner.analyze`. */
+  explain(tabId: string): Promise<void>
   /** Drops the tab's run, plan and error (releasing Host results); the stream keeps running only if it was live. */
   clear(tabId: string): void
+  /** The plan tab's close: drops only the tab's plan; its run and results stay. */
+  clearPlan(tabId: string): void
   /** Closing a tab: aborts its stream and releases everything the run owned. */
   dropTab(tabId: string): void
   /** Changes the manual-run stop-on-error option and remembers it for the next page load. */
@@ -316,10 +319,10 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
       } catch (cause) { setTabError(tabId, toUiError(cause)) }
   }
 
-  const explain = async (tabId: string, analyze: boolean): Promise<void> => {
-      const tab = deps.editor.tabOf(tabId)
-      if (tab === undefined || tab.targetRef === undefined) { if (tab !== undefined) setTabError(tabId, noTargetError()); return }
-      const feature = analyze ? FEATURE_SLICES.planner.analyze : FEATURE_SLICES.planner.estimated
+  const explain = async (tabId: string): Promise<void> => {
+    const tab = deps.editor.tabOf(tabId)
+    if (tab === undefined || tab.targetRef === undefined) { if (tab !== undefined) setTabError(tabId, noTargetError()); return }
+    const feature = FEATURE_SLICES.planner.analyze
       // Plans wait for the capability probe: an unprobed target is not an "enabled, error on click" target.
       const reason = gateReason(tab, feature, { requireSnapshot: true })
       if (reason !== undefined) { refuse(tabId, reason); return }
@@ -329,20 +332,24 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
       const target = tab.targetRef
       if (!(await connectTarget(tabId, target))) return
       try {
-        const result = await deps.api.explain({ target, sql, analyze })
+        const result = await deps.api.explain({ target, sql, analyze: true })
         const summary = planSummary(result)
         state.update((current) => ({
           ...current,
-          plans: { ...current.plans, [tabId]: { text: result.text, ...(summary === undefined ? {} : { summary }), ...(result.tree === undefined ? {} : { tree: result.tree }), analyze, at: Date.now(), ...(result.raw === undefined ? {} : { raw: result.raw }) } },
+          plans: { ...current.plans, [tabId]: { text: result.text, ...(summary === undefined ? {} : { summary }), ...(result.tree === undefined ? {} : { tree: result.tree }), at: Date.now(), ...(result.raw === undefined ? {} : { raw: result.raw }) } },
         }))
         deps.ui.setOverlay(undefined)
       } catch (cause) { setTabError(tabId, toUiError(cause)) }
   }
 
   const clear = (tabId: string): void => {
-      const run = state.get().runs[tabId]
-      if (run !== undefined) deps.results.releaseRun(run.runId)
-      state.update((current) => ({ ...current, runs: withoutKey(current.runs, tabId), plans: withoutKey(current.plans, tabId), errors: withoutKey(current.errors, tabId) }))
+    const run = state.get().runs[tabId]
+    if (run !== undefined) deps.results.releaseRun(run.runId)
+    state.update((current) => ({ ...current, runs: withoutKey(current.runs, tabId), plans: withoutKey(current.plans, tabId), errors: withoutKey(current.errors, tabId) }))
+  }
+
+  const clearPlan = (tabId: string): void => {
+    state.update((current) => (current.plans[tabId] === undefined ? current : { ...current, plans: withoutKey(current.plans, tabId) }))
   }
 
   const dropTab = (tabId: string): void => {
@@ -371,7 +378,7 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
     execute,
     cancel,
     explain,
-    clear,
+    clear, clearPlan,
     dropTab,
     rerun,
     setStopOnError,

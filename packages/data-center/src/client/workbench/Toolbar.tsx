@@ -75,14 +75,22 @@ export function Toolbar(): ReactNode {
   const queryBlocked = snapshot !== undefined && !isSupported(snapshot.capabilities, FEATURE_SLICES.query.execute)
   const gate = { running, queryBlocked, queryReason: queryBlocked ? featureReason(snapshot?.capabilities.features[FEATURE_SLICES.query.execute]) : undefined, namespaceMissing }
   const executeReason = executeDisabledReason(sqlTab, binding, gate)
-  const explainReason = (analyze: boolean): string | undefined => {
-    const planner = analyze ? FEATURE_SLICES.planner.analyze : FEATURE_SLICES.planner.estimated
-    return executeDisabledReason(sqlTab, binding, gate, snapshot === undefined
-      ? { supported: false, reason: t('等待能力探测…') }
-      : { supported: isSupported(snapshot.capabilities, planner), reason: featureReason(snapshot.capabilities.features[planner]) })
-  }
-  const estimateReason = explainReason(false)
-  const analyzeReason = explainReason(true)
+  // One plan button, always the actual plan (the statement really runs): gated on the driver's
+  // `planner.analyze` capability; the Host only accepts statements classified as reads.
+  const analyzeFeature = snapshot === undefined ? undefined : snapshot.capabilities.features[FEATURE_SLICES.planner.analyze]
+  const explainReason = executeDisabledReason(sqlTab, binding, gate, snapshot === undefined
+    ? { supported: false, reason: t('等待能力探测…') }
+    : { supported: isSupported(snapshot.capabilities, FEATURE_SLICES.planner.analyze), reason: featureReason(analyzeFeature) })
+  // A driver that declares no actual plan gets a sentence instead of a bare "不支持"; a probe refusal
+  // (missing privilege, unsupported server) keeps its own message. A declared-estimated-only pack is
+  // named as such.
+  const declaredAbsent = analyzeFeature?.state === 'unavailable' && analyzeFeature.reason === 'unsupported'
+  const estimatedOnly = declaredAbsent && snapshot !== undefined && isSupported(snapshot.capabilities, FEATURE_SLICES.planner.estimated)
+  const explainTitle = explainReason === undefined
+    ? t('实际执行光标所在语句（有选中则用选区）并显示真实执行计划（只接受读）')
+    : estimatedOnly ? t('这个数据库驱动只支持估计执行计划，不支持实际执行计划（EXPLAIN ANALYZE），所以「执行计划」不可用。')
+    : declaredAbsent ? t('这个数据库驱动不提供执行计划，所以「执行计划」不可用。')
+    : explainReason
   // Transaction tools wait for the probe only when it already answered "unsupported"; an unprobed target stays usable.
   const txUnsupported = snapshot === undefined ? undefined : featureReason(snapshot.capabilities.features[FEATURE_SLICES.transaction.managed])
   const status = running ? t('执行中') : activeConnection === undefined ? t('未选择连接') : connectingNow ? t('正在连接…') : linkError !== null ? linkError : targetProblem ? t('目标已失效') : session === undefined ? t('未连接') : loading || snapshot === undefined ? t('正在读取能力…') : namespaceMissing ? t('选择库…') : t('就绪')
@@ -155,8 +163,7 @@ export function Toolbar(): ReactNode {
         <span className={cx(linkError !== null ? 'dc-error' : 'dc-muted')} style={{ marginLeft: 'auto', maxWidth: '32%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} data-dc-run-state="" data-dc-link-state={linkState} title={linkError ?? undefined}>{status}</span>
       </div>
       <div className="dc-toolbar-row" data-dc-toolbar-row="tools">
-        <button type="button" className="dc-btn" style={button} onClick={() => { if (tabId !== undefined) void runs.explain(tabId, false) }} disabled={estimateReason !== undefined} title={estimateReason ?? t('显示光标所在语句（有选中则用选区）的估计执行计划')} data-dc-explain="">{t('执行计划')}</button>
-        <button type="button" className="dc-btn" style={button} onClick={() => { if (tabId !== undefined) void runs.explain(tabId, true) }} disabled={analyzeReason !== undefined} title={analyzeReason ?? t('实际执行光标所在的普通读并显示真实计划（只接受读）')} data-dc-analyze="">{t('实际执行计划')}</button>
+        <button type="button" className="dc-btn" style={button} onClick={() => { if (tabId !== undefined) void runs.explain(tabId) }} disabled={explainReason !== undefined} title={explainTitle} data-dc-explain="">{t('执行计划')}</button>
         <button type="button" className="dc-btn" style={button} onClick={() => { if (tabId !== undefined) formatTab(stores, tabId) }} disabled={sqlTab === undefined || sqlTab.text.trim() === ''} title={t('格式化选中的 SQL，没有选中就格式化整个标签')} data-dc-format="">{t('格式化')}</button>
         <button type="button" className="dc-btn" style={button} onClick={() => { if (tabId !== undefined) ai.sendToAi(tabId) }} disabled={!aiBound || sqlTab === undefined || sqlTab.text.trim() === ''} title={aiBound ? t('把光标所在的 SQL（有选中则用选区）作为引用放进这个连接绑定的对话草稿，不自动发送') : t('这个连接还没有绑定的对话：先在右侧 AI 面板新建一个对话')} data-dc-send-ai="">⤴ {t('发给 AI')}</button>
         {sqlTab !== undefined && (

@@ -1,7 +1,9 @@
 /**
  * Editor tabs: SQL tabs (restored CodeMirror 6) from the v2 workspace plus ephemeral
  * connection-browser tabs. Schema completion comes from the catalog store's de-duplicated
- * `useCompletion`, so switching tabs never repeats the namespace/object/describe burst.
+ * `useCompletion`, so switching tabs never repeats the namespace/object/describe burst. The header
+ * also carries the history / tasks toggles: the result area only exists once a tab has something
+ * to show, so these overlays must be reachable from a fresh, empty tab as well.
  */
 import { useEffect, useState, type ReactNode } from 'react'
 import type { SQLNamespace } from '@codemirror/lang-sql'
@@ -28,6 +30,7 @@ export function EditorArea(): ReactNode {
   const transactionList = useStoreSelector(transactions.store, (state) => state.transactions)
   const tabErrors = useStoreSelector(runs.store, (state) => state.errors)
   const savingScript = useStoreSelector(stores.scripts.store, (state) => state.saving)
+  const overlay = useStoreSelector(stores.ui.store, (state) => state.overlay)
   const connectionList = useStoreSelector(connections.store, (state) => state.connections)
   const drivers = useStoreSelector(connections.store, (state) => state.drivers)
   const target = activeDetail === undefined ? activeSqlTab?.targetRef : undefined
@@ -87,6 +90,12 @@ export function EditorArea(): ReactNode {
         <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { if (activeSqlTab !== undefined) void stores.scripts.requestSave(activeSqlTab.id) }}
           disabled={activeSqlTab === undefined || savingScript} title={t('保存当前标签到脚本文件夹（Ctrl+S）')} aria-label={t('保存当前标签')} data-dc-editor-save="">{t('保存')}</button>
         <span className="dc-muted" style={{ marginLeft: 'auto', padding: '0 6px' }}>{t('Ctrl+Enter / Alt+Enter 执行当前语句 · Ctrl+S 保存脚本')}</span>
+        {activeSqlTab !== undefined && (
+          <>
+            <button type="button" className={`dc-btn dc-btn-ghost${overlay === 'history' ? ' dc-tab-active' : ''}`} style={{ padding: '0 8px' }} aria-pressed={overlay === 'history'} onClick={() => stores.ui.toggleOverlay('history')} title={t('你手动运行过的 SQL（本机存储；在设置里可关闭或清空）')} data-dc-history-toggle="">{t('历史')}</button>
+            <button type="button" className={`dc-btn dc-btn-ghost${overlay === 'tasks' ? ' dc-tab-active' : ''}`} style={{ padding: '0 8px' }} aria-pressed={overlay === 'tasks'} onClick={() => stores.ui.toggleOverlay('tasks')} title={t('导出任务与产物（Host 后台任务）')} data-dc-tasks-toggle="">{t('任务')}</button>
+          </>
+        )}
       </div>
       {activeDetail === undefined && activeSqlTab === undefined ? (
         <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 8 }} data-dc-editor-empty="">

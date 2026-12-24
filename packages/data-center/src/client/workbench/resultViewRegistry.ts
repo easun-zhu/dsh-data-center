@@ -27,6 +27,8 @@ export interface ResultViewActions {
   fetchAll(resultId: string): Promise<void>
   release(resultId: string): void
   startExport(format: ExportTaskRequest['format'], sql?: string): void
+  /** The plan tab's close: drops the active tab's plan. */
+  clearPlan(): void
 }
 
 /** Everything a contribution may read for the active SQL tab; built once per result pane render. */

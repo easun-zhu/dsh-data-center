@@ -38,7 +38,6 @@ const CLIENT_CHUNKS = {
   workbench: `${CORE}/src/client/workbench/Workbench.tsx`,
   editor: `${CORE}/src/client/workbench/SqlEditor.tsx`,
   'i18n-en': `${CORE}/src/client/chunks/i18n-en.ts`,
-  exporters: `${CORE}/src/client/workbench/exporters.ts`,
 }
 const CLIENT_LOADER_BANNER = 'window.__ModuleLoader__.load({ id: "dsh-data-center", factory: (require) => {'
 const CLIENT_SHELL_BANNER = `${CLIENT_LOADER_BANNER}\nglobalThis.__dshDataCenterRequire = require;\nvar module = { exports: {} }; var exports = module.exports;`

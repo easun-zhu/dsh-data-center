@@ -1,5 +1,6 @@
 /**
  * Workbench-level UI state: the transient notice line, the result-area overlay (history / tasks),
+ * the fixed history / tasks tabs the user closed (the editor header's buttons list them again),
  * the connection sidebar's filter and the shared confirm dialog host. A notice fades on its own after a few seconds so success
  * confirmations do not pile up; failures opt out with `sticky` and stay until dismissed. Every
  * destructive action asks through `confirm()` so the UI shows one consistent `ConfirmDialog`
@@ -7,6 +8,9 @@
  */
 import type { ResultOverlay } from '../workbench/view-model.ts'
 import { createStateStore, type StateStore } from './store.ts'
+
+/** The two fixed tabs of the result area (the non-undefined overlays). */
+export type FixedView = Exclude<ResultOverlay, undefined>
 
 /** How long a non-sticky notice stays up before it fades. */
 export const NOTICE_TTL_MS = 6000
@@ -32,6 +36,8 @@ export interface ConfirmDialogState extends ConfirmRequest {
 export interface UiState {
   readonly notice: string
   readonly overlay: ResultOverlay
+  /** Fixed result-area tabs the user closed with their ×; `toggleOverlay` lists the tab again when it opens it. */
+  readonly closedViews: readonly FixedView[]
   readonly confirm: ConfirmDialogState | undefined
   /** The connection sidebar's filter; kept here so a panel switch (which unmounts the views) does not clear it. */
   readonly sidebarQuery: string
@@ -44,13 +50,16 @@ export interface UiStore {
   dismissNotice(): void
   setSidebarQuery(query: string): void
   setOverlay(overlay: ResultOverlay): void
+  /** Opens the view (listing its tab again) or, when it is already selected, collapses it. */
   toggleOverlay(overlay: Exclude<ResultOverlay, undefined>): void
+  /** The tab's ×: hides the fixed tab until the header button opens it again. */
+  closeView(view: FixedView): void
   /** Resolves true when the user confirms; a superseded request resolves false. */
   confirm(request: ConfirmRequest): Promise<boolean>
   settle(id: number, accepted: boolean): void
 }
 
-const INITIAL: UiState = { notice: '', overlay: undefined, confirm: undefined, sidebarQuery: '' }
+const INITIAL: UiState = { notice: '', overlay: undefined, closedViews: [], confirm: undefined, sidebarQuery: '' }
 
 export function createUiStore(): UiStore {
   const state = createStateStore<UiState>(INITIAL)
@@ -86,8 +95,11 @@ export function createUiStore(): UiStore {
       state.update((current) => (current.notice === '' ? current : { ...current, notice: '' }))
     },
     setSidebarQuery: (query) => { state.update((current) => (current.sidebarQuery === query ? current : { ...current, sidebarQuery: query })) },
-    setOverlay: (overlay) => { state.update((current) => (current.overlay === overlay ? current : { ...current, overlay })) },
-    toggleOverlay: (overlay) => { state.update((current) => ({ ...current, overlay: current.overlay === overlay ? undefined : overlay })) },
+    // Selecting a view always lists its tab again, so "selected" never points at a closed tab.
+    setOverlay: (overlay) => { state.update((current) => (current.overlay === overlay ? current
+      : { ...current, overlay, closedViews: overlay === undefined ? current.closedViews : current.closedViews.filter((view) => view !== overlay) })) },
+    toggleOverlay: (overlay) => { state.update((current) => (current.overlay === overlay ? { ...current, overlay: undefined } : { ...current, overlay, closedViews: current.closedViews.filter((view) => view !== overlay) })) },
+    closeView: (view) => { state.update((current) => (current.closedViews.includes(view) ? current : { ...current, closedViews: [...current.closedViews, view] })) },
     confirm: (request) => {
       if (pending !== undefined) settle(pending.id, false)
       const id = nextId++

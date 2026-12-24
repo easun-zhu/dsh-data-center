@@ -371,6 +371,39 @@ textarea.dc-input {
   border-bottom: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1);
 }
 
+/* ---------- Settings: deployment limit table (description, hint, small-print key) ---------- */
+
+/* The only wrapping cell in the table: description + one-sentence hint + the config key. */
+.dc-limit-name {
+  white-space: normal;
+  min-width: 220px;
+  line-height: 1.45;
+}
+
+.dc-limit-hint {
+  font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 2px);
+}
+
+.dc-limit-key {
+  font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 2px);
+  opacity: 0.7;
+}
+
+/* The readable form ("60 秒") under a raw-milliseconds input, so the value column stays narrow. */
+.dc-limit-now {
+  display: block;
+  margin-top: 2px;
+}
+
+/* Group header inside the table body: not sticky, so it never covers the column heads. */
+.dc-limit-group {
+  padding: 10px 8px 4px;
+  text-align: left;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+  border-bottom: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+}
+
 /* ---------- Data grid (results, virtualised): terminal size minus one, row = size + 12 ---------- */
 
 .dc-grid-table {
@@ -395,12 +428,30 @@ textarea.dc-input {
 .dc-grid-th {
   position: sticky;
   top: 0;
-  z-index: 1;
+  z-index: 2;
   background: var(--dsw-alias-bg-base);
   text-align: left;
   font-weight: 600;
   white-space: nowrap;
   border-bottom-color: var(--dsw-alias-border-l3);
+}
+
+/* Frozen columns: the row number and every column up to the freeze boundary keep their `left`
+   (set inline from the measured widths) while the rest of the table scrolls. Header cells sit above
+   frozen body cells so the corner stays on top in both scroll directions. */
+.dc-grid-table .dc-grid-pinned {
+  position: sticky;
+  z-index: 1;
+  background: var(--dsw-alias-bg-base);
+}
+
+.dc-grid-table thead th.dc-grid-pinned {
+  z-index: 3;
+}
+
+/* The last frozen column carries the freeze line. */
+.dc-grid-table .dc-grid-pin-edge {
+  box-shadow: inset -1px 0 0 var(--dsw-alias-border-l3);
 }
 
 /* NULL renders dimmed; `data-dc-null` is the hook the verification lists look for. */

@@ -221,7 +221,9 @@ export class TaskCenter implements TaskRuntimePort {
     let finalState: 'succeeded' | 'failed' | 'cancelled' = 'succeeded'
     let failure: RunFailure | undefined
     let output: ArtifactWrite | undefined
-    const writer = createExportWriter(plan.format, plan.definition.runtime.dialect, { ...(plan.table === undefined ? {} : { table: plan.table }), ...(plan.rowsPerInsert === undefined ? {} : { rowsPerInsert: plan.rowsPerInsert }) })
+    const writer = createExportWriter(plan.format, plan.definition.runtime.dialect, {
+      ...(plan.table === undefined ? {} : { table: plan.table }), ...(plan.rowsPerInsert === undefined ? {} : { rowsPerInsert: plan.rowsPerInsert }), statement: plan.sql,
+    })
     const safeName = sanitizeFilename(plan.filename ?? `export-${entry.view.id}.${writer.extension}`)
     const taskId = entry.view.id
     try {

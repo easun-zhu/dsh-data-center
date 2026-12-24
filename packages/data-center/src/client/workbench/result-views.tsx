@@ -32,10 +32,11 @@ const resultTable: ResultViewContribution = {
     if (view === undefined) return null
     return (
       <ResultGrid key={view.info.resultId} result={view.info} rows={view.rows} error={view.error} busy={ctx.running} fetching={ctx.fetching[item.key] === true} tabKey={ctx.tabId}
-        onFetchMore={() => ctx.actions.fetchMore(item.key)} onFetchAll={() => ctx.actions.fetchAll(item.key)} onRelease={() => ctx.actions.release(item.key)} />
+        onFetchMore={() => ctx.actions.fetchMore(item.key)} onFetchAll={() => ctx.actions.fetchAll(item.key)} />
     )
   },
-  // Closing a result tab releases its Host cursor/buffer, not merely hides the tab.
+  // Closing a result tab is the only per-result release: it frees the Host cursor/buffer instead of
+  // merely hiding the tab (idle sources and expired results are reclaimed by the Host on their own).
   close: (item, ctx) => ctx.actions.release(item.key),
 }
 
@@ -43,19 +44,19 @@ function PlanViewPanel({ plan, tabId }: { readonly plan: PlanView; readonly tabI
   const { ai, stores } = useWorkbench()
   const analyzeWithAi = (): void => {
     const tab = stores.editor.tabOf(tabId)
-    ai.quoteText(tabId, planQuoteText(tab?.text ?? '', plan.analyze, plan.tree, plan.text), t('执行计划已放入 AI 对话草稿（尚未发送）。'))
+    ai.quoteText(tabId, planQuoteText(tab?.text ?? '', plan.tree, plan.text), t('执行计划已放入 AI 对话草稿（尚未发送）。'))
   }
   const [showRaw, setShowRaw] = useState(false)
   return (
     <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: 10 }} data-dc-plan-view="">
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' }}>
-        <strong>{plan.analyze ? t('实际执行计划') : t('估计执行计划')}</strong><span className="dc-muted">{t('生成于 {time}', { time: new Date(plan.at).toLocaleTimeString() })}</span>
+        <strong>{t('实际执行计划')}</strong><span className="dc-muted">{t('生成于 {time}', { time: new Date(plan.at).toLocaleTimeString() })}</span>
         {plan.tree !== undefined && <button type="button" className="dc-btn" onClick={() => setShowRaw((value) => !value)} data-dc-plan-toggle-raw="">{showRaw ? t('查看计划树') : t('查看原始计划')}</button>}
         <button type="button" className="dc-btn" onClick={analyzeWithAi} title={t('把 SQL 与这份执行计划作为引用放进这个连接绑定的 AI 对话草稿，不自动发送')} data-dc-plan-ask-ai="">{t('让 AI 分析')}</button>
       </div>
       {plan.summary !== undefined && <pre className="dc-ddl">{plan.summary}</pre>}
       {plan.tree !== undefined && !showRaw
-        ? <PlanTreeTable tree={plan.tree} analyze={plan.analyze} />
+        ? <PlanTreeTable tree={plan.tree} analyze />
         : <pre className="dc-ddl" style={{ flex: 1 }} data-dc-plan-text="">{plan.text}</pre>}
       {plan.tree === undefined && <div className="dc-muted" style={{ marginTop: 6 }} data-dc-plan-fallback="">{t('此驱动返回了文本计划，未提供可归一化的算子节点；已显示服务器原文。')}</div>}
       {plan.raw !== undefined && <details style={{ marginTop: 8 }} data-dc-plan-raw=""><summary className="dc-muted">{t('原始执行计划数据')}</summary><pre className="dc-ddl">{JSON.stringify(plan.raw, null, 2)}</pre></details>}
@@ -68,9 +69,10 @@ const planView: ResultViewContribution = {
   order: 20,
   items: (ctx) => (ctx.plan === undefined ? [] : [{
     kind: 'plan' as const, key: String(ctx.plan.at), dataKind: 'plan',
-    label: <span data-dc-result-kind="plan" className="dc-tab-plan">{t('执行计划 · {kind}', { kind: ctx.plan.analyze ? t('实际') : t('估计') })}</span>, closeLabel: t('关闭执行计划'),
+    label: <span data-dc-result-kind="plan" className="dc-tab-plan">{t('执行计划')}</span>, closeLabel: t('关闭执行计划'),
   }]),
   render: (_item, ctx) => (ctx.plan === undefined ? null : <PlanViewPanel key={ctx.plan.at} plan={ctx.plan} tabId={ctx.tabId} />),
+  close: (_item, ctx) => ctx.actions.clearPlan(),
 }
 
 function runStateLabel(state: string): string {

@@ -261,6 +261,23 @@ async function main(): Promise<void> {
   state.checks.editorRendered = true
   state.phase = 'editor'
 
+  // The result area exists only once a tab has something to show: hidden on a fresh tab, with the
+  // history / tasks toggles in the editor header. Ctrl+Enter attempts a run; the refusal (the tab
+  // has no target) opens the area, and its close button clears the tab so the area disappears.
+  state.checks.resultsHiddenWhenEmpty = document.querySelector('[data-dc-results]') === null
+  state.checks.overlaysReachableWhenHidden = document.querySelector('[data-dc-editor] [data-dc-history-toggle]') !== null
+    && document.querySelector('[data-dc-editor] [data-dc-tasks-toggle]') !== null
+  const editorContent = document.querySelector('.cm-content')
+  if (editorContent === null) throw new Error('CodeMirror content element was not rendered')
+  editorContent.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }))
+  await waitFor(() => document.querySelector('[data-dc-results] [data-dc-run-error]') !== null, 10_000, 'result area after the Ctrl+Enter run attempt')
+  state.checks.resultsShownAfterRun = true
+  const closeResults = document.querySelector<HTMLButtonElement>('[data-dc-results-close]')
+  if (closeResults === null) throw new Error('the result area has no close button')
+  closeResults.click()
+  await waitFor(() => document.querySelector('[data-dc-results]') === null, 10_000, 'result area closed')
+  state.checks.resultsClosedByIcon = true
+
   // The connection invalidation refreshes the connection list; the evicted-journal error triggers
   // a full resync and the loop reconnects at minSeq-1 (4).
   await waitFor(() => (state.calls.listConnections ?? 0) >= 1, 10_000, 'invalidation refresh')

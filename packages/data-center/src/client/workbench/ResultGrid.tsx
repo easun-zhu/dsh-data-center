@@ -1,4 +1,4 @@
-/** The old result grid: local view sort/filter/hide, measured/resizable columns, multi-format copy, fetch-more and value viewer. */
+/** The old result grid: local view sort/filter/hide, measured/resizable columns, multi-format copy, next-page fetch and value viewer. */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
 import { clipboardValue, compareCells, displayValue } from '@dsh-data-center/driver-sdk/cells'
@@ -10,11 +10,9 @@ import { useStoreSelector } from '../store/react.ts'
 import { copyText, cx, errorText, Modal, ui } from './ui.tsx'
 import { useWorkbench } from './bridge.ts'
 import { manifestFor } from './helpers.ts'
-import { gridViewCache, type FilterRule, type SortKey } from './grid-views.ts'
+import { computePinLayout, gridViewCache, ROW_NUMBER_WIDTH, type FilterRule, type SortKey } from './grid-views.ts'
 import { bindGridMenu, gridCellTarget, gridColumnTarget, gridRowTarget } from './context-menu.ts'
 import { copyTextOf, toInsert } from './copy-format.ts'
-import { EXPORT_FORMATS, type ExportFile, type ExportFormat } from './export-formats.ts'
-import { loadChunk } from '../chunk-loader.ts'
 import { ValueViewer } from './ValueViewer.tsx'
 
 type FilterOperator = 'contains' | 'notContains' | 'equals' | 'notEquals' | 'startsWith' | 'endsWith' | 'isEmpty' | 'notEmpty' | 'eq' | 'ne' | 'lt' | 'le' | 'gt' | 'ge'
@@ -91,7 +89,7 @@ function gridFocusStep(key: string, focus: GridFocus, rows: number, cols: number
   }
 }
 
-export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetchMore, onFetchAll, onRelease }: {
+export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetchMore, onFetchAll }: {
   readonly result: ResultSetInfo
   readonly rows: readonly (readonly CellValue[])[]
   /** Last page / continuation failure for this result. */
@@ -101,7 +99,6 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
   readonly tabKey: string
   onFetchMore(): void
   onFetchAll(): Promise<void>
-  onRelease(): void
 }): ReactNode {
   const cached = gridViewCache.get(result.resultId)
   const { stores, contextMenu } = useWorkbench()
@@ -112,11 +109,11 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
   const [filters, setFilters] = useState<readonly GridFilterRule[]>(() => (cached?.filters ?? []) as readonly GridFilterRule[])
   const [hidden, setHidden] = useState<readonly string[]>(() => cached?.hidden ?? [])
   const [manualWidths, setManualWidths] = useState<Readonly<Record<string, number>>>(() => cached?.widths ?? {})
+  const [pinnedThrough, setPinnedThrough] = useState<string | undefined>(() => cached?.pinnedThrough)
   const [editing, setEditing] = useState<{ column: string; op: FilterOperator; value: string }>()
   const [showColumns, setShowColumns] = useState(false)
   const [viewing, setViewing] = useState<{ column: ColumnMetadata; value: CellValue; row: number }>()
   const [insertFor, setInsertFor] = useState<number>()
-  const [insertExportScope, setInsertExportScope] = useState<'view' | 'all'>()
   const [insertTable, setInsertTable] = useState('')
   const [notice, setNotice] = useState('')
   const [fetchingAll, setFetchingAll] = useState(false)
@@ -131,8 +128,8 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
 
   useEffect(() => {
     // Bounded LRU keyed by Host result id; the result store evicts on release/clear/close.
-    gridViewCache.set(result.resultId, { sort, filters, hidden, widths: manualWidths })
-  }, [result.resultId, sort, filters, hidden, manualWidths])
+    gridViewCache.set(result.resultId, { sort, filters, hidden, widths: manualWidths, pinnedThrough })
+  }, [result.resultId, sort, filters, hidden, manualWidths, pinnedThrough])
 
   const indexes = useMemo(() => new Map(result.columns.map((column, index) => [column.name, index] as const)), [result.columns])
   const visibleColumns = useMemo(() => result.columns.map((column, index) => ({ column, index })).filter(({ column }) => !hidden.includes(column.name)), [result.columns, hidden])
@@ -170,6 +167,16 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
     if (firstRow !== null) observer?.observe(firstRow)
     return () => { observer?.disconnect() }
   }, [hasRows, windowStart])
+  const measuredWidths = useMemo(() => result.columns.map((column) => {
+    const index = indexes.get(column.name)!
+    const sample = rows.slice(0, 120).reduce((max, row) => Math.max(max, textOf(row[index] ?? { kind: 'null' }).length), 0)
+    return Math.max(76, Math.min(430, Math.ceil(Math.max(column.name.length + column.nativeType.length / 2 + 4, Math.min(sample, 52)) * 7.4 + 24)))
+  }), [result.columns, rows, indexes])
+  const widthOf = (column: ColumnMetadata): number => manualWidths[column.name] ?? measuredWidths[indexes.get(column.name)!] ?? 120
+  // Frozen columns: the boundary and every visible column left of it, plus the row-number column.
+  const pin = computePinLayout(visibleColumns.map(({ column }) => column), (name) => widthOf(result.columns[indexes.get(name)!]!), pinnedThrough)
+  const totalWidth = ROW_NUMBER_WIDTH + visibleColumns.reduce((sum, { column }) => sum + widthOf(column), 0)
+  const customized = sort.length > 0 || filters.length > 0 || hidden.length > 0 || pinnedThrough !== undefined
   useEffect(() => {
     const pending = pendingGridFocus.current
     if (pending === undefined) return
@@ -177,15 +184,13 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
     if (target === null || target === undefined) return
     pendingGridFocus.current = undefined
     target.focus({ preventScroll: true }); target.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    // scrollIntoView knows nothing about frozen columns: pull the cell out from under them.
+    const scroll = gridScroll.current
+    if (scroll !== null && pin.width > 0) {
+      const covered = scroll.getBoundingClientRect().left + pin.width - target.getBoundingClientRect().left
+      if (covered > 0) scroll.scrollLeft -= covered
+    }
   })
-  const measuredWidths = useMemo(() => result.columns.map((column) => {
-    const index = indexes.get(column.name)!
-    const sample = rows.slice(0, 120).reduce((max, row) => Math.max(max, textOf(row[index] ?? { kind: 'null' }).length), 0)
-    return Math.max(76, Math.min(430, Math.ceil(Math.max(column.name.length + column.nativeType.length / 2 + 4, Math.min(sample, 52)) * 7.4 + 24)))
-  }), [result.columns, rows, indexes])
-  const widthOf = (column: ColumnMetadata): number => manualWidths[column.name] ?? measuredWidths[indexes.get(column.name)!] ?? 120
-  const totalWidth = 52 + visibleColumns.reduce((sum, { column }) => sum + widthOf(column), 0)
-  const customized = sort.length > 0 || filters.length > 0 || hidden.length > 0
   const editedColumn = editing === undefined ? undefined : result.columns.find((column) => column.name === editing.column)
   const operators = numeric(editedColumn) ? NUMBER_OPS : TEXT_OPS
   const notices = [...new Set([notice, ...result.truncated.map((reason) => t('结果被截断：{reason}', { reason }))])].filter((value) => value !== '')
@@ -256,28 +261,6 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
     setFetchingAll(true)
     void onFetchAll().finally(() => setFetchingAll(false))
   }
-  const downloadExport = (file: ExportFile): void => {
-    const part: BlobPart = 'text' in file ? file.text : new Uint8Array(file.bytes)
-    const blob = new Blob([part], { type: file.mime })
-    const url = URL.createObjectURL(blob); const anchor = document.createElement('a'); anchor.href = url; anchor.download = file.filename; anchor.click(); setTimeout(() => URL.revokeObjectURL(url), 1000)
-  }
-  const startLocalExport = (scope: 'view' | 'all', format: ExportFormat): void => {
-    if (format === 'insert') { setInsertTable(''); setInsertExportScope(scope); return }
-    const columns = scope === 'view' ? visibleColumns.map(({ column }) => column) : result.columns
-    const source = scope === 'view' ? displayed.map((rowIndex) => rows[rowIndex] ?? []) : rows
-    void (async () => {
-      try {
-        const { exportRows } = await loadChunk('exporters')
-        const file = exportRows(format, columns, source, {
-          ...(profile === undefined ? {} : { dialect: profile }),
-          ...(connection === undefined ? {} : { connection: connection.name }), ...(activeSqlTab === undefined ? {} : { statement: activeSqlTab.text }),
-        })
-        downloadExport(file)
-        setNotice(t('已导出 {rows} 行（{columns} 列）为 {format}。', { rows: source.length, columns: columns.length, format: format.toUpperCase() }))
-        setTimeout(() => setNotice(''), 2200)
-      } catch (cause) { setNotice(t('导出失败：{message}', { message: cause instanceof Error ? cause.message : String(cause) })) }
-    })()
-  }
   const confirmInsert = (): void => {
     if (insertTable.trim() === '') return
     const dialect = profile
@@ -289,19 +272,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
       const sql = toInsert(columns, values, insertTable.trim(), dialect)
       setInsertFor(undefined)
       void copyBlock(sql)
-      return
     }
-    if (insertExportScope === undefined) return
-    const columns = insertExportScope === 'view' ? visibleColumns.map(({ column }) => column) : result.columns
-    const source = insertExportScope === 'view' ? displayed.map((rowIndex) => rows[rowIndex] ?? []) : rows
-    void (async () => {
-      try {
-        const { exportRows } = await loadChunk('exporters')
-        const file = exportRows('insert', columns, source, { ...(dialect === undefined ? {} : { dialect }), table: insertTable.trim() })
-        downloadExport(file); setNotice(t('已导出 {rows} 行 INSERT 脚本。', { rows: source.length })); setTimeout(() => setNotice(''), 2200)
-      } catch (cause) { setNotice(t('导出失败：{message}', { message: cause instanceof Error ? cause.message : String(cause) })) }
-    })()
-    setInsertExportScope(undefined)
   }
   const cellKeyDown = (event: React.KeyboardEvent<HTMLElement>, rowIndex: number, col: number, cell: CellValue | undefined, column: ColumnMetadata | undefined): void => {
     if (event.nativeEvent.isComposing) return
@@ -339,6 +310,9 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
     showAllColumns: () => setHidden([]),
     autofit: autofitColumn,
     openColumnList: () => { setShowColumns(true); setEditing(undefined) },
+    pinBoundary: () => pinnedThrough,
+    pinThrough: (column) => setPinnedThrough(column),
+    unpin: () => setPinnedThrough(undefined),
     copyColumn: async (column, format) => {
       if (format === 'insert') return
       const index = indexes.get(column); if (index === undefined) return
@@ -363,27 +337,15 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
   const metaLine = t('结果 {rows} 行 · {created} · 保留到 {expires}', { rows: result.rowCount, created: new Date(result.createdAt).toLocaleTimeString(), expires: new Date(result.expiresAt).toLocaleTimeString() }) + (result.continuationMode === 'offset' ? ` · ${t('按偏移重查，无 ORDER BY 时顺序不保证')}` : '')
 
   return (
-    <div className="dc-panel" style={{ flex: 1, minWidth: 0 }} data-dc-grid="" data-dc-result={result.resultId} data-dc-grid-sorted={sort.length > 0 ? '' : undefined} data-dc-grid-filtered={filters.length > 0 ? '' : undefined}>
+    <div className="dc-panel" style={{ flex: 1, minWidth: 0 }} data-dc-grid="" data-dc-result={result.resultId} data-dc-grid-sorted={sort.length > 0 ? '' : undefined} data-dc-grid-filtered={filters.length > 0 ? '' : undefined} data-dc-grid-pinned={pinnedThrough}>
       <div className="dc-grid-toolbar" data-dc-grid-toolbar="">
         <button type="button" className="dc-btn dc-btn-ghost" onClick={() => filterColumn(visibleColumns[0]?.column.name ?? result.columns[0]?.name ?? '')} title={t('按列筛选已取回的行（不重新查询数据库）；列头右键有完整菜单')} data-dc-grid-filter-open="" aria-expanded={editing !== undefined}>{t('筛选')}</button>
         <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { setShowColumns((value) => !value); setEditing(undefined) }} title={t('显示或隐藏列；列头右键可 resize / autofit / 复制列')} data-dc-grid-columns-open="" aria-expanded={showColumns}>{hidden.length > 0 ? t('列（已隐藏 {count}）', { count: hidden.length }) : t('列')}</button>
-        {customized && <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { setSort([]); setFilters([]); setHidden([]); setNotice(t('已重置本地视图（不重新查询）')) }} data-dc-grid-reset="">{t('重置')}</button>}
-        <select className="dc-input" style={{ width: 'auto', padding: '0 5px', flex: 'none' }} value="" disabled={rows.length === 0 || result.columns.length === 0}
-          aria-label={t('本地导出已取回的结果')} data-dc-local-export="" title={t('下载已取回的行为本地文件；当前视图按排序、筛选和可见列导出')}
-          onChange={(event) => { const value = event.currentTarget.value; event.currentTarget.value = ''; if (value === '') return; const [scope, format] = value.split(':') as ['view' | 'all', ExportFormat]; startLocalExport(scope, format) }}>
-          <option value="">{t('本地导出…')}</option>
-          <optgroup label={t('当前视图 · {rows} 行 / {columns} 列', { rows: displayed.length, columns: visibleColumns.length })}>
-            {EXPORT_FORMATS.map((format) => <option key={`view-${format}`} value={`view:${format}`}>{format.toUpperCase()}</option>)}
-          </optgroup>
-          <optgroup label={t('全部已取回 · {rows} 行 / {columns} 列', { rows: rows.length, columns: result.columns.length })}>
-            {EXPORT_FORMATS.map((format) => <option key={`all-${format}`} value={`all:${format}`}>{format.toUpperCase()}</option>)}
-          </optgroup>
-        </select>
+        {customized && <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { setSort([]); setFilters([]); setHidden([]); setPinnedThrough(undefined); setNotice(t('已重置本地视图（不重新查询）')) }} data-dc-grid-reset="">{t('重置')}</button>}
         <span className="dc-muted" style={{ marginLeft: 6 }}>{metaLine}</span>
         <span style={{ flex: 1 }} />
         {notices.map((text) => <span key={text} className="dc-warn" role="status" data-dc-grid-notice="">{text}</span>)}
         {result.sourceClosed && <span className="dc-warn" data-dc-grid-source-closed="">{t('结果源已关闭')}</span>}
-        <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={onRelease} title={t('立即释放 Host 为该结果保留的游标与缓冲')}>{t('释放结果')}</button>
         {fetching && <span className="dc-muted">{t('正在获取下一批…')}</span>}
       </div>
       {error !== undefined && <div className="dc-error" role="alert" style={{ padding: '4px 10px', flex: 'none' }} data-dc-grid-error="">{errorText(error)}</div>}
@@ -435,14 +397,16 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
             lastAutoFetch.current = now; onFetchMore()
           }} style={{ overflow: 'auto', flex: 1, minHeight: 0 }} data-dc-grid-virtual="">
             <table className="dc-grid-table" role="grid" aria-label={t('查询结果')} aria-rowcount={displayed.length + 1} aria-colcount={gridColumns.length + 1} style={{ width: totalWidth }}>
-              <colgroup><col style={{ width: 52 }} />{gridColumns.map((column) => <col key={column.name} style={{ width: widthOf(column) }} />)}</colgroup>
+              <colgroup><col style={{ width: ROW_NUMBER_WIDTH }} />{gridColumns.map((column) => <col key={column.name} style={{ width: widthOf(column) }} />)}</colgroup>
               <thead><tr role="row" aria-rowindex={1}>
-                <th className="dc-grid-th dc-grid-muted" role="columnheader" aria-colindex={1} scope="col">#</th>
+                <th className={cx('dc-grid-th dc-grid-muted', pin.boundary !== undefined && 'dc-grid-pinned')} role="columnheader" aria-colindex={1} scope="col" style={pin.boundary === undefined ? undefined : { left: 0 }}>#</th>
                 {gridColumns.map((column, visibleIndex) => { const position = sort.findIndex((key) => key.column === column.name); const direction = position < 0 ? '' : sort[position]!.direction
                   const columnTrigger = contextMenu.getTriggerProps(gridColumnTarget(tabKey, column.name))
+                  const frozen = pin.frozen.has(column.name)
                   return (
-                    <th key={`${column.name}-${column.index}`} {...columnTrigger} className="dc-grid-th" role="columnheader" aria-colindex={visibleIndex + 2} scope="col" data-dc-column={column.name} aria-sort={direction === 'asc' ? 'ascending' : direction === 'desc' ? 'descending' : 'none'} data-dc-sort={direction}
-                      title={t('{name}\n{native} / {logical}{flags}\n点击排序；Shift+点击追加排序；右键打开列菜单；拖动右边缘调列宽，双击自适应', { name: column.name, native: column.nativeType, logical: column.logicalType, flags: `${column.nullable ? ` · ${t('可空')}` : ''}${column.editable ? ` · ${t('可编辑')}` : ''}${column.generated ? ` · ${t('生成列')}` : ''}${column.identity ? ` · ${t('标识列')}` : ''}` })}
+                    <th key={`${column.name}-${column.index}`} {...columnTrigger} className={cx('dc-grid-th', frozen && 'dc-grid-pinned', frozen && column.name === pin.boundary && 'dc-grid-pin-edge')} role="columnheader" aria-colindex={visibleIndex + 2} scope="col" data-dc-column={column.name} aria-sort={direction === 'asc' ? 'ascending' : direction === 'desc' ? 'descending' : 'none'} data-dc-sort={direction}
+                      style={frozen ? { left: pin.leftOf.get(column.name) } : undefined}
+                      title={t('{name}\n{native} / {logical}{flags}\n点击排序；Shift+点击追加排序；右键打开列菜单；拖动右边缘调列宽，双击自适应', { name: column.name, native: column.nativeType, logical: column.logicalType, flags: `${column.nullable ? ` · ${t('可空')}` : ''}${column.editable ? ` · ${t('可编辑')}` : ''}${column.generated ? ` · ${t('生成列')}` : ''}${column.identity ? ` · ${t('标识列')}` : ''}` }) + (frozen ? `\n${t('已固定：横向滚动时不动；列头右键可取消')}` : '')}
                       onClick={(event) => { if (swallowedClick.current) { swallowedClick.current = false; return } toggleSort(column.name, event.shiftKey) }}>
                       <span className="dc-grid-sort" aria-hidden="true">{direction === 'asc' ? '▲' : direction === 'desc' ? '▼' : ''}{position >= 1 ? position + 1 : ''}</span>{column.name}<span className="dc-grid-muted" style={{ marginLeft: 6 }}>{column.nativeType}</span>
                       <span className="dc-grid-resizer" title={t('拖动调整列宽；双击自适应')} aria-hidden="true" data-dc-resizer={column.name}
@@ -463,18 +427,20 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
                   })
                   return (
                     <tr key={rowIndex} onContextMenu={rowTrigger.onContextMenu} role="row" aria-rowindex={viewPosition + 2} data-dc-row={rowIndex}>
-                      <th onKeyDown={rowTrigger.onKeyDown} className="dc-grid-th dc-grid-muted" role="rowheader" scope="row" data-dc-grid-col={0}
+                      <th onKeyDown={rowTrigger.onKeyDown} className={cx('dc-grid-th dc-grid-muted', pin.boundary !== undefined && 'dc-grid-pinned')} role="rowheader" scope="row" data-dc-grid-col={0}
                         tabIndex={gridFocus.row === rowIndex && gridFocus.col === 0 ? 0 : -1} onFocus={() => setGridFocus({ row: rowIndex, col: 0 })}
-                        style={{ position: 'static' }}>{rowIndex + 1}</th>
+                        style={pin.boundary === undefined ? { position: 'static' } : { left: 0 }}>{rowIndex + 1}</th>
                       {gridColumns.map((column, visibleIndex) => { const cell = row[column.index] ?? { kind: 'null' as const }; const text = textOf(cell)
                         const cellTrigger = contextMenu.getTriggerProps(gridCellTarget(tabKey, rowIndex, column.name), {
                           onContextMenu: (event) => { event.stopPropagation() },
                           onKeyDown: (event) => cellKeyDown(event, rowIndex, visibleIndex + 1, cell, column),
                         })
-                        return <td key={column.index} {...cellTrigger} className="dc-grid-td" role="gridcell" title={text} data-dc-null={cell.kind === 'null' ? '' : undefined} data-dc-column={column.name}
+                        const frozen = pin.frozen.has(column.name)
+                        const numericAlign = cell.kind === 'number' || cell.kind === 'int64' || cell.kind === 'decimal'
+                        return <td key={column.index} {...cellTrigger} className={cx('dc-grid-td', frozen && 'dc-grid-pinned', frozen && column.name === pin.boundary && 'dc-grid-pin-edge')} role="gridcell" title={text} data-dc-null={cell.kind === 'null' ? '' : undefined} data-dc-column={column.name}
                           data-dc-grid-col={visibleIndex + 1} tabIndex={gridFocus.row === rowIndex && gridFocus.col === visibleIndex + 1 ? 0 : -1} onFocus={() => setGridFocus({ row: rowIndex, col: visibleIndex + 1 })}
                           onDoubleClick={() => setViewing({ column, value: cell, row: rowIndex })}
-                          style={cell.kind === 'number' || cell.kind === 'int64' || cell.kind === 'decimal' ? { textAlign: 'right' } : undefined}>{text}</td>
+                          style={{ ...(numericAlign ? { textAlign: 'right' } : {}), ...(frozen ? { left: pin.leftOf.get(column.name) } : {}) }}>{text}</td>
                       })}
                     </tr>
                   )
@@ -490,7 +456,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
         {result.truncated.length > 0 && <span className="dc-warn">{t('已到预算上限：{reasons}', { reasons: result.truncated.join(' / ') })}</span>}
         {result.hasMore && !result.sourceClosed && (
           <>
-            <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} disabled={busy || fetching || fetchingAll} onClick={onFetchMore} data-dc-grid-fetch-next="">{t('继续获取')}</button>
+            <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} disabled={busy || fetching || fetchingAll} onClick={onFetchMore} data-dc-grid-fetch-next="">{t('下一页')}</button>
             <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} disabled={busy || fetching || fetchingAll} onClick={runFetchAll} data-dc-grid-fetch-all="">{t('查看全部')}</button>
           </>
         )}
@@ -501,15 +467,15 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
       {viewing !== undefined && (
         <ValueViewer key={`${viewing.row}:${viewing.column.name}`} column={viewing.column} value={viewing.value} rowIndex={viewing.row} onClose={() => setViewing(undefined)} />
       )}
-      {(insertFor !== undefined || insertExportScope !== undefined) && (
-        <Modal title={insertFor === undefined ? t('导出为 INSERT 脚本') : t('复制为 INSERT 语句')} onClose={() => { setInsertFor(undefined); setInsertExportScope(undefined) }} wide>
-          <div style={{ lineHeight: 1.6 }}>{insertFor === undefined ? (insertExportScope === 'view' ? t('把当前视图 {rows} 行 / {columns} 列导出为 INSERT 语句。', { rows: displayed.length, columns: visibleColumns.length }) : t('把全部已取回 {rows} 行 / {columns} 列导出为 INSERT 语句。', { rows: rows.length, columns: result.columns.length })) : t('把这一行的可见列复制为 SQL 字面量。')}{t('请输入目标表名（可包含 schema，如')} <code>main.users</code>{t('）；字符字面量会按当前连接的 SQL 方言转义，不会执行。')}</div>
+      {insertFor !== undefined && (
+        <Modal title={t('复制为 INSERT 语句')} onClose={() => { setInsertFor(undefined) }} wide>
+          <div style={{ lineHeight: 1.6 }}>{t('把这一行的可见列复制为 SQL 字面量。')}{t('请输入目标表名（可包含 schema，如')} <code>main.users</code>{t('）；字符字面量会按当前连接的 SQL 方言转义，不会执行。')}</div>
           <input className="dc-input dc-mono" autoFocus aria-label={t('INSERT 目标表名')} placeholder={t('表名，如 users 或 schema.users')} value={insertTable}
             onChange={(event) => setInsertTable(event.target.value)}
             onKeyDown={(event) => { if (event.key === 'Enter' && insertTable.trim() !== '') confirmInsert() }} />
           <div style={{ ...ui.row, justifyContent: 'flex-end', gap: 6, marginTop: 8 }}>
-            <button type="button" className="dc-btn dc-btn-primary" disabled={insertTable.trim() === ''} onClick={confirmInsert}>{insertFor === undefined ? t('下载 INSERT 脚本') : t('复制 INSERT')}</button>
-            <button type="button" className="dc-btn" onClick={() => { setInsertFor(undefined); setInsertExportScope(undefined) }}>{t('取消')}</button>
+            <button type="button" className="dc-btn dc-btn-primary" disabled={insertTable.trim() === ''} onClick={confirmInsert}>{t('复制 INSERT')}</button>
+            <button type="button" className="dc-btn" onClick={() => { setInsertFor(undefined) }}>{t('取消')}</button>
           </div>
         </Modal>
       )}

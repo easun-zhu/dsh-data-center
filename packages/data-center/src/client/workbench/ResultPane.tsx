@@ -1,7 +1,14 @@
 /**
- * The old result area: tabbed results / plans / messages (contributions from the result view
- * registry), local grid, history and tasks overlays. The selected tab follows the user: a new run
- * selects its first item, but new results or plans never yank the user away from a tab they chose.
+ * The result area under the SQL editor: tabbed results / plans / messages (contributions from the
+ * result view registry) plus the workbench-wide history and tasks views as the last two tabs of
+ * the same strip (each with a × like a result tab; a closed one comes back through the editor
+ * header's 历史 / 任务 button). The selected tab follows the user:
+ * a new run selects its first item and a new plan (the user clicked 执行计划) selects the plan
+ * tab, but new results never yank the user away from a tab they chose. The area exists only while
+ * the active tab has something to show (a run, a plan, an error or the history / tasks view being
+ * selected): a fresh tab renders nothing, the first run opens it, the editor header's 历史 / 任务
+ * buttons open it with that tab selected, and the close button clears the tab's run, plan and
+ * error, which hides it again until the next run.
  */
 import { useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ExportTaskRequest, RunId } from '../../shared/types.ts'
@@ -24,8 +31,11 @@ import { parseRowsPerInsert, ROWS_PER_INSERT_DEFAULT, ROWS_PER_INSERT_MAX, ROWS_
 
 function shareOf(raw: string | undefined): number { const n = Number(raw); return raw !== undefined && raw !== '' && Number.isFinite(n) ? Math.min(0.85, Math.max(0.15, n)) : 0.45 }
 const NO_DISMISSED: ReadonlySet<string> = new Set()
+/** Tab ids of the two fixed views; selecting one is the ui store's `overlay` state, so the header buttons and the strip agree. */
+const HISTORY_TAB = 'history'
+const TASKS_TAB = 'tasks'
 
-interface Choice { readonly runId: RunId | undefined; readonly key: string | undefined; readonly dismissed: ReadonlySet<string> }
+interface Choice { readonly runId: RunId | undefined; readonly planAt: number | undefined; readonly key: string | undefined; readonly dismissed: ReadonlySet<string> }
 
 export function ResultPane(): ReactNode {
   const { stores, resultViews } = useWorkbench()
@@ -42,6 +52,7 @@ export function ResultPane(): ReactNode {
   const tabError = useStoreSelector(runs.store, (state) => (tabId === '' ? undefined : state.errors[tabId]))
   const runView = useStoreSelector(runs.store, (state) => (tabId === '' ? undefined : state.runs[tabId]))
   const overlay = useStoreSelector(ui.store, (state) => state.overlay)
+  const closedViews = useStoreSelector(ui.store, (state) => state.closedViews)
   const resultsShare = useStoreSelector(preferences.store, (state) => state.layout.resultsShare)
   const runResults = useStoreSelector(results.store, (state) => results.resultsOfRun(runId), sameArray)
   const fetching = useStoreSelector(results.store, (state) => state.fetching)
@@ -50,9 +61,16 @@ export function ResultPane(): ReactNode {
   const target = activeSqlTab?.targetRef
   const snapshot = useTargetSnapshot(target)
 
-  const [choice, setChoice] = useState<Choice>({ runId: undefined, key: undefined, dismissed: NO_DISMISSED })
-  // A new run on this tab starts with a fresh selection; everything else keeps what the user chose.
-  const current: Choice = choice.runId === runId ? choice : { runId, key: undefined, dismissed: NO_DISMISSED }
+  const [choice, setChoice] = useState<Choice>({ runId: undefined, planAt: undefined, key: undefined, dismissed: NO_DISMISSED })
+  // A new run on this tab starts with a fresh selection. A new plan is the user's own click on
+  // 执行计划, so it selects the plan tab while keeping the result tabs they closed dismissed (a
+  // closed plan tab comes back selected on the next explain). Everything else keeps their choice.
+  // The derived value is written back during render, so a later unrelated re-render keeps it too.
+  const planAt = plan?.at
+  const current: Choice = choice.runId !== runId
+    ? { runId, planAt, key: undefined, dismissed: NO_DISMISSED }
+    : choice.planAt !== planAt ? { ...choice, planAt, key: planAt === undefined ? undefined : resultViewId('plan', String(planAt)) } : choice
+  if (current !== choice) setChoice(current)
   const error = tabError ?? runError
   const running = isRunLive(runView)
   const terminal = runView === undefined ? undefined : terminalOf(runView)
@@ -75,6 +93,7 @@ export function ResultPane(): ReactNode {
       void results.releaseResult(runId, resultId).catch((cause) => runs.setTabError(tabId, toUiError(cause)))
     },
     startExport: (format: ExportTaskRequest['format'], sql) => { void tasks.startExport(tabId, format, sql) },
+    clearPlan: () => runs.clearPlan(tabId),
   }), [results, runs, tasks, runId, tabId])
   const ctx = useMemo<ResultViewContext>(() => ({
     tabId, run: runView, plan, error, running, terminal, statements, results: runResults, fetching, sqlText: activeSqlTab?.text ?? '',
@@ -85,14 +104,36 @@ export function ResultPane(): ReactNode {
     .filter((item) => !current.dismissed.has(resultViewId(item.kind, item.key)))
     .map((item) => ({ id: resultViewId(item.kind, item.key), label: item.label, closeLabel: item.closeLabel, title: item.title, extra: { 'data-dc-view-kind': item.dataKind } })), [items, current.dismissed])
   const visibleKey = current.key !== undefined && visibleTabs.some((tab) => tab.id === current.key) ? current.key : visibleTabs[0]?.id
+  // History and tasks are not result views: they are always listed after the tab's own items and
+  // their selection is the `overlay` state the editor header toggles as well; a × hides the tab
+  // until that button (or `toggleOverlay`) lists it again.
+  const paneTabs: readonly TabItem[] = [
+    ...visibleTabs,
+    ...(closedViews.includes('history') ? [] : [{ id: HISTORY_TAB, label: <span data-dc-result-kind="history">{t('历史')}</span>, closeLabel: t('关闭历史'), title: t('你手动运行过的 SQL（本机存储；在设置里可关闭或清空）'), extra: { 'data-dc-view-kind': 'history' } }]),
+    ...(closedViews.includes('tasks') ? [] : [{ id: TASKS_TAB, label: <span data-dc-result-kind="tasks">{t('任务')}</span>, closeLabel: t('关闭任务'), title: t('导出任务与产物（Host 后台任务）'), extra: { 'data-dc-view-kind': 'tasks' } }]),
+  ]
+  const selectedId = overlay === undefined ? visibleKey : overlay === 'history' ? HISTORY_TAB : TASKS_TAB
   const activeItem = items.find((item) => resultViewId(item.kind, item.key) === visibleKey)
   const activeContribution = visibleKey === undefined ? undefined : parseResultViewId(resultViews, visibleKey)
   const activeResult = activeContribution?.kind === 'result' ? runResults.find((item) => item.info.resultId === activeContribution.key) : undefined
 
-  // Keep the result bar (history/tasks/export) reachable on a fresh or empty SQL tab, as the old page did.
+  // Nothing to show: no active SQL tab, or a tab without a run, plan, error or open overlay. The
+  // history / tasks toggles live in the editor header so they stay reachable while this is hidden.
   if (tabId === '') return null
+  if (overlay === undefined && runView === undefined && plan === undefined && error === undefined) return null
   const share = shareOf(resultsShare)
+  const selectTab = (id: string): void => {
+    if (id === HISTORY_TAB) { ui.setOverlay('history'); return }
+    if (id === TASKS_TAB) { ui.setOverlay('tasks'); return }
+    ui.setOverlay(undefined)
+    setChoice({ ...current, key: id })
+  }
   const onCloseTab = (id: string): void => {
+    if (id === HISTORY_TAB || id === TASKS_TAB) {
+      ui.closeView(id)
+      if (overlay === id) ui.setOverlay(undefined)
+      return
+    }
     const parsed = parseResultViewId(resultViews, id)
     const item = parsed === undefined ? undefined : items.find((candidate) => candidate.kind === parsed.kind && candidate.key === parsed.key)
     const contribution = parsed === undefined ? undefined : resultViews.get(parsed.kind)
@@ -111,7 +152,10 @@ export function ResultPane(): ReactNode {
     exportTask('insert', { table, rowsPerInsert })
     setInsertTable(undefined)
   }
-  const clear = (): void => { runs.clear(tabId); ui.setOverlay(undefined) }
+  // Closing releases the tab's results on the Host and drops its run, plan and error, so the area
+  // disappears; a live run must be stopped first because its stream would keep feeding this tab.
+  const close = (): void => { ui.setOverlay(undefined); runs.clear(tabId) }
+  const leaveOverlay = (): void => { ui.setOverlay(undefined) }
   const pane = (children: ReactNode): ReactNode => (
     <>
       <Splitter orientation="horizontal" label={t('拖动调整结果区高度')} testId="data-dc-results-splitter"
@@ -124,19 +168,22 @@ export function ResultPane(): ReactNode {
   )
   const bar = (
     <div style={{ display: 'flex', alignItems: 'center', gap: 2, padding: '2px 6px 0', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', flex: 'none' }}>
-      {visibleTabs.length > 0 ? <TabList label={t('结果')} activeId={visibleKey} onSelect={(id) => { ui.setOverlay(undefined); setChoice({ ...current, key: id }) }} onClose={onCloseTab} style={{ display: 'flex', alignItems: 'center', gap: 2, minWidth: 0 }} tabs={visibleTabs} /> : <span style={{ flex: 1 }} />}
+      {paneTabs.length > 0
+        ? <TabList label={t('结果')} activeId={selectedId} onSelect={selectTab} onClose={onCloseTab} style={{ display: 'flex', alignItems: 'center', gap: 2, minWidth: 0 }} tabs={paneTabs} />
+        : <span style={{ flex: 1 }} />}
       <span style={{ marginLeft: 'auto' }} />
-      {runResults.length > 0 && (
+      {overlay === undefined && runResults.length > 0 && (
         <select className="dc-input" value="" onChange={(event) => {
           const value = event.target.value as '' | ExportTaskRequest['format']
           event.currentTarget.value = ''
           if (value === 'insert') { setInsertTable(''); setInsertTableName(''); setRowsPerInsertText(String(ROWS_PER_INSERT_DEFAULT)); return }
           if (value !== '') exportTask(value)
-        }} style={{ width: 'auto', padding: '0 6px', marginLeft: 4 }} title={exportReason ?? t('由 Host 另起任务流式导出；CSV / JSON / JSONL / INSERT 任务产物可重新下载')} data-dc-export="" disabled={exportReason !== undefined}>
-          <option value="">{t('导出')}</option><optgroup label={t('导出为后台任务（可离开页面）')}><option value="csv">CSV</option><option value="json">JSON</option><option value="jsonl">JSONL</option><option value="insert">{t('INSERT 语句…')}</option></optgroup>
+        }} style={{ width: 'auto', padding: '0 6px', marginLeft: 4 }} title={exportReason ?? t('由 Host 另起后台任务流式导出完整结果（不受已取回行数限制，可离开页面）；CSV 带 BOM，可直接用 Excel 打开')} data-dc-export="" disabled={exportReason !== undefined}>
+          <option value="">{t('导出')}</option>
+          <option value="csv">CSV</option><option value="json">JSON</option><option value="jsonl">JSONL</option><option value="markdown">Markdown</option><option value="html">HTML</option><option value="xml">XML</option><option value="insert">{t('INSERT 语句…')}</option>
         </select>
       )}
-      {insertTable !== undefined && (
+      {overlay === undefined && insertTable !== undefined && (
         <span style={{ ...{ display: 'inline-flex', alignItems: 'center', gap: 4 } as React.CSSProperties, marginLeft: 4 }} data-dc-export-insert="">
           <input className="dc-input" style={{ width: 160, padding: '0 6px' }} placeholder={t('INSERT 目标表名，如 app.items')} aria-label={t('INSERT 目标表名')} value={insertTableName} onChange={(event) => setInsertTableName(event.target.value)}
             onKeyDown={(event) => { if (event.key === 'Enter') submitInsert(); if (event.key === 'Escape') setInsertTable(undefined) }} autoFocus />
@@ -149,25 +196,28 @@ export function ResultPane(): ReactNode {
           <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => setInsertTable(undefined)}>{t('取消')}</button>
         </span>
       )}
-      <button type="button" className={`dc-btn dc-btn-ghost${overlay === 'history' ? ' dc-tab-active' : ''}`} style={{ padding: '0 8px', marginLeft: 4 }} aria-pressed={overlay === 'history'} onClick={() => ui.toggleOverlay('history')} title={t('你手动运行过的 SQL（本机存储；在设置里可关闭或清空）')} data-dc-history-toggle="">{t('历史')}</button>
-      <button type="button" className={`dc-btn dc-btn-ghost${overlay === 'tasks' ? ' dc-tab-active' : ''}`} style={{ padding: '0 8px' }} aria-pressed={overlay === 'tasks'} onClick={() => ui.toggleOverlay('tasks')} title={t('导出任务与产物（Host 后台任务）')} data-dc-tasks-toggle="">{t('任务')}</button>
-      <button type="button" className="dc-btn dc-btn-danger" style={{ marginLeft: 4 }} onClick={clear} disabled={runView === undefined || running || overlay !== undefined} title={t('释放并关闭这个标签当前的结果与执行计划')} data-dc-results-clear="">{t('清空')}</button>
+      <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 8px', marginLeft: 4 }} onClick={close} disabled={running}
+        aria-label={t('关闭结果区')} title={running ? t('执行中：先停止再关闭结果区') : t('关闭结果区并释放这个标签的结果与执行计划；再次执行 SQL 时重新显示')} data-dc-results-close="">×</button>
     </div>
   )
-  if (overlay === 'history') return pane(<>{bar}<HistoryPanel onClose={() => ui.setOverlay(undefined)} /></>)
-  if (overlay === 'tasks') return pane(<>{bar}<TasksPanel onClose={() => ui.setOverlay(undefined)} /></>)
   const noResultView = visibleKey === undefined || activeItem === undefined || activeContribution === undefined
   return pane(
     <>
       {bar}
-      {error !== undefined && <div className="dc-error" style={{ padding: '4px 10px', flex: 'none' }} role="alert" data-dc-run-error="">{errorText(error)}</div>}
-      {running && runResults.length === 0 && <div className="dc-muted" style={{ padding: '6px 10px', flex: 'none' }} role="status" data-dc-run-pending="">{runState === 'stopping' ? t('正在停止…') : t('执行中…')}</div>}
-      {noResultView && !running && runResults.length === 0 && plan === undefined && error === undefined && <div className="dc-muted" style={{ padding: '6px 10px', flex: 'none' }}>{t('没有可显示的结果。')}</div>}
-      {!noResultView && (
-        <div {...panelProps(visibleKey)} style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }} data-dc-result-panel={visibleKey}>
-          {resultViews.get(activeContribution.kind)?.render(activeItem, ctx)}
+      {overlay !== undefined
+        ? <div {...panelProps(selectedId)} style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }} data-dc-result-panel={selectedId}>
+          {overlay === 'history' ? <HistoryPanel onClose={leaveOverlay} /> : <TasksPanel />}
         </div>
-      )}
+        : <>
+          {error !== undefined && <div className="dc-error" style={{ padding: '4px 10px', flex: 'none' }} role="alert" data-dc-run-error="">{errorText(error)}</div>}
+          {running && runResults.length === 0 && <div className="dc-muted" style={{ padding: '6px 10px', flex: 'none' }} role="status" data-dc-run-pending="">{runState === 'stopping' ? t('正在停止…') : t('执行中…')}</div>}
+          {noResultView && !running && runResults.length === 0 && plan === undefined && error === undefined && <div className="dc-muted" style={{ padding: '6px 10px', flex: 'none' }}>{t('没有可显示的结果。')}</div>}
+          {!noResultView && (
+            <div {...panelProps(visibleKey)} style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }} data-dc-result-panel={visibleKey}>
+              {resultViews.get(activeContribution.kind)?.render(activeItem, ctx)}
+            </div>
+          )}
+        </>}
     </>
   )
 }

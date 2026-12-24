@@ -25,7 +25,7 @@ export const taskEventSchema = z.union([
 ]) as unknown as z.ZodType<T.TaskEvent>
 export const taskStatusViewSchema = z.object({ task: taskViewSchema, events: z.array(taskEventSchema), nextSeq: z.number(), minSeq: z.number(), resyncRequired: z.boolean().optional() }) as unknown as z.ZodType<T.TaskStatusView>
 export const exportTaskRequestSchema = z.object({
-  target: targetRequestSchema, sql: z.string().min(1), format: z.enum(['csv', 'jsonl', 'json', 'insert']), filename: z.string().max(120).optional(),
+  target: targetRequestSchema, sql: z.string().min(1), format: z.enum(['csv', 'jsonl', 'json', 'markdown', 'html', 'xml', 'insert']), filename: z.string().max(120).optional(),
   maxRows: z.number().int().positive().optional(), table: z.string().max(256).optional(), rowsPerInsert: z.number().int().min(1).max(1000).optional(),
 }) as unknown as z.ZodType<T.ExportTaskRequest>
 export const taskRequestSchema = z.object({ taskId: z.string() }) as unknown as z.ZodType<T.TaskRequest>

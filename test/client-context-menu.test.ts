@@ -106,16 +106,25 @@ test('registerDataCenterMenus: one registration per target family, resolved agai
   disposeController()
   assert.deepEqual(resolve('dcConnection', { connectionId: 'c1', name: 'local' }), [])
 
-  // Grid menus resolve against the ResultGrid's binding: sort/filter/copy for a bound column.
+  // Grid menus resolve against the ResultGrid's binding: sort/pin/filter/copy for a bound column.
   const sorted: string[] = []
+  const pins: string[] = []
+  let boundary: string | undefined
   const disposeGrid = bindGridMenu('tab-1', {
     sortDirection: () => null, sort: (column, direction) => { sorted.push(`${column}:${direction}`) }, filter: () => undefined, hide: () => undefined,
     showAllColumns: () => undefined, autofit: () => undefined, openColumnList: () => undefined, copyColumn: async () => undefined, copyRow: async () => undefined, viewCell: () => undefined,
+    pinBoundary: () => boundary, pinThrough: (column) => { pins.push(column); boundary = column }, unpin: () => { boundary = undefined },
   })
   const column = resolve('dcGridColumn', { tabKey: 'tab-1', column: 'id' })
-  assert.deepEqual(column.map((action) => action.id), ['sort-asc', 'sort-desc', 'filter', 'autofit', 'hide', 'columns', 'copy-tsv', 'copy-csv', 'copy-json'])
+  assert.deepEqual(column.map((action) => action.id), ['sort-asc', 'sort-desc', 'pin', 'filter', 'autofit', 'hide', 'columns', 'copy-tsv', 'copy-csv', 'copy-json'])
   void column[0]!.run!()
   assert.deepEqual(sorted, ['id:asc'])
+  // Freezing through a column adds the unfreeze item and marks the boundary column.
+  void column.find((action) => action.id === 'pin')!.run!()
+  assert.deepEqual(pins, ['id'])
+  const pinned = resolve('dcGridColumn', { tabKey: 'tab-1', column: 'id' })
+  assert.deepEqual(pinned.map((action) => action.id), ['sort-asc', 'sort-desc', 'pin', 'unpin', 'filter', 'autofit', 'hide', 'columns', 'copy-tsv', 'copy-csv', 'copy-json'])
+  assert.ok(pinned.find((action) => action.id === 'pin')!.label.startsWith('✓ '), 'the boundary column is marked')
   assert.deepEqual(resolve('dcGridRow', { tabKey: 'tab-1', rowIndex: 3 }).map((action) => action.id), ['copy-tsv', 'copy-csv', 'copy-json', 'copy-insert', 'copy-markdown'])
   assert.deepEqual(resolve('dcGridCell', { tabKey: 'tab-1', rowIndex: 3, column: 'id' }).map((action) => action.id), ['view'])
   disposeGrid()

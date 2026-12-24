@@ -1,5 +1,5 @@
 /** Settings section in the old card-less layout: live AI policy first, then workbench preferences, results and runtime diagnostics. */
-import { useEffect, useState, type CSSProperties, type ReactNode } from 'react'
+import { Fragment, useEffect, useState, type CSSProperties, type ReactNode } from 'react'
 import type { AiPolicySettings, FormatPreferences } from '../../shared/types.ts'
 import { currentUiLocale, setUiLocale, t } from '../i18n.ts'
 import { useUiLocaleRevision } from '../i18n-react.ts'
@@ -9,6 +9,7 @@ import { ConfirmDialog, errorText, ui } from './ui.tsx'
 import { toUiError, type UiError } from '../api.ts'
 import { DIAGNOSTICS_POLL_MS, diagnosticsRows, useDiagnostics, type DiagnosticsApi, type DiagnosticsFeed } from './diagnostics.ts'
 import { formatClock } from './helpers.ts'
+import { formatLimitMs, formatLimitValue, groupLimits, limitMeta, type LimitMeta } from './limit-labels.ts'
 
 function policySwitches(): readonly { readonly key: keyof AiPolicySettings; readonly label: string }[] {
   return [
@@ -20,15 +21,12 @@ function policySwitches(): readonly { readonly key: keyof AiPolicySettings; read
 }
 const FETCH_SIZES: readonly number[] = [50, 100, 200, 500, 1000, 2000, 5000]
 /** The limits a workbench user most often needs; the full table below keeps every deployment limit editable. */
-const COMMON_LIMITS: readonly { readonly key: string; readonly label: string }[] = [
-  { key: 'query.statementTimeoutMs', label: '单条语句超时（毫秒）' },
-  { key: 'query.runTimeoutMs', label: '整次运行超时（毫秒）' },
-]
-/** Minutes from two minutes up, seconds below, raw milliseconds otherwise — "60 秒" reads better than "1 分钟". */
-function formatLimitMs(ms: number): string {
-  if (ms >= 120_000 && ms % 60_000 === 0) return t('{count} 分钟', { count: ms / 60_000 })
-  if (ms % 1_000 === 0) return t('{count} 秒', { count: ms / 1_000 })
-  return t('{count} 毫秒', { count: ms })
+const COMMON_LIMITS: readonly string[] = ['query.statementTimeoutMs', 'query.runTimeoutMs']
+/** "范围 100 毫秒–1 小时，默认 60 秒。" — every number in the readable form of its own unit. */
+function rangeSentence(meta: LimitMeta, range: { readonly min: number; readonly max: number; readonly defaultValue: number }): string {
+  return t('范围 {min}–{max}，默认 {defaultValue}。', {
+    min: formatLimitValue(meta.unit, range.min), max: formatLimitValue(meta.unit, range.max), defaultValue: formatLimitValue(meta.unit, range.defaultValue),
+  })
 }
 /** A real button that reads like the `.dc-header` section titles it used to be. */
 const DISCLOSURE_STYLE: CSSProperties = {
@@ -37,7 +35,7 @@ const DISCLOSURE_STYLE: CSSProperties = {
 }
 
 /** A number input that clamps to its range and commits on blur or Enter; an unchanged value commits nothing. */
-function NumberInput(props: { readonly value: number; readonly min: number; readonly max: number; readonly onCommit: (value: number) => void; readonly testId: string; readonly dataAttribute?: string; readonly width?: number }): ReactNode {
+function NumberInput(props: { readonly value: number; readonly min: number; readonly max: number; readonly onCommit: (value: number) => void; readonly testId: string; readonly dataAttribute?: string; readonly width?: number; readonly ariaLabel?: string }): ReactNode {
   const [text, setText] = useState(String(props.value))
   useEffect(() => { setText(String(props.value)) }, [props.value])
   const commit = (): void => {
@@ -49,6 +47,7 @@ function NumberInput(props: { readonly value: number; readonly min: number; read
   }
   return (
     <input type="number" className="dc-input" style={{ width: props.width ?? 120 }} value={text} min={props.min} max={props.max}
+      aria-label={props.ariaLabel}
       {...{ [props.dataAttribute ?? 'data-dc-results-field']: props.testId }}
       onChange={(event) => setText(event.target.value)} onBlur={commit} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); commit() } }} />
   )
@@ -135,6 +134,7 @@ export function SettingsView({ preferences, api }: SettingsViewProps): ReactNode
   if (prefs === undefined || policy === undefined) return <section data-dc-settings="" className="dc-panel dc-muted" style={{ padding: 12 }}>{t('正在读取设置…')}</section>
   const runtime = prefs.runtime
   const limitRows = Object.entries(runtime.limits).filter(([key]) => runtime.ranges[key] !== undefined)
+  const limitGroups = groupLimits(Object.fromEntries(limitRows))
   const saveLimit = (key: string, value: number): void => { void preferences.saveRuntimeLimits({ [key]: value }) }
   const resetLimits = (): void => { void preferences.saveRuntimeLimits(Object.fromEntries(Object.entries(runtime.ranges).map(([key, range]) => [key, range.defaultValue]))) }
   return (
@@ -174,7 +174,7 @@ export function SettingsView({ preferences, api }: SettingsViewProps): ReactNode
         </select>
       </label>
       <h4 className="dc-header" style={{ paddingLeft: 0, paddingTop: 10 }} data-dc-settings-results="">{t('结果集')}</h4>
-      <p className="dc-muted" style={{ margin: 0 }}>{t('每次取回的行数，以及单个结果最多保留多少行 / 多少 MB（先到为准）；所有结果合计受部署预算限制。「继续获取」「查看全部」和导出都受此限制，大表请缩小查询范围。')}</p>
+      <p className="dc-muted" style={{ margin: 0 }}>{t('每次取回的行数，以及单个结果最多保留多少行 / 多少 MB（先到为准）；所有结果合计受部署预算限制。「下一页」「查看全部」受此限制，后台导出不受限，大表请缩小查询范围或改用导出。')}</p>
       <label style={ui.row}>
         <span className="dc-label" style={{ width: 142 }}>{t('每次取回')}</span>
         <select className="dc-input" style={{ width: 'auto' }} value={String(prefs.preferences.results.fetchSize)} data-dc-results-fetch-size=""
@@ -195,35 +195,53 @@ export function SettingsView({ preferences, api }: SettingsViewProps): ReactNode
       <div><button type="button" className="dc-btn dc-btn-danger" onClick={() => setConfirmingClear(true)} data-dc-settings-history-clear="">{t('清空历史')}</button></div>
       <h4 className="dc-header" style={{ paddingLeft: 0, paddingTop: 10 }} data-dc-settings-runtime="">{t('运行限制（部署配置）')}</h4>
       <p className="dc-muted" style={{ margin: 0 }}>{t('这些上限来自插件的部署配置，保存在 DSH profile 的 cordis.patch.yml；保存后在下一次操作边界生效，不打断已经开始的语句。工作台偏好只能在这个范围内调低。')}</p>
-      {COMMON_LIMITS.map(({ key, label }) => {
+      {COMMON_LIMITS.map((key) => {
         const range = runtime.ranges[key]
         const value = runtime.limits[key]
         if (range === undefined || value === undefined) return null
+        const meta = limitMeta(key)
         return (
           <div key={key} data-dc-runtime-common={key}>
-            <NumberField label={t(label)} value={value} min={range.min} max={range.max} onCommit={(next) => saveLimit(key, next)} testId={key} />
-            <p className="dc-muted" style={{ margin: 0 }}>{t('范围 {min}–{max}，默认 {defaultValue}。', { min: range.min, max: range.max, defaultValue: range.defaultValue })}</p>
+            <NumberField label={t(meta.label)} value={value} min={range.min} max={range.max} onCommit={(next) => saveLimit(key, next)} testId={key} />
+            <p className="dc-muted" style={{ margin: 0 }}>{t(meta.hint)}</p>
+            <p className="dc-muted" style={{ margin: 0 }}>{rangeSentence(meta, range)}</p>
           </div>
         )
       })}
       <p className="dc-muted" style={{ margin: 0 }}>{t('默认单条语句 {statement}、整次运行 {run}；更长的查询需要先调大这两项。', {
-        statement: COMMON_LIMITS[0] === undefined ? '' : formatLimitMs(runtime.ranges[COMMON_LIMITS[0].key]?.defaultValue ?? 0),
-        run: COMMON_LIMITS[1] === undefined ? '' : formatLimitMs(runtime.ranges[COMMON_LIMITS[1].key]?.defaultValue ?? 0),
+        statement: COMMON_LIMITS[0] === undefined ? '' : formatLimitMs(runtime.ranges[COMMON_LIMITS[0]]?.defaultValue ?? 0),
+        run: COMMON_LIMITS[1] === undefined ? '' : formatLimitMs(runtime.ranges[COMMON_LIMITS[1]]?.defaultValue ?? 0),
       })}{saving ? ` · ${t('保存中…')}` : ''}</p>
       <button type="button" className="dc-header" style={DISCLOSURE_STYLE} aria-expanded={limitsOpen} aria-controls="dc-runtime-config" onClick={() => setLimitsOpen((value) => !value)} data-dc-runtime-toggle="">{t('全部限制项（{count}）', { count: limitRows.length })} <span aria-hidden="true">{limitsOpen ? '▾' : '▸'}</span></button>
       {limitsOpen && <div id="dc-runtime-config">
         <p className="dc-muted" style={{ margin: 0 }}>{t('来源：{source}。修改后按回车或失焦保存。', { source: runtime.source })}</p>
-        <table className="dc-table"><thead><tr><th className="dc-th">{t('项')}</th><th className="dc-th">{t('生效值')}</th><th className="dc-th">{t('最小')}</th><th className="dc-th">{t('最大')}</th><th className="dc-th">{t('默认')}</th></tr></thead><tbody>
-          {limitRows.map(([key, value]) => {
-            const range = runtime.ranges[key]!
-            return (
-              <tr key={key} data-dc-runtime-row={key}>
-                <td className="dc-td dc-mono">{key}</td>
-                <td className="dc-td"><NumberInput value={value} min={range.min} max={range.max} onCommit={(next) => saveLimit(key, next)} testId={key} dataAttribute="data-dc-runtime-input" width={110} /></td>
-                <td className="dc-td">{range.min}</td><td className="dc-td">{range.max}</td><td className="dc-td">{range.defaultValue}</td>
-              </tr>
-            )
-          })}
+        <table className="dc-table" data-dc-runtime-table=""><thead><tr><th className="dc-th">{t('限制项')}</th><th className="dc-th">{t('生效值')}</th><th className="dc-th">{t('最小')}</th><th className="dc-th">{t('最大')}</th><th className="dc-th">{t('默认')}</th></tr></thead><tbody>
+          {limitGroups.map((group, index) => (
+            <Fragment key={`${group.group}-${index}`}>
+              <tr data-dc-runtime-group={group.group}><th className="dc-limit-group" colSpan={5} scope="colgroup">{t(group.label)}</th></tr>
+              {group.rows.map(({ key, meta }) => {
+                const range = runtime.ranges[key]
+                const value = runtime.limits[key]
+                if (range === undefined || value === undefined) return null
+                return (
+                  <tr key={key} data-dc-runtime-row={key}>
+                    <td className="dc-td dc-limit-name">
+                      <div data-dc-runtime-label="">{t(meta.label)}</div>
+                      {meta.hint !== '' && <div className="dc-muted dc-limit-hint">{t(meta.hint)}</div>}
+                      <div className="dc-mono dc-limit-key">{key}</div>
+                    </td>
+                    <td className="dc-td">
+                      <NumberInput value={value} min={range.min} max={range.max} onCommit={(next) => saveLimit(key, next)} testId={key} dataAttribute="data-dc-runtime-input" width={110} ariaLabel={t(meta.label)} />
+                      {meta.unit !== 'count' && <span className="dc-muted dc-limit-now">{formatLimitValue(meta.unit, value)}</span>}
+                    </td>
+                    <td className="dc-td">{formatLimitValue(meta.unit, range.min)}</td>
+                    <td className="dc-td">{formatLimitValue(meta.unit, range.max)}</td>
+                    <td className="dc-td">{formatLimitValue(meta.unit, range.defaultValue)}</td>
+                  </tr>
+                )
+              })}
+            </Fragment>
+          ))}
         </tbody></table>
         <div><button type="button" className="dc-btn" onClick={resetLimits} disabled={saving} data-dc-runtime-reset="">{t('全部恢复默认')}</button></div>
       </div>}

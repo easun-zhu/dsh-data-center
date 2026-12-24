@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import type { RunEvent, RunSnapshot, RunState, RunStatusView } from '../packages/data-center/src/shared/types.ts'
+import type { RunEvent, RunSnapshot, RunState, RunStatusView, TargetSnapshot } from '../packages/data-center/src/shared/types.ts'
 import { DatabaseClientError } from '../packages/data-center/src/client/generated-api.ts'
 import { createResultStore } from '../packages/data-center/src/client/store/resultStore.ts'
 import { createRunStore } from '../packages/data-center/src/client/store/runStore.ts'
@@ -20,7 +20,7 @@ const resultInfo = { resultId: 'r1' as never, runId: 'run-1' as never, statement
 const terminal = (runId: string, resultIds: readonly string[]): RunEvent => ({ type: 'run/terminal', seq: 2, runId: runId as never, at: 0, traceId: 'tr_test_trace_0001', state: 'completed', leaseDisposition: 'released', resultIds: resultIds as never, statements: [] })
 const terminalAt = (seq: number, resultIds: readonly string[] = []): RunEvent => ({ type: 'run/terminal', seq, runId: 'run-1' as never, at: 0, traceId: 'tr_test_trace_0001', state: 'completed', leaseDisposition: 'released', resultIds: resultIds as never, statements: [] })
 
-function harness() {
+function harness(options: { snapshot?: TargetSnapshot } = {}) {
   const signals = new Map<string, AbortSignal>()
   const pageGate = deferred<void>()
   const started: string[] = []
@@ -55,7 +55,7 @@ function harness() {
     drivers: () => EMPTY_DRIVERS,
     connections: () => [connection],
     connect: async () => true,
-    snapshotOf: () => undefined,
+    snapshotOf: () => options.snapshot,
     results,
     transactions: { ensureManualTransaction: async () => undefined },
     runOptions: () => ({}),
@@ -267,4 +267,49 @@ test('a MySQL target with no database is refused before startRun instead of reac
   assert.equal(started, 0, 'the run never reaches the Host without a database')
   assert.match(runs.store.get().errors[tab.id]?.message ?? '', /请先选择数据库/)
   assert.equal(runs.runOf(tab.id), undefined)
+})
+
+test("explain always asks for the actual plan, stores it for the tab (a newer explain replaces it) and clearPlan drops only the plan", async () => {
+  const snapshot = {
+    scope: { connectionId: 'a', connectionRevision: 2, driverId: 'drv', productId: 'prod', driverVersion: '1', namespace: [], access: 'read-write' },
+    generationId: 'g1', connectionName: 'a', catalogEpoch: 1,
+    capabilities: { driverId: 'drv', productId: 'prod', driverVersion: '1', serverVersion: '1', features: { 'query.execute': { state: 'supported' }, 'planner.estimated': { state: 'supported' }, 'planner.analyze': { state: 'supported' } } },
+  } as unknown as TargetSnapshot
+  const { runs, api, notices } = harness({ snapshot })
+  const explained: boolean[] = []
+  const explainOf = api as { explain: (request: { analyze: boolean }) => Promise<never> }
+  explainOf.explain = async (request) => {
+    explained.push(request.analyze)
+    return { text: `PLAN ${explained.length}`, analyze: request.analyze, scope: snapshot.scope, generationId: 'g1' } as never
+  }
+  await runs.execute(tab.id, 'all')
+  await settle()
+  assert.ok(runs.runOf(tab.id) !== undefined, 'a finished run stays on the tab')
+
+  await runs.explain(tab.id)
+  assert.equal(runs.store.get().plans[tab.id]?.text, 'PLAN 1', 'the plan is stored for the tab that asked for it')
+  assert.ok(runs.runOf(tab.id) !== undefined, 'asking for a plan keeps the run')
+  assert.deepEqual(explained, [true], 'the workbench only requests EXPLAIN ANALYZE')
+  await runs.explain(tab.id)
+  assert.equal(runs.store.get().plans[tab.id]?.text, 'PLAN 2', 'a newer explain replaces the previous plan')
+
+  runs.clearPlan(tab.id)
+  assert.equal(runs.store.get().plans[tab.id], undefined, 'closing the plan tab drops the plan')
+  assert.ok(runs.runOf(tab.id) !== undefined, 'closing the plan tab keeps the run and its results')
+  runs.clearPlan(tab.id)
+  assert.deepEqual(notices, [])
+
+  // Without a capability probe the click is refused up front (never an error raised on the Host).
+  const blind = harness()
+  ;(blind.api as { explain: (request: { analyze: boolean }) => Promise<never> }).explain = async () => { throw new Error('explain must not reach the Host') }
+  await blind.runs.explain(tab.id)
+  assert.equal(blind.runs.store.get().plans[tab.id], undefined)
+  assert.equal(blind.runs.store.get().errors[tab.id]?.code, 'client/gated')
+
+  // A driver without EXPLAIN ANALYZE (Oracle, SQLite) has no plan button at all: estimated plans are not requested.
+  const estimatedOnly = harness({ snapshot: { ...snapshot, capabilities: { ...snapshot.capabilities, features: { 'query.execute': { state: 'supported' }, 'planner.estimated': { state: 'supported' }, 'planner.analyze': { state: 'unsupported', reason: 'unsupported' } } } } as unknown as TargetSnapshot })
+  ;(estimatedOnly.api as { explain: (request: { analyze: boolean }) => Promise<never> }).explain = async () => { throw new Error('explain must not reach the Host') }
+  await estimatedOnly.runs.explain(tab.id)
+  assert.equal(estimatedOnly.runs.store.get().plans[tab.id], undefined)
+  assert.equal(estimatedOnly.runs.store.get().errors[tab.id]?.code, 'client/gated')
 })
