@@ -133,3 +133,23 @@ test('an explicit refresh fetches a fresh snapshot and re-keys the catalog cache
   assert.equal(counts().snapshotCalls, 2, 'the list call after the refresh reads the refreshed snapshot')
   assert.equal(counts().namespaceCalls, 2, 'a new catalogEpoch misses the old namespace entry')
 })
+
+test('objects() passes a kind filter to the Host and keeps filtered and unfiltered lists of one namespace apart', async () => {
+  const requests: unknown[] = []
+  const api = {
+    getTargetSnapshot: async () => snapshot(1),
+    listNamespaces: async () => ({ items: ['main'] }),
+    listObjects: async (request: unknown) => { requests.push(request); return { items: [] } },
+    describeObject: async () => { throw new Error('unused') },
+  }
+  const store = createCatalogStore({ api: api as never })
+  await store.objects(target, 'main')
+  await store.objects(target, 'main', ['table', 'view'])
+  await store.objects(target, 'main', ['view', 'table'])
+  await store.objects(target, 'main')
+  assert.deepEqual(requests, [
+    { target, namespace: ['main'], limit: 5000 },
+    { target, namespace: ['main'], limit: 5000, kinds: ['table', 'view'] },
+  ], 'the same set of kinds in another order reads the cached entry; an unfiltered list is another entry')
+  assert.equal(Object.keys(store.store.get().entries).filter((key) => key.includes('|objects|')).length, 2)
+})

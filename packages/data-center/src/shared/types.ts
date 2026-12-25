@@ -6,14 +6,14 @@
 import type { ErrorCode } from './error-codes.ts'
 import type {
   CellValue, ColumnMetadata, ConnectionId, Diagnostic, DriverManifest, EditOperation, EffectiveCapabilities, JsonObject, JsonValue,
-  DriverErrorKind,
+  DriverErrorDetails, DriverErrorKind,
   ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, RoutineInfo, RoutineSource, RunId, ResultId,
   ServerSession, StatementCategory, TaskId, TransactionId, ArtifactId, ColumnMetadata as Column, IsolationLevel,
 } from '@dsh-data-center/driver-sdk/wire'
 
 export type {
   ArtifactId, CellValue, ColumnMetadata, ConnectionId, Diagnostic, DriverManifest, EditOperation, EffectiveCapabilities, JsonObject, JsonValue,
-  ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, ResultId, RoutineInfo, RoutineSource, RunId, ServerSession, StatementCategory,
+  DriverErrorDetails, ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, ResultId, RoutineInfo, RoutineSource, RunId, ServerSession, StatementCategory,
   TaskId, TransactionId, IsolationLevel,
 }
 
@@ -114,16 +114,27 @@ export interface ConnectionTestResult {
 export interface DriverProductView {
   readonly manifest: DriverManifest['products'][number]
 }
+/** Where a DriverPack came from; absent for the packs the Host itself mounts. */
+export interface DriverPackSource {
+  readonly kind: 'node-pack'
+  /** Absolute directory the pack was imported from. */
+  readonly path: string
+}
 export interface DriverPackView {
   readonly id: string
   readonly version: string
   readonly label: DriverManifest['label']
   readonly products: readonly DriverProductView[]
+  readonly source?: DriverPackSource
 }
 export interface DriverCatalogView {
   readonly packs: readonly DriverPackView[]
   readonly apiVersion: 3
 }
+/** Imports a `node-pack` DriverPack from an absolute directory and registers it; the module-level side effects of the pack are the user's responsibility. */
+export interface LoadExternalDriverRequest { readonly path: string }
+/** Unregisters a pack that was loaded through `loadExternalDriver`; its open sessions are evicted first. */
+export interface UnloadExternalDriverRequest { readonly driverId: string }
 
 export interface ConnectionsExport {
   readonly format: 'dsh-data-center/connections'
@@ -224,6 +235,8 @@ export interface RunFailure {
   readonly driverCode?: string
   readonly sqlState?: string
   readonly retryable?: boolean
+  /** Structured server facts of a driver failure (constraint, table, column, hint, position). */
+  readonly details?: DriverErrorDetails
 }
 
 export type TruncatedReason = 'row-limit' | 'byte-limit' | 'total-bytes' | 'statement-limit' | 'not-continuable' | 'projection'
@@ -418,10 +431,21 @@ export interface TransactionEvent {
 /* -------------------------------- catalog -------------------------------- */
 
 export interface CatalogListRequest { readonly target: TargetRequest }
-export interface CatalogObjectsRequest extends CatalogListRequest { readonly namespace?: readonly string[]; readonly limit?: number }
+export interface CatalogObjectsRequest extends CatalogListRequest {
+  readonly namespace?: readonly string[]
+  readonly limit?: number
+  /** Keep only objects of these manifest `ObjectKind`s (`table`, `view`, `sequence`, `trigger`, `type`, `synonym`, `package`, …); absent lists everything. */
+  readonly kinds?: readonly string[]
+}
 export interface CatalogDescribeRequest extends CatalogListRequest { readonly object: ObjectRef }
 export interface CatalogRoutineSourceRequest extends CatalogListRequest { readonly object: ObjectRef }
-export interface CatalogSearchRequest extends CatalogListRequest { readonly text: string; readonly namespace?: readonly string[]; readonly limit?: number }
+export interface CatalogSearchRequest extends CatalogListRequest {
+  readonly text: string
+  readonly namespace?: readonly string[]
+  readonly limit?: number
+  /** Keep only hits of these manifest `ObjectKind`s; absent searches every kind. */
+  readonly kinds?: readonly string[]
+}
 export interface CatalogList { readonly items: readonly string[] }
 export interface CatalogObjects { readonly items: readonly ObjectInfo[]; readonly truncated?: boolean }
 export interface CatalogDescription { readonly object: ObjectDescription; readonly ddlAvailable: boolean }
@@ -551,13 +575,16 @@ export interface ScriptFile {
 export interface RuntimeLimitsView {
   readonly limits: Readonly<Record<string, number>>
   readonly ranges: Readonly<Record<string, { readonly min: number; readonly max: number; readonly defaultValue: number }>>
+  /** Non-numeric deployment settings (boolean switches, short texts) by the same `group.field` key. */
+  readonly settings?: Readonly<Record<string, boolean | string>>
   readonly source: 'config'
 }
 /**
- * Deployment limit changes keyed by the flat `group.field` names of `RuntimeLimitsView.limits`
- * (for example `query.statementTimeoutMs`). The Host validates every key against its declared range.
+ * Deployment limit changes keyed by the flat `group.field` names of `RuntimeLimitsView.limits` /
+ * `.settings` (for example `query.statementTimeoutMs`, `exports.csvFormulaGuard`). The Host
+ * validates every key against its declared range, kind and length.
  */
-export type RuntimeLimitsPatch = Readonly<Record<string, number>>
+export type RuntimeLimitsPatch = Readonly<Record<string, number | boolean | string>>
 
 /* --------------------------------- policy -------------------------------- */
 
@@ -635,7 +662,8 @@ export interface TaskView {
   readonly counters: TaskCounters
   readonly artifacts: readonly TaskArtifact[]
 }
-export interface PersistedTaskRecord extends TaskView { readonly schemaVersion: 1 }
+/** Task record version 2: a terminal `error` may carry the driver's structured `details`. */
+export interface PersistedTaskRecord extends TaskView { readonly schemaVersion: 2 }
 export type TaskEvent =
   | { readonly seq: number; readonly taskId: TaskId; readonly at: number; readonly traceId: string; readonly type: 'task/state'; readonly state: TaskState; readonly message: string; readonly progress: number }
   | { readonly seq: number; readonly taskId: TaskId; readonly at: number; readonly traceId: string; readonly type: 'task/log'; readonly level: 'info' | 'warn' | 'error'; readonly text: string; readonly lossy?: boolean }

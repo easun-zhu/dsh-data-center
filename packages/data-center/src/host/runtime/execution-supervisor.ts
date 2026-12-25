@@ -5,7 +5,7 @@
  * ResultStore (interactive) or streams every batch to a task-owned sink (export); the lease,
  * cancel, grace and terminal discipline are identical for both.
  */
-import { DRIVER_ERROR_KINDS, type CellValue, type Diagnostic, type DriverErrorKind, type StatementOutcome } from '@dsh-data-center/driver-sdk/wire'
+import { DRIVER_ERROR_KINDS, type CellValue, type Diagnostic, type DriverErrorDetails, type DriverErrorKind, type StatementOutcome } from '@dsh-data-center/driver-sdk/wire'
 import type { DialectRuntime, ResultSet } from '@dsh-data-center/driver-sdk/runtime'
 type RowsResultSet = Extract<ResultSet, { kind: 'rows' }>
 import type {
@@ -51,6 +51,8 @@ export type RunSink = { readonly kind: 'result-store' } | {
   readonly kind: 'stream'
   /** Called once the run holds its lease, before the first batch: hands over the session-bound dialect. */
   bind?(context: { readonly dialect: DialectRuntime }): void
+  /** Called once the statement's results are known: how many rows result sets it produced (the sink receives only the first). */
+  resultSets?(count: number): void
   /** Consume one batch; resolve false to stop fetching (the cursor is then closed by the run). */
   write(rows: readonly (readonly CellValue[])[], columns: readonly { readonly name: string }[]): Promise<boolean>
 }
@@ -126,14 +128,25 @@ interface RunRecord {
 class CancellationSignal extends Error {}
 
 function runFailureFromDomain(error: DomainError): RunFailure {
-  const details = error.details as { kind?: unknown; driverCode?: unknown; sqlState?: unknown; retryable?: unknown }
+  const details = error.details as { kind?: unknown; driverCode?: unknown; sqlState?: unknown; retryable?: unknown; details?: unknown }
   return {
     code: error.code, message: error.message,
     ...(typeof details.kind === 'string' && (DRIVER_ERROR_KINDS as readonly string[]).includes(details.kind) ? { kind: details.kind as DriverErrorKind } : {}),
     ...(typeof details.driverCode === 'string' ? { driverCode: details.driverCode } : {}),
     ...(typeof details.sqlState === 'string' ? { sqlState: details.sqlState } : {}),
     ...(typeof details.retryable === 'boolean' ? { retryable: details.retryable } : {}),
+    ...(driverDetailsOf(details.details)),
   }
+}
+
+/** The structured server facts (`constraint`, `table`, `column`, `hint`, `position`) when the driver attached a well-formed record. */
+function driverDetailsOf(value: unknown): { details?: DriverErrorDetails } {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
+  const record = value as Record<string, unknown>
+  const out: Record<string, string | number> = {}
+  for (const key of ['constraint', 'table', 'column', 'hint'] as const) if (typeof record[key] === 'string') out[key] = record[key] as string
+  if (typeof record.position === 'number' && Number.isInteger(record.position) && record.position > 0) out.position = record.position
+  return Object.keys(out).length === 0 ? {} : { details: out as unknown as DriverErrorDetails }
 }
 
 function failureOf(error: unknown): RunFailure {
@@ -412,6 +425,7 @@ export class ExecutionSupervisor {
         if (rowsResult !== undefined && streaming && isLast) {
           // An export streams the primary result set; later sets of a multi-result statement are
           // not part of the file and are reported.
+          if (run.plan.sink?.kind === 'stream') run.plan.sink.resultSets?.(rowsResults.length)
           summary.rowCount = await this.#stream(run, lease, rowsResult, diagnostics)
           if (rowsResults.length > 1) {
             this.#logger.warn?.(`db.export.multi-result: statement ${String(index)} returned ${String(rowsResults.length)} result sets; only the first was exported`)

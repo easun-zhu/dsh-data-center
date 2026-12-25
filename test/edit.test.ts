@@ -148,6 +148,94 @@ test('batch edit failure rolls back the whole transaction and a failed preview c
   } finally { await env.close() }
 })
 
+test('inserts that run together with the same columns become one multi-row statement through buildBatch; a driver without it builds one per row', async () => {
+  const env = await createTestKernel()
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '多行插入', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const target = { connectionId: saved.id, expectedRevision: 1 }
+    const operations: EditOperation[] = [
+      { kind: 'update', key: { id: { kind: 'int64', value: '1' } }, values: { name: { kind: 'text', value: 'renamed' } } },
+      { kind: 'insert', values: { name: { kind: 'text', value: 'a' } } },
+      { kind: 'insert', values: { name: { kind: 'text', value: 'b' } } },
+      { kind: 'insert', values: { name: { kind: 'text', value: 'c' } } },
+      { kind: 'delete', key: { id: { kind: 'int64', value: '2' } } },
+    ]
+    const preview = await env.kernel.edit.previewBatch({ target, object: { namespace: ['main'], name: 'items' }, operations })
+    assert.equal(preview.statements.length, 3, 'update, one multi-row INSERT, delete — in operation order')
+    assert.match(preview.statements[0]!.sql, /^UPDATE /)
+    assert.equal(preview.statements[1]!.sql, 'INSERT INTO "main"."items" ("name") VALUES ($1), ($2), ($3)')
+    assert.equal(preview.statements[1]!.summary, 'INSERT INTO "main"."items" (3 rows, 1 column)')
+    assert.match(preview.statements[2]!.sql, /^DELETE /)
+    const applied = await env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest })
+    assert.deepEqual(applied, { applied: true, affectedRows: 3, replayed: false })
+    const session = env.driver.runtime.opened.find((candidate) => candidate.executed.some((request) => request.sql.startsWith('INSERT')))!
+    assert.deepEqual(session.executed.map((request) => request.sql.split(' ')[0]), ['UPDATE', 'INSERT', 'DELETE'])
+    assert.deepEqual(session.executed[1]!.params?.map((cell) => (cell.kind === 'text' ? cell.value : cell.kind)), ['a', 'b', 'c'], 'every row binds in table-column order')
+  } finally { await env.close() }
+
+  const plain = await createTestKernel({ behavior: { noBuildBatch: true } })
+  try {
+    const saved = await plain.kernel.connectionService.save({ name: '逐行插入', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const preview = await plain.kernel.edit.previewBatch({
+      target: { connectionId: saved.id, expectedRevision: 1 }, object: { namespace: ['main'], name: 'items' },
+      operations: [{ kind: 'insert', values: { name: { kind: 'text', value: 'a' } } }, { kind: 'insert', values: { name: { kind: 'text', value: 'b' } } }],
+    })
+    assert.equal(preview.statements.length, 2, 'without buildBatch every insert is its own statement')
+    assert.ok(preview.statements.every((statement) => statement.sql === 'INSERT INTO "main"."items" ("name") VALUES ($1)'))
+  } finally { await plain.close() }
+})
+
+test('inserts writing different column sets are batched per shape', async () => {
+  const behavior: FakeBehavior = {
+    describe: {
+      columns: [
+        { name: 'id', ordinal: 0, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: true },
+        { name: 'name', ordinal: 1, nativeType: 'TEXT', logicalType: 'text', nullable: true, editable: true, generated: false, identity: false },
+        { name: 'note', ordinal: 2, nativeType: 'TEXT', logicalType: 'text', nullable: true, editable: true, generated: false, identity: false },
+      ],
+    },
+  }
+  const env = await createTestKernel({ behavior })
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '分批形状', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const preview = await env.kernel.edit.previewBatch({
+      target: { connectionId: saved.id, expectedRevision: 1 }, object: { namespace: ['main'], name: 'items' },
+      operations: [
+        { kind: 'insert', values: { name: { kind: 'text', value: 'a' } } },
+        { kind: 'insert', values: { name: { kind: 'text', value: 'b' }, note: { kind: 'text', value: 'n1' } } },
+        { kind: 'insert', values: { note: { kind: 'text', value: 'n2' }, name: { kind: 'text', value: 'c' } } },
+      ],
+    })
+    assert.deepEqual(preview.statements.map((statement) => statement.sql), [
+      'INSERT INTO "main"."items" ("name") VALUES ($1)',
+      'INSERT INTO "main"."items" ("name", "note") VALUES ($1, $2), ($3, $4)',
+    ], 'the two same-shape inserts share one statement regardless of key order in the request')
+  } finally { await env.close() }
+})
+
+test('an edit failure keeps the driver classification: kind, vendor code, SQLSTATE and the structured server details', async () => {
+  const env = await createTestKernel({ behavior: { failOnExecuteCall: 1, failWithCode: '23505' } })
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '失败分类', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const target = { connectionId: saved.id, expectedRevision: 1 }
+    const preview = await env.kernel.edit.preview({
+      target, object: { namespace: ['main'], name: 'items' },
+      operation: { kind: 'insert', values: { name: { kind: 'text', value: 'dup' } } },
+    })
+    await assert.rejects(() => env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest }), (error: unknown) => {
+      const failure = error as { code?: string; details?: { kind?: string; driverCode?: string; details?: Record<string, unknown> } }
+      return failure.code === 'database/driver' && failure.details?.kind === 'constraint' && failure.details.driverCode === '23505'
+        && JSON.stringify(failure.details.details) === JSON.stringify({ constraint: 'items_pkey', table: 'items', column: 'id' })
+    })
+    // The run's terminal failure carries the same facts, so history, the output panel and tasks show one error card.
+    const run = await env.kernel.query.startRun({ target, sql: "INSERT INTO items (name) VALUES ('x')" }, { kind: 'user', id: 'u' })
+    const terminal = await env.kernel.supervisor.waitForTerminal(run.runId)
+    assert.equal(terminal.terminal?.error?.kind, 'constraint')
+    assert.equal(terminal.terminal?.error?.driverCode, '23505')
+    assert.deepEqual(terminal.terminal?.error?.details, { constraint: 'items_pkey', table: 'items', column: 'id' })
+  } finally { await env.close() }
+})
+
 test('a non-primary unique key needs explicit owner confirmation and is revalidated before apply', async () => {
   const behavior: FakeBehavior = {
     describe: {

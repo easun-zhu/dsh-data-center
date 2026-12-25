@@ -3,7 +3,7 @@ import type { BuiltStatement, CellValue, ColumnMetadata, EditOperation, EditPlan
 import type {
   OwnerRef, TableEditApplyRequest, TableEditApplyResult, TableEditBatchRequest, TableEditPreview, TableEditRequest,
 } from '../../shared/types.ts'
-import { DomainError, errorMessage } from '../errors.ts'
+import { DomainError, errorMessage, failureError } from '../errors.ts'
 import { assertOwner, LOCAL_ACTOR } from '../ownership.ts'
 import type { RuntimeConfig } from '../config.ts'
 import type { SessionRuntimePort } from '../runtime/session-runtime-port.ts'
@@ -88,12 +88,37 @@ export class EditService {
         const described = await withRuntimeDeadline(this.#environment, this.#config().query.statementTimeoutMs, (signal) => catalog.describe(object, signal))
         const columns = described.columns
         const rowIdentity = confirmedRowIdentity(described, confirmedKey)
-        for (const operation of operations) {
-          validateOperation(operation, columns, rowIdentity)
-          const built = await edit.build({ table: object, operation, columns, rowIdentity })
+        for (const operation of operations) validateOperation(operation, columns, rowIdentity)
+        const appendPlan = (built: EditPlan, kind: EditOperation['kind']): void => {
           if (!Array.isArray(built.statements) || built.statements.length === 0) throw new DomainError('database/driver', 'The driver returned an empty edit plan.')
           statements.push(...built.statements)
-          for (let index = 0; index < built.statements.length; index += 1) statementKinds.push(operation.kind)
+          for (let index = 0; index < built.statements.length; index += 1) statementKinds.push(kind)
+        }
+        // Inserts that run together and write the same columns become one multi-row statement through
+        // the driver's `buildBatch` (paste / import). A driver without `buildBatch`, a lone insert, or
+        // a different column set builds one statement per row; the operations keep their order.
+        let cursor = 0
+        while (cursor < operations.length) {
+          const operation = operations[cursor]!
+          if (operation.kind !== 'insert') {
+            appendPlan(await edit.build({ table: object, operation, columns, rowIdentity }), operation.kind)
+            cursor += 1
+            continue
+          }
+          const shape = insertShape(operation)
+          let end = cursor + 1
+          while (end < operations.length) {
+            const next = operations[end]!
+            if (next.kind !== 'insert' || insertShape(next) !== shape) break
+            end += 1
+          }
+          const run = operations.slice(cursor, end) as readonly Extract<EditOperation, { kind: 'insert' }>[]
+          if (run.length > 1 && edit.buildBatch !== undefined) {
+            appendPlan(await edit.buildBatch(run.map((insert) => ({ table: object, operation: insert, columns, rowIdentity }))), 'insert')
+          } else {
+            for (const insert of run) appendPlan(await edit.build({ table: object, operation: insert, columns, rowIdentity }), 'insert')
+          }
+          cursor = end
         }
         return { rowIdentity }
       },
@@ -173,7 +198,9 @@ export class EditService {
       const terminal = await this.#runtime.waitForTerminal(started.runId, owner)
       if (terminal.state !== 'completed') {
         const failure = terminal.terminal?.error
-        throw new DomainError(failure?.code ?? 'database/tx-lost', failure?.message ?? 'The edit failed and was rolled back.')
+        // The driver classification (kind, vendor code, SQLSTATE, constraint / table / hint) travels
+        // intact so the editor shows the same error card a failed query would.
+        throw failure === undefined ? new DomainError('database/tx-lost', 'The edit failed and was rolled back.') : failureError(failure)
       }
       // A located row that no longer carries its key (or the values the editor saw) matches nothing:
       // servers report zero affected rows for it. That is a conflict, never a silent no-op.
@@ -230,6 +257,11 @@ export function confirmedRowIdentity(described: ObjectDescription, confirmedKey?
     })
   }
   return { kind: 'unique-key', columns: [...chosen.columns] }
+}
+
+/** The column set an insert writes, as a comparable key (table-column order does not matter to the SDK batch builder). */
+function insertShape(operation: Extract<EditOperation, { kind: 'insert' }>): string {
+  return Object.keys(operation.values).sort().join('\u0000')
 }
 
 function validateOperation(operation: EditOperation, columns: readonly ColumnMetadata[], rowIdentity: { readonly columns: readonly string[]; readonly kind: string }): void {

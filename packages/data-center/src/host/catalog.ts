@@ -2,17 +2,21 @@
  * DriverCatalog: the only place DriverPacks register. Packs are loaded lazily by product; an
  * unregister immediately removes a pack from new acquisitions, then waits for the runtime's
  * eviction handler to cancel and close already-open generations before dropping it for real.
+ * Packs the Host mounts itself and packs imported from a `node-pack` directory (`registerExternal`)
+ * live in the same table; only the latter carry a `source` in the catalog view.
  */
 import {
   validateManifest, type DriverContribution, type DriverRegistrar, type FeatureRegistry, type ProductRuntime,
   type DriverManifest, type ProductManifest,
 } from '@dsh-data-center/driver-sdk/runtime'
-import type { DriverCatalogView, DriverPackView } from '../shared/types.ts'
+import type { DriverCatalogView, DriverPackSource, DriverPackView } from '../shared/types.ts'
 import { DomainError } from './errors.ts'
 
 interface CatalogEntry {
   readonly contribution: DriverContribution
   readonly manifest: DriverManifest
+  /** Where the pack was imported from; undefined for the packs the Host mounts itself. */
+  readonly source: DriverPackSource | undefined
   readonly runtimes: Map<string, Promise<ProductRuntime>>
   state: 'available' | 'draining'
 }
@@ -48,6 +52,27 @@ export class DriverCatalog implements DriverRegistrar {
   }
 
   async register(contribution: DriverContribution): Promise<() => Promise<void>> {
+    return this.#register(contribution, undefined)
+  }
+
+  /**
+   * Registers a pack the Host imported from a `node-pack` directory. Validation is exactly that of
+   * `register`; additionally the `source` is recorded so `list()` and the diagnostics view can show
+   * where a driver came from. The pack's module-level code has already run when its contribution
+   * arrives here — whether to trust it is the owner's decision (made by the Client before the
+   * import), never something this registry can check.
+   */
+  async registerExternal(contribution: DriverContribution, source: DriverPackSource): Promise<() => Promise<void>> {
+    if (source === null || typeof source !== 'object' || source.kind !== 'node-pack' || typeof source.path !== 'string' || source.path === '') {
+      throw new DomainError('database/bad-request', 'An external driver pack needs a source of kind "node-pack" with its directory path.', { source })
+    }
+    return this.#register(contribution, { kind: 'node-pack', path: source.path })
+  }
+
+  /** Where a pack was loaded from; undefined for the Host's own packs and for unknown ids. */
+  sourceOf(driverId: string): DriverPackSource | undefined { return this.#entries.get(driverId)?.source }
+
+  async #register(contribution: DriverContribution, source: DriverPackSource | undefined): Promise<() => Promise<void>> {
     if (this.#closed) throw new DomainError('database/shutdown', 'The DriverCatalog is shutting down.')
     const manifest = contribution?.manifest
     if (manifest?.apiVersion !== 3) {
@@ -65,7 +90,7 @@ export class DriverCatalog implements DriverRegistrar {
     if (issues.length > 0) {
       throw new DomainError('database/driver-manifest-invalid', `Driver "${manifest.id}" has an invalid manifest: ${issues.map((issue) => `${issue.path}: ${issue.message}`).join('; ')}`, { driverId: manifest.id, issues })
     }
-    const entry: CatalogEntry = { contribution, manifest, runtimes: new Map(), state: 'available' }
+    const entry: CatalogEntry = { contribution, manifest, source, runtimes: new Map(), state: 'available' }
     this.#entries.set(manifest.id, entry)
     return () => this.unregister(manifest.id)
   }
@@ -77,6 +102,7 @@ export class DriverCatalog implements DriverRegistrar {
       packs.push({
         id: entry.manifest.id, version: entry.manifest.version, label: entry.manifest.label,
         products: entry.manifest.products.map((manifest) => ({ manifest })),
+        ...(entry.source === undefined ? {} : { source: entry.source }),
       })
     }
     packs.sort((a, b) => a.id.localeCompare(b.id))

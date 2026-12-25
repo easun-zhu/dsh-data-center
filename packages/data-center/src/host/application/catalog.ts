@@ -2,7 +2,7 @@
  * Catalog use cases over a short-lived browse lease. Results are cached per connection generation
  * for a bounded TTL and dropped on connection invalidation or successful DDL.
  */
-import type { ObjectRef, RoutineSource } from '@dsh-data-center/driver-sdk/wire'
+import { OBJECT_KINDS, type ObjectKind, type ObjectRef, type RoutineSource } from '@dsh-data-center/driver-sdk/wire'
 import type {
   CatalogDescription, CatalogDdl, CatalogList, CatalogListRequest, CatalogObjects, CatalogObjectsRequest,
   CatalogDescribeRequest, CatalogRoutineSourceRequest, CatalogRoutines, CatalogSearchHits, CatalogSearchRequest, RunSnapshot,
@@ -105,9 +105,10 @@ export class CatalogService {
   async listObjects(request: CatalogObjectsRequest): Promise<CatalogObjects> {
     const definition = await this.#resolver.resolve(request.target)
     const namespace = request.namespace ?? definition.scope.namespace
-    const key = `${this.#connections.generationId(definition)}|objects|${JSON.stringify(namespace)}`
+    const kinds = kindsOf(request.kinds)
+    const key = `${this.#connections.generationId(definition)}|objects|${JSON.stringify(namespace)}|${JSON.stringify(kinds ?? null)}`
     return this.#cached(key, definition.connectionId, async () => {
-      const items = await this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.browse, (facet) => this.#timed((signal) => facet.objects(namespace, {}, signal)))
+      const items = await this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.browse, (facet) => this.#timed((signal) => facet.objects(namespace, kinds === undefined ? {} : { kinds }, signal)))
       const limit = Math.max(1, Math.min(request.limit ?? 5_000, 10_000))
       return { items: items.slice(0, limit), ...(items.length > limit ? { truncated: true } : {}) }
     })
@@ -152,9 +153,10 @@ export class CatalogService {
   async searchObjects(request: CatalogSearchRequest): Promise<CatalogSearchHits> {
     const definition = await this.#resolver.resolve(request.target)
     const limit = Math.max(1, Math.min(request.limit ?? 50, 200))
+    const kinds = kindsOf(request.kinds)
     return this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.search, async (facet) => {
       if (typeof facet.search !== 'function') throw new DomainError('database/feature-unavailable', 'The driver does not support object search.', { featureId: FEATURE_SLICES.catalog.search, reason: 'unsupported' })
-      const items = await this.#timed((signal) => facet.search!(request.text.trim(), request.namespace ?? definition.scope.namespace, limit + 1, {}, signal))
+      const items = await this.#timed((signal) => facet.search!(request.text.trim(), request.namespace ?? definition.scope.namespace, limit + 1, kinds === undefined ? {} : { kinds }, signal))
       return { items: items.slice(0, limit), maybeMore: items.length > limit }
     })
   }
@@ -163,4 +165,12 @@ export class CatalogService {
 
 function normalizeRef(ref: ObjectRef, fallbackNamespace: readonly string[]): ObjectRef {
   return { namespace: ref.namespace.length > 0 ? [...ref.namespace] : [...fallbackNamespace], name: ref.name, ...(ref.kind === undefined ? {} : { kind: ref.kind }) }
+}
+
+/** The request's kind filter in the facet's vocabulary; a name outside the SDK's closed `ObjectKind` list is a client error. */
+function kindsOf(kinds: readonly string[] | undefined): readonly ObjectKind[] | undefined {
+  if (kinds === undefined) return undefined
+  const unknown = kinds.filter((kind) => !(OBJECT_KINDS as readonly string[]).includes(kind))
+  if (unknown.length > 0) throw new DomainError('database/bad-request', `Unknown object kind(s): ${unknown.join(', ')}. Known kinds: ${OBJECT_KINDS.join(', ')}.`, { kinds: unknown })
+  return kinds as readonly ObjectKind[]
 }

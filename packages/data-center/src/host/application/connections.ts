@@ -1,15 +1,19 @@
 /**
  * Connection CRUD, test, import/export v2, secret binding management and authoritative target
- * resolution (`TargetRequest` → `ResolvedConnection`).
+ * resolution (`TargetRequest` → `ResolvedConnection`), plus the external driver registry: importing
+ * a `node-pack` DriverPack from a directory and unregistering it again.
  */
-import type { ConnectionDraft, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
+import { readFile, stat } from 'node:fs/promises'
+import { isAbsolute, join, resolve, sep } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import type { ConnectionDraft, DriverContribution, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import { localized, type FieldSpec, type JsonObject, type ProductManifest } from '@dsh-data-center/driver-sdk/wire'
 import type {
   ConnectionExportItem, ConnectionImportSkip, ConnectionRecord, ConnectionSaveInput, ConnectionTestInput, ConnectionTestResult,
   ConnectionView, ConnectionsExport, ConnectionsImportOptions, ConnectionsImportResult, CredentialIntentRecord, DriverCatalogView,
   SecretBinding, TargetRequest, TargetScope,
 } from '../../shared/types.ts'
-import { DomainError, errorMessage } from '../errors.ts'
+import { DomainError, errorMessage, notFound } from '../errors.ts'
 import type { ConnectionRepository } from '../storage/repositories.ts'
 import {
   credentialKeyFor, resolveSecrets, secretFingerprint, secretStatuses, setSecretRecord,
@@ -21,6 +25,51 @@ import type { RuntimeLogger } from '../runtime/environment.ts'
 import type { RuntimeEnvironment } from '../runtime/environment.ts'
 import type { CapabilityService } from './capabilities.ts'
 import type { TerminalBarrier } from '../terminal-processor.ts'
+
+/** A `package.json`'s entry module: `exports["."]` (import → default → require condition) first, then `main`; resolved inside the pack directory. */
+function packEntryOf(pkg: unknown, root: string): string | undefined {
+  if (typeof pkg !== 'object' || pkg === null) return undefined
+  const record = pkg as { main?: unknown; exports?: unknown }
+  const candidates: unknown[] = []
+  if (typeof record.exports === 'string') candidates.push(record.exports)
+  else if (typeof record.exports === 'object' && record.exports !== null) {
+    const dot = (record.exports as Record<string, unknown>)['.']
+    if (typeof dot === 'string') candidates.push(dot)
+    else if (typeof dot === 'object' && dot !== null) {
+      const conditions = dot as Record<string, unknown>
+      candidates.push(conditions.import, conditions.default, conditions.require)
+    }
+  }
+  candidates.push(record.main)
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string' || candidate === '') continue
+    const target = resolve(root, candidate)
+    if (!target.startsWith(root + sep)) continue
+    return target
+  }
+  return undefined
+}
+
+/**
+ * The DriverPack convention of the SDK guide: the entry module's named `contribution` export. A
+ * default export (or a CommonJS pack behind `default`) that is or carries a contribution is accepted too.
+ */
+function contributionOf(module: unknown): DriverContribution | undefined {
+  const looksLikeContribution = (value: unknown): value is DriverContribution => {
+    if (typeof value !== 'object' || value === null) return false
+    const candidate = value as { manifest?: unknown; load?: unknown }
+    return typeof candidate.manifest === 'object' && candidate.manifest !== null && typeof candidate.load === 'function'
+  }
+  const candidates: unknown[] = [module]
+  if (typeof module === 'object' && module !== null) candidates.push((module as { default?: unknown }).default)
+  for (const candidate of candidates) {
+    if (looksLikeContribution(candidate)) return candidate
+    if (typeof candidate === 'object' && candidate !== null && looksLikeContribution((candidate as { contribution?: unknown }).contribution)) {
+      return (candidate as { contribution: DriverContribution }).contribution
+    }
+  }
+  return undefined
+}
 
 export function applyManifestDefaults(manifest: ProductManifest, options: JsonObject): JsonObject {
   const out: JsonObject = { ...(manifest.defaultOptions ?? {}) }
@@ -190,6 +239,60 @@ export class ConnectionService {
   #randomHex(size: number): string { return Buffer.from(this.#environment.random.bytes(size)).toString('hex') }
 
   catalogView(): DriverCatalogView { return this.#catalog.list() }
+
+  /**
+   * Imports a `node-pack` DriverPack from an absolute directory and registers it as an external
+   * driver. The directory must hold a parseable `package.json` whose `main` (or `exports["."]`)
+   * names the entry module, and that module must export `contribution` (`{ manifest, load }`, the
+   * convention of the SDK's DriverPack guide). Everything up to the manifest is reported as
+   * `driver-load-failed`; the manifest itself is judged by `DriverCatalog.registerExternal` with
+   * the same rules as a built-in pack.
+   *
+   * Security: this only checks that the path exists and resolves the entry. `import()` runs the
+   * pack's module-level code — whether to trust that code is the owner's decision (the Client asks
+   * before calling this), and whatever the module does at import time is the pack's responsibility.
+   */
+  async loadExternalDriver(path: string): Promise<DriverCatalogView> {
+    const fail = (message: string): DomainError => new DomainError('database/driver-load-failed', message, { path })
+    if (typeof path !== 'string' || !isAbsolute(path)) throw fail('The driver pack path must be absolute.')
+    const root = resolve(path)
+    try {
+      if (!(await stat(root)).isDirectory()) throw fail('The driver pack path is not a directory.')
+    } catch (error) {
+      if (error instanceof DomainError) throw error
+      throw fail(`The driver pack directory cannot be read: ${errorMessage(error)}`)
+    }
+    const manifestPath = join(root, 'package.json')
+    let pkg: unknown
+    try {
+      pkg = JSON.parse(await readFile(manifestPath, 'utf8'))
+    } catch (error) {
+      throw fail(`"${manifestPath}" is missing or not valid JSON: ${errorMessage(error)}`)
+    }
+    const entry = packEntryOf(pkg, root)
+    if (entry === undefined) throw fail(`"${manifestPath}" names no entry module: set "main" (or "exports["."]") to the module that exports "contribution".`)
+    let imported: unknown
+    try {
+      imported = await import(pathToFileURL(entry).href)
+    } catch (error) {
+      throw fail(`The driver pack entry "${entry}" failed to load: ${errorMessage(error)}`)
+    }
+    const contribution = contributionOf(imported)
+    if (contribution === undefined) throw fail(`The driver pack entry "${entry}" does not export "contribution" ({ manifest, load }).`)
+    await this.#catalog.registerExternal(contribution, { kind: 'node-pack', path: root })
+    return this.#catalog.list()
+  }
+
+  /**
+   * Unregisters a pack that was loaded through `loadExternalDriver`. The kernel's eviction handler
+   * cancels and closes every session the pack still owns before it leaves the catalog; a built-in
+   * or unknown driver id is refused.
+   */
+  async unloadExternalDriver(driverId: string): Promise<DriverCatalogView> {
+    if (this.#catalog.sourceOf(driverId) === undefined) throw notFound('external driver pack', driverId)
+    await this.#catalog.unregister(driverId)
+    return this.#catalog.list()
+  }
 
   async list(): Promise<ConnectionView[]> {
     const views: ConnectionView[] = []

@@ -7,6 +7,7 @@ import { createTestKernel } from './helpers/kernel.ts'
 const config = {
   tasks: { maxConcurrent: 1, queueMax: 1, queueWaitTimeoutMs: 1_000, logBytes: 10_000, artifactTtlMs: 10_000 },
   query: { maxActiveRuns: 1, eventLogTtlMs: 10_000, cancelGraceMs: 10, statementTimeoutMs: 1_000, eventLogEntries: 10 },
+  exports: { csvFormulaGuard: true, csvNullText: '' },
 }
 
 function environment() {

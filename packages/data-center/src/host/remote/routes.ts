@@ -74,6 +74,9 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
       }
     },
     async listDrivers() { return connectionService.catalogView() },
+    // Trust in a pack's code is the owner's decision, taken in the Client before `loadExternalDriver`.
+    loadExternalDriver(_caller, req) { return connectionService.loadExternalDriver(req.path) },
+    unloadExternalDriver(_caller, req) { return connectionService.unloadExternalDriver(req.driverId) },
     async listConnections() { return connectionService.list() },
     async listConnectionSessions() { return connectionSessions.list() },
     connectConnection(_caller, connectionId, expectedRevision) { return connectionSessions.connect(connectionId, expectedRevision) },

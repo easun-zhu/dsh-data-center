@@ -9,8 +9,8 @@
  */
 import { t } from '../i18n.ts'
 
-/** What the raw number counts; durations and sizes get a readable form next to the input. */
-export type LimitUnit = 'ms' | 'mb' | 'bytes' | 'count'
+/** What the raw value is: durations and sizes get a readable form next to the input; switches and short texts are settings, not numbers. */
+export type LimitUnit = 'ms' | 'mb' | 'bytes' | 'count' | 'boolean' | 'text'
 
 export interface LimitMeta {
   /** The key's `group` prefix, e.g. `query`; the table groups rows under it. */
@@ -52,11 +52,13 @@ const META: Readonly<Record<string, MetaTuple>> = {
   'tasks.artifactTtlMs': ['任务产物保留时长（毫秒）', '导出文件等任务产物生成后保留多久，过期后不能再下载。', 'ms'],
   'tasks.artifactMaxMb': ['单个产物大小上限（MB）', '单个导出文件最大多少，超过后任务失败并删除半成品。', 'mb'],
   'tasks.artifactTotalMb': ['任务产物总容量（MB）', '全部任务产物合计最多占用多少磁盘，满了以后拒绝新任务。', 'mb'],
+  'exports.csvFormulaGuard': ['CSV 公式注入防护', '导出 CSV 时，以 =、+、-、@、制表符或回车开头的文本前置单引号，避免表格软件把它当公式执行；数字不受影响。', 'boolean'],
+  'exports.csvNullText': ['CSV 的 NULL 标记', '导出 CSV / Markdown 时 NULL 单元格写入的文本，留空则保持空单元格。', 'text'],
 }
 
 /** Section titles for the table, by key prefix. */
 const GROUP_LABELS: Readonly<Record<string, string>> = {
-  connections: '数据库连接', query: '查询执行', browse: '数据浏览', transactions: '事务', results: '结果集', catalog: '目录缓存', tasks: '后台任务',
+  connections: '数据库连接', query: '查询执行', browse: '数据浏览', transactions: '事务', results: '结果集', catalog: '目录缓存', tasks: '后台任务', exports: '导出',
 }
 
 /** `query.statementTimeoutMs` → `query`; a key without a dot is its own group. */
@@ -111,14 +113,17 @@ export function formatLimitMs(ms: number): string {
   return t('{count} 毫秒', { count: thousands(ms) })
 }
 
-/** A limit value in the unit its label names: durations as "15 分钟", sizes as "256 KiB" / "1 GB", counts grouped by thousands. */
-export function formatLimitValue(unit: LimitUnit, value: number): string {
-  if (unit === 'ms') return formatLimitMs(value)
-  if (unit === 'mb') return value >= 1024 && value % 1024 === 0 ? t('{count} GB', { count: value / 1024 }) : t('{count} MB', { count: thousands(value) })
+/** A limit value in the unit its label names: durations as "15 分钟", sizes as "256 KiB" / "1 GB", counts grouped by thousands, switches as 开 / 关, texts verbatim. */
+export function formatLimitValue(unit: LimitUnit, value: number | boolean | string): string {
+  if (unit === 'boolean') return value === true ? t('开') : t('关')
+  if (unit === 'text') return value === '' ? t('（空）') : String(value)
+  const count = value as number
+  if (unit === 'ms') return formatLimitMs(count)
+  if (unit === 'mb') return count >= 1024 && count % 1024 === 0 ? t('{count} GB', { count: count / 1024 }) : t('{count} MB', { count: thousands(count) })
   if (unit === 'bytes') {
-    if (value >= 1_048_576 && value % 1_048_576 === 0) return t('{count} MiB', { count: value / 1_048_576 })
-    if (value % 1024 === 0) return t('{count} KiB', { count: thousands(value / 1024) })
-    return t('{count} 字节', { count: thousands(value) })
+    if (count >= 1_048_576 && count % 1_048_576 === 0) return t('{count} MiB', { count: count / 1_048_576 })
+    if (count % 1024 === 0) return t('{count} KiB', { count: thousands(count / 1024) })
+    return t('{count} 字节', { count: thousands(count) })
   }
-  return thousands(value)
+  return thousands(count)
 }

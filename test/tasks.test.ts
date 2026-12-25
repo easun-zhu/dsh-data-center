@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { CellValue, ColumnMetadata, LogicalType } from '@dsh-data-center/driver-sdk/wire'
+import { DEFAULT_RUNTIME_CONFIG } from '../packages/data-center/src/host/config.ts'
 import { createExportWriter } from '../packages/data-center/src/host/runtime/export-writer.ts'
 import type { TaskArtifact } from '../packages/data-center/src/shared/types.ts'
 import { createTestKernel } from './helpers/kernel.ts'
@@ -71,7 +72,8 @@ test('export formats: json array, grouped INSERT statements through the dialect 
     assert.ok(jsonArtifact.filename.endsWith('.json'))
     const parsed = JSON.parse(await downloadText(env, jsonArtifact)) as { n: { kind: string; value: string } }[]
     assert.equal(parsed.length, 5)
-    assert.deepEqual(parsed[0], { n: { kind: 'int64', value: '0' } })
+    assert.deepEqual(parsed[0], { n: '0' }, 'plain values; int64 stays a string so no precision is lost')
+    assert.match(await downloadText(env, jsonArtifact), /^\[\n  \{\n    "n": "0"\n  \},\n  \{\n    "n": "1"\n  \}/)
 
     const insert = await env.kernel.tasks.startExport({ target, sql: 'SELECT MANY', format: 'insert', table: 'nums', rowsPerInsert: 3 })
     assert.equal((await waitTask(env, insert.id)).state, 'succeeded')
@@ -164,4 +166,97 @@ test('export rejects non-read statements before creating a task', async () => {
     await assert.rejects(() => env.kernel.tasks.startExport({ target: { connectionId: saved.id }, sql: 'DELETE FROM t', format: 'csv' }), (error: { code?: string }) => error.code === 'database/permission-denied')
     assert.equal(env.kernel.tasks.list().tasks.length, 0)
   } finally { await env.close() }
+})
+
+const SHAPED_COLUMNS: ColumnMetadata[] = [
+  { name: 'id', ordinal: 0, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false },
+  { name: 'id', ordinal: 1, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false },
+  { name: 'id_2', ordinal: 2, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false },
+  { name: 'doc', ordinal: 3, nativeType: 'JSONB', logicalType: 'json', nullable: true, editable: false, generated: false, identity: false },
+  { name: 'note', ordinal: 4, nativeType: 'TEXT', logicalType: 'text', nullable: true, editable: false, generated: false, identity: false },
+  { name: 'flag', ordinal: 5, nativeType: 'BOOLEAN', logicalType: 'bool', nullable: true, editable: false, generated: false, identity: false },
+]
+const SHAPED_ROW: CellValue[] = [
+  { kind: 'int64', value: '1' }, { kind: 'int64', value: '2' }, { kind: 'int64', value: '3' },
+  { kind: 'json', raw: '{"big":12345678901234567890,"small":1.50,"list":[1,2]}' },
+  { kind: 'text', value: '=SUM(A1:A9)' }, { kind: 'null' },
+]
+const QUOTING_DIALECT = {
+  quoteIdentifier: (name: string) => `"${name}"`,
+  literal: (cell: CellValue) => cell.kind === 'null' ? 'NULL' : cell.kind === 'json' ? `'${cell.raw}'` : cell.kind === 'text' ? `'${cell.value}'` : String((cell as { value: string | number }).value),
+}
+
+test('JSON / JSONL exports embed JSON cells as the server text (big integers stay exact) and make repeated column names unique', () => {
+  const row = [SHAPED_ROW]
+  const jsonl = createExportWriter('jsonl', QUOTING_DIALECT)
+  assert.equal(jsonl.head(SHAPED_COLUMNS) + jsonl.row(row[0]!, SHAPED_COLUMNS, 0) + jsonl.tail(1),
+    '{"id":"1","id_2":"2","id_2_2":"3","doc":{"big":12345678901234567890,"small":1.50,"list":[1,2]},"note":"=SUM(A1:A9)","flag":null}\n')
+  assert.equal(String((JSON.parse(jsonl.row(row[0]!, SHAPED_COLUMNS, 0)) as { doc: { big: number } }).doc.big), '12345678901234567000',
+    'a JSON.parse of the same text rounds the integer: only the verbatim text keeps it exact')
+  const json = createExportWriter('json', QUOTING_DIALECT)
+  assert.equal(json.head(SHAPED_COLUMNS) + json.row(row[0]!, SHAPED_COLUMNS, 0) + json.tail(1),
+    '[\n  {\n    "id": "1",\n    "id_2": "2",\n    "id_2_2": "3",\n    "doc": {"big":12345678901234567890,"small":1.50,"list":[1,2]},\n    "note": "=SUM(A1:A9)",\n    "flag": null\n  }\n]\n')
+  // JSON text that is not a JSON value is kept as a string, never emitted as a bare fragment.
+  const broken: CellValue[] = [{ kind: 'json', raw: '{not json' }]
+  const brokenColumns: ColumnMetadata[] = [SHAPED_COLUMNS[3]!]
+  assert.equal(jsonl.row(broken, brokenColumns, 0), '{"doc":"{not json"}\n')
+})
+
+test('CSV export guards formula-like text with a leading apostrophe, leaves plain numbers alone, and spells NULL as configured', () => {
+  const row: CellValue[] = [
+    { kind: 'int64', value: '-5' }, { kind: 'number', value: -1.5 }, { kind: 'decimal', value: '-2.5' },
+    { kind: 'text', value: '=1+1' }, { kind: 'text', value: '@cmd' }, { kind: 'text', value: '\t=1' }, { kind: 'text', value: '\r=1' },
+    { kind: 'text', value: '-5' }, { kind: 'text', value: '+5' }, { kind: 'text', value: '-1+1' }, { kind: 'text', value: '-abc' }, { kind: 'text', value: '+SUM(A1)' },
+    { kind: 'null' }, { kind: 'bool', value: true }, { kind: 'temporal', subtype: 'date', value: '2024-01-01' }, { kind: 'float-special', value: '-Infinity' },
+  ]
+  const columns: ColumnMetadata[] = row.map((_cell, index) => ({ name: `c${String(index)}`, ordinal: index, nativeType: 'TEXT', logicalType: 'text', nullable: true, editable: false, generated: false, identity: false }))
+  // Numeric cells (int64, number, decimal, specials) are never touched; text starting with `=`, `@`,
+  // tab or CR always is; `+` / `-` only when the whole cell is not a plain number (`-1+1` is a formula).
+  assert.equal(createExportWriter('csv', QUOTING_DIALECT, { csvFormulaGuard: true, csvNullText: 'NULL' }).row(row, columns, 0),
+    "-5,-1.5,-2.5,'=1+1,'@cmd,'\t=1,\"'\r=1\",-5,+5,'-1+1,'-abc,'+SUM(A1),NULL,true,2024-01-01,-Infinity\r\n")
+  assert.equal(createExportWriter('csv', QUOTING_DIALECT, { csvFormulaGuard: false }).row(row, columns, 0),
+    '-5,-1.5,-2.5,=1+1,@cmd,\t=1,"\r=1",-5,+5,-1+1,-abc,+SUM(A1),,true,2024-01-01,-Infinity\r\n', 'the switch off writes text verbatim and the default NULL text keeps an empty cell')
+  // The header of a repeated column name is made unique too; a cell holding the delimiter is quoted.
+  assert.equal(createExportWriter('csv', QUOTING_DIALECT).head(SHAPED_COLUMNS), '\uFEFFid,id_2,id_2_2,doc,note,flag\r\n')
+  assert.equal(createExportWriter('csv', QUOTING_DIALECT).row([{ kind: 'text', value: 'a,b"c' }], [SHAPED_COLUMNS[4]!], 0), '"a,b""c"\r\n')
+})
+
+test('Markdown and INSERT exports share the unique names and the NULL text; INSERT keeps the dialect literal', () => {
+  const markdown = createExportWriter('markdown', QUOTING_DIALECT, { csvNullText: '∅' })
+  assert.equal(markdown.head(SHAPED_COLUMNS), '| id | id_2 | id_2_2 | doc | note | flag |\n| --- | --- | --- | --- | --- | --- |\n')
+  assert.equal(markdown.row([SHAPED_ROW[0]!, { kind: 'null' }, SHAPED_ROW[2]!, SHAPED_ROW[3]!, SHAPED_ROW[4]!, { kind: 'null' }], SHAPED_COLUMNS, 0),
+    '| 1 | ∅ | 3 | {"big":12345678901234567890,"small":1.50,"list":[1,2]} | =SUM(A1:A9) | ∅ |\n')
+  const insert = createExportWriter('insert', QUOTING_DIALECT, { table: 't', rowsPerInsert: 10 })
+  assert.equal(insert.head(SHAPED_COLUMNS) + insert.row(SHAPED_ROW, SHAPED_COLUMNS, 0) + insert.tail(1),
+    '-- 10 row(s) per statement\nINSERT INTO "t" ("id", "id_2", "id_2_2", "doc", "note", "flag") VALUES\n(1, 2, 3, \'{"big":12345678901234567890,"small":1.50,"list":[1,2]}\', \'=SUM(A1:A9)\', NULL);\n')
+})
+
+test('export settings come from the deployment config: CSV formula guard and NULL text reach the artifact; a multi-result statement is reported', async () => {
+  const env = await createTestKernel({ config: { ...DEFAULT_RUNTIME_CONFIG, exports: { csvFormulaGuard: true, csvNullText: 'NULL' } } })
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '导出形状', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const target = { connectionId: saved.id }
+    const csv = await env.kernel.tasks.startExport({ target, sql: 'SELECT CELLS', format: 'csv' })
+    const done = await waitTask(env, csv.id)
+    assert.equal(done.state, 'succeeded')
+    const text = await downloadText(env, env.kernel.tasks.artifacts(csv.id)[0]!)
+    assert.equal(text,
+      '\uFEFFid,id_2,doc,note,flag\r\n1,10,"{""big"":12345678901234567890,""i"":1}",-5,NULL\r\n2,20,"{""big"":12345678901234567890,""i"":2}",\'=SUM(A1:A9),NULL\r\n',
+      'the JSON text is quoted like any CSV cell (its quotes doubled), the formula-like text gets its apostrophe, NULL reads as configured')
+
+    const multi = await env.kernel.tasks.startExport({ target, sql: 'SELECT MULTISETS', format: 'jsonl' })
+    const multiDone = await waitTask(env, multi.id)
+    assert.equal(multiDone.state, 'succeeded')
+    assert.equal(multiDone.message, 'Exported 2 rows (the statement returned 2 result sets; only the first was exported)')
+    assert.equal(await downloadText(env, env.kernel.tasks.artifacts(multi.id)[0]!), '{"a":"1"}\n{"a":"2"}\n')
+  } finally { await env.close() }
+
+  const off = await createTestKernel({ config: { ...DEFAULT_RUNTIME_CONFIG, exports: { csvFormulaGuard: false, csvNullText: '' } } })
+  try {
+    const saved = await off.kernel.connectionService.save({ name: '导出形状', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const csv = await off.kernel.tasks.startExport({ target: { connectionId: saved.id }, sql: 'SELECT CELLS', format: 'csv' })
+    assert.equal((await waitTask(off, csv.id)).state, 'succeeded')
+    assert.equal(await downloadText(off, off.kernel.tasks.artifacts(csv.id)[0]!),
+      '\uFEFFid,id_2,doc,note,flag\r\n1,10,"{""big"":12345678901234567890,""i"":1}",-5,\r\n2,20,"{""big"":12345678901234567890,""i"":2}",=SUM(A1:A9),\r\n')
+  } finally { await off.close() }
 })

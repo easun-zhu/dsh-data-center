@@ -1,5 +1,6 @@
 /**
- * Four v2 storage domains (domain spec version 1; every record carries schemaVersion 1).
+ * Four v2 storage domains (control / workspace at version 2, history at 1, tasks at 2). Record
+ * versions follow their domain: control 2, workspace 2, history 1, task records 2.
  *
  * There is intentionally no reader for the old `dsh_data_center` domain. Record schemas for
  * connections validate only the product-neutral envelope, so a missing driver never prevents the
@@ -38,7 +39,8 @@ export const historySpec = defineDomain({
 
 export const taskRecordSchema = persistedTaskRecordSchema
 export const tasksSpec = defineDomain({
-  name: 'dsh_data_center_tasks', version: 1, layout: 'per-record',
+  // Version 2: a task's terminal error may carry the driver's structured details (constraint, table, hint).
+  name: 'dsh_data_center_tasks', version: 2, layout: 'per-record',
   tables: { tasks: table<PersistedTaskRecord>(taskRecordSchema) },
 } as unknown as DomainSpec)
 

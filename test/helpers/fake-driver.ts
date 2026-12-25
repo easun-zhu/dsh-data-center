@@ -3,13 +3,13 @@
  * SELECT yields generated rows, commands yield a status result, and special markers simulate slow,
  * hanging, failing and cancellable drivers.
  */
-import { buildSimpleEdit } from '@dsh-data-center/driver-sdk/runtime'
+import { buildBatchInsert, buildSimpleEdit } from '@dsh-data-center/driver-sdk/runtime'
 import type {
   CatalogFacet, ConnectionDraft, ConnectRequest, ContinueRequest, DialectRuntime, DriverContribution, DriverError,
   DriverManifest, DriverSession, DriverSessionFacets, EditBuildRequest, EditPlan, ExecuteRequest, PlanOutcome, ProbeResult, ProductRuntime,
   RowsChunk, ResultSet, ServerSession, SessionAdminFacet, StatementOutcome, TransactionFacet, ValueCodec,
 } from '@dsh-data-center/driver-sdk/runtime'
-import type { CellValue, ColumnMetadata, IndexInfo, ObjectDescription, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
+import type { CellValue, ColumnMetadata, IndexInfo, LogicalType, ObjectDescription, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
 
 export interface FakeBehavior {
   readonly slowMs?: number
@@ -50,6 +50,10 @@ export interface FakeBehavior {
   readonly chunkWarnings?: boolean
   /** `fetch()` fails on the `failOnFetchCall`-th call. */
   readonly failOnFetchCall?: number
+  /** Modes `session.kill` declares (manifest and probe); default both `cancel` and `terminate`. */
+  readonly killModes?: readonly ('cancel' | 'terminate')[]
+  /** Omit `buildBatch` from the edit facet: the Host must fall back to one statement per insert. */
+  readonly noBuildBatch?: boolean
 }
 
 const AUTHORING = {
@@ -78,6 +82,7 @@ export interface FakeDriverState {
 
 export function createFakeDriver(productId = 'fake', behavior: FakeBehavior = {}): FakeDriverState {
   const runtime = new FakeRuntime(productId, behavior)
+  const killModes = [...(behavior.killModes ?? ['cancel', 'terminate' as const])]
   const manifest: DriverManifest = {
     apiVersion: 3, id: 'fake' as never, version: '1.0.0', label: { zh: '测试驱动', en: 'Fake driver' },
     products: [{
@@ -93,7 +98,7 @@ export function createFakeDriver(productId = 'fake', behavior: FakeBehavior = {}
         'transaction.managed': { available: true, limits: { isolations: ['read-committed'], savepoints: false, readOnlyBegin: false } },
         'catalog.browse': { available: true }, 'catalog.ddl': { available: true }, 'catalog.search': { available: true },
         'planner.estimated': { available: true }, 'planner.analyze': { available: true }, 'data.edit': { available: true },
-        'session.list': { available: true }, 'session.kill': { available: true, limits: { modes: ['cancel', 'terminate'] } },
+        'session.list': { available: true }, 'session.kill': { available: true, limits: { modes: killModes } },
       },
     }],
   }
@@ -159,7 +164,7 @@ export class FakeRuntime implements ProductRuntime {
     const candidate = error as { code?: string; message?: string; name?: string } | undefined
     const message = candidate?.message ?? String(error)
     if (candidate?.name === 'AbortError' || candidate?.code === 'DC_CANCELLED') return { kind: 'cancelled', message, retryable: false }
-    if (candidate?.code === '23505') return { kind: 'constraint', message, driverCode: candidate.code, retryable: false }
+    if (candidate?.code === '23505') return { kind: 'constraint', message, driverCode: candidate.code, retryable: false, details: { constraint: 'items_pkey', table: 'items', column: 'id' } }
     if (candidate?.code === '233' || candidate?.code === '08006') return { kind: 'disconnect', message, driverCode: candidate.code, retryable: false }
     if (candidate?.code === '42601') return { kind: 'syntax', message, driverCode: candidate.code, retryable: false }
     if (candidate?.code === '42P01') return { kind: 'not-found', message, driverCode: candidate.code, retryable: false }
@@ -259,6 +264,7 @@ export class FakeSession implements DriverSession {
     }
     this.edit = {
       build: async (build: EditBuildRequest): Promise<EditPlan> => buildFakeEdit(build, this.dialect),
+      ...(behavior.noBuildBatch === true ? {} : { buildBatch: async (requests: readonly EditBuildRequest[]): Promise<EditPlan> => buildBatchInsert(requests, this.dialect) }),
     }
     this.sessions = {
       list: async () => [...(behavior.serverSessions ?? [
@@ -283,7 +289,7 @@ export class FakeSession implements DriverSession {
       'transaction.managed': { state: 'supported' as const, limits: { isolations: ['read-committed'], savepoints: false, readOnlyBegin: false } },
       'catalog.browse': { state: 'supported' as const }, 'catalog.ddl': { state: 'supported' as const }, 'catalog.search': { state: 'supported' as const },
       'planner.estimated': { state: 'supported' as const }, 'planner.analyze': { state: 'supported' as const }, 'data.edit': { state: 'supported' as const },
-      'session.list': { state: 'supported' as const }, 'session.kill': { state: 'supported' as const, limits: { modes: ['cancel', 'terminate'] } },
+      'session.list': { state: 'supported' as const }, 'session.kill': { state: 'supported' as const, limits: { modes: [...(this.behavior.killModes ?? ['cancel', 'terminate' as const])] } },
     }
     return { serverVersion: '1.0.0', features, facts: { readOnlyEnforcement: 'policy-only', stringEscapes: 'standard' } }
   }
@@ -307,9 +313,10 @@ export class FakeSession implements DriverSession {
       }
     }
     const upper = sql.toUpperCase()
-    if (upper.startsWith('CALL MULTI')) {
+    if (upper.startsWith('CALL MULTI') || upper.includes('MULTISETS')) {
       // Two result sets from one statement, both revealed by `execute`: the first is complete, the
-      // cursor sits on the second and continues through plain `fetch()`.
+      // cursor sits on the second and continues through plain `fetch()`. `SELECT … MULTISETS` is the
+      // read-statement spelling an export can run.
       const columns: ColumnMetadata[] = [{ name: 'a', ordinal: 0, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false }]
       const second: ColumnMetadata[] = [{ name: 'm', ordinal: 0, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false }]
       this.#chain = []
@@ -334,6 +341,19 @@ export class FakeSession implements DriverSession {
       return { results: [{ kind: 'rows', columns, rows: [[this.value(0)]], hasMore: request.continuable, commandTag: 'CALL', warnings: [] }] }
     }
     if (upper.startsWith('SELECT')) {
+      if (sql.includes('CELLS') && !sql.includes('LONGCELL')) {
+        // Export fixtures: a repeated column name, a JSON document with a big integer, a formula-like
+        // text (`-5` on the second row is a plain number and must stay unguarded) and a NULL.
+        const column = (name: string, ordinal: number, nativeType: string, logicalType: LogicalType, nullable = true): ColumnMetadata =>
+          ({ name, ordinal, nativeType, logicalType, nullable, editable: false, generated: false, identity: false })
+        const columns = [column('id', 0, 'INTEGER', 'integer', false), column('id', 1, 'INTEGER', 'integer', false), column('doc', 2, 'JSONB', 'json'), column('note', 3, 'TEXT', 'text'), column('flag', 4, 'BOOLEAN', 'bool')]
+        const row = (index: number): CellValue[] => [
+          { kind: 'int64', value: String(index) }, { kind: 'int64', value: String(index * 10) },
+          { kind: 'json', raw: `{"big":12345678901234567890,"i":${String(index)}}` },
+          { kind: 'text', value: index % 2 === 0 ? '=SUM(A1:A9)' : '-5' }, { kind: 'null' },
+        ]
+        return { results: [{ kind: 'rows', columns, rows: [row(1), row(2)], hasMore: false, commandTag: 'SELECT 2', warnings: [] }] }
+      }
       if (sql.includes('LONGCELL')) {
         const columns: ColumnMetadata[] = [{ name: 'body', ordinal: 0, nativeType: 'TEXT', logicalType: 'text', nullable: true, editable: false, generated: false, identity: false }]
         return { results: [{ kind: 'rows', columns, rows: [[{ kind: 'text', value: 'x'.repeat(5_000) }]], hasMore: false, commandTag: 'SELECT', warnings: [] }] }

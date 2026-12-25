@@ -50,12 +50,27 @@ export class SessionAdminService {
     })
   }
 
-  /** Kill one other server session. The current workbench connection is always refused, even if a driver would allow it. */
+  /**
+   * Kill one other server session: `cancel` stops its running statement, `terminate` ends it. The
+   * current workbench connection is always refused, even if a driver would allow it, and a mode
+   * the product does not declare in its `session.kill` limits is refused as `feature-unavailable`
+   * before a session opens rather than surfacing the driver's own unsupported fault.
+   */
   async killServerSession(request: ServerSessionKillRequest): Promise<void> {
     const definition = await this.#resolver.resolve(request.target)
     const capabilities = await this.#capabilities.get(definition)
     this.#capabilities.assertSupported(capabilities, FEATURE_SLICES.sessions.kill)
     if (definition.scope.access === 'read-only') throw new DomainError('database/permission-denied', 'This connection is read-only; it cannot end server sessions.')
+    const mode = request.mode ?? 'terminate'
+    const feature = capabilities.features[FEATURE_SLICES.sessions.kill]
+    const limits = feature?.state === 'supported' ? feature.limits : undefined
+    const declared = typeof limits === 'object' && limits !== null && !Array.isArray(limits) ? (limits as { modes?: unknown }).modes : undefined
+    const modes = Array.isArray(declared) ? declared.filter((entry): entry is string => typeof entry === 'string') : undefined
+    if (modes !== undefined && !modes.includes(mode)) {
+      throw new DomainError('database/feature-unavailable', `This product cannot ${mode === 'cancel' ? 'cancel the running statement of a session' : 'end a server session'}; it offers: ${modes.join(', ') || 'none'}.`, {
+        featureId: FEATURE_SLICES.sessions.kill, reason: 'unsupported',
+      })
+    }
     // Killing a session is an administration write, so it never borrows the warm browse pin.
     await this.#connections.withSession(
       definition, 'browse', { kind: 'user', id: 'server-sessions' },
@@ -66,7 +81,7 @@ export class SessionAdminService {
         if (sessions.some((candidate) => String(candidate.id) === String(request.sessionId) && candidate.self === true)) {
           throw new DomainError('database/permission-denied', 'The current workbench session cannot end itself.')
         }
-        await this.#timed((signal) => facet.kill(request.sessionId, { mode: request.mode ?? 'terminate' }, signal))
+        await this.#timed((signal) => facet.kill(request.sessionId, { mode }, signal))
       },
     )
   }

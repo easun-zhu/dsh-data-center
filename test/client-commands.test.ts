@@ -116,23 +116,32 @@ test('table-edit commands cancel a load run when the view aborts', async () => {
 })
 
 test('catalog/binding/history commands map remote results for views', async () => {
+  const catalogRequests: unknown[] = []
   const catalog = createCatalogCommands({
     api: {
       getDdl: async () => ({ ddl: 'CREATE TABLE x' }),
-      listRoutines: async () => ({ items: [{ namespace: ['main'], name: 'p', kind: 'procedure' }] }),
+      listRoutines: async () => ({ items: [{ namespace: ['main'], name: 'p', kind: 'procedure' }, { namespace: ['main'], name: 'pkg', kind: 'package', hasBody: true }] }),
       getRoutineSource: async (_req: never) => ({ ref: { namespace: ['main'], name: 'p' }, source: 'BEGIN END' }),
-      searchObjects: async () => ({ items: [{ name: 'items', kind: 'table' }], maybeMore: true }),
+      searchObjects: async (request: unknown) => { catalogRequests.push(['search', request]); return { items: [{ name: 'items', kind: 'table' }], maybeMore: true } },
       listServerSessions: async () => ({ items: [{ id: 1, self: true }] }),
-      killServerSession: async () => undefined,
+      killServerSession: async (request: unknown) => { catalogRequests.push(['kill', request]) },
     } as never,
   })
   const target = { connectionId: 'c-1' } as never
   assert.equal(await catalog.getDdl(target, { namespace: ['main'], name: 'x' }), 'CREATE TABLE x')
-  assert.deepEqual(await catalog.listRoutines(target), [{ namespace: ['main'], name: 'p', kind: 'procedure' }])
+  assert.deepEqual(await catalog.listRoutines(target), [{ namespace: ['main'], name: 'p', kind: 'procedure' }, { namespace: ['main'], name: 'pkg', kind: 'package', hasBody: true }])
   assert.equal((await catalog.getRoutineSource(target, { namespace: ['main'], name: 'p' })).source, 'BEGIN END')
   assert.deepEqual(await catalog.searchObjects(target, 'item', 10), { items: [{ name: 'items', kind: 'table' }], maybeMore: true })
+  await catalog.searchObjects(target, 'item', 10, ['table', 'sequence'])
   assert.deepEqual(await catalog.listServerSessions(target), [{ id: 1, self: true }])
   await catalog.killServerSession(target, 2)
+  await catalog.killServerSession(target, 3, 'cancel')
+  assert.deepEqual(catalogRequests, [
+    ['search', { target, text: 'item', limit: 10 }],
+    ['search', { target, text: 'item', limit: 10, kinds: ['table', 'sequence'] }],
+    ['kill', { target, sessionId: 2 }],
+    ['kill', { target, sessionId: 3, mode: 'cancel' }],
+  ], 'kinds and mode travel only when given')
 
   const bound: string[] = []
   const bindings = createBindingCommands({

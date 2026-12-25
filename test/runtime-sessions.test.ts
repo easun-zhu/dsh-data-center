@@ -25,7 +25,30 @@ test('v2 session administration: list server sessions, refuse self-kill, kill an
     assert.deepEqual(env.driver.runtime.killedSessionIds, [42])
     await env.kernel.sessionAdmin.killServerSession({ target, sessionId: '42' })
     assert.deepEqual(env.driver.runtime.killedSessionIds, [42, '42'])
+    await env.kernel.sessionAdmin.killServerSession({ target, sessionId: 7, mode: 'cancel' })
+    assert.deepEqual(env.driver.runtime.opened.flatMap((session) => session.killedModes), ['terminate', 'terminate', 'cancel'], 'the default mode is terminate; cancel stops only the statement')
     assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
+  } finally {
+    await env.close()
+  }
+})
+
+test('a kill mode the product does not declare in session.kill limits is feature-unavailable before any session opens', async () => {
+  const env = await createTestKernel({ behavior: { killModes: ['terminate'] } })
+  try {
+    const saved = await env.kernel.connectionService.save({
+      name: '仅断开', driverId: 'fake', productId: 'fake', options: {}, readOnly: false, secrets: {},
+    })
+    const target = { connectionId: saved.id, expectedRevision: saved.revision }
+    await assert.rejects(() => env.kernel.sessionAdmin.killServerSession({ target, sessionId: 42, mode: 'cancel' }), (error: unknown) => {
+      const failure = error as { code?: string; message?: string; details?: { featureId?: string; reason?: string } }
+      return failure.code === 'database/feature-unavailable' && failure.details?.featureId === 'session.kill' && failure.details.reason === 'unsupported'
+        && /cannot cancel the running statement/.test(failure.message ?? '')
+    })
+    assert.equal(env.driver.runtime.opened.some((session) => session.killed.length > 0 || session.killedModes.length > 0), false,
+      'the refusal comes from the manifest limits: no session is asked to kill anything (the capability probe may still have opened one)')
+    await env.kernel.sessionAdmin.killServerSession({ target, sessionId: 42 })
+    assert.deepEqual(env.driver.runtime.killedSessionIds, [42])
   } finally {
     await env.close()
   }

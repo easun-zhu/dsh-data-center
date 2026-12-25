@@ -15,7 +15,7 @@ const taskViewRawSchema = z.object({
   artifacts: z.array(taskArtifactRawSchema),
 })
 export const taskViewSchema = taskViewRawSchema as unknown as z.ZodType<T.TaskView>
-export const persistedTaskRecordSchema = taskViewSchema.and(z.object({ schemaVersion: z.literal(1) })) as unknown as z.ZodType<T.PersistedTaskRecord>
+export const persistedTaskRecordSchema = taskViewSchema.and(z.object({ schemaVersion: z.literal(2) })) as unknown as z.ZodType<T.PersistedTaskRecord>
 const taskEventBase = { seq: z.number().int().positive(), taskId: z.string(), at: z.number(), traceId: z.string() }
 export const taskEventSchema = z.union([
   z.object({ ...taskEventBase, type: z.literal('task/state'), state: z.string(), message: z.string(), progress: z.number() }),

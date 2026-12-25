@@ -51,7 +51,12 @@ export interface CatalogStore {
   snapshotErrorOf(target: TargetRequest): UiError | undefined
   snapshotLoading(target: TargetRequest): boolean
   namespaces(target: TargetRequest): Promise<readonly string[]>
-  objects(target: TargetRequest, namespace: string): Promise<CatalogObjects>
+  /**
+   * Objects of one namespace; `kinds` (manifest `ObjectKind`s such as `table`, `sequence`,
+   * `trigger`) filters server-side and keys the cache entry, so a filtered and an unfiltered list
+   * of the same namespace never share an entry.
+   */
+  objects(target: TargetRequest, namespace: string, kinds?: readonly string[]): Promise<CatalogObjects>
   describe(target: TargetRequest, ref: ObjectRef): Promise<CatalogDescription>
   completion(target: TargetRequest): Promise<CompletionSchema>
   /** Drops every cached entry and snapshot error of a connection (after disconnect, deletion or an explicit refresh); cached snapshots stay. */
@@ -180,9 +185,12 @@ export function createCatalogStore(deps: CatalogStoreDependencies): CatalogStore
     const snapshot = await ensureSnapshot(target)
     return cached(snapshot, 'namespaces', '', async () => (await deps.api.listNamespaces({ target })).items)
   }
-  const objects = async (target: TargetRequest, namespace: string): Promise<CatalogObjects> => {
+  const objects = async (target: TargetRequest, namespace: string, kinds?: readonly string[]): Promise<CatalogObjects> => {
     const snapshot = await ensureSnapshot(target)
-    return cached(snapshot, 'objects', namespace, () => deps.api.listObjects({ target, namespace: namespace === '' ? [] : [namespace], limit: 5000 }))
+    const filter = kinds === undefined || kinds.length === 0 ? undefined : [...kinds].sort()
+    return cached(snapshot, 'objects', filter === undefined ? namespace : `${namespace}|${filter.join(',')}`, () => deps.api.listObjects({
+      target, namespace: namespace === '' ? [] : [namespace], limit: 5000, ...(filter === undefined ? {} : { kinds: filter }),
+    }))
   }
   const describe = async (target: TargetRequest, ref: ObjectRef): Promise<CatalogDescription> => {
     const snapshot = await ensureSnapshot(target)

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createPreferencesStore } from '../packages/data-center/src/client/store/preferencesStore.ts'
-import type { PreferencesView, RuntimeLimitsView } from '../packages/data-center/src/shared/types.ts'
+import type { PreferencesView, RuntimeLimitsPatch, RuntimeLimitsView } from '../packages/data-center/src/shared/types.ts'
 
 const RUNTIME: RuntimeLimitsView = {
   limits: { 'query.statementTimeoutMs': 60_000, 'query.runTimeoutMs': 300_000 },
@@ -13,7 +13,7 @@ const RUNTIME: RuntimeLimitsView = {
 }
 
 function harness(options: { loaded?: boolean; reject?: Error } = {}) {
-  const calls: Array<Record<string, number>> = []
+  const calls: RuntimeLimitsPatch[] = []
   const localWorkspace = { schemaVersion: 1, tabs: [], activeTabId: null }
   const prefs = { preferences: {}, runtime: RUNTIME, workspace: { schemaVersion: 1, tabs: [], activeTabId: 'stale' } } as unknown as PreferencesView
   const api = {
@@ -21,10 +21,12 @@ function harness(options: { loaded?: boolean; reject?: Error } = {}) {
     aiPolicy: async () => { throw new Error('not used') },
     savePreferences: async () => prefs,
     updateAiPolicy: async () => { throw new Error('not used') },
-    updateRuntimeLimits: async (patch: Record<string, number>): Promise<RuntimeLimitsView> => {
+    updateRuntimeLimits: async (patch: RuntimeLimitsPatch): Promise<RuntimeLimitsView> => {
       calls.push(patch)
       if (options.reject !== undefined) throw options.reject
-      return { ...RUNTIME, limits: { ...RUNTIME.limits, ...patch } }
+      const numeric: Record<string, number> = {}
+      for (const [key, value] of Object.entries(patch)) if (typeof value === 'number') numeric[key] = value
+      return { ...RUNTIME, limits: { ...RUNTIME.limits, ...numeric } }
     },
     clearHistory: async () => undefined,
   }

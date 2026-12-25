@@ -4,6 +4,11 @@
  * CSV carries a UTF-8 BOM and CRLF line endings (what makes Excel on Windows read it as UTF-8);
  * INSERT renders values through the product dialect's own `literal`, never through a core template.
  * Markdown / HTML / XML write the same tables the old in-page exporters did, one row at a time.
+ *
+ * Column names that repeat (`SELECT a.id, b.id`) are made unique per file (`id`, `id_2`, …) so
+ * headers and JSON keys never collapse. JSON cells are embedded as the server's own text — never
+ * parsed and re-serialized, so a big integer stays exact. CSV guards against spreadsheet formula
+ * injection and may spell NULL cells as a configured text.
  */
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
 import { clipboardValue, parseJsonCell } from '@dsh-data-center/driver-sdk/cells'
@@ -32,6 +37,13 @@ export interface ExportWriterOptions {
   readonly statement?: string
   /** Export time for the HTML caption (tests pass a fixed clock). */
   readonly now?: Date
+  /**
+   * Prefix text a spreadsheet would evaluate as a formula (`=`, `+`, `-`, `@`, tab, CR) with `'`.
+   * Defaults to the deployment default (on); numbers are never touched.
+   */
+  readonly csvFormulaGuard?: boolean
+  /** Text written for a NULL cell in CSV / Markdown; empty (the default) keeps an empty cell. */
+  readonly csvNullText?: string
 }
 
 export interface ExportWriter {
@@ -46,37 +58,42 @@ export interface ExportWriter {
 }
 
 export const DEFAULT_ROWS_PER_INSERT = 100
+export const DEFAULT_CSV_FORMULA_GUARD = true
+export const DEFAULT_CSV_NULL_TEXT = ''
 
 export function createExportWriter(format: ExportFormat, source: ExportWriterDialect | (() => ExportWriterDialect), options: ExportWriterOptions = {}): ExportWriter {
   const d = (): ExportWriterDialect => typeof source === 'function' ? source() : source
+  const names = namer()
+  const nullText = options.csvNullText ?? DEFAULT_CSV_NULL_TEXT
+  const formulaGuard = options.csvFormulaGuard ?? DEFAULT_CSV_FORMULA_GUARD
   switch (format) {
     case 'csv':
       return {
         format, extension: 'csv', mime: 'text/csv;charset=utf-8',
-        head: (columns) => `\uFEFF${columns.map((column) => csvCell(column.name)).join(',')}\r\n`,
-        row: (row) => `${row.map((cell) => csvCell(clipboardValue(cell))).join(',')}\r\n`,
+        head: (columns) => `\uFEFF${names(columns).map(csvCell).join(',')}\r\n`,
+        row: (row, columns) => `${names(columns).map((_name, index) => csvCell(csvText(cellAt(row, index), nullText, formulaGuard))).join(',')}\r\n`,
         tail: () => '',
       }
     case 'jsonl':
       return {
         format, extension: 'jsonl', mime: 'application/x-ndjson;charset=utf-8',
         head: () => '',
-        row: (row, columns) => `${JSON.stringify(objectOf(row, columns))}\n`,
+        row: (row, columns) => `{${jsonEntries(row, columns, names(columns)).join(',')}}\n`,
         tail: () => '',
       }
     case 'json':
       return {
         format, extension: 'json', mime: 'application/json;charset=utf-8',
         head: () => '[\n',
-        // An array of objects, each pretty-printed and indented one level, like the client's JSON export.
-        row: (row, columns, rowIndex) => `${rowIndex > 0 ? ',\n' : ''}${JSON.stringify(objectOf(row, columns), null, 2).split('\n').map((line) => `  ${line}`).join('\n')}`,
+        // An array of plain objects, one entry per line and indented one level, like the client's JSON export.
+        row: (row, columns, rowIndex) => `${rowIndex > 0 ? ',\n' : ''}  {\n${jsonEntries(row, columns, names(columns), ': ').map((entry) => `    ${entry}`).join(',\n')}\n  }`,
         tail: () => '\n]\n',
       }
     case 'markdown':
       return {
         format, extension: 'md', mime: 'text/markdown;charset=utf-8',
-        head: (columns) => `| ${columns.map((column) => mdCell(column.name)).join(' | ')} |\n| ${columns.map(() => '---').join(' | ')} |\n`,
-        row: (row, columns) => `| ${columns.map((_column, index) => mdCell(clipboardValue(cellAt(row, index)))).join(' | ')} |\n`,
+        head: (columns) => `| ${names(columns).map(mdCell).join(' | ')} |\n| ${columns.map(() => '---').join(' | ')} |\n`,
+        row: (row, columns) => `| ${columns.map((_column, index) => mdCell(csvText(cellAt(row, index), nullText, false))).join(' | ')} |\n`,
         tail: () => '',
       }
     case 'html': {
@@ -122,12 +139,12 @@ export function createExportWriter(format: ExportFormat, source: ExportWriterDia
           const insertTarget = targetSql()
           const dialect = d()
           const inStatement = rowIndex % rowsPerStatement
-          const prefix = inStatement === 0 ? `${insertTarget} (${columns.map((column) => dialect.quoteIdentifier(column.name)).join(', ')}) VALUES\n` : ',\n'
+          const prefix = inStatement === 0 ? `${insertTarget} (${names(columns).map((name) => dialect.quoteIdentifier(name)).join(', ')}) VALUES\n` : ',\n'
           const values = row.map((cell, index) => {
             if (cell.kind === 'null') return 'NULL'
             const rendered = dialect.literal(cell, columns[index])
             if (rendered === undefined) {
-              const name = columns[index]?.name ?? `#${String(index)}`
+              const name = names(columns)[index] ?? `#${String(index)}`
               unrenderable.set(name, (unrenderable.get(name) ?? 0) + 1)
               return 'NULL'
             }
@@ -148,18 +165,85 @@ export function createExportWriter(format: ExportFormat, source: ExportWriterDia
   }
 }
 
-function objectOf(row: readonly CellValue[], columns: readonly ColumnMetadata[]): Record<string, CellValue> {
-  const object: Record<string, CellValue> = {}
-  row.forEach((cell, index) => { object[columns[index]?.name ?? `column_${index + 1}`] = cell })
-  return object
-}
-
 const NULL_CELL: CellValue = { kind: 'null' }
 /** A short row (fewer cells than columns) reads its missing cells as NULL, like the grid does. */
 function cellAt(row: readonly CellValue[], index: number): CellValue { return row[index] ?? NULL_CELL }
 
+/**
+ * Export column names: a name that repeats gets `_2`, `_3`, … (never colliding with a later
+ * column's own name), so JSON object keys, CSV / Markdown headers and INSERT column lists stay unique.
+ */
+export function exportColumnNames(columns: readonly ColumnMetadata[]): string[] {
+  const used = new Set<string>()
+  return columns.map((column) => {
+    if (!used.has(column.name)) { used.add(column.name); return column.name }
+    let suffix = 2
+    while (used.has(`${column.name}_${suffix}`)) suffix += 1
+    const name = `${column.name}_${suffix}`
+    used.add(name)
+    return name
+  })
+}
+
+/** The names of one columns array, computed once per stream (the sink hands over the same array for every batch). */
+function namer(): (columns: readonly ColumnMetadata[]) => string[] {
+  let cached: { readonly columns: readonly ColumnMetadata[]; readonly names: string[] } | undefined
+  return (columns) => {
+    if (cached?.columns !== columns) cached = { columns, names: exportColumnNames(columns) }
+    return cached.names
+  }
+}
+
+/** The server's JSON text when it is a complete JSON value (embedded verbatim, never re-serialized); the text itself otherwise. */
+function jsonFragment(raw: string): string {
+  if (raw.trim() !== '') {
+    try { JSON.parse(raw); return raw } catch { /* not JSON: keep it as a string */ }
+  }
+  return JSON.stringify(raw)
+}
+
+/** One cell as JSON text: plain values (SDK `cellToPlainJson` semantics: int64 / decimal stay strings, bytes are base64, specials are their names). */
+function jsonText(cell: CellValue): string {
+  switch (cell.kind) {
+    case 'null': return 'null'
+    case 'bool': return cell.value ? 'true' : 'false'
+    case 'float-special': case 'int64': case 'decimal': case 'text': case 'temporal': return JSON.stringify(cell.value)
+    case 'number': return JSON.stringify(cell.value)
+    case 'bytes': return JSON.stringify(clipboardValue(cell))
+    case 'json': return jsonFragment(cell.raw)
+    case 'array': return `[${cell.value.map(jsonText).join(',')}]`
+    case 'opaque': return JSON.stringify(cell.display)
+  }
+}
+
+function jsonEntries(row: readonly CellValue[], columns: readonly ColumnMetadata[], names: readonly string[], separator = ':'): string[] {
+  return columns.map((_column, index) => `${JSON.stringify(names[index] ?? `column_${String(index + 1)}`)}${separator}${jsonText(cellAt(row, index))}`)
+}
+
 function csvCell(value: string): string {
   return /[",\r\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value
+}
+
+const NUMERIC_CELL_KINDS: ReadonlySet<string> = new Set(['number', 'int64', 'decimal', 'float-special'])
+const PLAIN_NUMBER = /^[+-](?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
+
+/**
+ * True when a spreadsheet would evaluate `text` as a formula: it starts with `=`, `@`, a tab or a
+ * carriage return, or with `+` / `-` followed by anything that is not a plain number (`-1+1`,
+ * `-SUM(A1)`, `+cmd`).
+ */
+function formulaLike(text: string): boolean {
+  const head = text.charAt(0)
+  if (head === '=' || head === '@' || head === '\t' || head === '\r') return true
+  if (head !== '+' && head !== '-') return false
+  return !PLAIN_NUMBER.test(text)
+}
+
+/** The text of one CSV / Markdown cell: the configured NULL text, the cell's clipboard text, or that text guarded with a leading `'`. */
+function csvText(cell: CellValue, nullText: string, guard: boolean): string {
+  if (cell.kind === 'null') return nullText
+  const text = clipboardValue(cell)
+  return guard && !NUMERIC_CELL_KINDS.has(cell.kind) && formulaLike(text) ? `'${text}` : text
 }
 
 function mdCell(text: string): string { return text.replaceAll('|', '\\|').replace(/\r?\n/g, '<br>') }
@@ -187,7 +271,7 @@ function statementLine(statement: string | undefined): string {
   return first.length > 120 ? `${first.slice(0, 119)}…` : first
 }
 
-/** A JSON cell as a value for JSON-family exports: parsed when the text is valid, kept as text otherwise. */
+/** A JSON cell as a value for HTML / XML table cells: parsed when the text is valid, kept as text otherwise. */
 function jsonValue(cell: CellValue): unknown {
   switch (cell.kind) {
     case 'null': return null

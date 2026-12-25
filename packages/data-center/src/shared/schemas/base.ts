@@ -10,6 +10,11 @@ import { ERROR_CODES } from '../error-codes.ts'
 import type * as T from '../types.ts'
 
 export const recordString = z.record(z.string(), z.string())
+/** The structured server facts a driver failure may carry; kept verbatim for the Client's error card. */
+export const driverErrorDetailsSchema = z.object({
+  constraint: z.string().optional(), table: z.string().optional(), column: z.string().optional(),
+  hint: z.string().optional(), position: z.number().int().positive().optional(),
+})
 
 /** Actor vocabulary shared by runs, transactions, tasks and bindings. */
 export const actorSchema = z.discriminatedUnion('kind', [
@@ -20,11 +25,16 @@ export const actorSchema = z.discriminatedUnion('kind', [
 ])
 export const failureSchema = z.object({
   code: z.enum(ERROR_CODES), message: z.string(), kind: z.enum(DRIVER_ERROR_KINDS).optional(), driverCode: z.string().optional(),
-  sqlState: z.string().optional(), retryable: z.boolean().optional(),
+  sqlState: z.string().optional(), retryable: z.boolean().optional(), details: driverErrorDetailsSchema.optional(),
 }) as unknown as z.ZodType<T.RunFailure>
 export const truncatedReason = z.enum(['row-limit', 'byte-limit', 'total-bytes', 'statement-limit', 'not-continuable', 'projection'])
-export const runtimeLimitsViewSchema = z.object({ limits: z.record(z.string(), z.number()), ranges: z.record(z.string(), z.object({ min: z.number(), max: z.number(), defaultValue: z.number() })), source: z.literal('config') })
-export const runtimeLimitsPatchSchema = z.record(z.string(), z.number()) as unknown as z.ZodType<T.RuntimeLimitsPatch>
+/** Non-numeric deployment settings: `group.field` → the boolean / short text in effect. */
+export const runtimeSettingValueSchema = z.union([z.boolean(), z.string().max(64)])
+export const runtimeLimitsViewSchema = z.object({
+  limits: z.record(z.string(), z.number()), ranges: z.record(z.string(), z.object({ min: z.number(), max: z.number(), defaultValue: z.number() })),
+  settings: z.record(z.string(), runtimeSettingValueSchema).optional(), source: z.literal('config'),
+})
+export const runtimeLimitsPatchSchema = z.record(z.string(), z.union([z.number(), runtimeSettingValueSchema])) as unknown as z.ZodType<T.RuntimeLimitsPatch>
 
 /* connections */
 const connectionColorSchema = z.enum(['business', 'success', 'warn', 'error', 'neutral'])
@@ -71,6 +81,8 @@ export const connectionTestResultSchema = z.object({
   probeMs: z.number(),
 }) as unknown as z.ZodType<T.ConnectionTestResult>
 const localizedText = localizedTextSchema
+/** Where a pack was loaded from; only packs imported through `loadExternalDriver` carry one. */
+export const driverPackSourceSchema = z.object({ kind: z.literal('node-pack'), path: z.string().min(1) })
 export const driverCatalogViewSchema = z.object({
   apiVersion: z.literal(3),
   packs: z.array(z.object({ id: z.string(), version: z.string(), label: localizedText, products: z.array(z.object({
@@ -79,7 +91,7 @@ export const driverCatalogViewSchema = z.object({
       fields: z.array(z.unknown()), secretSlots: z.array(z.unknown()), authoring: z.unknown(), features: z.record(z.string(), z.unknown()),
       defaultOptions: jsonObjectSchema.optional(),
     }).passthrough(),
-  })) })),
+  })), source: driverPackSourceSchema.optional() })),
 }) as unknown as z.ZodType<T.DriverCatalogView>
 export const connectionsExportSchema = z.object({
   format: z.literal('dsh-data-center/connections'), version: z.literal(3), exportedAt: z.number(),
@@ -89,6 +101,9 @@ export const connectionsExportSchema = z.object({
   })),
 }) as unknown as z.ZodType<T.ConnectionsExport>
 export const connectionsImportOptionsSchema = z.object({ overwrite: z.boolean().optional() }) as unknown as z.ZodType<T.ConnectionsImportOptions>
+/** `path` must be absolute (checked on the Host, where the platform's path rules are known). */
+export const loadExternalDriverRequestSchema = z.object({ path: z.string().min(1).max(4_096) }) as unknown as z.ZodType<T.LoadExternalDriverRequest>
+export const unloadExternalDriverRequestSchema = z.object({ driverId: z.string().min(1) }) as unknown as z.ZodType<T.UnloadExternalDriverRequest>
 export const connectionsImportResultSchema = z.object({
   imported: z.array(connectionViewSchema),
   skipped: z.array(z.object({

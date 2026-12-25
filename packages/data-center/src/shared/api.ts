@@ -23,6 +23,14 @@ export { ERROR_CODES, type ErrorCode } from './error-codes.ts'
 export interface ApiFunctions {
   bootstrap(): Promise<T.BootstrapView>
   listDrivers(): Promise<T.DriverCatalogView>
+  /**
+    * Imports a `node-pack` DriverPack from an absolute directory (`package.json` entry exporting
+    * `contribution`), validates its manifest and registers it. The pack's module-level code runs
+    * on import; the Client is responsible for the owner's trust decision before calling this.
+    */
+  loadExternalDriver(req: T.LoadExternalDriverRequest): Promise<T.DriverCatalogView>
+  /** Unregisters a pack loaded through `loadExternalDriver`, evicting its sessions first. */
+  unloadExternalDriver(req: T.UnloadExternalDriverRequest): Promise<T.DriverCatalogView>
   listConnections(): Promise<readonly T.ConnectionView[]>
   listConnectionSessions(): Promise<readonly T.ConnectionSessionView[]>
   connectConnection(connectionId: T.ConnectionRecord['id'], expectedRevision: number | undefined): Promise<T.ConnectionSessionView>
@@ -139,6 +147,8 @@ const afterSeqSchema = () => z.number().int().nonnegative()
 export const ROUTES = [
   { key: 'bootstrap', method: 'bootstrap', params: [], result: s.bootstrapViewSchema },
   { key: 'listDrivers', method: 'listDrivers', params: [], result: s.driverCatalogViewSchema },
+  { key: 'loadExternalDriver', method: 'loadExternalDriver', audit: 'driver.load', params: [{ name: 'req', schema: s.loadExternalDriverRequestSchema }], result: s.driverCatalogViewSchema },
+  { key: 'unloadExternalDriver', method: 'unloadExternalDriver', audit: 'driver.unload', params: [{ name: 'req', schema: s.unloadExternalDriverRequestSchema }], result: s.driverCatalogViewSchema },
   { key: 'listConnections', method: 'listConnections', params: [], result: z.array(s.connectionViewSchema) },
   { key: 'listConnectionSessions', method: 'listConnectionSessions', params: [], result: z.array(s.connectionSessionViewSchema) },
   { key: 'connectConnection', method: 'connectConnection', params: [{ name: 'connectionId', schema: idSchema() }, { name: 'expectedRevision', schema: z.number().int().nonnegative().optional() }], result: s.connectionSessionViewSchema },

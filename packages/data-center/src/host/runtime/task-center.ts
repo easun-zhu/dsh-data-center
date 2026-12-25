@@ -166,7 +166,7 @@ export class TaskCenter implements TaskRuntimePort {
     }
     const entry = this.#newEntry(view)
     // Do not expose an uncommitted task in memory: a failed initial write must be a clean rejection.
-    await this.#repo.put({ schemaVersion: 1, ...view })
+    await this.#repo.put({ schemaVersion: 2, ...view })
     this.#tasks.set(id, entry)
     this.#plans.set(id, plan)
     this.#counters.created += 1
@@ -225,11 +225,14 @@ export class TaskCenter implements TaskRuntimePort {
     // Literal rendering depends on session state (sql_mode, NLS), so the writer takes the dialect of
     // the run's own session; the supervisor hands it over through the sink before the first batch.
     let boundDialect: DialectRuntime | undefined
+    let resultSets = 1
+    const exportSettings = this.#config().exports
     const writer = createExportWriter(plan.format, () => {
       if (boundDialect === undefined) throw new DomainError('database/internal', 'The export sink was not bound to a session dialect.')
       return boundDialect
     }, {
       ...(plan.table === undefined ? {} : { table: plan.table }), ...(plan.rowsPerInsert === undefined ? {} : { rowsPerInsert: plan.rowsPerInsert }), statement: plan.sql,
+      csvFormulaGuard: exportSettings.csvFormulaGuard, csvNullText: exportSettings.csvNullText,
     })
     const safeName = sanitizeFilename(plan.filename ?? `export-${entry.view.id}.${writer.extension}`)
     const taskId = entry.view.id
@@ -247,6 +250,7 @@ export class TaskCenter implements TaskRuntimePort {
       const sink = {
         kind: 'stream' as const,
         bind: (context: { readonly dialect: DialectRuntime }): void => { boundDialect = context.dialect },
+        resultSets: (count: number): void => { resultSets = count },
         write: async (rows: readonly (readonly CellValue[])[], columns: readonly ColumnMetadata[]): Promise<boolean> => {
           if (!headerWritten) { await write(writer.head(columns)); headerWritten = true }
           let wrote = 0
@@ -288,7 +292,8 @@ export class TaskCenter implements TaskRuntimePort {
         output = undefined
         this.#update(entry, { artifacts: [artifact], counters: { rows: rowsWritten, bytes: artifact.bytes }, progress: 1 })
         this.#emit(entry, { type: 'task/artifact', artifact })
-        this.#update(entry, { message: `Exported ${rowsWritten} rows` })
+        // Only the first result set of a multi-result statement is written; the task says so.
+        this.#update(entry, { message: resultSets > 1 ? `Exported ${rowsWritten} rows (the statement returned ${resultSets} result sets; only the first was exported)` : `Exported ${rowsWritten} rows` })
       }
     } catch (error) {
       const cancelled = error instanceof TaskCancelled || entry.view.state === 'stopping'
@@ -324,7 +329,7 @@ export class TaskCenter implements TaskRuntimePort {
   /** Called by TerminalProcessor after a task terminal is durable in the control outbox. */
   async applyTerminal(task: TaskView): Promise<void> {
     if (!isTerminal(task.state)) throw new DomainError('database/internal', `Task "${task.id}" is not terminal.`, { taskId: task.id })
-    const snapshot: PersistedTaskRecord = { schemaVersion: 1, ...task }
+    const snapshot: PersistedTaskRecord = { schemaVersion: 2, ...task }
     const entry = this.#tasks.get(task.id)
     if (entry === undefined) {
       await this.#repo.put(snapshot)
@@ -357,7 +362,7 @@ export class TaskCenter implements TaskRuntimePort {
   }
 
   #persist(entry: TaskEntry): Promise<void> {
-    const snapshot: PersistedTaskRecord = { schemaVersion: 1, ...entry.view }
+    const snapshot: PersistedTaskRecord = { schemaVersion: 2, ...entry.view }
     entry.persist = entry.persist.catch(() => undefined).then(() => this.#repo.put(snapshot))
     return entry.persist
   }
