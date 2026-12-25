@@ -1,21 +1,29 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { validateManifest, type ContinueRequest, type DriverContribution, type EditBuildRequest, type StatementOutcome } from '@dsh-data-center/driver-sdk/runtime'
-import { runContractSuite } from '@dsh-data-center/driver-sdk/contract'
-import { cellValueSchema, columnsOf, driverId, productId, scan, type CellValue, type ColumnMetadata, type ObjectDescription, type ProductManifest, type ResultSet } from '@dsh-data-center/driver-sdk/wire'
+import { checkErrorSamples, checkLexicalSamples, runContractSuite } from '@dsh-data-center/driver-sdk/contract'
+import { cellValueSchema, driverId, productId, scan, type CellValue, type ColumnMetadata, type ObjectDescription, type ProductManifest, type ResultSet } from '@dsh-data-center/driver-sdk/wire'
 import { oracleManifest } from '../../packages/driver-oracle/src/manifest.ts'
 import { apply, contribution, inject, name } from '../../packages/driver-oracle/src/index.ts'
 import { createOracleRuntime } from '../../packages/driver-oracle/src/runtime.ts'
-import { classifyOracleError, fault, isDriverError } from '../../packages/driver-oracle/src/errors.ts'
-import { oracleComparable, oracleDialect } from '../../packages/driver-oracle/src/dialect.ts'
-import { oracleValueCodec, logicalTypeForNativeType } from '../../packages/driver-oracle/src/values.ts'
-import { OracleSession, type OracleSessionEnvironment } from '../../packages/driver-oracle/src/session.ts'
-import { foldIndexes } from '../../packages/driver-oracle/src/catalog.ts'
+import { applyCurrentSchema } from '../../packages/driver-oracle/src/runtime.ts'
+import { classifyOracleError, constraintTable, fault, isDriverError, isUnknownIdentifierError, isUnknownStatementError, kindForOracleNumber, rememberConstraintTable } from '../../packages/driver-oracle/src/errors.ts'
+import { oracleComparable, oracleDialect, oracleEditFacet, oracleIntervalSqlLiteral, oracleTimestampLiteral } from '../../packages/driver-oracle/src/dialect.ts'
+import { intervalText, oracleIntervalLiteral, oracleValueCodec, logicalTypeForNativeType, temporalFromDate } from '../../packages/driver-oracle/src/values.ts'
+import { OracleSession, isolationOfSetTransaction, type OracleSessionEnvironment } from '../../packages/driver-oracle/src/session.ts'
+import { compileTargetOf, compileDiagnostics, compileErrorsSql } from '../../packages/driver-oracle/src/compile.ts'
+import { currentSchemaStatement, upperCasedSchema } from '../../packages/driver-oracle/src/schema.ts'
+import {
+  createSessionsFacet, foldChecks, foldForeignKeys, foldIndexes, foldPartition, foldSignatures, foldTriggers, kindOfObjectType,
+  parseRoutineName, resolveSynonym, ROWID_COLUMN, type OracleQueryContext,
+} from '../../packages/driver-oracle/src/catalog.ts'
+import { ambiguousPlanObjects, normalizeOraclePlan, planTimeMs } from '../../packages/driver-oracle/src/planner.ts'
 import { ORACLE_PROFILES, profileOf } from '../../packages/driver-oracle/src/profile.ts'
 import { readOracleConfig } from '../../packages/driver-oracle/src/config.ts'
 import { ACTUAL_PLAN_ROW_CAP, actualPlanStatement } from '../../packages/driver-oracle/src/planner.ts'
 import { oracle } from '../../packages/driver-oracle/src/oracledb.ts'
-import type { OraConnection, OraExecuteOptions, OraResult, OraResultSet } from '../../packages/driver-oracle/src/oracledb-types.ts'
+import { isOraLob, type OraConnection, type OraExecuteOptions, type OraLob, type OraResult, type OraResultSet } from '../../packages/driver-oracle/src/oracledb-types.ts'
+import { errorSamples, lexicalSamples, njsError, oraError } from './oracle-samples.ts'
 
 const text = (value: string): CellValue => ({ kind: 'text', value })
 const int64 = (value: string): CellValue => ({ kind: 'int64', value })
@@ -33,14 +41,15 @@ test('manifest: first-party Oracle DriverPack with both products', () => {
     assert.deepEqual(product.features['query.cancel']?.limits, { mode: 'protocol' })
     assert.deepEqual(product.features['result.continue']?.limits, { mode: 'cursor' })
     assert.deepEqual(product.features['transaction.managed'], {
-      available: true, limits: { isolations: ['read-committed', 'serializable'], savepoints: false, readOnlyBegin: false },
+      available: true, limits: { isolations: ['read-committed', 'serializable'], savepoints: true, readOnlyBegin: true },
     })
     assert.deepEqual(product.features['session.kill'], { available: true, limits: { modes: ['terminate'] } })
+    assert.deepEqual(product.features['catalog.routines'], { available: true, limits: { kinds: ['procedure', 'function', 'package', 'package-body'] } })
+    assert.deepEqual(product.features['data.edit'], { available: true, limits: { rowidAliases: ['ROWID'] } })
     assert.equal(product.features['catalog.browse']?.available, true)
-    assert.equal(product.features['data.edit']?.available, true)
     assert.equal(product.features['planner.analyze']?.available, true)
-    // Features without a declared `limits` are unlimited; the three above are the only limited ones.
-    for (const id of ['query.execute', 'catalog.browse', 'catalog.ddl', 'catalog.routines', 'catalog.search', 'session.list', 'data.edit', 'planner.estimated', 'planner.analyze']) {
+    // Features without a declared `limits` are unlimited.
+    for (const id of ['query.execute', 'catalog.browse', 'catalog.ddl', 'catalog.search', 'session.list', 'planner.estimated', 'planner.analyze']) {
       assert.equal(product.features[id]?.limits, undefined, `${product.id}/${id}`)
     }
     assert.deepEqual(product.namespaces, [{ key: 'schema', label: { zh: '模式', en: '模式' } }])
@@ -62,7 +71,7 @@ test('manifest: first-party Oracle DriverPack with both products', () => {
     assert.equal(a.stringQuote, "'")
     assert.equal(a.stringEscape, 'standard')
     assert.deepEqual(a.extraStringQuotes, [])
-    assert.deepEqual(a.escapeStringPrefixes, [], 'Oracle has no E\'\' strings; q\'\' literals are covered by supportsQQuote')
+    assert.deepEqual(a.escapeStringPrefixes, [], "Oracle has no E'' strings; q'' literals are covered by supportsQQuote")
     assert.equal(a.editorLanguageId, 'oracle')
     assert.equal(a.supportsDollarQuote, false)
     assert.equal(a.supportsQQuote, true)
@@ -79,9 +88,8 @@ test('manifest: first-party Oracle DriverPack with both products', () => {
     assert.deepEqual(a.implicitCommitKeywords, ['CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'GRANT', 'REVOKE', 'COMMENT', 'RENAME', 'PURGE', 'AUDIT', 'NOAUDIT', 'ANALYZE'])
     assert.deepEqual(a.literals, {
       booleanLiteral: 'keywords', bytesLiteral: { kind: 'function', name: 'HEXTORAW' }, arrayLiteral: 'json-text',
-      timestampLiteral: 'typed', timestamptzLiteral: 'typed', intervalLiteral: 'iso-8601', jsonLiteral: 'text',
+      timestampLiteral: 'typed', timestamptzLiteral: 'typed', intervalLiteral: 'unit-text', jsonLiteral: 'text',
     })
-    // Every lexical pattern compiles and the keywords are upper-case, as the Client assumes.
     for (const pattern of [...a.lockingReadPatterns, ...a.writingReadPatterns]) assert.doesNotThrow(() => new RegExp(pattern, 'i'))
     for (const keyword of a.keywords) assert.equal(keyword, keyword.toUpperCase())
     assert.equal(a.statementCategories.SELECT, 'read')
@@ -141,11 +149,22 @@ test('connection validation rejects protocol injection and accepts defaults', ()
   assert.deepEqual(readOracleConfig({ host: 'obproxy', user: 'scott@tenant#cluster', service: 'XEPDB1' }).issues, [])
 })
 
-test('value codec keeps NUMBER precision and typed temporal/binary values', () => {
+test('module fetch settings: exact NUMBER text and JSON text; no STRING fetch for timestamps (Date#toString() loses microseconds)', () => {
+  // DATE / TIMESTAMP are deliberately absent: node-oracledb Thin turns them into `Date#toString()` text.
+  const names = oracle.fetchAsString.map((entry) => (typeof entry === 'object' && entry !== null ? String((entry as { name?: unknown }).name) : String(entry)))
+  assert.ok(names.includes('DB_TYPE_NUMBER'), names.join(','))
+  assert.ok(names.includes('DB_TYPE_JSON'), names.join(','))
+  assert.ok(!names.some((entry) => /TIMESTAMP|DATE/.test(entry)), names.join(','))
+  assert.deepEqual(oracle.fetchAsBuffer, [], 'BLOBs are decided per execute (buffer, or a Lob under a cell limit)')
+})
+
+test('value codec keeps NUMBER precision, IEEE specials from Oracle text, typed temporal / binary / JSON values and intervals', () => {
   const codec = oracleValueCodec
   const big = '123456789012345678901234567890.123456789'
   assert.deepEqual(codec.decode(big, { nativeType: 'NUMBER', logicalType: 'decimal' }), { kind: 'decimal', value: big })
   assert.deepEqual(codec.decode('42', { nativeType: 'NUMBER(10)', logicalType: 'decimal' }), { kind: 'decimal', value: '42', scale: 0 })
+  assert.deepEqual(codec.decode('.5', { nativeType: 'NUMBER', logicalType: 'decimal' }), { kind: 'decimal', value: '.5' }, 'the server text `.5` passes the decimal grammar')
+  assert.deepEqual(codec.decode('-.5', { nativeType: 'NUMBER', logicalType: 'decimal' }), { kind: 'decimal', value: '-.5' })
   assert.deepEqual(codec.decode('42', { nativeType: 'NUMBER', logicalType: 'integer' }), { kind: 'int64', value: '42' })
   assert.deepEqual(codec.decode(null, { nativeType: 'NUMBER', logicalType: 'decimal' }), { kind: 'null' })
   assert.deepEqual(codec.decode(undefined, { nativeType: 'VARCHAR2', logicalType: 'text' }), { kind: 'null' })
@@ -153,52 +172,134 @@ test('value codec keeps NUMBER precision and typed temporal/binary values', () =
   assert.deepEqual(codec.decode('hex:abcd', { nativeType: 'CLOB', logicalType: 'text' }), { kind: 'text', value: 'hex:abcd' })
   assert.deepEqual(codec.decode(Buffer.from([0, 1, 254]), { nativeType: 'BLOB', logicalType: 'bytes' }), { kind: 'bytes', base64: 'AAH+', length: 3 })
   assert.deepEqual(codec.decode('0x1234', { nativeType: 'BLOB', logicalType: 'bytes' }), { kind: 'opaque', typeName: 'BLOB', display: '0x1234' })
+  // Text paths (when a server hands timestamps as text): ISO-like text keeps the server's digits.
   const ts = '2026-12-21 19:52:05.123456'
   assert.deepEqual(codec.decode(ts, { nativeType: 'TIMESTAMP(6)', logicalType: 'timestamp' }), { kind: 'temporal', subtype: 'timestamp', value: ts, precision: 6 })
   const tstz = '2026-12-21 19:52:05.123456 +08:00'
   assert.deepEqual(codec.decode(tstz, { nativeType: 'TIMESTAMP(6) WITH TIME ZONE', logicalType: 'timestamptz' }), { kind: 'temporal', subtype: 'timestamptz', value: tstz, precision: 6 })
+  assert.deepEqual(codec.decode('2026-12-21', { nativeType: 'DATE', logicalType: 'date' }), { kind: 'temporal', subtype: 'date', value: '2026-12-21' })
+  assert.deepEqual(codec.decode('gibberish', { nativeType: 'TIMESTAMP(6)', logicalType: 'timestamp' }), { kind: 'opaque', typeName: 'TIMESTAMP(6)', display: 'gibberish' })
+  // The JS Date path: milliseconds, wall clock for DATE / TIMESTAMP, local offset for TIMESTAMP WITH TIME ZONE.
   const date = new Date(2026, 11, 21, 19, 52, 5, 123)
   assert.deepEqual(codec.decode(date, { nativeType: 'DATE', logicalType: 'timestamp' }), { kind: 'temporal', subtype: 'timestamp', value: '2026-12-21 19:52:05.123', precision: 3 })
+  assert.deepEqual(codec.decode(new Date(2024, 0, 1, 12, 34, 56, 789), { nativeType: 'TIMESTAMP(6)', logicalType: 'timestamp' }), { kind: 'temporal', subtype: 'timestamp', value: '2024-01-01 12:34:56.789', precision: 3 })
+  const offset = `${date.getTimezoneOffset() <= 0 ? '+' : '-'}${String(Math.floor(Math.abs(date.getTimezoneOffset()) / 60)).padStart(2, '0')}:${String(Math.abs(date.getTimezoneOffset()) % 60).padStart(2, '0')}`
+  assert.deepEqual(codec.decode(date, { nativeType: 'TIMESTAMP(6) WITH TIME ZONE', logicalType: 'timestamptz' }), { kind: 'temporal', subtype: 'timestamptz', value: `2026-12-21 19:52:05.123 ${offset}`, precision: 3 })
+  assert.deepEqual(codec.decode(new Date(2024, 0, 1, 0, 0, 0, 0), { nativeType: 'DATE', logicalType: 'timestamp' }), { kind: 'temporal', subtype: 'timestamp', value: '2024-01-01 00:00:00' })
+  // Intervals: node-oracledb's IntervalDS / IntervalYM objects become PostgreSQL text.
+  assert.deepEqual(codec.decode({ days: 1, hours: 2, minutes: 3, seconds: 4, fseconds: 500000000 }, { nativeType: 'INTERVAL DAY TO SECOND', logicalType: 'interval' }), { kind: 'temporal', subtype: 'interval', value: '1 day 02:03:04.5' })
+  assert.deepEqual(codec.decode({ years: 1, months: 6 }, { nativeType: 'INTERVAL YEAR TO MONTH', logicalType: 'interval' }), { kind: 'temporal', subtype: 'interval', value: '1 year 6 mons' })
+  assert.deepEqual(codec.decode('1 day 02:03:04', { nativeType: 'INTERVAL DAY TO SECOND', logicalType: 'interval' }), { kind: 'temporal', subtype: 'interval', value: '1 day 02:03:04' })
   // A JSON cell carries the server's own text (a large integer stays exact) for the Client to parse lazily.
   const bigJson = '123456789012345678901234567890'
   assert.deepEqual(codec.decode(bigJson, { nativeType: 'JSON', logicalType: 'json' }), { kind: 'json', raw: bigJson })
   assert.deepEqual(codec.decode('{"a":1}', { nativeType: 'JSON', logicalType: 'json' }), { kind: 'json', raw: '{"a":1}' })
   assert.deepEqual(scan(cellValueSchema, codec.decode('{"a":1}', { nativeType: 'JSON', logicalType: 'json' })), { ok: true, value: { kind: 'json', raw: '{"a":1}' } })
-  // A value node-oracledb already parsed (no fetchAsString for DB_TYPE_JSON) is re-serialised to text.
   assert.deepEqual(codec.decode({ a: 1, b: [true, null] }, { nativeType: 'JSON', logicalType: 'json' }), { kind: 'json', raw: '{"a":1,"b":[true,null]}' })
   assert.equal(codec.decode('not json', { nativeType: 'JSON', logicalType: 'json' }).kind, 'opaque')
-  // The IEEE specials of BINARY_FLOAT / BINARY_DOUBLE are `float-special` cells, never an opaque guess.
+  // IEEE specials of BINARY_FLOAT / BINARY_DOUBLE: JS numbers, or Oracle's text under the STRING fetch.
   assert.deepEqual(codec.decode(Number.NaN, { nativeType: 'BINARY_DOUBLE', logicalType: 'number' }), { kind: 'float-special', value: 'NaN' })
   assert.deepEqual(codec.decode(Number.POSITIVE_INFINITY, { nativeType: 'BINARY_DOUBLE', logicalType: 'number' }), { kind: 'float-special', value: 'Infinity' })
   assert.deepEqual(codec.decode(-Number.POSITIVE_INFINITY, { nativeType: 'BINARY_DOUBLE', logicalType: 'number' }), { kind: 'float-special', value: '-Infinity' })
   assert.deepEqual(codec.decode(1.5, { nativeType: 'BINARY_DOUBLE', logicalType: 'number' }), { kind: 'number', value: 1.5 })
+  assert.deepEqual(codec.decode('NaN', { nativeType: 'BINARY_DOUBLE', logicalType: 'number' }), { kind: 'float-special', value: 'NaN' })
+  assert.deepEqual(codec.decode('Infinity', { nativeType: 'BINARY_FLOAT', logicalType: 'number' }), { kind: 'float-special', value: 'Infinity' })
+  assert.deepEqual(codec.decode('-Infinity', { nativeType: 'BINARY_DOUBLE', logicalType: 'number' }), { kind: 'float-special', value: '-Infinity' })
+  assert.deepEqual(codec.decode('1.5', { nativeType: 'BINARY_DOUBLE', logicalType: 'number' }), { kind: 'number', value: 1.5 })
   assert.equal(codec.decode('abc', { nativeType: 'BINARY_DOUBLE', logicalType: 'number' }).kind, 'opaque')
+  // 23ai BOOLEAN: node-oracledb returns JS booleans; 1 / 0 and 'true' / 'false' text are accepted too.
+  assert.deepEqual(codec.decode(true, { nativeType: 'BOOLEAN', logicalType: 'bool' }), { kind: 'bool', value: true })
+  assert.deepEqual(codec.decode(0, { nativeType: 'BOOLEAN', logicalType: 'bool' }), { kind: 'bool', value: false })
   assert.equal(codec.decode({ unsupported: true }, { nativeType: 'XMLTYPE', logicalType: 'unknown' }).kind, 'opaque')
+  assert.equal((codec.decode({ unsupported: true }, { nativeType: 'XMLTYPE', logicalType: 'unknown' }) as { reason?: string }).reason, 'unsupported-type')
   assert.equal(codec.decode('not-a-number', { nativeType: 'NUMBER', logicalType: 'decimal' }).kind, 'opaque')
   assert.equal(logicalTypeForNativeType('NUMBER(10,2)'), 'decimal')
+  assert.equal(logicalTypeForNativeType('FLOAT(50)'), 'decimal', 'Oracle FLOAT is NUMBER-based and arrives as exact text')
+  assert.equal(logicalTypeForNativeType('BINARY_DOUBLE'), 'number')
   assert.equal(logicalTypeForNativeType('TIMESTAMP(6) WITH TIME ZONE'), 'timestamptz')
+  assert.equal(logicalTypeForNativeType('TIMESTAMP(6) WITH LOCAL TIME ZONE'), 'timestamptz')
+  assert.equal(logicalTypeForNativeType('INTERVAL YEAR TO MONTH'), 'interval')
   assert.equal(logicalTypeForNativeType('BLOB'), 'bytes')
   assert.equal(logicalTypeForNativeType('VARCHAR2(100)'), 'text')
+  assert.equal(logicalTypeForNativeType('BOOLEAN'), 'bool')
   assert.equal(logicalTypeForNativeType('SDO_GEOMETRY'), 'unknown')
 })
 
-test('value codec encodes canonical cells for oracledb binds', () => {
+test('interval text: PostgreSQL spellings from IntervalDS / IntervalYM, including negatives and fractions', () => {
+  assert.equal(intervalText({ days: 0, hours: 0, minutes: 1, seconds: 0, fseconds: 0 }), '00:01:00')
+  assert.equal(intervalText({ days: 0, hours: -3, minutes: 0, seconds: 0, fseconds: 0 }), '-03:00:00')
+  assert.equal(intervalText({ days: -1, hours: -2, minutes: -3, seconds: -4, fseconds: 0 }), '-1 day 02:03:04')
+  assert.equal(intervalText({ days: 0, hours: 0, minutes: 0, seconds: 59, fseconds: 999999000 }), '00:00:59.999999')
+  assert.equal(intervalText({ days: 2, hours: 0, minutes: 0, seconds: 0, fseconds: 0 }), '2 days 00:00:00')
+  assert.equal(intervalText({ years: 1, months: 0 }), '1 year')
+  assert.equal(intervalText({ years: 0, months: 6 }), '6 mons')
+  assert.equal(intervalText({ years: -1, months: -6 }), '-1 year 6 mons')
+  assert.equal(intervalText({ years: 0, months: 0 }), '0 years')
+  assert.equal(intervalText('1 day'), undefined)
+  assert.equal(oracleIntervalLiteral('1 day 02:03:04'), '1 02:03:04')
+  assert.equal(oracleIntervalLiteral('-03:00:00'), '-0 03:00:00')
+  assert.equal(oracleIntervalLiteral('1 year 6 mons'), '1-6')
+  assert.equal(oracleIntervalLiteral('00:00:59.5'), '0 00:00:59.5')
+  assert.equal(oracleIntervalLiteral('garbage'), undefined)
+})
+
+test('value codec truncates cells at maxCellBytes and encodes canonical cells for oracledb binds', () => {
   const codec = oracleValueCodec
+  const limits = { maxCellBytes: 5 }
+  assert.deepEqual(codec.decode('abcdefghij', { nativeType: 'VARCHAR2(100)', logicalType: 'text' }, limits), { kind: 'text', value: 'abcde', truncated: true })
+  assert.deepEqual(codec.decode('hello', { nativeType: 'VARCHAR2(100)', logicalType: 'text' }, limits), { kind: 'text', value: 'hello' })
+  // A multi-byte character is never split: 'ééé' is 6 bytes; a 5-byte bound keeps two of them.
+  assert.deepEqual(codec.decode('ééé', { nativeType: 'VARCHAR2(100)', logicalType: 'text' }, limits), { kind: 'text', value: 'éé', truncated: true })
+  assert.deepEqual(codec.decode(Buffer.from([1, 2, 3, 4, 5, 6]), { nativeType: 'BLOB', logicalType: 'bytes' }, limits), { kind: 'bytes', base64: 'AQIDBAU=', length: 5, truncated: true })
+  // A cell the driver cut while reading a Lob is marked without cutting twice.
+  assert.deepEqual(codec.decode('abc', { nativeType: 'CLOB', logicalType: 'text' }, { maxCellBytes: 10, truncated: true }), { kind: 'text', value: 'abc', truncated: true })
+  assert.deepEqual(codec.decode(Buffer.from([1, 2]), { nativeType: 'BLOB', logicalType: 'bytes' }, { truncated: true }), { kind: 'bytes', base64: 'AQI=', length: 2, truncated: true })
+
   assert.equal(codec.encode({ kind: 'null' }), null)
   assert.equal(codec.encode({ kind: 'bool', value: true }), 1)
   assert.equal(codec.encode({ kind: 'bool', value: false }), 0)
   assert.equal(codec.encode({ kind: 'number', value: 1.5 }), 1.5)
+  assert.equal(codec.encode({ kind: 'float-special', value: 'NaN' }), 'NaN', 'Oracle reads the float8 spellings as text input')
   assert.equal(codec.encode(int64('9007199254740993')), '9007199254740993')
   assert.equal(codec.encode(dec('123456789012345678901234567890.123456789')), '123456789012345678901234567890.123456789')
+  assert.equal(codec.encode(dec('.5')), '.5')
   assert.equal(codec.encode(text('hello')), 'hello')
   assert.deepEqual(codec.encode({ kind: 'bytes', base64: 'AQID', length: 3 }), Buffer.from([1, 2, 3]))
   assert.equal(codec.encode({ kind: 'temporal', subtype: 'timestamp', value: '2026-12-21 19:52:05' }), '2026-12-21 19:52:05')
+  assert.equal(codec.encode({ kind: 'temporal', subtype: 'timestamptz', value: '2026-12-21 19:52:05 +08:00' }), '2026-12-21 19:52:05 +08:00', 'matches NLS_TIMESTAMP_TZ_FORMAT')
+  assert.equal(codec.encode({ kind: 'temporal', subtype: 'interval', value: '1 day 02:03:04' }), '1 02:03:04', "INTERVAL '1 02:03:04' DAY TO SECOND text")
+  assert.equal(codec.encode({ kind: 'temporal', subtype: 'interval', value: '1 year 6 mons' }), '1-6', "INTERVAL '1-6' YEAR TO MONTH text")
   assert.equal(codec.encode({ kind: 'json', raw: '{"a":1}' }), '{"a":1}')
   assert.throws(() => codec.encode({ kind: 'array', value: [] }), (error: unknown) => isDriverError(error) && error.kind === 'unsupported')
   assert.throws(() => codec.encode({ kind: 'opaque', typeName: 'XMLTYPE', display: '<x/>' }), (error: unknown) => isDriverError(error))
 })
 
-test('dialect: identifiers, placeholders, safe previews and pagination', () => {
+test('column metadata: unscaled NUMBER never gets a precision; VARCHAR2 / RAW lengths and TIMESTAMP precision come from the driver metadata', async () => {
+  const { columnMetadataFromOracleMeta } = await import('../../packages/driver-oracle/src/values.ts')
+  // node-oracledb reports an unscaled NUMBER as precision 0 / scale -127 and FLOAT as NUMBER(p,-127).
+  const plain = columnMetadataFromOracleMeta({ name: 'N', dbTypeName: 'NUMBER', precision: 0, scale: -127, nullable: true }, 0)
+  assert.equal(plain.nativeType, 'NUMBER')
+  assert.equal(plain.precision, undefined)
+  assert.equal(plain.scale, undefined)
+  const scaled = columnMetadataFromOracleMeta({ name: 'N2', dbTypeName: 'NUMBER', precision: 10, scale: 2, nullable: true }, 1)
+  assert.deepEqual([scaled.nativeType, scaled.precision, scaled.scale, scaled.logicalType], ['NUMBER(10,2)', 10, 2, 'decimal'])
+  const integer = columnMetadataFromOracleMeta({ name: 'NI', dbTypeName: 'NUMBER', precision: 10, scale: 0, nullable: false }, 2)
+  assert.deepEqual([integer.nativeType, integer.scale, integer.nullable], ['NUMBER(10)', 0, false])
+  const varchar = columnMetadataFromOracleMeta({ name: 'V', dbTypeName: 'VARCHAR2', byteSize: 4000, nullable: true }, 3)
+  assert.deepEqual([varchar.nativeType, varchar.length, varchar.logicalType], ['VARCHAR2', 4000, 'text'])
+  const raw = columnMetadataFromOracleMeta({ name: 'R', dbTypeName: 'RAW', byteSize: 16 }, 4)
+  assert.equal(raw.length, 16)
+  const ts = columnMetadataFromOracleMeta({ name: 'TS', dbTypeName: 'TIMESTAMP', precision: 6 }, 5)
+  assert.deepEqual([ts.nativeType, ts.precision, ts.logicalType], ['TIMESTAMP', 6, 'timestamp'])
+  const tstz = columnMetadataFromOracleMeta({ name: 'TSTZ', dbTypeName: 'TIMESTAMP WITH TIME ZONE', precision: 6 }, 6)
+  assert.equal(tstz.logicalType, 'timestamptz')
+  const bool = columnMetadataFromOracleMeta({ name: 'B', dbTypeName: 'BOOLEAN' }, 7)
+  assert.equal(bool.logicalType, 'bool')
+  const unknown = columnMetadataFromOracleMeta({ name: 'X', dbTypeName: 'DB_TYPE_XMLTYPE' }, 8)
+  assert.equal(unknown.nativeType, 'XMLTYPE')
+})
+
+test('dialect: identifiers, placeholders, typed timestamp / interval literals and pagination', () => {
   assert.equal(oracleDialect.quoteIdentifier('Mixed"Name'), '"Mixed""Name"')
   assert.equal(oracleDialect.qualify({ namespace: ['APP'], name: 'ITEMS' }), '"APP"."ITEMS"')
   assert.equal(oracleDialect.qualify({ namespace: [], name: 'DUAL' }), '"DUAL"')
@@ -209,62 +310,75 @@ test('dialect: identifiers, placeholders, safe previews and pagination', () => {
   assert.equal(oracleDialect.literal({ kind: 'null' }), 'NULL')
   assert.equal(oracleDialect.literal({ kind: 'bool', value: true }), '1')
   assert.equal(oracleDialect.literal({ kind: 'number', value: 12.5 }), '12.5')
+  assert.equal(oracleDialect.literal({ kind: 'float-special', value: 'NaN' }), 'NaN')
   assert.equal(oracleDialect.literal(dec('-12345678901234567890.5')), '-12345678901234567890.5')
   assert.equal(oracleDialect.literal({ kind: 'bytes', base64: 'AQID', length: 3 }), "HEXTORAW('010203')")
+  assert.equal(oracleDialect.literal({ kind: 'bytes', base64: 'AQID', length: 3, truncated: true }), undefined, 'a cut value has no faithful literal')
+  assert.equal(oracleDialect.literal({ kind: 'text', value: 'abc', truncated: true }), undefined)
   assert.equal(oracleDialect.literal({ kind: 'temporal', subtype: 'date', value: '2026-12-21' }), "DATE '2026-12-21'")
   assert.equal(oracleDialect.literal({ kind: 'temporal', subtype: 'timestamp', value: '2026-12-21 19:52:05' }), "TIMESTAMP '2026-12-21 19:52:05'")
+  assert.equal(oracleDialect.literal({ kind: 'temporal', subtype: 'timestamp', value: '2026-12-21T19:52:05.123456' }), "TIMESTAMP '2026-12-21 19:52:05.123456'", "ISO `T` is spelled as Oracle's literal grammar reads it")
+  assert.equal(oracleDialect.literal({ kind: 'temporal', subtype: 'timestamptz', value: '2026-12-21 19:52:05 +08:00' }), "TIMESTAMP '2026-12-21 19:52:05 +08:00'")
+  assert.equal(oracleDialect.literal({ kind: 'temporal', subtype: 'timestamptz', value: '2026-12-21 11:52:05Z' }), "TIMESTAMP '2026-12-21 11:52:05 +00:00'")
+  assert.equal(oracleDialect.literal({ kind: 'temporal', subtype: 'timestamptz', value: '2026-12-21 19:52:05' }), "TIMESTAMP '2026-12-21 19:52:05'", 'no offset: the bare timestamp literal')
+  assert.equal(oracleDialect.literal({ kind: 'temporal', subtype: 'time', value: '12:34:56' }), "TIMESTAMP '1970-01-01 12:34:56'")
+  assert.equal(oracleDialect.literal({ kind: 'temporal', subtype: 'interval', value: '1 day 02:03:04' }), "INTERVAL '1 02:03:04' DAY TO SECOND")
+  assert.equal(oracleDialect.literal({ kind: 'temporal', subtype: 'interval', value: '-03:00:00' }), "INTERVAL '-0 03:00:00' DAY TO SECOND")
+  assert.equal(oracleDialect.literal({ kind: 'temporal', subtype: 'interval', value: '1 year 6 mons' }), "INTERVAL '1-6' YEAR TO MONTH")
+  assert.equal(oracleDialect.literal({ kind: 'temporal', subtype: 'interval', value: 'not an interval' }), undefined)
   assert.equal(oracleDialect.literal({ kind: 'json', raw: '{"note":"it\'s"}' }), "'{\"note\":\"it''s\"}'")
-  assert.equal(oracleDialect.literal({ kind: 'float-special', value: 'NaN' }), undefined)
   assert.equal(oracleDialect.literal({ kind: 'opaque', typeName: 'XMLTYPE', display: '<x/>' }), undefined)
-  assert.equal(oracleDialect.literal({ kind: 'float-special', value: '-Infinity' }), undefined)
   assert.equal(oracleDialect.paginateRead, undefined, 'Oracle continues with a real cursor and does not re-query by offset')
+  assert.equal(oracleTimestampLiteral('2024-01-01 12:00:00 +0800', true), "TIMESTAMP '2024-01-01 12:00:00 +08:00'")
+  assert.equal(oracleIntervalSqlLiteral('garbage'), undefined)
 })
 
-test('error classification maps Oracle numbers to SDK kinds', () => {
-  const make = (errorNum: number, message = `ORA-${String(errorNum).padStart(5, '0')}: message`) => ({ errorNum, code: `ORA-${String(errorNum).padStart(5, '0')}`, message })
-  assert.equal(classifyOracleError(make(1017)).kind, 'auth')
-  assert.equal(classifyOracleError(make(28001)).kind, 'auth')
-  assert.equal(classifyOracleError(make(942)).kind, 'permission')
-  assert.equal(classifyOracleError(make(1031)).kind, 'permission')
-  assert.equal(classifyOracleError(make(1039)).kind, 'permission')
-  for (const num of [1, 2290, 2291, 2292, 1400, 12899]) assert.equal(classifyOracleError(make(num)).kind, 'constraint')
-  assert.equal(classifyOracleError(make(1013)).kind, 'cancelled')
-  for (const num of [3113, 3114, 3135, 12170, 1012, 12541]) assert.equal(classifyOracleError(make(num)).kind, 'disconnect')
-  for (const num of [54, 60, 4021]) {
-    const classified = classifyOracleError(make(num))
-    assert.equal(classified.kind, 'transient')
-    assert.equal(classified.retryable, true)
-  }
-for (const num of [900, 905, 906, 933, 934]) assert.equal(classifyOracleError(make(num)).kind, 'syntax')
-for (const num of [904, 2289]) assert.equal(classifyOracleError(make(num)).kind, 'not-found', `ORA-${String(num).padStart(5, '0')} is a missing object, not a dead session`)
-  // NJS-123: node-oracledb broke the call because the connection's own call timeout (timeouts.statementMs) expired.
-  const callTimeout = classifyOracleError({ code: 'NJS-123', message: 'NJS-123: call timeout of 1000 ms exceeded' })
-  assert.equal(callTimeout.kind, 'timeout')
-  assert.equal(callTimeout.retryable, true)
+test('error classification maps Oracle numbers and NJS codes to SDK kinds (sample table)', () => {
+  assert.ok(errorSamples.length >= 25, `error samples: ${errorSamples.length}`)
+  assert.deepEqual(checkErrorSamples(classifyOracleError, errorSamples), [])
+  // Every coded failure has a class; the ranges fall back to the statement-level bucket.
+  for (const num of [900, 1722, 1858, 1861, 6550, 201, 4063, 4098, 1453, 1086, 25001]) assert.notEqual(kindForOracleNumber(num), 'unknown', `ORA-${num}`)
+  assert.equal(kindForOracleNumber(1013), 'cancelled')
+  assert.equal(kindForOracleNumber(60), 'transient')
+  assert.equal(kindForOracleNumber(54), 'transient')
+  assert.equal(kindForOracleNumber(942), 'not-found')
+  assert.equal(kindForOracleNumber(3113), 'disconnect')
+  assert.equal(classifyOracleError(njsError('NJS-123', 'NJS-123: call timeout of 1000 ms exceeded')).retryable, true)
   const unknown = classifyOracleError({ message: 'something odd' })
   assert.equal(unknown.kind, 'unknown')
   assert.equal(unknown.retryable, false)
-  assert.equal(classifyOracleError(make(1017)).retryable, false)
+  assert.equal(classifyOracleError(oraError(1017, 'ORA-01017')).retryable, false)
   const raised = fault('unsupported', 'DC-X', 'not implemented')
   assert.equal(classifyOracleError(raised).driverCode, 'DC-X')
   assert.equal(raised.retryable, false)
-  assert.equal(classifyOracleError({ message: "PLS-00201: identifier 'DBMS_METADATA' must be declared" }).kind, 'unsupported')
+  // The table the constraint belongs to is remembered while describing it; 23ai also names it for ORA-00001.
+  const classic = oraError(1, 'ORA-00001: unique constraint (DC.S5_PK) violated')
+  assert.equal(classifyOracleError(classic).details?.table, undefined)
+  rememberConstraintTable('S5_PK', 'S5_T')
+  rememberConstraintTable('S5_FK', 'S5_T')
+  assert.equal(constraintTable('s5_pk'), 'S5_T')
+  assert.equal(classifyOracleError(classic).details?.table, 'S5_T')
+  assert.equal(classifyOracleError(oraError(2291, 'ORA-02291: integrity constraint (DC.S5_FK) violated - parent key not found')).details?.table, 'S5_T')
+  assert.equal(classifyOracleError({ message: "PLS-00201: identifier 'DBMS_METADATA' must be declared" }).kind, 'data', 'a unit naming an unknown identifier is a compile error of the statement')
+  assert.equal(classifyOracleError(oraError(201, "PLS-00201: identifier 'X' must be declared", undefined, 'PLS-00201')).kind, 'data')
+  assert.equal(classifyOracleError(oraError(6550, 'ORA-06550: line 1, column 31:\nPLS-00201: identifier \'X\' must be declared', 70)).kind, 'data')
+  // The driver's own catalog / handshake fallbacks still recognise the missing identifier.
+  assert.equal(isUnknownIdentifierError(oraError(201, "PLS-00201: identifier 'DBMS_METADATA' must be declared", undefined, 'PLS-00201')), true)
+  assert.equal(isUnknownStatementError({ message: "PLS-00201: identifier 'DBMS_METADATA' must be declared" }), true)
 })
 
 const columns: readonly ColumnMetadata[] = [
   { name: 'ID', ordinal: 0, nativeType: 'NUMBER(10)', logicalType: 'decimal', nullable: false, editable: true, generated: false, identity: false },
   { name: 'NAME', ordinal: 1, nativeType: 'VARCHAR2(100)', logicalType: 'text', nullable: true, editable: true, generated: false, identity: false },
-  { name: 'CALC', ordinal: 2, nativeType: 'NUMBER', logicalType: 'decimal', nullable: true, editable: false, generated: true, identity: false },
+  { name: 'CALC', ordinal: 2, nativeType: 'NUMBER', logicalType: 'decimal', nullable: false, editable: false, generated: true, identity: false },
 ]
 const editBase: EditBuildRequest = {
   table: { namespace: ['APP'], name: 'ITEMS' }, operation: { kind: 'insert', values: {} }, columns,
   rowIdentity: { kind: 'primary-key', columns: ['ID'] },
 }
 
-test('edit facet builds parameterised INSERT/UPDATE/DELETE with safe previews', async () => {
-  const runtime = createOracleRuntime('oracle')
-  const facet = runtime ? (await import('../../packages/driver-oracle/src/dialect.ts')).oracleEditFacet : undefined
-  assert.ok(facet !== undefined)
+test('edit facet builds parameterised INSERT/UPDATE/DELETE with safe previews; ROWID keys bind as text', async () => {
+  const facet = oracleEditFacet
   const insert = await facet.build({ ...editBase, operation: { kind: 'insert', values: { ID: dec('7'), NAME: text("O'Reilly") } } })
   assert.equal(insert.statements.length, 1)
   assert.equal(insert.statements[0]?.sql, 'INSERT INTO "APP"."ITEMS" ("ID", "NAME") VALUES (:1, :2)')
@@ -279,6 +393,17 @@ test('edit facet builds parameterised INSERT/UPDATE/DELETE with safe previews', 
   assert.equal(del.statements[0]?.sql, 'DELETE FROM "APP"."ITEMS" WHERE "ID" = :1')
   assert.deepEqual(del.statements[0]?.params, [dec('7')])
   assert.equal(del.statements[0]?.preview, 'DELETE FROM "APP"."ITEMS" WHERE "ID" = 7')
+  // A heap table located by ROWID: the key is the pseudo-column and binds its text.
+  const heapColumns: ColumnMetadata[] = [
+    { name: 'NAME', ordinal: 0, nativeType: 'VARCHAR2(100)', logicalType: 'text', nullable: true, editable: true, generated: false, identity: false },
+    { name: ROWID_COLUMN, ordinal: 1, nativeType: 'ROWID', logicalType: 'text', nullable: false, editable: false, generated: true, identity: false },
+  ]
+  const byRowid = await facet.build({
+    table: { namespace: ['APP'], name: 'HEAP' }, columns: heapColumns, rowIdentity: { kind: 'rowid', columns: [ROWID_COLUMN] },
+    operation: { kind: 'update', key: { ROWID: text('AAASRyAAYAAAACeAAA') }, values: { NAME: text('moved') } },
+  })
+  assert.equal(byRowid.statements[0]?.sql, 'UPDATE "APP"."HEAP" SET "NAME" = :1 WHERE "ROWID" = :2')
+  assert.deepEqual(byRowid.statements[0]?.params, [text('moved'), text('AAASRyAAYAAAACeAAA')])
   // The unified edit rules: no identity → unsupported; generated or unknown columns and key drift → protocol faults.
   await assert.rejects(facet.build({ ...editBase, rowIdentity: { kind: 'none', columns: [] }, operation: { kind: 'delete', key: { ID: dec('7') } } }),
     (error: unknown) => isDriverError(error) && error.kind === 'unsupported')
@@ -293,22 +418,22 @@ test('edit facet builds parameterised INSERT/UPDATE/DELETE with safe previews', 
   assert.deepEqual(nullKey.statements[0]?.params, [])
 })
 
-test('oracle edit facet: optimistic concurrency skips values whose read representation is not round-trip safe', async () => {
+test('oracle edit facet: optimistic concurrency compares text, bool, exact numbers and RAW, never millisecond timestamps or LOBs', async () => {
   const oracleColumn = (nativeType: string, logicalType: ColumnMetadata['logicalType']): ColumnMetadata => ({
     name: 'COL', ordinal: 1, nativeType, logicalType, nullable: true, editable: true, generated: false, identity: false,
   })
   for (const [nativeType, logicalType] of [
     ['VARCHAR2(100)', 'text'], ['NVARCHAR2(100)', 'text'], ['CHAR(1)', 'text'], ['NCHAR(1)', 'text'], ['BOOLEAN', 'bool'],
+    ['NUMBER(10)', 'decimal'], ['NUMBER', 'decimal'], ['FLOAT(126)', 'decimal'], ['BINARY_FLOAT', 'number'], ['BINARY_DOUBLE', 'number'], ['RAW(16)', 'bytes'],
   ] as const) assert.equal(oracleComparable(oracleColumn(nativeType, logicalType)), true, nativeType)
   for (const [nativeType, logicalType] of [
-    ['NUMBER(10)', 'decimal'], ['NUMBER', 'decimal'], ['FLOAT(126)', 'number'], ['BINARY_FLOAT', 'number'], ['BINARY_DOUBLE', 'number'],
     ['TIMESTAMP(6)', 'timestamp'], ['TIMESTAMP(6) WITH TIME ZONE', 'timestamptz'], ['DATE', 'timestamp'],
-    ['INTERVAL DAY(2) TO SECOND(6)', 'interval'], ['RAW(16)', 'bytes'], ['LONG RAW', 'bytes'], ['LONG', 'text'],
-    ['CLOB', 'text'], ['NCLOB', 'text'], ['BLOB', 'bytes'], ['BFILE', 'unknown'], ['JSON', 'json'], ['XMLTYPE', 'unknown'],
+    ['INTERVAL DAY(2) TO SECOND(6)', 'interval'], ['LONG RAW', 'bytes'], ['LONG', 'text'], ['BLOB', 'bytes'],
+    ['CLOB', 'text'], ['NCLOB', 'text'], ['BFILE', 'unknown'], ['JSON', 'json'], ['XMLTYPE', 'unknown'],
     ['VARCHAR2(100)', 'unknown'], ['SDO_GEOMETRY', 'unknown'],
   ] as const) assert.equal(oracleComparable(oracleColumn(nativeType, logicalType)), false, nativeType)
 
-  const facet = (await import('../../packages/driver-oracle/src/dialect.ts')).oracleEditFacet
+  const facet = oracleEditFacet
   const expectedColumns: ColumnMetadata[] = [
     { name: 'ID', ordinal: 0, nativeType: 'NUMBER(10)', logicalType: 'decimal', nullable: false, editable: true, generated: false, identity: false },
     { name: 'NAME', ordinal: 1, nativeType: 'VARCHAR2(100)', logicalType: 'text', nullable: true, editable: true, generated: false, identity: false },
@@ -332,10 +457,10 @@ test('oracle edit facet: optimistic concurrency skips values whose read represen
   })
   assert.equal(
     plan.statements[0]?.sql,
-    'UPDATE "APP"."ITEMS" SET "NAME" = :1 WHERE "ID" = :2 AND "NAME" = :3 AND "FLAG" = :4',
-    'only text/bool expectations remain in the optimistic WHERE',
+    'UPDATE "APP"."ITEMS" SET "NAME" = :1 WHERE "ID" = :2 AND "NAME" = :3 AND "FLAG" = :4 AND "AMT" = :5 AND "BIN" = :6',
+    'text, bool, exact NUMBER text and RAW bytes compare; the millisecond timestamp, the CLOB and the JSON cell never widen the WHERE',
   )
-  assert.deepEqual(plan.statements[0]?.params.map((cell) => cell.kind), ['text', 'decimal', 'text', 'bool'])
+  assert.deepEqual(plan.statements[0]?.params.map((cell) => cell.kind), ['text', 'decimal', 'text', 'bool', 'decimal', 'bytes'])
 })
 
 class FakeResultSet implements OraResultSet {
@@ -350,6 +475,23 @@ class FakeResultSet implements OraResultSet {
     return this.#rows.splice(0, numRows)
   }
   async close(): Promise<void> { this.closeCalls += 1; this.closed = true }
+}
+
+/** A node-oracledb Lob locator: `getData(offset, amount)` slices, `length` is known up front. */
+class FakeLob implements OraLob {
+  readonly pieces: [number | undefined, number | undefined][] = []
+  closed = false
+  readonly data: string | Buffer
+  constructor(data: string | Buffer) { this.data = data }
+  get length(): number { return this.data.length }
+  async getData(offset?: number, amount?: number): Promise<string | Buffer> {
+    this.pieces.push([offset, amount])
+    if (this.closed) throw new Error('NJS-023: concurrent operations on a Lob are not allowed')
+    const start = (offset ?? 1) - 1
+    const slice = this.data.slice(start, amount === undefined ? undefined : start + amount)
+    return typeof this.data === 'string' ? slice : Buffer.from(slice as Buffer)
+  }
+  close(): void { this.closed = true }
 }
 
 type Handler = (sql: string, binds: readonly unknown[] | Record<string, unknown> | undefined, options: OraExecuteOptions | undefined) => OraResult | Promise<OraResult>
@@ -399,6 +541,7 @@ test('session: non-continuable reads are capped and DML reports affected rows', 
     assert.equal(options?.outFormat, oracle.OUT_FORMAT_ARRAY)
     assert.equal(options?.maxRows, 3)
     assert.equal(options?.resultSet, false)
+    assert.equal(typeof options?.fetchTypeHandler, 'function', 'every execute decides LOB representation per request')
     return { metaData: [{ name: 'ID', dbTypeName: 'NUMBER', nullable: false }, { name: 'NAME', dbTypeName: 'VARCHAR2' }], rows: [['1', 'a'], ['2', 'b'], ['3', 'c']] }
   }
   const session = new OracleSession(conn, baseEnv)
@@ -407,9 +550,7 @@ test('session: non-continuable reads are capped and DML reports affected rows', 
   assert.equal('continuation' in result, false, 'the v3 outcome has no continuation / affectedRows / hasMore top-level fields')
   const page = rowsOf(result)
   assert.equal(page.rows.length, 2)
-  // `hasMore` is a data fact: the page was cut at maxRows and the server still had a third row,
-  // even though a non-continuable read leaves no cursor with the continuation facet.
-  assert.equal(page.hasMore, true)
+  assert.equal(page.hasMore, true, 'the page was cut at maxRows and the server still had a third row')
   assert.equal(page.commandTag, 'SELECT')
   assert.deepEqual(page.warnings, [])
   assert.deepEqual(page.rows[0], [{ kind: 'decimal', value: '1' }, { kind: 'text', value: 'a' }])
@@ -417,13 +558,61 @@ test('session: non-continuable reads are capped and DML reports affected rows', 
   assert.equal(page.columns[1]?.logicalType, 'text')
   assert.equal(conn.calls[0]?.options?.fetchArraySize, 7)
   const dml = await session.execute(request({ sql: 'INSERT INTO items VALUES (1)', continuable: true }))
-  // A statement without columns is a status result with the synthesised tag and the server counter.
   assert.deepEqual(dml, { results: [{ kind: 'status', commandTag: 'INSERT', affectedRows: 3, warnings: [] }] })
   assert.equal(conn.calls[1]?.options?.resultSet, false)
   assert.equal(conn.calls[1]?.options?.autoCommit, true)
   await session.close()
   await session.close()
   assert.equal(conn.closes, 1)
+})
+
+test('session: LOBs arrive as strings / buffers without a limit and are read from Lob locators up to maxCellBytes with a limit', async () => {
+  const conn = new FakeConnection()
+  const meta = [{ name: 'C', dbTypeName: 'CLOB' }, { name: 'B', dbTypeName: 'BLOB' }]
+  // Without a limit the fetch handler asks for text / buffer: nothing is a Lob.
+  conn.handler = (_sql, _binds, options) => {
+    const handler = options?.fetchTypeHandler!
+    assert.equal(handler({ name: 'C', dbTypeName: 'CLOB', dbType: oracle.DB_TYPE_CLOB })?.type, oracle.STRING)
+    assert.equal(handler({ name: 'B', dbTypeName: 'BLOB', dbType: oracle.DB_TYPE_BLOB })?.type, oracle.BUFFER)
+    return { metaData: meta, rows: [['clob text', Buffer.from([1, 2, 3])]] }
+  }
+  const session = new OracleSession(conn, baseEnv)
+  const page = rowsOf(await session.execute(request({ sql: 'SELECT c, b FROM t' })))
+  assert.deepEqual(page.rows[0], [{ kind: 'text', value: 'clob text' }, { kind: 'bytes', base64: 'AQID', length: 3 }])
+  // With a limit the handler keeps the Lob so only `maxCellBytes` of it are read.
+  conn.handler = (_sql, _binds, options) => {
+    const handler = options?.fetchTypeHandler!
+    assert.equal(handler({ name: 'C', dbTypeName: 'CLOB', dbType: oracle.DB_TYPE_CLOB }), undefined)
+    assert.equal(handler({ name: 'B', dbTypeName: 'BLOB', dbType: oracle.DB_TYPE_BLOB }), undefined)
+    return { metaData: meta, rows: [[new FakeLob('abcdefghij'), new FakeLob(Buffer.from([1, 2, 3, 4, 5, 6, 7]))], [new FakeLob('ok'), new FakeLob(Buffer.from([9]))]] }
+  }
+  const limited = rowsOf(await session.execute(request({ sql: 'SELECT c, b FROM t', maxCellBytes: 5 })))
+  assert.deepEqual(limited.rows[0], [{ kind: 'text', value: 'abcde', truncated: true }, { kind: 'bytes', base64: 'AQIDBAU=', length: 5, truncated: true }])
+  assert.deepEqual(limited.rows[1], [{ kind: 'text', value: 'ok' }, { kind: 'bytes', base64: 'CQ==', length: 1 }])
+  assert.equal(isOraLob(limited.rows[0]![0]), false)
+  await session.close()
+})
+
+test('session: LOB locators of a cursor page are read once, when the page arrives', async () => {
+  const conn = new FakeConnection()
+  const lobs = [new FakeLob('abcdefghij'), new FakeLob('0123456789'), new FakeLob('ABCDEFGHIJ')]
+  const rs = new FakeResultSet(lobs.map((lob, index) => [String(index + 1), lob]))
+  conn.handler = (_sql, _binds, options) => {
+    assert.equal(options?.resultSet, true)
+    return { metaData: [{ name: 'ID', dbTypeName: 'NUMBER' }, { name: 'C', dbTypeName: 'CLOB' }], resultSet: rs }
+  }
+  const session = new OracleSession(conn, baseEnv)
+  // Page 1 reads rows 1 and 2 (row 2 is the look-ahead kept pending); its locator is read now, not again with page 2.
+  const first = rowsOf(await session.execute(request({ sql: 'SELECT id, c FROM t', maxRows: 1, fetchSize: 1, continuable: true, maxCellBytes: 4 })))
+  assert.deepEqual(first.rows, [[dec('1'), { kind: 'text', value: 'abcd', truncated: true }]])
+  assert.equal(first.hasMore, true)
+  assert.deepEqual(lobs.map((lob) => lob.pieces), [[[1, 4]], [[1, 4]], []])
+  const next = await session.continuation.fetch({ maxRows: 1, fetchSize: 1, signal: signal() })
+  assert.deepEqual(next.rows, [[dec('2'), { kind: 'text', value: '0123', truncated: true }]], 'the pending row 2 (already materialized) plus nothing more')
+  assert.deepEqual(lobs.map((lob) => lob.pieces), [[[1, 4]], [[1, 4]], [[1, 4]]], 'the pending row was not read twice')
+  const last = await session.continuation.fetch({ maxRows: 1, fetchSize: 1, signal: signal() })
+  assert.deepEqual(last, { rows: [[dec('3'), { kind: 'text', value: 'ABCD', truncated: true }]], hasMore: false })
+  await session.close()
 })
 
 test('session: continuable result uses a real resultSet cursor with one pending row', async () => {
@@ -470,65 +659,73 @@ test('session: exhausted continuable result closes the resultSet immediately', a
   await session.close()
 })
 
-test('session: cancel calls break, abort settles through ORA-01013 and break failure breaks the session', async () => {
+test('session: cancel breaks only a statement in flight; a break the statement outran is absorbed before the next statement', async () => {
   const conn = new FakeConnection()
-  const started = new Map<string, () => void>()
-  let rejectSlow: (error: unknown) => void = () => undefined
-  conn.handler = (sql) => {
-    if (sql.startsWith('SELECT slow')) {
-      return new Promise<OraResult>((_resolve, reject) => {
-        rejectSlow = reject
-        started.get(sql)?.()
-      })
-    }
-    return { rowsAffected: 0 }
-  }
-  const waitStarted = (key: string): Promise<void> => new Promise((resolve) => { started.set(key, resolve) })
-  conn.onBreak = () => rejectSlow(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013, code: 'ORA-01013' }))
+  let settle: { reject: (error: unknown) => void; resolve: (result: OraResult) => void } | undefined
+  let notify: () => void = () => undefined
+  conn.handler = (sql) => (sql === 'SELECT slow' ? new Promise<OraResult>((resolve, reject) => { settle = { reject, resolve }; notify() }) : { rowsAffected: 0 })
+  const waitForStart = (): Promise<void> => new Promise((resolve) => { notify = resolve })
+  const probes = (): number => conn.calls.filter((call) => call.sql === 'SELECT 1 AS ok FROM dual').length
   const session = new OracleSession(conn, baseEnv)
-  const beginning = waitStarted('SELECT slow 1')
-  const running = session.execute(request({ sql: 'SELECT slow 1' }))
-  await beginning
+  // Nothing in flight: cancel is a no-op and never breaks an idle connection (Oracle would fail the next statement with ORA-01013).
+  await session.cancel('user')
+  assert.equal(conn.breaks, 0)
+  // 1. break → the statement settles with ORA-01013 (cancelled); the break was consumed, nothing is probed.
+  let started = waitForStart()
+  let running = session.execute(request({ sql: 'SELECT slow' }))
+  await started
+  conn.onBreak = () => settle!.reject(oraError(1013, 'ORA-01013: user requested cancel of current operation'))
   await session.cancel('user')
   await assert.rejects(running, (error: unknown) => classifyOracleError(error).kind === 'cancelled')
   assert.equal(conn.breaks, 1)
-  // The connection is still usable after a confirmed break (protocol mode).
-  assert.deepEqual(await session.execute(request({ sql: 'UPDATE t SET a = 1' })), { results: [{ kind: 'status', commandTag: 'UPDATE', affectedRows: 0, warnings: [] }] })
-  conn.onBreak = () => rejectSlow(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013, code: 'ORA-01013' }))
+  assert.equal(probes(), 0)
+  assert.deepEqual(await session.execute(request({ sql: 'UPDATE t SET a = 1' })), { results: [{ kind: 'status', commandTag: 'UPDATE', affectedRows: 0, warnings: [] }] }, 'the connection is still usable after a confirmed break')
+  // 2. The abort signal drives the same break.
   const controller = new AbortController()
-  const beginningAbort = waitStarted('SELECT slow 2')
-  const aborted = session.execute(request({ sql: 'SELECT slow 2', signal: controller.signal }))
-  await beginningAbort
+  started = waitForStart()
+  running = session.execute(request({ sql: 'SELECT slow', signal: controller.signal }))
+  await started
   controller.abort()
-  await assert.rejects(aborted, (error: unknown) => isDriverError(error) && error.kind === 'cancelled')
+  await assert.rejects(running, (error: unknown) => isDriverError(error) && error.kind === 'cancelled')
   assert.equal(conn.breaks, 2)
-  // A break that itself fails marks the session broken and rejects later work.
+  assert.equal(probes(), 0)
+  // 3. The statement outran the break (it finished normally): the stray break is absorbed by a probe before anything else runs.
+  conn.onBreak = () => undefined
+  started = waitForStart()
+  running = session.execute(request({ sql: 'SELECT slow' }))
+  await started
+  await session.cancel('user')
+  settle!.resolve({ rowsAffected: 1 })
+  assert.deepEqual((await running).results[0], { kind: 'status', commandTag: 'SELECT', affectedRows: 1, warnings: [] })
+  assert.equal(conn.breaks, 3)
+  assert.equal(probes(), 1, 'the stray break was absorbed by a trivial statement')
+  assert.equal(conn.calls.at(-1)?.sql, 'SELECT 1 AS ok FROM dual')
+  // 4. A break that itself fails marks the session broken and rejects later work.
   conn.onBreak = () => { throw new Error('break unsupported') }
-  const beginningFail = waitStarted('SELECT slow 3')
-  const failing = session.execute(request({ sql: 'SELECT slow 3' }))
-  await beginningFail
+  started = waitForStart()
+  running = session.execute(request({ sql: 'SELECT slow' }))
+  await started
   await assert.rejects(session.cancel('user'), /break unsupported/)
+  settle!.resolve({ rowsAffected: 0 })
+  await running
   await assert.rejects(session.execute(request({ sql: 'SELECT 1 FROM dual' })), (error: unknown) => isDriverError(error) && error.driverCode === 'DC-SESSION-BROKEN')
-  void failing
   await session.close()
   assert.equal(conn.closes, 1)
 })
 
-test('session: managed transactions report status, commit with a tag, take Oracle isolation levels and let DDL commit implicitly', async () => {
+test('session: managed transactions report status and isolation, take Oracle isolation levels, let DDL commit implicitly and expose savepoints', async () => {
   const conn = new FakeConnection()
   conn.handler = (sql, _binds, options) => {
-    if (sql.startsWith('SET TRANSACTION')) {
-      assert.equal(options?.autoCommit, false)
-      conn.transactionInProgress = true
-      return {}
-    }
+    if (sql.startsWith('SET TRANSACTION')) { conn.transactionInProgress = true; return {} }
     if (sql.startsWith('CREATE')) { conn.transactionInProgress = false; return { rowsAffected: 0 } }
-    if (sql.startsWith('INSERT')) { assert.equal(options?.autoCommit, false); conn.transactionInProgress = true; return { rowsAffected: 1 } }
+    if (sql.startsWith('INSERT') || sql.startsWith('SAVEPOINT') || sql.startsWith('ROLLBACK TO')) { assert.equal(options?.autoCommit, false); conn.transactionInProgress = true; return { rowsAffected: 0 } }
+    if (sql === 'ROLLBACK') { conn.transactionInProgress = false; return {} }
     return { rowsAffected: 0 }
   }
   const session = new OracleSession(conn, baseEnv)
   assert.equal('inTransaction' in session.transaction, false, 'the v3 transaction facet reports status(), not inTransaction()')
   assert.deepEqual(await session.transaction.status(), { open: false, aborted: false })
+  assert.equal(typeof session.transaction.savepoint, 'function')
   await session.transaction.begin(signal())
   assert.deepEqual(await session.transaction.status(), { open: true, aborted: false })
   assert.equal(conn.calls[0]?.sql, 'SET TRANSACTION READ WRITE')
@@ -541,6 +738,13 @@ test('session: managed transactions report status, commit with a tag, take Oracl
   assert.deepEqual(await session.transaction.status(), { open: false, aborted: false })
   await session.transaction.begin(signal())
   await assert.rejects(session.transaction.begin(signal()), (error: unknown) => isDriverError(error) && error.driverCode === 'DC-TX-ACTIVE')
+  // Savepoints: `SAVEPOINT "x"` / `ROLLBACK TO SAVEPOINT "x"`, quoted, validated like the Host's rule.
+  await session.transaction.savepoint!('sp 1', signal()).catch((error: unknown) => assert.ok(isDriverError(error) && error.driverCode === 'DC_SAVEPOINT_NAME' && error.kind === 'unsupported' && error.featureId === 'transaction.managed'))
+  await session.transaction.savepoint!('sp1', signal())
+  assert.equal(conn.calls[conn.calls.length - 1]?.sql, 'SAVEPOINT "sp1"')
+  await session.transaction.rollbackTo!('sp1', signal())
+  assert.equal(conn.calls[conn.calls.length - 1]?.sql, 'ROLLBACK TO SAVEPOINT "sp1"')
+  assert.equal((await session.transaction.status()).open, true)
   await session.transaction.rollback(signal())
   assert.equal((await session.transaction.status()).open, false)
   assert.equal(conn.rolls, 1)
@@ -556,10 +760,11 @@ test('session: managed transactions report status, commit with a tag, take Oracl
   // itself the transaction's first statement; the three it lacks are refused as unsupported.
   await session.transaction.begin(signal(), { isolation: 'serializable' })
   assert.equal(conn.calls[conn.calls.length - 1]?.sql, 'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE')
-  assert.equal((await session.transaction.status()).open, true)
+  assert.deepEqual(await session.transaction.status(), { open: true, aborted: false, isolation: 'serializable' })
   await session.transaction.rollback(signal())
+  assert.deepEqual(await session.transaction.status(), { open: false, aborted: false }, 'the isolation leaves with the transaction')
   await session.transaction.begin(signal(), { isolation: 'read-committed' })
-  assert.equal(conn.calls[conn.calls.length - 1]?.sql, 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
+  assert.deepEqual(await session.transaction.status(), { open: true, aborted: false, isolation: 'read-committed' })
   await session.transaction.rollback(signal())
   for (const isolation of ['read-uncommitted', 'repeatable-read', 'snapshot'] as const) {
     await assert.rejects(session.transaction.begin(signal(), { isolation }),
@@ -569,7 +774,14 @@ test('session: managed transactions report status, commit with a tag, take Oracl
   // The `readOnly` option of begin is honoured on a read-write connection.
   await session.transaction.begin(signal(), { readOnly: true })
   assert.equal(conn.calls[conn.calls.length - 1]?.sql, 'SET TRANSACTION READ ONLY')
+  assert.deepEqual(await session.transaction.status(), { open: true, aborted: false, isolation: 'serializable' }, 'a read-only transaction is serializable by definition')
   await session.transaction.rollback(signal())
+  // A hand-written SET TRANSACTION drives the same mirror.
+  await session.execute(request({ sql: 'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE' }))
+  assert.deepEqual(await session.transaction.status(), { open: true, aborted: false, isolation: 'serializable' })
+  await session.execute(request({ sql: 'ROLLBACK' }))
+  assert.deepEqual(await session.transaction.status(), { open: false, aborted: false })
+  assert.equal(isolationOfSetTransaction('SET TRANSACTION READ WRITE'), undefined)
   await session.close()
 
   // A read-only connection begins with READ ONLY whatever isolation is asked: a read-only Oracle
@@ -587,10 +799,25 @@ test('session: managed transactions report status, commit with a tag, take Oracl
   await roSession.close()
 })
 
+test('session: the server flag is the truth — a transaction the server rolled back after a failed statement reports closed', async () => {
+  const conn = new FakeConnection()
+  conn.handler = (sql) => {
+    if (sql.startsWith('SET TRANSACTION')) { conn.transactionInProgress = true; return {} }
+    if (sql.startsWith('ROLLBACK TO')) { conn.transactionInProgress = false; throw oraError(1086, "ORA-01086: savepoint 'NEVER_WAS' never established in this session or is invalid") }
+    return { rowsAffected: 0 }
+  }
+  const session = new OracleSession(conn, baseEnv)
+  await session.transaction.begin(signal())
+  assert.equal((await session.transaction.status()).open, true)
+  await assert.rejects(session.transaction.rollbackTo!('never_was', signal()), (error: unknown) => classifyOracleError(error).kind === 'data')
+  assert.deepEqual(await session.transaction.status(), { open: false, aborted: false }, 'Oracle rolled the transaction back: not aborted, closed')
+  await session.close()
+})
+
 test('session: OceanBase begin falls back when SET TRANSACTION (with or without an isolation level) is not parsed', async () => {
   const conn = new FakeConnection()
   conn.handler = (sql) => {
-    if (sql.startsWith('SET TRANSACTION')) throw Object.assign(new Error('ORA-00900: invalid SQL statement'), { errorNum: 900, code: 'ORA-00900' })
+    if (sql.startsWith('SET TRANSACTION')) throw oraError(900, 'ORA-00900: invalid SQL statement')
     return { rowsAffected: 0 }
   }
   const session = new OracleSession(conn, { ...baseEnv, profile: ORACLE_PROFILES['oceanbase-oracle'] })
@@ -606,31 +833,98 @@ test('session: OceanBase begin falls back when SET TRANSACTION (with or without 
   await session.close()
 })
 
+test('session: a PL/SQL unit that compiles with errors fails the CREATE as a data error carrying the compiler text; warnings ride along', async () => {
+  const conn = new FakeConnection()
+  conn.handler = (sql) => {
+    if (sql.startsWith('CREATE OR REPLACE PROCEDURE s5_bad')) {
+      return { rowsAffected: 0, warning: { code: 'NJS-700', message: 'NJS-700: creation succeeded with compilation errors', isRecoverable: false } }
+    }
+    if (sql.startsWith('CREATE OR REPLACE PROCEDURE s5_warn')) return { rowsAffected: 0 }
+    if (sql.startsWith('CREATE TABLE')) return { rowsAffected: 0 }
+    if (sql.includes('FROM all_errors')) {
+      const binds = conn.calls.at(-1)?.binds as readonly unknown[]
+      assert.deepEqual(binds, ['SCOTT', binds[1], 'PROCEDURE'])
+      if (binds[1] === 'S5_BAD') return { rows: [
+        { NAME: 'S5_BAD', TYPE: 'PROCEDURE', SEQUENCE: 1, LINE: 1, POSITION: 31, TEXT: "PLS-00201: identifier 'NOPE' must be declared", ATTRIBUTE: 'ERROR', MESSAGE_NUMBER: 201 },
+        { NAME: 'S5_BAD', TYPE: 'PROCEDURE', SEQUENCE: 2, LINE: 1, POSITION: 31, TEXT: 'PL/SQL: Statement ignored', ATTRIBUTE: 'ERROR', MESSAGE_NUMBER: 0 },
+      ] }
+      return { rows: [{ NAME: 'S5_WARN', TYPE: 'PROCEDURE', SEQUENCE: 1, LINE: 1, POSITION: 1, TEXT: 'PLW-05018: unit S5_WARN omitted optional AUTHID clause; default value DEFINER used', ATTRIBUTE: 'WARNING', MESSAGE_NUMBER: 5018 }] }
+    }
+    return { rowsAffected: 0 }
+  }
+  const session = new OracleSession(conn, baseEnv)
+  await assert.rejects(session.execute(request({ sql: 'CREATE OR REPLACE PROCEDURE s5_bad IS BEGIN nope; END;' })), (error: unknown) => {
+    assert.ok(isDriverError(error))
+    assert.equal(error.kind, 'data')
+    assert.equal(error.driverCode, 'NJS-700')
+    assert.match(error.message, /SCOTT\.S5_BAD \[procedure\] was created with compilation errors \(ORA-24344\): PLS-00201: identifier 'NOPE' must be declared \(line 1, col 31\)/)
+    assert.equal(error.retryable, false)
+    assert.match(error.details?.hint ?? '', /INVALID/)
+    return true
+  })
+  const warned = await session.execute(request({ sql: 'CREATE OR REPLACE PROCEDURE s5_warn IS BEGIN NULL; END;' }))
+  assert.deepEqual(warned.results[0]?.warnings, [{ level: 'warning', code: 'PLW-05018', message: 'SCOTT.S5_WARN [procedure]: PLW-05018: unit S5_WARN omitted optional AUTHID clause; default value DEFINER used (line 1, col 1)' }])
+  // A table is not a compilable unit: no ALL_ERRORS lookup.
+  await session.execute(request({ sql: 'CREATE TABLE s5_t (id NUMBER)' }))
+  assert.equal(conn.calls.filter((call) => call.sql.includes('FROM all_errors')).length, 2)
+  await session.close()
+})
+
+test('compile diagnostics: which statements are compilable units and how their ALL_ERRORS rows are read', () => {
+  assert.deepEqual(compileTargetOf('CREATE OR REPLACE PROCEDURE p IS BEGIN NULL; END;'), { name: 'P', types: ['PROCEDURE'] })
+  assert.deepEqual(compileTargetOf('create or replace package body app.pkg as begin null; end;'), { owner: 'APP', name: 'PKG', types: ['PACKAGE BODY'] })
+  assert.deepEqual(compileTargetOf('CREATE OR REPLACE TYPE BODY "My Type" AS MEMBER FUNCTION get RETURN NUMBER IS BEGIN RETURN x; END; END;'), { name: 'My Type', types: ['TYPE BODY'] }, 'a quoted name keeps its case')
+  assert.deepEqual(compileTargetOf('CREATE OR REPLACE FORCE VIEW v AS SELECT nope FROM dual'), { name: 'V', types: ['VIEW'] })
+  assert.deepEqual(compileTargetOf('CREATE OR REPLACE EDITIONABLE PROCEDURE p IS BEGIN NULL; END;'), { name: 'P', types: ['PROCEDURE'] })
+  assert.deepEqual(compileTargetOf('-- a comment\nCREATE OR REPLACE TRIGGER trg BEFORE INSERT ON t BEGIN NULL; END;'), { name: 'TRG', types: ['TRIGGER'] })
+  assert.deepEqual(compileTargetOf('ALTER PROCEDURE p COMPILE'), { name: 'P', types: ['PROCEDURE'] })
+  assert.deepEqual(compileTargetOf('ALTER PACKAGE pkg COMPILE BODY'), { name: 'PKG', types: ['PACKAGE BODY'] })
+  assert.deepEqual(compileTargetOf('ALTER PACKAGE pkg COMPILE'), { name: 'PKG', types: ['PACKAGE', 'PACKAGE BODY'] })
+  assert.deepEqual(compileTargetOf('ALTER TYPE t COMPILE SPECIFICATION'), { name: 'T', types: ['TYPE'] })
+  assert.equal(compileTargetOf('ALTER TRIGGER trg DISABLE'), undefined)
+  assert.equal(compileTargetOf('CREATE TABLE t (id NUMBER)'), undefined)
+  assert.equal(compileTargetOf('CREATE OR REPLACE SYNONYM s FOR t'), undefined)
+  assert.equal(compileTargetOf('CREATE UNIQUE INDEX i ON t (a)'), undefined)
+  assert.equal(compileTargetOf('SELECT 1 FROM dual'), undefined)
+  assert.match(compileErrorsSql(2), /type IN \(:3, :4\)/)
+  assert.throws(() => compileDiagnostics([{ NAME: 'P', TYPE: 'PROCEDURE', SEQUENCE: 1, LINE: 1, POSITION: 3, TEXT: 'PLS-00103: Encountered the symbol "END"', ATTRIBUTE: 'ERROR' }], { name: 'P', types: ['PROCEDURE'] }),
+    (error: unknown) => isDriverError(error) && error.kind === 'data' && error.driverCode === 'NJS-700' && /P \[procedure\] was created with compilation errors \(ORA-24344\): PLS-00103: Encountered the symbol "END" \(line 1, col 3\)/.test(error.message))
+  assert.throws(() => compileDiagnostics([{ NAME: 'V', TYPE: 'VIEW', SEQUENCE: 1, LINE: 0, POSITION: 0, TEXT: 'ORA-00904: "NOPE": invalid identifier\n', ATTRIBUTE: 'ERROR' }], { owner: 'DC', name: 'V', types: ['VIEW'] }),
+    (error: unknown) => isDriverError(error) && /DC\.V \[view\] was created with compilation errors \(ORA-24344\): ORA-00904: "NOPE": invalid identifier/.test(error.message), 'a CREATE FORCE VIEW with errors fails the same way, without a line / column')
+  assert.deepEqual(compileDiagnostics([
+    { NAME: 'P', TYPE: 'PROCEDURE', SEQUENCE: 1, LINE: 1, POSITION: 1, TEXT: 'PLW-05018: unit P omitted optional AUTHID clause', ATTRIBUTE: 'WARNING' },
+    { NAME: 'P', TYPE: 'PROCEDURE', SEQUENCE: 2, LINE: 2, POSITION: 3, TEXT: 'PLW-06002: Unreachable code', ATTRIBUTE: 'WARNING' },
+  ], { name: 'P', types: ['PROCEDURE'] }).warnings, [
+    { level: 'warning', code: 'PLW-05018', message: 'P [procedure]: PLW-05018: unit P omitted optional AUTHID clause (line 1, col 1)' },
+    { level: 'warning', code: 'PLW-06002', message: 'P [procedure]: PLW-06002: Unreachable code (line 2, col 3)' },
+  ])
+  assert.deepEqual(compileDiagnostics([], { name: 'P', types: ['PROCEDURE'] }).warnings, [])
+})
+
 test('session: probe reports policy-only read-only and degrades optional privileges', async () => {
   const conn = new FakeConnection()
   conn.handler = (sql) => {
     if (sql.includes('product_component_version')) return { rows: [{ V: '19.3.0.0.0' }] }
-    if (sql.includes('plan_table') || sql.includes('v$session')) {
-      throw Object.assign(new Error('ORA-00942: table or view does not exist'), { errorNum: 942, code: 'ORA-00942' })
+    if (sql.includes('plan_table') || sql.includes('v$session') || sql.includes('v$sql_plan')) {
+      throw oraError(942, 'ORA-00942: table or view does not exist')
     }
     return { rows: [{ OK: 1 }] }
   }
   const session = new OracleSession(conn, baseEnv)
   const probe = await session.probe(signal())
   assert.equal(probe.serverVersion, '19.3.0.0.0')
-      assert.equal(probe.facts.readOnlyEnforcement, 'policy-only')
-      assert.equal(probe.facts.stringEscapes, 'standard')
-      assert.equal(probe.features['query.execute']?.state, 'supported')
-      assert.deepEqual(probe.features['query.cancel'], { state: 'supported', limits: { mode: 'protocol' } })
-      assert.deepEqual(probe.features['result.continue'], { state: 'supported', limits: { mode: 'cursor' } })
-      assert.equal(probe.features['planner.estimated']?.state, 'unavailable')
-      assert.equal(probe.features['planner.estimated']?.state === 'unavailable' ? probe.features['planner.estimated']?.reason : '', 'privilege')
-      // The unreadable catalog also denies the V$SESSION lookup behind DBMS_XPLAN.DISPLAY_CURSOR:
-      // the actual plan degrades to privilege here instead of failing at first use.
-      assert.equal(probe.features['planner.analyze']?.state, 'unavailable')
-      assert.equal(probe.features['planner.analyze']?.state === 'unavailable' ? probe.features['planner.analyze']?.reason : '', 'privilege')
-      assert.equal(probe.features['session.list']?.state, 'unavailable')
-      await session.close()
+  assert.equal(probe.facts.readOnlyEnforcement, 'policy-only')
+  assert.equal(probe.facts.stringEscapes, 'standard')
+  assert.equal(probe.features['query.execute']?.state, 'supported')
+  assert.deepEqual(probe.features['query.cancel'], { state: 'supported', limits: { mode: 'protocol' } })
+  assert.deepEqual(probe.features['result.continue'], { state: 'supported', limits: { mode: 'cursor' } })
+  assert.deepEqual(probe.features['transaction.managed'], { state: 'supported', limits: { isolations: ['read-committed', 'serializable'], savepoints: true, readOnlyBegin: true } })
+  assert.equal(probe.features['planner.estimated']?.state, 'unavailable')
+  assert.equal(probe.features['planner.estimated']?.state === 'unavailable' ? probe.features['planner.estimated']?.reason : '', 'privilege')
+  assert.equal(probe.features['planner.analyze']?.state, 'unavailable')
+  assert.equal(probe.features['planner.analyze']?.state === 'unavailable' ? probe.features['planner.analyze']?.reason : '', 'privilege')
+  assert.equal(probe.features['session.list']?.state, 'unavailable')
+  await session.close()
 
   const okConn = new FakeConnection()
   okConn.handler = (sql) => {
@@ -651,50 +945,177 @@ test('session: probe reports policy-only read-only and degrades optional privile
   await oldSession.close()
 })
 
-test('catalog: describe folds columns, primary key, unique indexes and foreign keys', async () => {
+/** A fake dictionary for one table with every feature `describe` reads. */
+function describeConnection(): FakeConnection {
   const conn = new FakeConnection()
   conn.handler = (sql) => {
     if (sql.includes('object_type FROM all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
-    if (sql.includes('all_tab_columns')) {
+    if (sql.includes('all_tab_cols c')) {
       return { rows: [
-        { COLUMN_NAME: 'ID', COLUMN_ID: 1, DATA_TYPE: 'NUMBER', DATA_PRECISION: 10, DATA_SCALE: 0, NULLABLE: 'N', VIRTUAL_COLUMN: 'NO', IDENTITY_COLUMN: 'NO', HIDDEN_COLUMN: 'NO' },
-        { COLUMN_NAME: 'NAME', COLUMN_ID: 2, DATA_TYPE: 'VARCHAR2', CHAR_LENGTH: 100, NULLABLE: 'Y', VIRTUAL_COLUMN: 'NO', IDENTITY_COLUMN: 'NO', HIDDEN_COLUMN: 'NO' },
-        { COLUMN_NAME: 'FULL_NAME', COLUMN_ID: 3, DATA_TYPE: 'VARCHAR2', CHAR_LENGTH: 200, NULLABLE: 'Y', VIRTUAL_COLUMN: 'YES', IDENTITY_COLUMN: 'NO', HIDDEN_COLUMN: 'NO' },
+        { COLUMN_NAME: 'ID', COLUMN_ID: 1, DATA_TYPE: 'NUMBER', DATA_PRECISION: 10, DATA_SCALE: 0, NULLABLE: 'N', VIRTUAL_COLUMN: 'NO', IDENTITY_COLUMN: 'YES', HIDDEN_COLUMN: 'NO', DATA_DEFAULT: '"DC"."ISEQ$$_74886".nextval' },
+        { COLUMN_NAME: 'NAME', COLUMN_ID: 2, DATA_TYPE: 'VARCHAR2', CHAR_LENGTH: 100, DATA_LENGTH: 100, NULLABLE: 'Y', VIRTUAL_COLUMN: 'NO', IDENTITY_COLUMN: 'NO', HIDDEN_COLUMN: 'NO', COMMENTS: 'full name' },
+        { COLUMN_NAME: 'FULL_NAME', COLUMN_ID: 3, DATA_TYPE: 'VARCHAR2', CHAR_LENGTH: 200, NULLABLE: 'Y', VIRTUAL_COLUMN: 'YES', IDENTITY_COLUMN: 'NO', HIDDEN_COLUMN: 'NO', DATA_DEFAULT: '"NAME" || \' \' || "NAME\'' },
+        { COLUMN_NAME: 'BALANCE', COLUMN_ID: 4, DATA_TYPE: 'NUMBER', DATA_PRECISION: 10, DATA_SCALE: 2, NULLABLE: 'N', VIRTUAL_COLUMN: 'NO', IDENTITY_COLUMN: 'NO', HIDDEN_COLUMN: 'NO', DATA_DEFAULT: '0  ' },
+        { COLUMN_NAME: 'CREATED', COLUMN_ID: 5, DATA_TYPE: 'TIMESTAMP(6)', DATA_SCALE: 6, NULLABLE: 'Y', VIRTUAL_COLUMN: 'NO', IDENTITY_COLUMN: 'NO', HIDDEN_COLUMN: 'NO' },
+        { COLUMN_NAME: 'SYS_IME_OSON_X', COLUMN_ID: 6, DATA_TYPE: 'RAW', DATA_LENGTH: 32767, NULLABLE: 'Y', VIRTUAL_COLUMN: 'YES', IDENTITY_COLUMN: 'NO', HIDDEN_COLUMN: 'YES' },
       ] }
     }
-    if (sql.includes("constraint_type = 'P'")) return { rows: [{ COLUMN_NAME: 'ID', POSITION: 1 }] }
+    if (sql.includes("constraint_type = 'P'")) return { rows: [{ CONSTRAINT_NAME: 'S5_PK', COLUMN_NAME: 'ID', POSITION: 1 }] }
+    if (sql.includes('SELECT constraint_name, constraint_type FROM all_constraints')) return { rows: [{ CONSTRAINT_NAME: 'S5_PK', CONSTRAINT_TYPE: 'P' }, { CONSTRAINT_NAME: 'S5_CHK', CONSTRAINT_TYPE: 'C' }, { CONSTRAINT_NAME: 'S5_FK', CONSTRAINT_TYPE: 'R' }] }
     if (sql.includes('all_indexes')) return { rows: [
-      { INDEX_NAME: 'PK_ITEMS', UNIQUENESS: 'UNIQUE', INDEX_TYPE: 'NORMAL', COLUMN_NAME: 'ID', COLUMN_POSITION: 1, DESCEND: 'ASC' },
-      { INDEX_NAME: 'UX_NAME', UNIQUENESS: 'UNIQUE', INDEX_TYPE: 'NORMAL', COLUMN_NAME: 'NAME', COLUMN_POSITION: 1, DESCEND: 'DESC' },
+      { INDEX_NAME: 'S5_PK', UNIQUENESS: 'UNIQUE', INDEX_TYPE: 'NORMAL', COLUMN_NAME: 'ID', COLUMN_POSITION: 1, DESCEND: 'ASC', BACKING: 'P' },
+      { INDEX_NAME: 'UX_NAME', UNIQUENESS: 'UNIQUE', INDEX_TYPE: 'NORMAL', COLUMN_NAME: 'NAME', COLUMN_POSITION: 1, DESCEND: 'DESC', BACKING: 'U' },
+      { INDEX_NAME: 'IX_LOWER', UNIQUENESS: 'NONUNIQUE', INDEX_TYPE: 'FUNCTION-BASED NORMAL', COLUMN_NAME: 'SYS_NC00003$', COLUMN_POSITION: 1, DESCEND: 'ASC', BACKING: null },
     ] }
-    if (sql.includes("constraint_type = 'R'")) return { rows: [{ CONSTRAINT_NAME: 'FK_OWNER', COLUMN_NAME: 'OWNER_ID', REF_OWNER: 'APP', REF_TABLE: 'OWNERS', REF_COLUMN: 'ID' }] }
-    if (sql.includes('all_tab_comments')) return { rows: [{ COMMENTS: 'items table' }] }
+    if (sql.includes("constraint_type = 'R'")) return { rows: [{ CONSTRAINT_NAME: 'S5_FK', COLUMN_NAME: 'OWNER_ID', POSITION: 1, DELETE_RULE: 'CASCADE', REF_OWNER: 'APP', REF_TABLE: 'OWNERS', REF_COLUMN: 'ID' }] }
+    if (sql.includes("constraint_type = 'C'")) return { rows: [
+      { CONSTRAINT_NAME: 'SYS_C009126', SEARCH_CONDITION_VC: '"BALANCE" IS NOT NULL', SEARCH_CONDITION: '"BALANCE" IS NOT NULL' },
+      { CONSTRAINT_NAME: 'S5_CHK', SEARCH_CONDITION_VC: 'BALANCE >= 0', SEARCH_CONDITION: 'BALANCE >= 0' },
+      { CONSTRAINT_NAME: 'S5_LONG_CHK', SEARCH_CONDITION_VC: null, SEARCH_CONDITION: 'LENGTH("NAME") > 1' },
+    ] }
+    if (sql.includes('all_triggers')) return { rows: [{ TRIGGER_NAME: 'S5_LOG', TRIGGER_TYPE: 'BEFORE EACH ROW', TRIGGERING_EVENT: 'INSERT OR UPDATE' }, { TRIGGER_NAME: 'S5_AUD', TRIGGER_TYPE: 'AFTER STATEMENT', TRIGGERING_EVENT: 'DELETE' }] }
+    if (sql.includes('all_part_tables')) return { rows: [{ PARTITIONING_TYPE: 'RANGE', SUBPARTITIONING_TYPE: 'HASH' }] }
+    if (sql.includes('all_part_key_columns')) return { rows: [{ COLUMN_NAME: 'CREATED', COLUMN_POSITION: 1 }, { COLUMN_NAME: 'ID', COLUMN_POSITION: 2 }] }
+    if (sql.includes('all_tab_comments')) return { rows: [{ COMMENTS: 'people table' }] }
+    return { rows: [] }
+  }
+  return conn
+}
+
+test('catalog: describe folds all_tab_cols (identity, virtual, hidden), comments, defaults, indexes, FK rules, checks, triggers and partitions', async () => {
+  const conn = describeConnection()
+  const session = new OracleSession(conn, baseEnv)
+  const description: ObjectDescription = await session.catalog.describe({ namespace: ['APP'], name: 'PEOPLE' }, signal())
+  assert.equal(description.kind, 'table')
+  assert.deepEqual(description.ref, { namespace: ['APP'], name: 'PEOPLE', kind: 'table' })
+  assert.equal(description.columns.length, 5, 'the hidden JSON search column is not listed')
+  assert.deepEqual(description.columns[0], {
+    name: 'ID', ordinal: 0, nativeType: 'NUMBER(10)', logicalType: 'decimal', nullable: false, editable: false, generated: false, identity: true, precision: 10, scale: 0,
+  }, 'an identity column has no DEFAULT text (its sequence is internal) and is not editable')
+  assert.equal(description.columns[1]?.nativeType, 'VARCHAR2(100)')
+  assert.equal(description.columns[1]?.length, 100)
+  assert.equal(description.columns[1]?.comment, 'full name')
+  assert.equal(description.columns[1]?.editable, true)
+  assert.equal(description.columns[2]?.generated, true)
+  assert.equal(description.columns[2]?.editable, false)
+  assert.equal(description.columns[2]?.defaultValue, '"NAME" || \' \' || "NAME\'', 'the virtual expression is the default text')
+  assert.deepEqual([description.columns[3]?.defaultValue, description.columns[3]?.precision, description.columns[3]?.scale, description.columns[3]?.nullable], ['0', 10, 2, false], 'trailing spaces are trimmed')
+  assert.deepEqual([description.columns[4]?.nativeType, description.columns[4]?.precision, description.columns[4]?.logicalType], ['TIMESTAMP(6)', 6, 'timestamp'])
+  assert.deepEqual(description.rowIdentity, { kind: 'primary-key', columns: ['ID'] })
+  // A P / U constraint's index is classified by ALL_CONSTRAINTS.INDEX_NAME (BACKING); a function-based index is partial.
+  assert.deepEqual(description.indexes, [
+    { name: 'S5_PK', kind: 'primary', columns: [{ name: 'ID', position: 1, direction: 'asc' }], method: 'NORMAL' },
+    { name: 'UX_NAME', kind: 'unique', columns: [{ name: 'NAME', position: 1, direction: 'desc' }], method: 'NORMAL' },
+    { name: 'IX_LOWER', kind: 'nonUnique', columns: [{ name: 'SYS_NC00003$', position: 1, direction: 'asc' }], method: 'FUNCTION-BASED NORMAL', partial: true },
+  ])
+  assert.deepEqual(description.rowIdentityCandidates, undefined, 'a unique index over a nullable column is no locator candidate')
+  assert.deepEqual(description.foreignKeys, [{ name: 'S5_FK', columns: ['OWNER_ID'], references: { namespace: ['APP'], table: 'OWNERS', columns: ['ID'] }, onDelete: 'CASCADE' }])
+  assert.deepEqual(description.checkConstraints, [
+    { name: 'S5_CHK', expression: 'BALANCE >= 0' },
+    { name: 'S5_LONG_CHK', expression: 'LENGTH("NAME") > 1' },
+  ], 'NOT NULL conditions are already in nullable; the LONG SEARCH_CONDITION is read when the VARCHAR2 form is absent')
+  assert.deepEqual(description.triggers, [{ name: 'S5_LOG', timing: 'BEFORE', event: 'INSERT, UPDATE' }, { name: 'S5_AUD', timing: 'AFTER', event: 'DELETE' }])
+  assert.deepEqual(description.partition, { strategy: 'RANGE/HASH', key: 'CREATED, ID' })
+  assert.equal(description.comment, 'people table')
+  assert.ok(conn.calls.some((call) => call.sql.includes('all_tab_cols c')), 'ALL_TAB_COLS knows virtual / identity / hidden columns')
+  assert.ok(!conn.calls.some((call) => call.sql.includes('FROM all_tab_columns')), 'the basic view is only the fallback')
+  assert.equal(constraintTable('S5_FK'), 'PEOPLE', 'constraint names are remembered for the error classifier')
+  await session.close()
+})
+
+test('catalog: a heap table without a primary key exposes ROWID as its row identity; a dictionary without ALL_TAB_COLS extras falls back', async () => {
+  const conn = new FakeConnection()
+  conn.handler = (sql) => {
+    if (sql.includes('object_type FROM all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
+    if (sql.includes('all_tab_cols c')) throw oraError(904, 'ORA-00904: "VIRTUAL_COLUMN": invalid identifier')
+    if (sql.includes('all_tab_columns')) return { rows: [
+      { COLUMN_NAME: 'A', COLUMN_ID: 1, DATA_TYPE: 'NUMBER', NULLABLE: 'Y' },
+      { COLUMN_NAME: 'B', COLUMN_ID: 2, DATA_TYPE: 'VARCHAR2', CHAR_LENGTH: 10, NULLABLE: 'Y' },
+    ] }
+    if (sql.includes('BACKING')) throw oraError(904, 'ORA-00904: "BACKING": invalid identifier')
+    if (sql.includes('all_indexes')) return { rows: [] }
+    if (sql.includes("constraint_type = 'P'") || sql.includes("constraint_type = 'R'") || sql.includes("constraint_type = 'C'") || sql.includes('all_constraints')) return { rows: [] }
     return { rows: [] }
   }
   const session = new OracleSession(conn, baseEnv)
-  const description: ObjectDescription = await session.catalog.describe({ namespace: ['APP'], name: 'ITEMS' }, signal())
-  assert.equal(description.kind, 'table')
-  assert.deepEqual(description.ref, { namespace: ['APP'], name: 'ITEMS', kind: 'table' })
-  assert.equal(description.columns.length, 3)
-  assert.equal(description.columns[0]?.nativeType, 'NUMBER(10)')
-  assert.equal(description.columns[0]?.logicalType, 'decimal')
-  assert.equal(description.columns[0]?.nullable, false)
-  assert.equal(description.columns[1]?.nativeType, 'VARCHAR2(100)')
-  assert.equal(description.columns[2]?.generated, true)
-  assert.equal(description.columns[2]?.editable, false)
-  assert.deepEqual(description.rowIdentity, { kind: 'primary-key', columns: ['ID'] })
-  // v3 index columns are ordered `{ name, position, direction? }` entries; ALL_IND_COLUMNS.DESCEND maps the direction.
-  assert.deepEqual(description.indexes, [
-    { name: 'PK_ITEMS', kind: 'primary', columns: [{ name: 'ID', position: 1, direction: 'asc' }], method: 'NORMAL' },
-    { name: 'UX_NAME', kind: 'unique', columns: [{ name: 'NAME', position: 1, direction: 'desc' }], method: 'NORMAL' },
-  ])
-  assert.deepEqual(description.indexes.map((index) => columnsOf(index)), [['ID'], ['NAME']])
-  assert.deepEqual(description.foreignKeys, [{ name: 'FK_OWNER', columns: ['OWNER_ID'], references: { namespace: ['APP'], table: 'OWNERS', columns: ['ID'] } }])
-  assert.deepEqual(description.checkConstraints, [], 'table-level CHECK constraints are a later step')
-  assert.deepEqual(description.triggers, [], 'triggers are a later step')
-  assert.equal(description.comment, 'items table')
-  assert.match(conn.calls.find((call) => call.sql.includes('all_indexes'))?.sql ?? '', /ic\.descend/, 'the dictionary is asked for the sort direction')
+  const description = await session.catalog.describe({ namespace: ['APP'], name: 'HEAP' }, signal())
+  // The basic column view has no HIDDEN_COLUMN: every column is ordinary; the BACKING subquery is dropped on retry.
+  assert.deepEqual(description.columns.map((column) => [column.name, column.nativeType, column.nullable]), [['A', 'NUMBER', true], ['B', 'VARCHAR2(10)', true], [ROWID_COLUMN, 'ROWID', false]])
+  assert.deepEqual(description.rowIdentity, { kind: 'rowid', columns: [ROWID_COLUMN] }, 'no primary key in the basic dictionary either: ROWID locates the rows')
+  assert.equal(conn.calls.filter((call) => call.sql.includes('all_tab_columns')).length, 1)
+  assert.equal(conn.calls.filter((call) => call.sql.includes('all_indexes') && call.sql.includes('backing')).length, 1)
   await session.close()
+
+  const heap = new FakeConnection()
+  heap.handler = (sql) => {
+    if (sql.includes('object_type FROM all_objects')) return { rows: [{ OBJECT_TYPE: 'MATERIALIZED VIEW' }] }
+    if (sql.includes('all_tab_cols c')) return { rows: [{ COLUMN_NAME: 'A', COLUMN_ID: 1, DATA_TYPE: 'NUMBER', NULLABLE: 'Y', VIRTUAL_COLUMN: 'NO', IDENTITY_COLUMN: 'NO', HIDDEN_COLUMN: 'NO' }] }
+    return { rows: [] }
+  }
+  const heapSession = new OracleSession(heap, baseEnv)
+  const mv = await heapSession.catalog.describe({ namespace: ['APP'], name: 'S5_MV' }, signal())
+  assert.equal(mv.kind, 'materialized-view')
+  assert.deepEqual(mv.columns.map((column) => [column.name, column.editable, column.generated]), [['A', true, false], [ROWID_COLUMN, false, true]])
+  assert.deepEqual(mv.rowIdentity, { kind: 'rowid', columns: [ROWID_COLUMN] })
+  assert.deepEqual(mv.indexes, [])
+  assert.deepEqual(mv.checkConstraints, [])
+  await heapSession.close()
+})
+
+test('catalog: views never get a ROWID identity; sequences / triggers / synonyms describe as empty', async () => {
+  const conn = new FakeConnection()
+  conn.handler = (sql, binds) => {
+    if (sql.includes('object_type FROM all_objects')) return { rows: [{ OBJECT_TYPE: (binds as readonly unknown[])[1] === 'V1' ? 'VIEW' : 'SEQUENCE' }] }
+    return { rows: [] }
+  }
+  const session = new OracleSession(conn, baseEnv)
+  const view = await session.catalog.describe({ namespace: ['APP'], name: 'V1' }, signal())
+  assert.equal(view.kind, 'view')
+  assert.deepEqual(view.rowIdentity, { kind: 'none', columns: [] })
+  const sequence = await session.catalog.describe({ namespace: ['APP'], name: 'S5_SEQ' }, signal())
+  assert.deepEqual(sequence, { ref: { namespace: ['APP'], name: 'S5_SEQ', kind: 'sequence' }, kind: 'sequence', columns: [], indexes: [], foreignKeys: [], rowIdentity: { columns: [], kind: 'none' }, checkConstraints: [], triggers: [] })
+  await session.close()
+})
+
+test('catalog: a synonym describes its base object through the chain; a database link is refused by name', async () => {
+  const conn = new FakeConnection()
+  conn.handler = (sql, binds) => {
+    const name = String((binds as readonly unknown[])[1] ?? '')
+    if (sql.includes('object_type FROM all_objects')) return { rows: name === 'S5_SYN' || name === 'S5_REMOTE' ? [{ OBJECT_TYPE: 'SYNONYM' }] : name === 'S5_SYN2' ? [{ OBJECT_TYPE: sql.includes('ORDER BY CASE') ? 'SYNONYM' : 'SYNONYM' }] : name === 'S5_BASE' ? [{ OBJECT_TYPE: 'TABLE' }] : [] }
+    if (sql.includes('all_synonyms')) return { rows: [{ TABLE_OWNER: 'OTHER', TABLE_NAME: name === 'S5_SYN' ? 'S5_SYN2' : name === 'S5_SYN2' ? 'S5_BASE' : name === 'S5_REMOTE' ? 'REMOTE_T' : 'NOT_REACHED', DB_LINK: name === 'S5_REMOTE' ? 'PROD.DBLINK' : null }] }
+    if (sql.includes('all_tab_cols c')) return { rows: [{ COLUMN_NAME: 'ID', COLUMN_ID: 1, DATA_TYPE: 'NUMBER', NULLABLE: 'N', VIRTUAL_COLUMN: 'NO', IDENTITY_COLUMN: 'NO', HIDDEN_COLUMN: 'NO' }] }
+    return { rows: [] }
+  }
+  const session = new OracleSession(conn, baseEnv)
+  const base = await session.catalog.describe({ namespace: ['APP'], name: 'S5_SYN' }, signal())
+  assert.deepEqual(base.ref, { namespace: ['OTHER'], name: 'S5_BASE', kind: 'table' }, 'synonym → synonym → table: the ref is the base object')
+  assert.equal(base.columns[0]?.name, 'ID')
+  assert.deepEqual(base.rowIdentity, { kind: 'rowid', columns: [ROWID_COLUMN] })
+  await assert.rejects(session.catalog.describe({ namespace: ['APP'], name: 'S5_REMOTE' }, signal()),
+    (error: unknown) => isDriverError(error) && error.kind === 'unsupported' && error.featureId === 'catalog.browse' && /PROD\.DBLINK/.test(error.message))
+  await assert.rejects(session.catalog.describe({ namespace: ['APP'], name: 'NOPE' }, signal()), (error: unknown) => isDriverError(error) && error.kind === 'not-found')
+  await session.close()
+})
+
+test('catalog: resolveSynonym follows at most SYNONYM_CHAIN_LIMIT links', async () => {
+  const ctx: OracleQueryContext = {
+    profile: ORACLE_PROFILES['oracle'], defaultSchema: 'DC',
+    async query(sql, binds) {
+      const name = String(binds?.[1] ?? '')
+      if (sql.includes('all_synonyms')) return [{ TABLE_OWNER: 'DC', TABLE_NAME: `S${Number(name.slice(1)) + 1}`, DB_LINK: null }]
+      return [{ OBJECT_TYPE: 'SYNONYM' }]
+    },
+  }
+  assert.equal(await resolveSynonym(ctx, 'DC', 'S1'), undefined, 'a synonym cycle is not followed past the limit')
+  const ctx2: OracleQueryContext = {
+    ...ctx,
+    async query(sql, binds) {
+      const name = String(binds?.[1] ?? '')
+      if (sql.includes('all_synonyms')) return [{ TABLE_OWNER: 'DC', TABLE_NAME: name === 'S5' ? 'T' : `S${Number(name.slice(1)) + 1}`, DB_LINK: null }]
+      return [{ OBJECT_TYPE: name === 'T' ? 'TABLE' : 'SYNONYM' }]
+    },
+  }
+  assert.deepEqual(await resolveSynonym(ctx2, 'DC', 'S1'), { owner: 'DC', name: 'T' })
 })
 
 test('catalog: index columns without DESCEND carry no direction; a dictionary without the column is read without it', async () => {
@@ -705,12 +1126,15 @@ test('catalog: index columns without DESCEND carry no direction; a dictionary wi
     ], []),
     [{ name: 'I_MULTI', kind: 'nonUnique', columns: [{ name: 'B', position: 2 }, { name: 'A', position: 1, direction: 'none' }], method: 'NORMAL' }],
   )
+  // Without BACKING, the primary key is the unique index on exactly the primary-key columns.
+  assert.equal(foldIndexes([{ INDEX_NAME: 'PK_T', UNIQUENESS: 'UNIQUE', INDEX_TYPE: 'NORMAL', COLUMN_NAME: 'ID', COLUMN_POSITION: 1 }], ['ID'])[0]?.kind, 'primary')
+  assert.equal(foldIndexes([{ INDEX_NAME: 'PK_T', UNIQUENESS: 'UNIQUE', INDEX_TYPE: 'NORMAL', COLUMN_NAME: 'ID', COLUMN_POSITION: 1 }], ['ID', 'X'])[0]?.kind, 'unique')
   const conn = new FakeConnection()
   conn.handler = (sql) => {
     if (sql.includes('object_type FROM all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
-    if (sql.includes('ic.descend')) throw Object.assign(new Error('ORA-00904: "DESCEND": invalid identifier'), { errorNum: 904, code: 'ORA-00904' })
+    if (sql.includes('ic.descend')) throw oraError(904, 'ORA-00904: "DESCEND": invalid identifier')
     if (sql.includes('all_indexes')) return { rows: [{ INDEX_NAME: 'PK_ITEMS', UNIQUENESS: 'UNIQUE', INDEX_TYPE: 'NORMAL', COLUMN_NAME: 'ID', COLUMN_POSITION: 1 }] }
-    if (sql.includes("constraint_type = 'P'")) return { rows: [{ COLUMN_NAME: 'ID', POSITION: 1 }] }
+    if (sql.includes("constraint_type = 'P'")) return { rows: [{ CONSTRAINT_NAME: 'PK_ITEMS', COLUMN_NAME: 'ID', POSITION: 1 }] }
     return { rows: [] }
   }
   const session = new OracleSession(conn, baseEnv)
@@ -718,11 +1142,11 @@ test('catalog: index columns without DESCEND carry no direction; a dictionary wi
   assert.deepEqual(description.indexes, [{ name: 'PK_ITEMS', kind: 'primary', columns: [{ name: 'ID', position: 1 }], method: 'NORMAL' }])
   const indexQueries = conn.calls.filter((call) => call.sql.includes('all_indexes')).map((call) => call.sql)
   assert.equal(indexQueries.length, 2, 'the query is retried once without the DESCEND column')
-  assert.doesNotMatch(indexQueries[1]!, /descend/)
+  assert.doesNotMatch(indexQueries[1]!, /descend/i)
   await session.close()
 })
 
-test('catalog: namespaces are one-level paths, and objects / routines / search honour the kinds filter', async () => {
+test('catalog: namespaces are one-level paths; objects list sequences / triggers / synonyms / types with details, materialized views once; kinds filter applies', async () => {
   const conn = new FakeConnection()
   conn.handler = (sql) => {
     if (sql.includes('all_users')) return { rows: [{ NAME: 'APP' }, { NAME: 'OTHER' }] }
@@ -731,39 +1155,158 @@ test('catalog: namespaces are one-level paths, and objects / routines / search h
         { NAME: 'ITEMS', OBJECT_TYPE: 'TABLE', NUM_ROWS: '120', COMMENTS: 'items' },
         { NAME: 'ITEMS_V', OBJECT_TYPE: 'VIEW', COMMENTS: null },
         { NAME: 'ITEMS_MV', OBJECT_TYPE: 'MATERIALIZED VIEW' },
+        { NAME: 'S5_SEQ', OBJECT_TYPE: 'SEQUENCE' },
+        { NAME: 'S5_TRG', OBJECT_TYPE: 'TRIGGER' },
+        { NAME: 'S5_SYN', OBJECT_TYPE: 'SYNONYM' },
+        { NAME: 'S5_TYPE', OBJECT_TYPE: 'TYPE' },
       ] }
     }
-    if (sql.includes('object_type AS object_type FROM all_objects')) return { rows: [{ NAME: 'DO_IT', OBJECT_TYPE: 'PROCEDURE' }, { NAME: 'FN', OBJECT_TYPE: 'FUNCTION' }, { NAME: 'PKG', OBJECT_TYPE: 'PACKAGE' }] }
-    if (sql.includes('END AS kind')) return { rows: [{ SCHEMA_NAME: 'APP', NAME: 'ITEMS', KIND: 'table' }, { SCHEMA_NAME: 'APP', NAME: 'FN', KIND: 'function' }] }
+    if (sql.includes('all_sequences')) return { rows: [{ SEQUENCE_NAME: 'S5_SEQ', MIN_VALUE: '1', MAX_VALUE: '999', INCREMENT_BY: '2', CYCLE_FLAG: 'N', ORDER_FLAG: 'Y', CACHE_SIZE: '5', LAST_NUMBER: '11' }] }
+    if (sql.includes('all_triggers')) return { rows: [{ TRIGGER_NAME: 'S5_TRG', TRIGGER_TYPE: 'BEFORE EACH ROW', TRIGGERING_EVENT: 'INSERT OR UPDATE', TABLE_NAME: 'ITEMS', STATUS: 'ENABLED' }] }
+    if (sql.includes('all_synonyms')) return { rows: [{ SYNONYM_NAME: 'S5_SYN' }] }
+    if (sql.includes("object_type = 'TYPE BODY'")) return { rows: [{ OBJECT_NAME: 'S5_TYPE' }] }
+    if (sql.includes('object_type FROM all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
+    if (sql.includes('o.object_type AS object_type')) return { rows: [{ NAME: 'DO_IT', OBJECT_TYPE: 'PROCEDURE', BODY_COUNT: 0 }, { NAME: 'FN', OBJECT_TYPE: 'FUNCTION', BODY_COUNT: 0 }, { NAME: 'PKG', OBJECT_TYPE: 'PACKAGE', BODY_COUNT: 1 }, { NAME: 'PKG', OBJECT_TYPE: 'PACKAGE BODY', BODY_COUNT: 1 }] }
+    if (sql.includes('all_arguments')) return { rows: [
+      { OBJECT_NAME: 'DO_IT', OVERLOAD: null, POSITION: 1, DATA_TYPE: 'NUMBER' },
+      { OBJECT_NAME: 'FN', OVERLOAD: 1, POSITION: 1, DATA_TYPE: 'NUMBER' }, { OBJECT_NAME: 'FN', OVERLOAD: 1, POSITION: 2, DATA_TYPE: 'VARCHAR2' },
+      { OBJECT_NAME: 'FN', OVERLOAD: 2, POSITION: 1, DATA_TYPE: 'DATE' },
+    ] }
+    if (sql.includes('all_source')) return { rows: [{ TEXT: 'CREATE OR REPLACE PROCEDURE do_it IS BEGIN NULL; END;' }] }
+    if (sql.includes('END AS kind')) return { rows: [{ SCHEMA_NAME: 'APP', NAME: 'ITEMS', KIND: 'table' }, { SCHEMA_NAME: 'APP', NAME: 'FN', KIND: 'function' }, { SCHEMA_NAME: 'APP', NAME: 'S5_SYN', KIND: 'synonym' }] }
     return { rows: [] }
   }
   const session = new OracleSession(conn, baseEnv)
   assert.deepEqual(await session.catalog.namespaces(signal()), [{ path: ['APP'] }, { path: ['OTHER'] }, { path: ['SCOTT'], isDefault: true }])
   const all = await session.catalog.objects(['APP'], {}, signal())
-  assert.deepEqual(all.map((object) => [object.name, object.kind, object.rowsEstimate, object.comment]), [['ITEMS', 'table', 120, 'items'], ['ITEMS_V', 'view', undefined, undefined], ['ITEMS_MV', 'materialized-view', undefined, undefined]])
+  assert.deepEqual(all.map((object) => [object.name, object.kind, object.rowsEstimate, object.comment]), [
+    ['ITEMS', 'table', 120, 'items'], ['ITEMS_V', 'view', undefined, undefined], ['ITEMS_MV', 'materialized-view', undefined, undefined],
+    ['S5_SEQ', 'sequence', undefined, undefined], ['S5_TRG', 'trigger', undefined, undefined], ['S5_SYN', 'synonym', undefined, undefined], ['S5_TYPE', 'type', undefined, undefined],
+  ], 'the materialized view is listed once, never again as the TABLE ALL_OBJECTS also carries for it')
+  const byName = new Map(all.map((object) => [object.name, object.details]))
+  assert.deepEqual(byName.get('S5_SEQ'), { minValue: '1', maxValue: '999', incrementBy: '2', cycle: false, order: true, cacheSize: 5, lastNumber: '11' })
+  assert.deepEqual(byName.get('S5_TRG'), { table: 'ITEMS', timing: 'BEFORE', event: 'INSERT, UPDATE', status: 'ENABLED' })
+  assert.deepEqual(byName.get('S5_TYPE'), { hasBody: true })
+  assert.ok(conn.calls.find((call) => call.sql.includes('num_rows'))?.sql.includes('NOT (o.object_type = \'TABLE\' AND mv.mview_name IS NOT NULL)'))
   assert.deepEqual((await session.catalog.objects(['APP'], { kinds: ['view'] }, signal())).map((object) => object.name), ['ITEMS_V'])
-  assert.deepEqual((await session.catalog.objects(['APP'], { kinds: ['sequence'] }, signal())), [], 'Oracle lists no sequences as objects')
+  assert.deepEqual((await session.catalog.objects(['APP'], { kinds: ['sequence', 'trigger'] }, signal())).map((object) => object.name), ['S5_SEQ', 'S5_TRG'])
+  assert.deepEqual(await session.catalog.objects(['APP'], { kinds: ['package'] }, signal()), [], 'packages are routines, listed by routines()')
   const routines = await session.catalog.routines!(['APP'], {}, signal())
-  assert.deepEqual(routines.map((routine) => [routine.name, routine.kind]), [['DO_IT', 'procedure'], ['FN', 'function'], ['PKG', 'procedure']])
-  assert.deepEqual((await session.catalog.routines!(['APP'], { kinds: ['function'] }, signal())).map((routine) => routine.name), ['FN'])
+  assert.deepEqual(routines.map((routine) => [routine.name, routine.kind, routine.signature, routine.hasBody]), [
+    ['DO_IT', 'procedure', '(number)', undefined],
+    ['FN', 'function', '(number, varchar2)', undefined], ['FN', 'function', '(date)', undefined],
+    ['PKG', 'package', undefined, true], ['PKG', 'package-body', undefined, undefined],
+  ], 'overloads are one entry each with their argument types; the package knows whether its body exists')
+  assert.deepEqual((await session.catalog.routines!(['APP'], { kinds: ['package-body'] }, signal())).map((routine) => routine.name), ['PKG'])
+  assert.deepEqual((await session.catalog.routines!(['APP'], { kinds: ['function'] }, signal())).map((routine) => routine.signature), ['(number, varchar2)', '(date)'])
   const search = await session.catalog.search!('it', ['APP'], 25, {}, signal())
-  assert.deepEqual(search.map((object) => [object.schema, object.name, object.kind]), [['APP', 'ITEMS', 'table'], ['APP', 'FN', 'function']])
+  assert.deepEqual(search.map((object) => [object.schema, object.name, object.kind]), [['APP', 'ITEMS', 'table'], ['APP', 'FN', 'function'], ['APP', 'S5_SYN', 'synonym']])
   assert.deepEqual((await session.catalog.search!('it', ['APP'], 25, { kinds: ['table'] }, signal())).map((object) => object.name), ['ITEMS'])
   assert.equal((conn.calls.find((call) => call.sql.includes('END AS kind'))?.binds as readonly unknown[])[2], 25, 'search binds its limit')
   await session.close()
 })
 
-test('sessions: terminate kills through ALTER SYSTEM KILL SESSION and the cancel mode is refused as unsupported', async () => {
+test('catalog: synonyms carry the end of their chain in details.target; an unresolvable synonym has no target', async () => {
+  const conn = new FakeConnection()
+  conn.handler = (sql, binds) => {
+    const name = String((binds as readonly unknown[])[1] ?? '')
+    if (sql.includes('num_rows')) return { rows: [{ NAME: 'S5_SYN', OBJECT_TYPE: 'SYNONYM' }, { NAME: 'S5_DEAD', OBJECT_TYPE: 'SYNONYM' }, { NAME: 'S5_REMOTE', OBJECT_TYPE: 'SYNONYM' }] }
+    if (sql.includes('SELECT synonym_name FROM all_synonyms')) return { rows: [{ SYNONYM_NAME: 'S5_SYN' }, { SYNONYM_NAME: 'S5_DEAD' }, { SYNONYM_NAME: 'S5_REMOTE' }] }
+    if (sql.includes('all_synonyms')) return { rows: name === 'S5_DEAD' ? [] : [{ TABLE_OWNER: 'OTHER', TABLE_NAME: name === 'S5_SYN' ? 'BASE_T' : 'R_T', DB_LINK: name === 'S5_REMOTE' ? 'PROD' : null }] }
+    if (sql.includes('object_type FROM all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
+    return { rows: [] }
+  }
+  const session = new OracleSession(conn, baseEnv)
+  const objects = await session.catalog.objects(['APP'], { kinds: ['synonym'] }, signal())
+  assert.deepEqual(objects.map((object) => [object.name, object.details]), [
+    ['S5_SYN', { target: { schema: 'OTHER', name: 'BASE_T' } }],
+    ['S5_DEAD', undefined],
+    ['S5_REMOTE', { target: { schema: 'OTHER', name: 'R_T', dbLink: 'PROD' } }],
+  ])
+  await session.close()
+})
+
+test('catalog: routineSource serves package bodies and picks an overload by signature', async () => {
+  const conn = new FakeConnection()
+  conn.handler = (sql, binds) => {
+    const [owner, name, type] = binds as readonly unknown[]
+    if (sql === 'SELECT object_type FROM all_objects WHERE owner = :1 AND object_name = :2') return { rows: name === 'PKG' ? [{ OBJECT_TYPE: 'PACKAGE' }, { OBJECT_TYPE: 'PACKAGE BODY' }] : name === 'FN' ? [{ OBJECT_TYPE: 'FUNCTION' }] : name === 'TP' ? [{ OBJECT_TYPE: 'TYPE' }, { OBJECT_TYPE: 'TYPE BODY' }] : [] }
+    if (sql.includes('all_arguments')) return { rows: [{ OBJECT_NAME: 'FN', OVERLOAD: 1, POSITION: 1, DATA_TYPE: 'NUMBER' }, { OBJECT_NAME: 'FN', OVERLOAD: 2, POSITION: 1, DATA_TYPE: 'VARCHAR2' }] }
+    if (sql.includes('all_source')) return { rows: [{ TEXT: `-- ${String(type)}` }] }
+    void owner
+    return { rows: [] }
+  }
+  const session = new OracleSession(conn, baseEnv)
+  const spec = await session.catalog.routineSource!({ namespace: ['APP'], name: 'PKG' }, signal())
+  assert.deepEqual(spec.ref, { namespace: ['APP'], name: 'PKG', kind: 'package' })
+  assert.equal(spec.source, '-- PACKAGE', 'an unqualified package name shows the specification')
+  const body = await session.catalog.routineSource!({ namespace: ['APP'], name: 'PKG', kind: 'package-body' }, signal())
+  assert.deepEqual(body.ref, { namespace: ['APP'], name: 'PKG', kind: 'package-body' })
+  assert.equal(body.source, '-- PACKAGE BODY')
+  const overload = await session.catalog.routineSource!({ namespace: ['APP'], name: 'fn(varchar2)' }, signal())
+  assert.deepEqual(overload.ref, { namespace: ['APP'], name: 'FN', kind: 'function' })
+  await assert.rejects(session.catalog.routineSource!({ namespace: ['APP'], name: 'FN(DATE)' }, signal()),
+    (error: unknown) => isDriverError(error) && error.kind === 'not-found' && /No overload of "APP\.FN" takes \(DATE\); candidates: FN\(number\), FN\(varchar2\)/.test(error.message))
+  await assert.rejects(session.catalog.routineSource!({ namespace: ['APP'], name: 'GHOST' }, signal()), (error: unknown) => isDriverError(error) && error.kind === 'not-found')
+  const type = await session.catalog.routineSource!({ namespace: ['APP'], name: 'tp', kind: 'type' }, signal())
+  assert.deepEqual(type.ref.kind, 'type')
+  assert.equal(type.source, '-- TYPE')
+  await session.close()
+  assert.deepEqual(parseRoutineName('add(number, varchar2)'), { name: 'ADD', signature: 'number, varchar2' })
+  assert.deepEqual(parseRoutineName('"Weird Name"'), { name: 'Weird Name' }, 'a quoted name keeps its case')
+  assert.deepEqual(parseRoutineName('pkg.p'), { name: 'PKG.P' })
+})
+
+test('catalog: fold helpers for checks, foreign keys, triggers and partitions', () => {
+  assert.deepEqual(foldChecks([
+    { CONSTRAINT_NAME: 'SYS_C1', SEARCH_CONDITION_VC: '"A" IS NOT NULL' },
+    { CONSTRAINT_NAME: 'C1', SEARCH_CONDITION_VC: 'a > 0' },
+    { CONSTRAINT_NAME: 'C2', SEARCH_CONDITION: 'b < 1' },
+    { CONSTRAINT_NAME: 'C3', SEARCH_CONDITION_VC: null, SEARCH_CONDITION: null },
+  ]), [{ name: 'C1', expression: 'a > 0' }, { name: 'C2', expression: 'b < 1' }])
+  assert.deepEqual(foldForeignKeys([
+    { CONSTRAINT_NAME: 'FK1', COLUMN_NAME: 'A', POSITION: 1, DELETE_RULE: 'NO ACTION', REF_OWNER: 'O', REF_TABLE: 'T', REF_COLUMN: 'ID' },
+    { CONSTRAINT_NAME: 'FK1', COLUMN_NAME: 'B', POSITION: 2, DELETE_RULE: 'NO ACTION', REF_OWNER: 'O', REF_TABLE: 'T', REF_COLUMN: 'ID2' },
+    { CONSTRAINT_NAME: 'FK2', COLUMN_NAME: 'C', POSITION: 1, DELETE_RULE: 'SET NULL', REF_OWNER: 'O', REF_TABLE: 'U', REF_COLUMN: 'ID' },
+  ]), [
+    { name: 'FK1', columns: ['A', 'B'], references: { namespace: ['O'], table: 'T', columns: ['ID', 'ID2'] } },
+    { name: 'FK2', columns: ['C'], references: { namespace: ['O'], table: 'U', columns: ['ID'] }, onDelete: 'SET NULL' },
+  ])
+  assert.deepEqual(foldTriggers([{ TRIGGER_NAME: 'T1', TRIGGER_TYPE: 'INSTEAD OF EACH ROW', TRIGGERING_EVENT: 'DELETE' }]), [{ name: 'T1', timing: 'INSTEAD OF', event: 'DELETE' }])
+  assert.deepEqual(foldPartition({ PARTITIONING_TYPE: 'RANGE', SUBPARTITIONING_TYPE: 'NONE' }, [{ COLUMN_NAME: 'CREATED', COLUMN_POSITION: 1 }]), { strategy: 'RANGE', key: 'CREATED' })
+  assert.equal(foldPartition(undefined, []), undefined)
+  assert.deepEqual(foldSignatures([
+    { OBJECT_NAME: 'F', OVERLOAD: 1, POSITION: 0, DATA_TYPE: 'NUMBER' }, { OBJECT_NAME: 'F', OVERLOAD: 1, POSITION: 2, DATA_TYPE: 'VARCHAR2' }, { OBJECT_NAME: 'F', OVERLOAD: 1, POSITION: 1, DATA_TYPE: 'NUMBER' },
+    { OBJECT_NAME: 'F', OVERLOAD: 2, POSITION: 1, DATA_TYPE: 'DATE' },
+  ]), new Map([['F', ['(number, varchar2)', '(date)']]]))
+  assert.equal(kindOfObjectType('PACKAGE BODY'), 'package-body')
+  assert.equal(kindOfObjectType('SYNONYM'), 'synonym')
+  assert.equal(kindOfObjectType('DATABASE LINK'), 'other')
+})
+
+test('sessions: wait events, blockers, terminate through ALTER SYSTEM KILL SESSION and the cancel mode refused as unsupported', async () => {
   const conn = new FakeConnection()
   conn.handler = (sql) => {
-    if (sql.includes('v$session s')) return { rows: [{ SID: 7, SERIAL: 99, USERNAME: 'SCOTT', MACHINE: 'ws', STATUS: 'ACTIVE', LAST_CALL_ET: 3 }] }
+    if (sql.includes('v$session s')) {
+      return { rows: [
+        { SID: 7, SERIAL: 99, USERNAME: 'SCOTT', MACHINE: 'ws', STATUS: 'ACTIVE', LAST_CALL_ET: 3, EVENT: 'enq: TX - row lock contention', WAIT_CLASS: 'Application', BLOCKING_SESSION: 12, FINAL_BLOCKING_SESSION: null },
+        { SID: 8, SERIAL: 1, USERNAME: 'SCOTT', STATUS: 'INACTIVE', LAST_CALL_ET: 90, EVENT: 'SQL*Net message from client', WAIT_CLASS: 'Idle', BLOCKING_SESSION: null, FINAL_BLOCKING_SESSION: null },
+        { SID: 9, SERIAL: 2, USERNAME: 'SCOTT', STATUS: 'ACTIVE', LAST_CALL_ET: 5, EVENT: null, WAIT_CLASS: 'User I/O', BLOCKING_SESSION: 7, FINAL_BLOCKING_SESSION: 12 },
+      ] }
+    }
     return { rowsAffected: 0 }
   }
   const session = new OracleSession(conn, baseEnv)
   const sessions = await session.sessions.list(signal())
-  assert.equal(sessions.length, 1)
+  assert.equal(sessions.length, 3)
   assert.equal(sessions[0]?.id, 7)
   assert.equal(sessions[0]?.elapsedSeconds, 3)
+  assert.equal(sessions[0]?.waitEvent, 'Application:enq: TX - row lock contention')
+  assert.deepEqual(sessions[0]?.blockedBy, ['12'])
+  assert.equal(sessions[1]?.waitEvent, 'Idle:SQL*Net message from client')
+  assert.equal(sessions[1]?.blockedBy, undefined)
+  assert.equal(sessions[2]?.waitEvent, 'User I/O')
+  assert.deepEqual(sessions[2]?.blockedBy, ['7', '12'])
   await assert.rejects(session.sessions.kill(7, { mode: 'cancel' }, signal()),
     (error: unknown) => isDriverError(error) && error.kind === 'unsupported' && error.featureId === 'session.kill' && error.driverCode === 'DC-SESSION-KILL-MODE')
   assert.equal(conn.calls.some((call) => call.sql.startsWith('ALTER SYSTEM KILL SESSION')), false, 'a refused mode sends nothing')
@@ -773,6 +1316,130 @@ test('sessions: terminate kills through ALTER SYSTEM KILL SESSION and the cancel
   await assert.rejects(session.sessions.kill(7, { mode: 'terminate' }, signal()), (error: unknown) => isDriverError(error) && error.kind === 'not-found')
   await assert.rejects(session.sessions.kill(42, { mode: 'terminate' }, signal()), (error: unknown) => isDriverError(error) && error.driverCode === 'DC-SESSION-SELF')
   await session.close()
+})
+
+test('sessions: a V$SESSION without EVENT / BLOCKING_SESSION columns is read through the basic query', async () => {
+  const conn = new FakeConnection()
+  const seen: string[] = []
+  conn.handler = (sql) => {
+    if (sql.includes('s.event AS event')) throw oraError(904, 'ORA-00904: "EVENT": invalid identifier')
+    if (sql.includes('v$session s')) return { rows: [{ SID: 7, SERIAL: 99, STATUS: 'ACTIVE', LAST_CALL_ET: 3 }] }
+    return { rows: [] }
+  }
+  const ctx: OracleQueryContext = {
+    profile: ORACLE_PROFILES['oceanbase-oracle'], defaultSchema: 'DC', selfSid: 1,
+    query: async (sql, binds) => { seen.push(sql); return (await conn.handler(sql, binds ?? [], undefined)).rows as Record<string, unknown>[] },
+  }
+  const sessions = createSessionsFacet(ctx)
+  const listed = await sessions.list(signal())
+  assert.deepEqual(listed.map((row) => [row.id, row.waitEvent, row.blockedBy]), [[7, null, undefined]])
+  assert.equal(seen.filter((sql) => sql.includes('v$session s')).length, 2, 'full first, then basic')
+  await sessions.list(signal())
+  assert.equal(seen.filter((sql) => sql.includes('v$session s')).length, 3, 'the basic query is remembered')
+})
+
+test('session: setNamespace switches CURRENT_SCHEMA on the live session with an upper-case retry and moves the catalog default', async () => {
+  const conn = new FakeConnection()
+  conn.handler = (sql) => {
+    if (sql === 'ALTER SESSION SET CURRENT_SCHEMA = "dc_s5"') throw oraError(1435, 'ORA-01435: user does not exist')
+    return { rowsAffected: 0 }
+  }
+  const session = new OracleSession(conn, baseEnv)
+  await session.setNamespace!(['dc_s5'], signal())
+  assert.deepEqual(conn.calls.map((call) => call.sql), ['ALTER SESSION SET CURRENT_SCHEMA = "dc_s5"', 'ALTER SESSION SET CURRENT_SCHEMA = "DC_S5"'])
+  assert.deepEqual(await session.catalog.namespaces(signal()), [{ path: ['DC_S5'], isDefault: true }], 'the catalog asks with the spelling the server accepted')
+  assert.equal(currentSchemaStatement('APP'), 'ALTER SESSION SET CURRENT_SCHEMA = "APP"')
+  assert.equal(upperCasedSchema('dc_s5'), 'DC_S5')
+  assert.equal(upperCasedSchema('DC_S5'), undefined)
+  assert.equal(upperCasedSchema('Mixed'), 'MIXED')
+  // Other failures propagate; a bad namespace is a protocol fault; the same schema is a no-op.
+  conn.handler = () => { throw oraError(1031, 'ORA-01031: insufficient privileges') }
+  await assert.rejects(session.setNamespace!(['OTHER'], signal()), (error: unknown) => classifyOracleError(error).kind === 'permission')
+  await assert.rejects(session.setNamespace!(['A', 'B'], signal()), (error: unknown) => isDriverError(error) && error.driverCode === 'DC-NAMESPACE-LEVELS')
+  await assert.rejects(session.setNamespace!([''], signal()), (error: unknown) => isDriverError(error) && error.driverCode === 'DC-NAMESPACE-MISSING')
+  conn.handler = () => ({ rowsAffected: 0 })
+  await session.setNamespace!(['dc_s5'], signal())
+  assert.equal(conn.calls.filter((call) => call.sql.startsWith('ALTER SESSION')).length, 3, 'the same schema in another case is a no-op')
+  // ping and reset
+  conn.handler = () => ({ rows: [{ OK: 1 }] })
+  await session.ping!(signal())
+  assert.equal(conn.calls.at(-1)?.sql, 'SELECT 1 AS ok FROM dual')
+  await session.reset!(signal())
+  assert.equal(conn.rolls, 0, 'nothing open: reset only closes cursors')
+  await session.close()
+})
+
+test('oracle runtime connect: the target schema becomes CURRENT_SCHEMA of the session; session statements are cancellable', async () => {
+  const conns: FakeConnection[] = []
+  const runtime = createOracleRuntime('oracle', {
+    getConnection: async () => { const conn = new FakeConnection(); conn.handler = (sql) => sql.includes('CURRENT_SCHEMA') ? { rows: [{ SCHEMA_NAME: 'SCOTT', SID: 7 }] } : {}; conns.push(conn); return conn },
+  })
+  const request = (namespace: string[]): Parameters<typeof runtime.connect>[0] => ({
+    connectionId: 'c1', revision: 1, driverId: driverId('oracledb'), productId: productId('oracle'), namespace, access: 'read-write', signal: new AbortController().signal,
+    options: { host: 'localhost', port: 1521, user: 'scott', service: 'XEPDB1', tls: 'disabled' }, secrets: { password: 'tiger' },
+    timeouts: { connectMs: 1000, statementMs: 1000 },
+  })
+  const narrowed = await runtime.connect(request(['app "q"']))
+  assert.ok(conns[0]!.calls.some((call) => call.sql === 'ALTER SESSION SET CURRENT_SCHEMA = "app ""q"""'), conns[0]!.calls.map((call) => call.sql).join(' | '))
+  assert.ok(conns[0]!.calls[0]?.sql.startsWith('ALTER SESSION SET NLS_'), 'the NLS statements run before the schema')
+  // node-oracledb's callTimeout bounds every round trip on the connection itself (the handshake included): timeouts.statementMs in milliseconds.
+  assert.equal(conns[0]!.callTimeout, 1000)
+  assert.equal((await narrowed.probe(new AbortController().signal)).facts.statementTimeout, 'server')
+  await narrowed.close()
+  const plain = await runtime.connect(request([]))
+  assert.equal(conns[1]!.calls.some((call) => call.sql.includes('CURRENT_SCHEMA') && call.sql.startsWith('ALTER')), false, 'no namespace: the login default schema applies')
+  await plain.close()
+
+  // A schema typed in lower case is retried as the dictionary spells it.
+  const lower = createOracleRuntime('oracle', {
+    getConnection: async () => {
+      const conn = new FakeConnection()
+      conn.handler = (sql) => { if (sql === 'ALTER SESSION SET CURRENT_SCHEMA = "dc_s5"') throw oraError(1435, 'ORA-01435: user does not exist'); return {} }
+      conns.push(conn)
+      return conn
+    },
+  })
+  const retried = await lower.connect(request(['dc_s5']))
+  assert.deepEqual(conns[2]!.calls.filter((call) => call.sql.startsWith('ALTER SESSION SET CURRENT_SCHEMA')).map((call) => call.sql), ['ALTER SESSION SET CURRENT_SCHEMA = "dc_s5"', 'ALTER SESSION SET CURRENT_SCHEMA = "DC_S5"'])
+  assert.deepEqual(await retried.facets.catalog!.namespaces(new AbortController().signal), [{ path: ['DC_S5'], isDefault: true }], 'the catalog uses the spelling the server accepted')
+  await retried.close()
+  // A missing schema stays the server's answer (as a classified DriverError).
+  const missing = createOracleRuntime('oracle', {
+    getConnection: async () => { const conn = new FakeConnection(); conn.handler = (sql) => { if (sql.startsWith('ALTER SESSION SET CURRENT_SCHEMA')) throw oraError(1435, 'ORA-01435: user does not exist'); return {} }; conns.push(conn); return conn },
+  })
+  await assert.rejects(missing.connect(request(['DC_NOPE'])), (error: unknown) => isDriverError(error) && error.kind === 'not-found' && error.driverCode === 'ORA-01435')
+  assert.equal(conns[3]!.closes, 1, 'a failed handshake closes the connection')
+  // An abort during the handshake stops waiting and closes the connection that arrives.
+  const slow = createOracleRuntime('oracle', {
+    getConnection: async () => { const conn = new FakeConnection(); conn.handler = () => new Promise<OraResult>(() => undefined); conns.push(conn); return conn },
+  })
+  const controller = new AbortController()
+  const pending = slow.connect({ ...request([]), signal: controller.signal })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  controller.abort()
+  await assert.rejects(pending, (error: unknown) => isDriverError(error) && error.kind === 'cancelled' && error.driverCode === 'DC-CONNECT-CANCELLED')
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(conns[4]!.closes, 1)
+
+  // 0 leaves the Host's timer as the only bound; a connection without the attribute connects all the same.
+  const unbounded = await runtime.connect({ ...request([]), timeouts: { connectMs: 1000, statementMs: 0 } })
+  assert.equal(conns[5]!.callTimeout, undefined)
+  assert.equal((await unbounded.probe(new AbortController().signal)).facts.statementTimeout, 'host')
+  await unbounded.close()
+  const legacyConn = new FakeConnection()
+  Object.defineProperty(legacyConn, 'callTimeout', {
+    get: () => undefined,
+    set: () => { throw new Error('call timeouts are not supported on this connection') },
+  })
+  const legacy = createOracleRuntime('oracle', { getConnection: async () => legacyConn })
+  const legacySession = await legacy.connect(request([]))
+  try { assert.equal((await legacySession.probe(new AbortController().signal)).facts.statementTimeout, 'host') } finally { await legacySession.close() }
+})
+
+test('applyCurrentSchema reports the first failure when the retry is not applicable', async () => {
+  const conn = new FakeConnection()
+  conn.handler = () => { throw oraError(1031, 'ORA-01031: insufficient privileges') }
+  await assert.rejects(applyCurrentSchema(conn, 'APP', 1000, signal()), (error: unknown) => isDriverError(error) && error.kind === 'permission')
 })
 
 test('product differences live in one profile table; no product boolean is left to branch on', () => {
@@ -816,66 +1483,42 @@ const ACTUAL_PLAN_TEXT = [
   '---------------------------------------------------------------------------',
 ].join('\n')
 
+const DISPLAY_ACTUAL = "SELECT t.plan_table_output AS p FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR(:1, :2, 'ALLSTATS LAST +COST')) t"
+const PREV_CURSOR_SQL = "SELECT prev_sql_id AS sql_id, prev_child_number AS child_number FROM v$session WHERE audsid = SYS_CONTEXT('USERENV', 'SESSIONID')"
+const CURSOR_OWNERS_SQL = 'SELECT DISTINCT object_owner, object_name FROM v$sql_plan WHERE sql_id = :1 AND child_number = :2 AND object_name IS NOT NULL'
+const PLAN_OWNERS_SQL = 'SELECT DISTINCT object_owner, object_name FROM plan_table WHERE statement_id = :1 AND object_name IS NOT NULL'
+const PROBE_STATEMENT = `SELECT /*+ GATHER_PLAN_STATISTICS */ * FROM (SELECT 1 AS ok FROM dual\n) FETCH FIRST ${ACTUAL_PLAN_ROW_CAP} ROWS ONLY`
+const CURSOR = { SQL_ID: 'abcdefgh1', CHILD_NUMBER: 0 }
+
 /** A FakeConnection answering everything the contract suite asks for one product. */
 function contractConnection(version: string): FakeConnection {
   const conn = new FakeConnection()
-  conn.handler = (sql) => {
+  conn.handler = (sql, binds) => {
     if (sql.includes('product_component_version') || sql.includes('ob_version')) return { rows: [{ V: version }] }
+    if (sql === 'SELECT object_type FROM all_objects WHERE owner = :1 AND object_name = :2') return { rows: [{ OBJECT_TYPE: 'PROCEDURE' }, { OBJECT_TYPE: 'PACKAGE' }, { OBJECT_TYPE: 'PACKAGE BODY' }] }
     if (sql.includes('object_type FROM all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
     if (sql.includes('dbms_metadata.get_ddl')) return { rows: [{ DDL: 'CREATE TABLE "APP"."ITEMS" ("ID" NUMBER(10) NOT NULL ENABLE)' }] }
-    if (sql.includes('all_tab_columns')) {
+    if (sql.startsWith('SET TRANSACTION')) { conn.transactionInProgress = true; return {} }
+    if (sql.includes('COMMIT') || sql.includes('ROLLBACK')) { conn.transactionInProgress = false; return {} }
+    if (sql.includes('all_tab_cols c')) {
       return { rows: [
         { COLUMN_NAME: 'ID', COLUMN_ID: 1, DATA_TYPE: 'NUMBER', DATA_PRECISION: 10, DATA_SCALE: 0, NULLABLE: 'N', VIRTUAL_COLUMN: 'NO', IDENTITY_COLUMN: 'NO', HIDDEN_COLUMN: 'NO' },
         { COLUMN_NAME: 'NAME', COLUMN_ID: 2, DATA_TYPE: 'VARCHAR2', CHAR_LENGTH: 100, NULLABLE: 'Y', VIRTUAL_COLUMN: 'NO', IDENTITY_COLUMN: 'NO', HIDDEN_COLUMN: 'NO' },
       ] }
     }
-    if (sql.includes("constraint_type = 'P'")) return { rows: [{ COLUMN_NAME: 'ID', POSITION: 1 }] }
-    if (sql.includes('prev_sql_id')) return { rows: [{ SQL_ID: 'abcdefgh1', CHILD_NUMBER: 0 }] }
+    if (sql.includes("constraint_type = 'P'")) return { rows: [{ CONSTRAINT_NAME: 'PK_ITEMS', COLUMN_NAME: 'ID', POSITION: 1 }] }
+    if (sql.includes('prev_sql_id')) return { rows: [{ SQL_ID: CURSOR.SQL_ID, CHILD_NUMBER: CURSOR.CHILD_NUMBER }] }
     if (sql.includes('DISPLAY_CURSOR')) return { rows: [{ P: ACTUAL_PLAN_TEXT }] }
     if (sql.includes('DBMS_XPLAN')) return { rows: [{ P: PLAN_TEXT }] }
-    if (sql.includes('all_users') || sql.includes('all_indexes') || sql.includes("constraint_type = 'R'") || sql.includes('all_source') || sql.includes('v$session')) return { rows: [] }
-    if (sql.includes('all_tab_comments')) return { rows: [{ COMMENTS: 'items' }] }
-    return { rows: [{ OK: 1 }] }
+    if (sql.includes('all_source')) return { rows: [{ TEXT: `-- ${String((binds as readonly unknown[])[2])}` }] }
+    if (sql === 'SELECT 1 / 0 FROM dual') throw oraError(1476, 'ORA-01476: divisor is equal to zero', 8)
+    void binds
+    return { rows: [] }
   }
   return conn
 }
 
-test('oracle runtime connect: the target schema becomes CURRENT_SCHEMA of the session', async () => {
-  const conns: FakeConnection[] = []
-  const runtime = createOracleRuntime('oracle', {
-    getConnection: async () => { const conn = new FakeConnection(); conn.handler = (sql) => sql.includes('CURRENT_SCHEMA') ? { rows: [{ SCHEMA_NAME: 'SCOTT', SID: 7 }] } : {}; conns.push(conn); return conn },
-  })
-  const request = (namespace: string[]): Parameters<typeof runtime.connect>[0] => ({
-    connectionId: 'c1', revision: 1, driverId: driverId('oracledb'), productId: productId('oracle'), namespace, access: 'read-write', signal: new AbortController().signal,
-    options: { host: 'localhost', port: 1521, user: 'scott', service: 'XEPDB1', tls: 'disabled' }, secrets: { password: 'tiger' },
-    timeouts: { connectMs: 1000, statementMs: 1000 },
-  })
-  const narrowed = await runtime.connect(request(['app "q"']))
-  assert.ok(conns[0]!.calls.some((call) => call.sql === 'ALTER SESSION SET CURRENT_SCHEMA = "app ""q"""'), conns[0]!.calls.map((call) => call.sql).join(' | '))
-  // node-oracledb's callTimeout bounds every round trip on the connection itself: timeouts.statementMs in milliseconds.
-  assert.equal(conns[0]!.callTimeout, 1000)
-  assert.equal((await narrowed.probe(new AbortController().signal)).facts.statementTimeout, 'server')
-  await narrowed.close()
-  const plain = await runtime.connect(request([]))
-  assert.equal(conns[1]!.calls.some((call) => call.sql.includes('CURRENT_SCHEMA') && call.sql.startsWith('ALTER')), false, 'no namespace: the login default schema applies')
-  await plain.close()
-
-  // 0 leaves the Host's timer as the only bound; a connection without the attribute connects all the same.
-  const unbounded = await runtime.connect({ ...request([]), timeouts: { connectMs: 1000, statementMs: 0 } })
-  assert.equal(conns[2]!.callTimeout, undefined)
-  assert.equal((await unbounded.probe(new AbortController().signal)).facts.statementTimeout, 'host')
-  await unbounded.close()
-  const legacyConn = new FakeConnection()
-  Object.defineProperty(legacyConn, 'callTimeout', {
-    get: () => undefined,
-    set: () => { throw new Error('call timeouts are not supported on this connection') },
-  })
-  const legacy = createOracleRuntime('oracle', { getConnection: async () => legacyConn })
-  const legacySession = await legacy.connect(request([]))
-  try { assert.equal((await legacySession.probe(new AbortController().signal)).facts.statementTimeout, 'host') } finally { await legacySession.close() }
-})
-
-test('driver contract suite: both products honour their manifest and exercise the shared Oracle plan path', async () => {
+test('driver contract suite: both products honour their manifest, the shared Oracle plan path and the full sample tables', async () => {
   const sessions: OracleSession[] = []
   const report = await runContractSuite(contribution, {
     connect: async (product: ProductManifest) => {
@@ -890,17 +1533,12 @@ test('driver contract suite: both products honour their manifest and exercise th
       namespace: ['APP'],
       describe: { namespace: ['APP'], name: 'ITEMS' },
       ddl: { namespace: ['APP'], name: 'ITEMS' },
+      routineSource: { namespace: ['APP'], name: 'DO_IT' },
       edit: { ...editBase, operation: { kind: 'insert', values: { ID: dec('7'), NAME: text('x') } } },
+      failingStatement: 'SELECT 1 / 0 FROM dual',
     },
-    // The v2 authoring facts drive the shared splitter: a lone `/` ends a PL/SQL block statement
-    // (and is no statement itself), the inner `;` of a block never splits, q-quotes hide `;`.
-    lexicalSamples: [
-      { sql: 'SELECT 1 FROM dual;\nSELECT 2 FROM dual;', statements: ['SELECT 1 FROM dual', 'SELECT 2 FROM dual'] },
-      { sql: 'BEGIN\n  NULL;\nEND;\n/\nSELECT 1 FROM dual;', statements: ['BEGIN\n  NULL;\nEND', 'SELECT 1 FROM dual'] },
-      { sql: 'CREATE PROCEDURE p AS\nBEGIN\n  NULL;\nEND;\n/\nSELECT 1 FROM dual', statements: ['CREATE PROCEDURE p AS\nBEGIN\n  NULL;\nEND', 'SELECT 1 FROM dual'] },
-      { sql: "SELECT q'[a;b]' AS q, 1 FROM dual; -- trailing comment", statements: ["SELECT q'[a;b]' AS q, 1 FROM dual"] },
-      { sql: 'SELECT 1 / 2 FROM dual', statements: ['SELECT 1 / 2 FROM dual'] },
-    ],
+    errorSamples,
+    lexicalSamples,
   })
   assert.deepEqual(report.map((entry) => entry.productId), ['oracle', 'oceanbase-oracle'])
   const oracle = report[0]!.features
@@ -924,6 +1562,9 @@ test('driver contract suite: both products honour their manifest and exercise th
     }
   }
   for (const session of sessions) await session.close()
+  // The sample tables are part of the contract: every entry pins a kind or a split.
+  assert.ok(lexicalSamples.length >= 30, `lexical samples: ${lexicalSamples.length}`)
+  assert.deepEqual(checkLexicalSamples(oracleManifest.products[0]!.authoring, lexicalSamples), [])
 })
 
 test('planner: both products run the same EXPLAIN PLAN + DBMS_XPLAN path and clean their own PLAN_TABLE row', async () => {
@@ -944,9 +1585,30 @@ test('planner: both products run the same EXPLAIN PLAN + DBMS_XPLAN path and cle
       assert.ok(statementId, `${profile.id}: statement id`)
       assert.ok(conn.calls.some((call) => call.sql.includes('DBMS_XPLAN.DISPLAY') && call.sql.includes(`'${statementId}'`)), `${profile.id}: DBMS_XPLAN reads the same statement id`)
       assert.deepEqual(conn.calls.find((call) => call.sql.startsWith('DELETE FROM plan_table'))?.binds, [statementId], `${profile.id}: cleanup binds the statement id`)
+      // The owner check reads the plan rows (object_owner / object_name) before the display.
+      assert.ok(conn.calls.some((call) => call.sql === PLAN_OWNERS_SQL && JSON.stringify(call.binds) === JSON.stringify([statementId])), `${profile.id}: owners of the plan objects`)
     } finally {
       await session.close()
     }
+  }
+})
+
+test('planner: a plan whose objects share a bare name across schemas is refused as DC-PLAN-AMBIGUOUS and still cleaned up', async () => {
+  const conn = contractConnection('19.3.0.0.0')
+  const inner = conn.handler
+  conn.handler = (sql, binds, options) => sql === PLAN_OWNERS_SQL
+    ? { rows: [{ OBJECT_OWNER: 'DC', OBJECT_NAME: 'T' }, { OBJECT_OWNER: 'HR', OBJECT_NAME: 'T' }, { OBJECT_OWNER: 'DC', OBJECT_NAME: 'U' }] }
+    : inner(sql, binds, options)
+  const session = new OracleSession(conn, baseEnv)
+  try {
+    await assert.rejects(session.planner!.explain('SELECT * FROM dc.t JOIN hr.t ON 1 = 1', { analyze: false, signal: signal() }),
+      (error: unknown) => isDriverError(error) && error.driverCode === 'DC-PLAN-AMBIGUOUS' && error.kind === 'data' && /\(T\)/.test(error.message) && error.details?.hint !== undefined)
+    assert.ok(conn.calls.some((call) => call.sql.startsWith('DELETE FROM plan_table')), 'the refused plan is cleaned up')
+    // Same owner twice is fine; the actual-plan owner check is best effort (an unreadable V$SQL_PLAN does not fail the plan).
+    assert.deepEqual(ambiguousPlanObjects([{ OBJECT_OWNER: 'DC', OBJECT_NAME: 'T' }, { OBJECT_OWNER: 'DC', OBJECT_NAME: 'T' }]), [])
+    assert.deepEqual(ambiguousPlanObjects([{ OBJECT_OWNER: null, OBJECT_NAME: 'T' }]), [])
+  } finally {
+    await session.close()
   }
 })
 
@@ -955,7 +1617,7 @@ test('planner: an unreadable PLAN_TABLE degrades estimated plans to privilege on
     const conn = new FakeConnection()
     conn.handler = (sql) => {
       if (sql.includes('ob_version') || sql.includes('product_component_version') || sql.includes('v$version')) return { rows: [{ V: '19.3.0.0.0' }] }
-      if (sql.includes('plan_table') || sql.includes('prev_sql_id')) throw Object.assign(new Error('ORA-00942: table or view does not exist'), { errorNum: 942, code: 'ORA-00942' })
+      if (sql.includes('plan_table') || sql.includes('prev_sql_id')) throw oraError(942, 'ORA-00942: table or view does not exist')
       return { rows: [{ OK: 1 }] }
     }
     const session = new OracleSession(conn, { ...baseEnv, profile })
@@ -963,7 +1625,6 @@ test('planner: an unreadable PLAN_TABLE degrades estimated plans to privilege on
       const probe = await session.probe(signal())
       assert.equal(probe.features['planner.estimated']?.state, 'unavailable', profile.id)
       assert.equal(probe.features['planner.estimated']?.state === 'unavailable' ? probe.features['planner.estimated']?.reason : '', 'privilege', profile.id)
-      // The same missing catalog denies DBMS_XPLAN.DISPLAY_CURSOR (its plan_table_output column), so the actual plan degrades too.
       assert.equal(probe.features['planner.analyze']?.state === 'unavailable' ? probe.features['planner.analyze']?.reason : '', 'privilege', profile.id)
     } finally {
       await session.close()
@@ -971,21 +1632,16 @@ test('planner: an unreadable PLAN_TABLE degrades estimated plans to privilege on
   }
 })
 
-const DISPLAY_ACTUAL = "SELECT t.plan_table_output AS p FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR(:1, :2, 'ALLSTATS LAST +COST')) t"
-const PREV_CURSOR_SQL = "SELECT prev_sql_id AS sql_id, prev_child_number AS child_number FROM v$session WHERE audsid = SYS_CONTEXT('USERENV', 'SESSIONID')"
-const PROBE_STATEMENT = `SELECT /*+ GATHER_PLAN_STATISTICS */ * FROM (SELECT 1 AS ok FROM dual\n) FETCH FIRST ${ACTUAL_PLAN_ROW_CAP} ROWS ONLY`
-const CURSOR = { SQL_ID: 'abcdefgh1', CHILD_NUMBER: 0 }
-const ora942 = (): Error => Object.assign(new Error('ORA-00942: table or view does not exist'), { errorNum: 942, code: 'ORA-00942' })
-const planCalls = (conn: FakeConnection): string[] => conn.calls.map((call) => (call.sql === PREV_CURSOR_SQL ? 'PREV' : call.sql === DISPLAY_ACTUAL ? 'DISPLAY' : call.sql))
+const planCalls = (conn: FakeConnection): string[] => conn.calls.map((call) => (call.sql === PREV_CURSOR_SQL ? 'PREV' : call.sql === DISPLAY_ACTUAL ? 'DISPLAY' : call.sql === CURSOR_OWNERS_SQL ? 'OWNERS' : call.sql))
 
-test('planner.analyze: both products run the wrapped read, identify the session cursor and read the statistics back', async () => {
+test('planner.analyze: both products run the wrapped read, identify the session cursor, check owners and read the statistics back', async () => {
   for (const profile of Object.values(ORACLE_PROFILES)) {
     const conn = contractConnection('19.3.0.0.0')
     const session = new OracleSession(conn, { ...baseEnv, profile })
     try {
       const probe = await session.probe(signal())
       assert.equal(probe.features['planner.analyze']?.state, 'supported', profile.id)
-      assert.deepEqual(planCalls(conn).filter((sql) => sql === PROBE_STATEMENT || sql === 'PREV' || sql === 'DISPLAY'), [PROBE_STATEMENT, 'PREV', 'DISPLAY'], `${profile.id}: the probe runs the whole actual-plan path`)
+      assert.deepEqual(planCalls(conn).filter((sql) => sql === PROBE_STATEMENT || sql === 'PREV' || sql === 'OWNERS' || sql === 'DISPLAY'), [PROBE_STATEMENT, 'PREV', 'OWNERS', 'DISPLAY'], `${profile.id}: the probe runs the whole actual-plan path`)
       conn.calls.length = 0
       const plan = await session.planner!.explain('SELECT 1 AS ok FROM dual', { analyze: true, signal: signal() })
       assert.equal(plan.format, 'text')
@@ -996,10 +1652,11 @@ test('planner.analyze: both products run the wrapped read, identify the session 
       ])
       assert.deepEqual(plan.summary, { totalCost: 2, estimatedRows: 1, actualRows: 1, actualTimeMs: 0, text: plan.summary?.text })
       assert.match(plan.summary?.text ?? '', /FETCH FIRST 1000 ROWS ONLY/)
-      assert.deepEqual(planCalls(conn), [PROBE_STATEMENT, 'PREV', 'DISPLAY'], profile.id)
+      assert.deepEqual(planCalls(conn), [PROBE_STATEMENT, 'PREV', 'OWNERS', 'DISPLAY'], profile.id)
       assert.equal(conn.calls[0]?.options?.maxRows, ACTUAL_PLAN_ROW_CAP + 1, `${profile.id}: one row above the server-side limit, so the cursor ends naturally`)
       assert.deepEqual(conn.calls[1]?.binds, [], `${profile.id}: the cursor comes from the session, never from a text match`)
-      assert.deepEqual(conn.calls[2]?.binds, [CURSOR.SQL_ID, CURSOR.CHILD_NUMBER], `${profile.id}: DISPLAY_CURSOR names the sql_id and child`)
+      assert.deepEqual(conn.calls[2]?.binds, [CURSOR.SQL_ID, CURSOR.CHILD_NUMBER], `${profile.id}: the owner check names the sql_id and child`)
+      assert.deepEqual(conn.calls[3]?.binds, [CURSOR.SQL_ID, CURSOR.CHILD_NUMBER], `${profile.id}: DISPLAY_CURSOR names the sql_id and child`)
       assert.equal(conn.calls.some((call) => call.sql.includes('STATISTICS_LEVEL')), false, `${profile.id}: the session statistics level is never touched`)
     } finally {
       await session.close()
@@ -1007,20 +1664,21 @@ test('planner.analyze: both products run the wrapped read, identify the session 
   }
 })
 
-test('planner.analyze: a failing statement propagates, a missing cursor and a plan without runtime statistics are refused', async () => {
+test('planner.analyze: a failing statement propagates, a missing cursor and a plan without runtime statistics are refused, an unreadable V$SQL_PLAN only skips the owner check', async () => {
   const conn = contractConnection('19.3.0.0.0')
   const inner = conn.handler
   let lookup: 'cursor' | 'none' = 'cursor'
   conn.handler = (sql, binds, options) => {
-    if (sql.includes('FROM (SELECT * FROM missing')) throw ora942()
+    if (sql.includes('FROM (SELECT * FROM missing')) throw oraError(942, 'ORA-00942: table or view does not exist')
     if (sql === PREV_CURSOR_SQL) return lookup === 'cursor' ? inner(sql, binds, options) : { rows: [] }
     if (sql === DISPLAY_ACTUAL) return { rows: [{ P: PLAN_TEXT }] }
+    if (sql === CURSOR_OWNERS_SQL) throw oraError(942, 'ORA-00942: table or view does not exist')
     return inner(sql, binds, options)
   }
   const session = new OracleSession(conn, baseEnv)
   try {
     await assert.rejects(session.planner!.explain('SELECT * FROM missing', { analyze: true, signal: signal() }),
-      (error: unknown) => classifyOracleError(error).kind === 'permission')
+      (error: unknown) => classifyOracleError(error).kind === 'not-found')
     assert.equal(conn.calls.length, 1, 'nothing is looked up after a failed statement')
     lookup = 'none'
     await assert.rejects(session.planner!.explain('SELECT 1 FROM dual', { analyze: true, signal: signal() }),
@@ -1029,7 +1687,6 @@ test('planner.analyze: a failing statement propagates, a missing cursor and a pl
     lookup = 'cursor'
     await assert.rejects(session.planner!.explain('SELECT 1 FROM dual', { analyze: true, signal: signal() }),
       (error: unknown) => isDriverError(error) && error.driverCode === 'DC-PLAN-NO-STATS')
-    // The refusal survives classification and a serialisation round trip.
     assert.equal(classifyOracleError(fault('unsupported', 'DC-FEATURE', 'nope')).kind, 'unsupported')
   } finally {
     await session.close()
@@ -1042,7 +1699,7 @@ test('planner.analyze: a tenant without the V$ catalog degrades to privilege whi
       const conn = contractConnection('19.3.0.0.0')
       const inner = conn.handler
       conn.handler = (sql, binds, options) => {
-        if (sql === failing) throw ora942()
+        if (sql === failing) throw oraError(942, 'ORA-00942: table or view does not exist')
         return inner(sql, binds, options)
       }
       const session = new OracleSession(conn, { ...baseEnv, profile })
@@ -1052,7 +1709,7 @@ test('planner.analyze: a tenant without the V$ catalog degrades to privilege whi
         const analyze = probe.features['planner.analyze']
         assert.equal(analyze?.state, 'unavailable', `${profile.id}: ${failing}`)
         assert.equal(analyze?.reason, 'privilege', `${profile.id}: ${failing}`)
-      assert.match(String(analyze?.message ?? ''), /DBMS_XPLAN\.DISPLAY_CURSOR/, profile.id)
+        assert.match(String(analyze?.message ?? ''), /DBMS_XPLAN\.DISPLAY_CURSOR/, profile.id)
       } finally {
         await session.close()
       }
@@ -1065,6 +1722,40 @@ test('planner.analyze: the wrapper limits rows on the server, keeps the user tex
   assert.equal(actualPlanStatement('SELECT 1 FROM dual'), 'SELECT /*+ GATHER_PLAN_STATISTICS */ * FROM (SELECT 1 FROM dual\n) FETCH FIRST 1000 ROWS ONLY')
   assert.equal(actualPlanStatement('SELECT /*+ INDEX(t i) */ * FROM t -- trailing note'), 'SELECT /*+ GATHER_PLAN_STATISTICS */ * FROM (SELECT /*+ INDEX(t i) */ * FROM t -- trailing note\n) FETCH FIRST 1000 ROWS ONLY')
   assert.equal(actualPlanStatement('WITH x AS (SELECT 1 FROM dual) SELECT * FROM x'), 'SELECT /*+ GATHER_PLAN_STATISTICS */ * FROM (WITH x AS (SELECT 1 FROM dual) SELECT * FROM x\n) FETCH FIRST 1000 ROWS ONLY')
+  // FOR UPDATE reads are refused by the Host's gate; the driver explains them like any other read.
+  assert.equal(actualPlanStatement('SELECT * FROM t FOR UPDATE'), 'SELECT /*+ GATHER_PLAN_STATISTICS */ * FROM (SELECT * FROM t FOR UPDATE\n) FETCH FIRST 1000 ROWS ONLY')
+})
+
+test('planner: plan text normalisation (ALLSTATS LAST, predicate markers, A-Time units)', () => {
+  const text = [
+    'SQL_ID  abc, child number 0',
+    '---------------------------------------------------------------------------',
+    '| Id  | Operation        | Name | Starts | E-Rows | Cost (%CPU)| A-Rows | A-Time |',
+    '---------------------------------------------------------------------------',
+    '|   0 | SELECT STATEMENT |      |      1 |      1 |     2   (0)|      1 |00:00:00.01|',
+    '|*  1 |  INDEX UNIQUE SCAN| PK_T |      1 |      1 |     1   (0)|      1 |00:00:00.01|',
+    '|   2 |   TABLE ACCESS FULL| T   |      1 |      1 |     1   (0)|      1 |00:00:00.01|',
+    '|   3 |    FOR UPDATE     |      |        |         |            |        |          |',
+    '---------------------------------------------------------------------------',
+    'Predicate Information (identified by operation id):',
+    '---------------------------------------------------',
+    '   1 - access("ID"=1)',
+  ].join('\n')
+  const tree = normalizeOraclePlan(text)
+  assert.ok(tree)
+  assert.deepEqual(tree.nodes.map((node) => [node.depth, node.operation, node.table, node.index, node.actualTimeMs]), [
+    [0, 'SELECT STATEMENT', undefined, undefined, 10],
+    [1, 'INDEX UNIQUE SCAN', undefined, 'PK_T', 10],
+    [2, 'TABLE ACCESS FULL', 'T', undefined, 10],
+    [3, 'FOR UPDATE', undefined, undefined, undefined],
+  ])
+  assert.deepEqual(tree.tables, [{ name: 'T', estimatedRows: 1, actualRows: 1 }], 'tables are the TABLE ACCESS rows; an index is not a table')
+  assert.equal(normalizeOraclePlan('no table here'), undefined)
+  assert.equal(planTimeMs('12us'), 0.012)
+  assert.equal(planTimeMs('1.5ms'), 1.5)
+  assert.equal(planTimeMs('2s'), 2000)
+  assert.equal(planTimeMs('01:02:03.456'), 3723456)
+  assert.equal(planTimeMs('n/a'), undefined)
 })
 
 test('planner.analyze: a cancelled statement is reported as cancelled and nothing is read back afterwards', async () => {
@@ -1074,7 +1765,7 @@ test('planner.analyze: a cancelled statement is reported as cancelled and nothin
   const began = new Promise<void>((resolve) => { started = resolve })
   conn.handler = (sql, binds, options) => (sql.includes('FROM (SELECT slow FROM dual')
     ? new Promise<OraResult>((_resolve, reject) => {
-      conn.onBreak = () => reject(Object.assign(new Error('ORA-01013: user requested cancel of current operation'), { errorNum: 1013, code: 'ORA-01013' }))
+      conn.onBreak = () => reject(oraError(1013, 'ORA-01013: user requested cancel of current operation'))
       started?.()
     })
     : inner(sql, binds, options))
@@ -1090,4 +1781,16 @@ test('planner.analyze: a cancelled statement is reported as cancelled and nothin
   } finally {
     await session.close()
   }
+})
+
+test('temporal: wall clock for DATE / TIMESTAMP, local offset for TIMESTAMP WITH TIME ZONE, to the millisecond', () => {
+  const local = new Date(2024, 5, 15, 8, 30, 0, 0)
+  assert.deepEqual(temporalFromDate(local, 'timestamp'), { kind: 'temporal', subtype: 'timestamp', value: '2024-06-15 08:30:00' })
+  const instant = new Date('2024-06-15T00:30:00Z') // 08:30 at +08:00
+  const offsetMinutes = -instant.getTimezoneOffset()
+  const sign = offsetMinutes < 0 ? '-' : '+'
+  const expected = `2024-06-15 ${String(instant.getHours()).padStart(2, '0')}:${String(instant.getMinutes()).padStart(2, '0')}:00 ${sign}${String(Math.floor(Math.abs(offsetMinutes) / 60)).padStart(2, '0')}:${String(Math.abs(offsetMinutes) % 60).padStart(2, '0')}`
+  assert.deepEqual(temporalFromDate(instant, 'timestamptz'), { kind: 'temporal', subtype: 'timestamptz', value: expected })
+  assert.deepEqual((temporalFromDate(new Date('2024-06-15T00:30:00.500Z'), 'timestamptz') as Extract<CellValue, { kind: 'temporal' }>).value, expected.replace(':00 ', ':00.500 '))
+  assert.deepEqual(temporalFromDate(new Date(NaN), 'timestamp').kind, 'opaque')
 })

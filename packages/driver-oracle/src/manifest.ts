@@ -74,9 +74,10 @@ export const oracleAuthoring: SqlAuthoringProfile = {
   ],
   literals: {
     booleanLiteral: 'keywords', bytesLiteral: { kind: 'function', name: 'HEXTORAW' }, arrayLiteral: 'json-text',
-    // `TIMESTAMP '…'` / `TIMESTAMP '… TZH:TZM'` typed literals; intervals are ISO 8601 (`INTERVAL 'P1DT2H3M4S'`)
-    // and a JSON column takes a plain string literal.
-    timestampLiteral: 'typed', timestamptzLiteral: 'typed', intervalLiteral: 'iso-8601', jsonLiteral: 'text',
+    // `TIMESTAMP '…'` / `TIMESTAMP '… TZH:TZM'` typed literals; a JSON column takes a plain string literal.
+    // Oracle has no ISO 8601 duration literal: an interval is `INTERVAL '1 02:03:04' DAY TO SECOND`
+    // (`unit-text`), which `dialect.literal()` renders from the PostgreSQL text a cell carries.
+    timestampLiteral: 'typed', timestamptzLiteral: 'typed', intervalLiteral: 'unit-text', jsonLiteral: 'text',
   },
 }
 
@@ -112,21 +113,21 @@ const sharedFeatures: Readonly<Record<string, DeclaredFeature>> = {
   'query.cancel': { available: true, limits: { mode: 'protocol' } },
   // A real node-oracledb resultSet cursor; no multi-result `next()`.
   'result.continue': { available: true, limits: { mode: 'cursor' } },
-  // `SET TRANSACTION ISOLATION LEVEL` knows READ COMMITTED and SERIALIZABLE only; no savepoint
-  // facet. READ ONLY is the connection's access mode (the session honours the `readOnly` option
-  // too, but the workbench does not offer it as a begin choice: readOnlyBegin false).
+  // `SET TRANSACTION ISOLATION LEVEL` knows READ COMMITTED and SERIALIZABLE only; savepoints are
+  // `SAVEPOINT` / `ROLLBACK TO SAVEPOINT`, and READ ONLY is a begin choice (`SET TRANSACTION READ ONLY`).
   'transaction.managed': {
     available: true,
-    limits: { isolations: ['read-committed', 'serializable'], savepoints: false, readOnlyBegin: false },
+    limits: { isolations: ['read-committed', 'serializable'], savepoints: true, readOnlyBegin: true },
   },
   'catalog.browse': { available: true },
   'catalog.ddl': { available: true },
-  'catalog.routines': { available: true },
+  'catalog.routines': { available: true, limits: { kinds: ['procedure', 'function', 'package', 'package-body'] } },
   'catalog.search': { available: true },
   'session.list': { available: true },
   // `ALTER SYSTEM KILL SESSION … IMMEDIATE` only; statement-level `cancel()` has its own path.
   'session.kill': { available: true, limits: { modes: ['terminate'] } },
-  'data.edit': { available: true },
+  // A heap table without a primary key locates its rows by the ROWID pseudo-column.
+  'data.edit': { available: true, limits: { rowidAliases: ['ROWID'] } },
 }
 
 /**

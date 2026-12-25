@@ -6,6 +6,10 @@ import { fault } from './errors.ts'
 
 const DECIMAL = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
 const INTEGER = /^[+-]?\d+$/
+/** How Oracle (and node-oracledb's STRING fetch) spell the IEEE specials of BINARY_FLOAT / BINARY_DOUBLE. */
+const FLOAT_SPECIAL_TEXT: Readonly<Record<string, 'NaN' | 'Infinity' | '-Infinity'>> = {
+  nan: 'NaN', inf: 'Infinity', infinity: 'Infinity', '-inf': '-Infinity', '-infinity': '-Infinity', '+inf': 'Infinity', '+infinity': 'Infinity',
+}
 
 export function normalizeNativeType(nativeType: string): string {
   let name = String(nativeType ?? '').trim().toUpperCase().replace(/\s+/g, ' ')
@@ -27,8 +31,8 @@ export function logicalTypeForNativeType(nativeType: string): LogicalType {
   }
   if (base === 'DATE') return 'timestamp'
   if (base.startsWith('INTERVAL')) return 'interval'
-  if (base === 'NUMBER' || base === 'NUMERIC' || base === 'DECIMAL' || base === 'DEC') return 'decimal'
-  if (base === 'FLOAT' || base === 'BINARY_FLOAT' || base === 'BINARY_DOUBLE' || base === 'REAL') return 'number'
+  if (base === 'NUMBER' || base === 'NUMERIC' || base === 'DECIMAL' || base === 'DEC' || base === 'FLOAT' || base === 'REAL') return 'decimal'
+  if (base === 'BINARY_FLOAT' || base === 'BINARY_DOUBLE') return 'number'
   if (['INTEGER', 'INT', 'SMALLINT', 'BIGINT', 'PLS_INTEGER', 'BINARY_INTEGER', 'NATURAL', 'NATURALN', 'POSITIVE', 'POSITIVEN', 'SIGNTYPE'].includes(base)) return 'integer'
   if (['VARCHAR2', 'NVARCHAR2', 'VARCHAR', 'CHAR', 'NCHAR', 'CLOB', 'NCLOB', 'LONG', 'TEXT', 'STRING', 'ROWID', 'UROWID'].includes(base)) return 'text'
   if (['RAW', 'LONG RAW', 'BLOB'].includes(base)) return 'bytes'
@@ -39,16 +43,30 @@ export function logicalTypeForNativeType(nativeType: string): LogicalType {
   return 'unknown'
 }
 
-/** Oracle does not expose precision for every result column; the display name is best-effort. */
+/** `NUMBER(p,s)` with p > 0 (node-oracledb reports p = 0 / s = -127 for an unscaled NUMBER). */
+function numberBounds(precision: unknown, scale: unknown): { precision?: number; scale?: number } {
+  const p = typeof precision === 'number' ? precision : Number(precision)
+  const s = typeof scale === 'number' ? scale : Number(scale)
+  if (!Number.isInteger(p) || p <= 0 || p > 38) return {}
+  return { precision: p, ...(Number.isInteger(s) && s >= 0 && s <= p ? { scale: s } : {}) }
+}
+
+/**
+ * One result column from node-oracledb's metadata. `NUMBER` with a real precision keeps it
+ * (`NUMBER(10,2)`); an unscaled `NUMBER` (reported as precision 0, scale -127) never gets one.
+ */
 export function columnMetadataFromOracleMeta(meta: OraMetaData, index: number): ColumnMetadata {
-  const dbTypeName = meta.dbTypeName ?? (meta.dbType === undefined ? '' : String(meta.dbType))
-  let nativeType = dbTypeName
-  if (nativeType === '') nativeType = 'UNKNOWN'
-  else if (normalizeNativeType(nativeType) === 'NUMBER' && typeof meta.precision === 'number') {
-    nativeType = typeof meta.scale === 'number' ? `NUMBER(${meta.precision},${meta.scale})` : `NUMBER(${meta.precision})`
-  } else if (nativeType.includes('DB_TYPE_')) nativeType = normalizeNativeType(nativeType)
+  const dbTypeName = meta.dbTypeName ?? (meta.dbType === undefined ? '' : String((meta.dbType as { name?: string }).name ?? meta.dbType))
+  const normalized = normalizeNativeType(dbTypeName)
+  let nativeType = dbTypeName === '' ? 'UNKNOWN' : normalized
+  const bounds = normalized === 'NUMBER' ? numberBounds(meta.precision, meta.scale) : {}
+  if (normalized === 'NUMBER' && bounds.precision !== undefined) nativeType = bounds.scale === undefined || bounds.scale === 0 ? `NUMBER(${bounds.precision})` : `NUMBER(${bounds.precision},${bounds.scale})`
+  const byteSize = typeof meta.byteSize === 'number' && meta.byteSize > 0 ? meta.byteSize : undefined
+  const charType = /^(?:VARCHAR2|NVARCHAR2|VARCHAR|CHAR|NCHAR|RAW)$/.test(normalized)
+  const temporalPrecision = /TIMESTAMP/.test(normalized) && typeof meta.precision === 'number' && Number.isInteger(meta.precision) && meta.precision >= 0 ? meta.precision : undefined
   return {
     name: meta.name,
+    ...(meta.dbColumnName !== undefined && meta.dbColumnName !== meta.name ? { label: meta.dbColumnName } : {}),
     ordinal: index,
     nativeType,
     logicalType: logicalTypeForNativeType(nativeType),
@@ -56,6 +74,9 @@ export function columnMetadataFromOracleMeta(meta: OraMetaData, index: number): 
     editable: false,
     generated: false,
     identity: false,
+    ...bounds,
+    ...(charType && byteSize !== undefined ? { length: byteSize } : {}),
+    ...(temporalPrecision === undefined ? {} : { precision: temporalPrecision }),
   }
 }
 
@@ -80,8 +101,8 @@ function safeDisplay(raw: unknown): string {
   return text.length > 500 ? `${text.slice(0, 500)}…` : text
 }
 
-function opaque(nativeType: string, raw: unknown): CellValue {
-  return { kind: 'opaque', typeName: nativeType || 'UNKNOWN', display: safeDisplay(raw) }
+function opaque(nativeType: string, raw: unknown, reason?: 'unsupported-type' | 'lob-truncated', fullLength?: number): CellValue {
+  return { kind: 'opaque', typeName: nativeType || 'UNKNOWN', display: safeDisplay(raw), ...(reason === undefined ? {} : { reason }), ...(fullLength === undefined ? {} : { fullLength }) }
 }
 
 function decimalCell(text: string, nativeType: string): CellValue {
@@ -92,20 +113,24 @@ function decimalCell(text: string, nativeType: string): CellValue {
   return { kind: 'decimal', value: normalized, ...(scale === undefined ? {} : { scale }) }
 }
 
-function pad2(value: number): string { return String(value).padStart(2, '0') }
+/* -------------------------------------------------------------------------- */
+/* Temporals                                                                   */
+/* -------------------------------------------------------------------------- */
 
+function pad(value: number | string, width = 2): string { return String(value).padStart(width, '0') }
+
+/** `YYYY-MM-DD HH:MM:SS[.mmm]` in the wall-clock fields of `date` (node-oracledb builds DATE / TIMESTAMP values from the server's wall clock in the Node process zone). */
 function dateText(date: Date): string {
-  const base = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`
-  return date.getMilliseconds() === 0 ? base : `${base}.${String(date.getMilliseconds()).padStart(3, '0')}`
+  const base = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  return date.getMilliseconds() === 0 ? base : `${base}.${pad(date.getMilliseconds(), 3)}`
 }
 
-function dateOnly(date: Date): string {
-  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
-}
-
-function timeOnly(date: Date): string {
-  const base = `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`
-  return date.getMilliseconds() === 0 ? base : `${base}.${String(date.getMilliseconds()).padStart(3, '0')}`
+/** `±HH:MM`: the Node process zone offset of `date` — the rendering a TIMESTAMP WITH TIME ZONE gets, since the JS `Date` keeps no server-side zone. */
+function localOffset(date: Date): string {
+  const minutes = -date.getTimezoneOffset()
+  const sign = minutes < 0 ? '-' : '+'
+  const absolute = Math.abs(minutes)
+  return `${sign}${pad(Math.floor(absolute / 60))}:${pad(absolute % 60)}`
 }
 
 function precisionOf(value: string): number | undefined {
@@ -113,42 +138,129 @@ function precisionOf(value: string): number | undefined {
   return match === null ? undefined : Math.min(9, match[1]!.length)
 }
 
+function temporal(value: string, subtype: 'date' | 'time' | 'timestamp' | 'timestamptz' | 'interval'): CellValue {
+  const precision = subtype === 'interval' || subtype === 'date' ? undefined : precisionOf(value)
+  return { kind: 'temporal', subtype, value, ...(precision === undefined ? {} : { precision }) }
+}
+
+/**
+ * A JS `Date` from node-oracledb: DATE / TIMESTAMP / TIMESTAMP WITH LOCAL TIME ZONE are wall-clock
+ * values (node-oracledb fills the Node zone's fields with the server's digits, so the local getters
+ * read the stored digits back); TIMESTAMP WITH TIME ZONE is an instant, rendered in the local offset.
+ * Precision is milliseconds: the `Date` path cannot carry the server's microseconds (README).
+ */
+export function temporalFromDate(date: Date, logical: LogicalType): CellValue {
+  if (Number.isNaN(date.getTime())) return opaque('DATE', date)
+  if (logical === 'timestamptz') return temporal(`${dateText(date)} ${localOffset(date)}`, 'timestamptz')
+  if (logical === 'time') return temporal(dateText(date).slice(11), 'time')
+  if (logical === 'date') return temporal(dateText(date).slice(0, 10), 'date')
+  return temporal(dateText(date), 'timestamp')
+}
+
+/**
+ * PostgreSQL interval text (`1 day 02:03:04`, `1 year 6 mons`, `-03:00:00`) from node-oracledb's
+ * `IntervalDS { days, hours, minutes, seconds, fseconds }` (fseconds in nanoseconds) and
+ * `IntervalYM { years, months }`. The sign of the leading field applies to the whole interval, the
+ * way PostgreSQL prints it; a mixed-sign interval (which neither product spells as one text) is
+ * rendered field by field with explicit signs.
+ */
+export function intervalText(raw: unknown): string | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const value = raw as Record<string, unknown>
+  const number = (key: string): number | undefined => (typeof value[key] === 'number' ? Number(value[key]) : undefined)
+  const plural = (count: number, unit: string): string => `${count} ${unit}${Math.abs(count) === 1 ? '' : 's'}`
+  const years = number('years'), months = number('months')
+  if (years !== undefined && months !== undefined) {
+    const sameDirection = years === 0 || months === 0 || (years < 0) === (months < 0)
+    if (!sameDirection) return `${plural(years, 'year')} ${plural(months, 'mon')}`
+    const negative = years < 0 || months < 0
+    const parts = [years === 0 ? '' : plural(Math.abs(years), 'year'), months === 0 ? '' : plural(Math.abs(months), 'mon')].filter((part) => part !== '')
+    const text = parts.length === 0 ? '0 years' : parts.join(' ')
+    return negative ? `-${text}` : text
+  }
+  const days = number('days'), hours = number('hours'), minutes = number('minutes'), seconds = number('seconds')
+  if (days === undefined || hours === undefined || minutes === undefined || seconds === undefined) return undefined
+  const fraction = (number('fseconds') ?? 0) / 1_000_000_000
+  const parts = [days, hours, minutes, seconds + fraction]
+  const negative = parts.some((part) => part !== 0) && parts.every((part) => part === 0 || part < 0)
+  const mixed = !negative && parts.some((part) => part < 0)
+  // `HH:MM:SS[.ffffff]`; a clock field of a mixed-sign interval carries its own sign.
+  const clock = (hh: number, mm: number, ss: number): string => {
+    const field = (n: number): string => `${n < 0 ? '-' : ''}${pad(Math.abs(n))}`
+    const whole = Math.trunc(Math.abs(ss))
+    const fractionText = (Math.abs(ss) - whole).toFixed(6).slice(1).replace(/\.?0+$/, '')
+    return `${field(hh)}:${field(mm)}:${ss < 0 ? '-' : ''}${pad(whole)}${fractionText}`
+  }
+  if (mixed) return `${plural(days, 'day')} ${clock(hours, minutes, seconds + fraction)}`.replace(/^0 days /, '')
+  const magnitudes = parts.map((part) => Math.abs(part))
+  const dayPart = magnitudes[0] === 0 ? '' : `${plural(magnitudes[0]!, 'day')} `
+  return `${negative ? '-' : ''}${dayPart}${clock(magnitudes[1]!, magnitudes[2]!, magnitudes[3]!)}`.trim()
+}
+
+/** PG interval text as node-oracledb / Oracle spell an interval (`1 02:03:04`, `1-6`): what `encode` binds. */
+export function oracleIntervalLiteral(text: string): string | undefined {
+  const value = text.trim()
+  const match = /^([+-]?)(?:(\d+)\s+days?\s*)?(?:(\d+):(\d{1,2}):(\d{1,2})(?:\.(\d{1,9}))?)?$/.exec(value)
+  if (match !== null && (match[2] !== undefined || match[3] !== undefined)) {
+    const days = match[2] ?? '0'
+    return `${match[1]}${days} ${pad(match[3] ?? '0')}:${pad(match[4] ?? '0')}:${pad(match[5] ?? '0')}${match[6] === undefined ? '' : `.${match[6]}`}`
+  }
+  const ym = /^([+-]?)(\d+)\s+years?\s*(?:(\d+)\s+mons?)?$/.exec(value)
+  if (ym !== null) return `${ym[1]}${ym[2]}-${ym[3] ?? '0'}`
+  return undefined
+}
+
+/** ISO-style text (our NLS formats) stays the server's own text; other spellings are parsed rather than guessed. */
 function temporalFromString(raw: string, logical: LogicalType, nativeType: string): CellValue {
   const value = raw.trim()
-  if (logical === 'interval') return { kind: 'temporal', subtype: 'interval', value }
-  if (logical === 'date' && /^\d{4}-\d{2}-\d{2}$/.test(value)) return { kind: 'temporal', subtype: 'date', value }
-  // Our connections set ISO-like NLS formats. Anything else (a Date#toString fallback or another
-  // session format) is parsed rather than guessed from its prefix; unparseable text stays opaque.
-  if (/^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}|[A-Z]{2,5}))?$/.test(value)) {
-    if (logical === 'time') return { kind: 'temporal', subtype: 'time', value }
-    const subtype = logical === 'timestamptz' ? 'timestamptz' : logical === 'date' && !value.includes(':') ? 'date' : logical === 'timestamp' || logical === 'date' ? 'timestamp' : logical
-    const precision = precisionOf(value)
-    return { kind: 'temporal', subtype: subtype as 'timestamp' | 'timestamptz' | 'date', value, ...(precision === undefined ? {} : { precision }) }
+  if (logical === 'interval') return temporal(value, 'interval')
+  if (logical === 'date' && /^\d{4}-\d{2}-\d{2}$/.test(value)) return temporal(value, 'date')
+  if (/^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}|[+-]\d{2}(?::\d{2})?|[A-Z]{2,5}(?:\/[A-Z_]+)?))?$/.test(value)) {
+    if (logical === 'time') return temporal(value, 'time')
+    const subtype: 'timestamp' | 'timestamptz' | 'date' = logical === 'timestamptz' ? 'timestamptz' : logical === 'date' && !value.includes(':') ? 'date' : 'timestamp'
+    return temporal(value, subtype)
   }
+  // node-oracledb's STRING fetch of a TIMESTAMP is Date#toString(); the Date constructor reads it back.
   const parsed = new Date(value)
   if (Number.isNaN(parsed.getTime())) return opaque(nativeType, raw)
   return temporalFromDate(parsed, logical)
 }
 
-function temporalFromDate(date: Date, logical: LogicalType): CellValue {
-  if (Number.isNaN(date.getTime())) return opaque('DATE', date)
-  if (logical === 'timestamptz') return { kind: 'temporal', subtype: 'timestamptz', value: date.toISOString() }
-  if (logical === 'date') return { kind: 'temporal', subtype: 'date', value: dateOnly(date) }
-  if (logical === 'time') return { kind: 'temporal', subtype: 'time', value: timeOnly(date) }
-  if (logical === 'interval') return { kind: 'temporal', subtype: 'interval', value: String(date) }
-  const value = dateText(date)
-  const precision = precisionOf(value)
-  return { kind: 'temporal', subtype: 'timestamp', value, ...(precision === undefined ? {} : { precision }) }
+/* -------------------------------------------------------------------------- */
+/* Decode                                                                      */
+/* -------------------------------------------------------------------------- */
+
+export interface DecodeLimits {
+  /** Per-cell byte bound of the request; a longer string / LOB is cut and marked truncated. */
+  readonly maxCellBytes?: number
+  /** The cell was cut by the driver before decode (a LOB read partially). */
+  readonly truncated?: boolean
 }
 
-function bytesFromRaw(raw: unknown): CellValue | undefined {
-  if (raw instanceof Uint8Array) return bytesCell(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength))
-  if (raw instanceof ArrayBuffer) return bytesCell(new Uint8Array(raw))
+/** Cuts `text` to at most `limit` UTF-8 bytes without splitting a code point. */
+export function cutText(text: string, limit: number): { value: string; truncated: boolean } {
+  if (Buffer.byteLength(text, 'utf8') <= limit) return { value: text, truncated: false }
+  const bytes = Buffer.from(text, 'utf8')
+  let end = Math.min(limit, bytes.length)
+  // Do not split a UTF-8 sequence: back up over continuation bytes.
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end -= 1
+  return { value: bytes.subarray(0, end).toString('utf8'), truncated: true }
+}
+
+function bytesFromRaw(raw: unknown): Uint8Array | undefined {
+  if (raw instanceof Uint8Array) return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw)
   return undefined
 }
 
-function decodeValue(raw: unknown, nativeType: string, logical: LogicalType): CellValue {
+function floatSpecial(raw: string): CellValue | undefined {
+  const special = FLOAT_SPECIAL_TEXT[raw.trim().toLowerCase()]
+  return special === undefined ? undefined : { kind: 'float-special', value: special }
+}
+
+function decodeValue(raw: unknown, nativeType: string, logical: LogicalType, limits: DecodeLimits): CellValue {
   if (raw === null || raw === undefined) return { kind: 'null' }
+  const limit = limits.maxCellBytes
   switch (logical) {
     case 'bool': {
       if (typeof raw === 'boolean') return { kind: 'bool', value: raw }
@@ -157,11 +269,14 @@ function decodeValue(raw: unknown, nativeType: string, logical: LogicalType): Ce
       return opaque(nativeType, raw)
     }
     case 'number': {
-      // BINARY_FLOAT / BINARY_DOUBLE arrive as JS numbers; the IEEE specials (Oracle's
-      // BINARY_DOUBLE_NAN / _INFINITY) become `float-special` cells, never an opaque guess.
+      // BINARY_FLOAT / BINARY_DOUBLE: JS numbers by default, Oracle's text ('1.5', 'NaN', 'Infinity')
+      // under the STRING fetch; the IEEE specials become `float-special`, never an opaque guess.
       if (typeof raw === 'number') return numberCell(raw)
-      const value = Number(typeof raw === 'bigint' ? raw.toString() : String(raw))
-      return Number.isFinite(value) ? numberCell(value) : opaque(nativeType, raw)
+      const text = typeof raw === 'bigint' ? raw.toString() : String(raw).trim()
+      const special = floatSpecial(text)
+      if (special !== undefined) return special
+      const value = Number(text)
+      return DECIMAL.test(text) && Number.isFinite(value) ? numberCell(value) : opaque(nativeType, raw)
     }
     case 'integer': {
       if (typeof raw === 'number' && Number.isFinite(raw)) {
@@ -175,10 +290,15 @@ function decodeValue(raw: unknown, nativeType: string, logical: LogicalType): Ce
       if (typeof raw === 'string') return decimalCell(raw, nativeType)
       if (typeof raw === 'number' && Number.isFinite(raw)) return decimalCell(String(raw), nativeType)
       if (typeof raw === 'bigint') return decimalCell(raw.toString(), nativeType)
+      const special = floatSpecial(String(raw))
+      if (special !== undefined) return special
       return opaque(nativeType, raw)
     }
     case 'text': {
-      if (typeof raw === 'string') return { kind: 'text', value: raw }
+      if (typeof raw === 'string') {
+        if (limit !== undefined && limit < Buffer.byteLength(raw, 'utf8')) return { kind: 'text', value: cutText(raw, limit).value, truncated: true }
+        return limits.truncated === true ? { kind: 'text', value: raw, truncated: true } : { kind: 'text', value: raw }
+      }
       if (raw instanceof Uint8Array) return { kind: 'text', value: Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('utf8') }
       if (typeof raw === 'number' || typeof raw === 'bigint' || typeof raw === 'boolean') return { kind: 'text', value: String(raw) }
       if (raw instanceof Date) return { kind: 'text', value: Number.isNaN(raw.getTime()) ? String(raw) : dateText(raw) }
@@ -186,10 +306,16 @@ function decodeValue(raw: unknown, nativeType: string, logical: LogicalType): Ce
     }
     case 'bytes': {
       const bytes = bytesFromRaw(raw)
-      return bytes ?? opaque(nativeType, raw)
+      if (bytes === undefined) return opaque(nativeType, raw)
+      if (limit !== undefined && bytes.byteLength > limit) return { kind: 'bytes', base64: Buffer.from(bytes.subarray(0, limit)).toString('base64'), length: limit, truncated: true }
+      return limits.truncated === true ? { kind: 'bytes', base64: Buffer.from(bytes).toString('base64'), length: bytes.byteLength, truncated: true } : bytesCell(bytes)
     }
     case 'date': case 'time': case 'timestamp': case 'timestamptz': case 'interval': {
       if (raw instanceof Date) return temporalFromDate(raw, logical)
+      if (logical === 'interval') {
+        const text = intervalText(raw)
+        if (text !== undefined) return temporal(text, 'interval')
+      }
       if (typeof raw === 'string') return temporalFromString(raw, logical, nativeType)
       if (typeof raw === 'number' && logical === 'timestamp') return temporalFromDate(new Date(raw), logical)
       return opaque(nativeType, raw)
@@ -207,31 +333,39 @@ function decodeValue(raw: unknown, nativeType: string, logical: LogicalType): Ce
     default: {
       // Unknown logical type: only strong runtime evidence is converted; otherwise it stays opaque.
       const bytes = bytesFromRaw(raw)
-      if (bytes !== undefined) return bytes
+      if (bytes !== undefined) return bytesCell(bytes)
       if (raw instanceof Date) return temporalFromDate(raw, 'timestamp')
       if (typeof raw === 'boolean') return { kind: 'bool', value: raw }
-      return opaque(nativeType, raw)
+      const text = intervalText(raw)
+      if (text !== undefined) return temporal(text, 'interval')
+      return opaque(nativeType, raw, 'unsupported-type')
     }
   }
 }
 
-export const oracleValueCodec: ValueCodec = {
-  decode(raw: unknown, column: Pick<ColumnMetadata, 'nativeType' | 'logicalType'>): CellValue {
+/** The codec with this driver's `limits` extension (`maxCellBytes`, a cell already cut by the driver). */
+export interface OracleValueCodec extends ValueCodec {
+  decode(raw: unknown, column: Pick<ColumnMetadata, 'nativeType' | 'logicalType'>, limits?: DecodeLimits): CellValue
+}
+
+export const oracleValueCodec: OracleValueCodec = {
+  decode(raw: unknown, column: Pick<ColumnMetadata, 'nativeType' | 'logicalType'>, limits: DecodeLimits = {}): CellValue {
     const nativeType = column.nativeType ?? ''
     let logical = column.logicalType ?? 'unknown'
     if (logical === 'unknown') logical = logicalTypeForNativeType(nativeType)
-    return decodeValue(raw, nativeType, logical)
+    return decodeValue(raw, nativeType, logical, limits)
   },
   encode(value: CellValue): unknown {
     switch (value.kind) {
       case 'null': return null
       case 'bool': return value.value ? 1 : 0
       case 'number': return value.value
+      case 'float-special': return value.value
       case 'int64': return value.value
       case 'decimal': return value.value
       case 'text': return value.value
       case 'bytes': return Buffer.from(bytesFromBase64Cell(value))
-      case 'temporal': return value.value
+      case 'temporal': return value.subtype === 'interval' ? (oracleIntervalLiteral(value.value) ?? value.value) : value.value
       case 'json': return value.raw
       case 'array': throw fault('unsupported', 'DC-BIND-ARRAY', 'Array binds are not supported by the Oracle driver.')
       case 'opaque': throw fault('unsupported', 'DC-BIND-OPAQUE', `Opaque ${value.typeName} values cannot be bound.`)

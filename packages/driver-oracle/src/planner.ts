@@ -4,19 +4,20 @@
  * actual plan executes the statement itself, wrapped with a server-side row limit and the
  * `GATHER_PLAN_STATISTICS` hint, and reads that cursor's runtime statistics through
  * `DBMS_XPLAN.DISPLAY_CURSOR`. Only the server text is interpreted here; core and the workbench
- * consume `PlanOutcome.tree`.
+ * consume `PlanOutcome.tree`. `FOR UPDATE` reads are refused by the Host's gate before they get here;
+ * the driver itself explains them like any other read.
  */
 import type { PlanOutcome, PlanSummary, PlanTree } from '@dsh-data-center/driver-sdk/wire'
 import type { ExplainOptions, PlannerFacet } from '@dsh-data-center/driver-sdk/runtime'
 import { isDriverError, planNormalizer } from '@dsh-data-center/driver-sdk/runtime'
-import { fault } from './errors.ts'
+import { classifyOracleError, fault } from './errors.ts'
 import { rowValue, type OracleQuery } from './catalog.ts'
 
 /**
  * Row budget for the real execution behind an actual plan. The statement is a read the Host already
  * classified as safe, but an unbounded `SELECT *` must not be buffered whole: the wrapper's FETCH FIRST
- * stops the server after this many rows, and runtime statistics then describe exactly those rows, which
- * the summary says out loud.
+ * stops the server after this many rows, and runtime statistics then describe exactly those rows,
+ * which the summary says out loud.
  */
 export const ACTUAL_PLAN_ROW_CAP = 1000
 const ACTUAL_FORMAT = 'ALLSTATS LAST +COST'
@@ -28,6 +29,9 @@ const HINT = 'GATHER_PLAN_STATISTICS'
  */
 const PREV_CURSOR_SQL = "SELECT prev_sql_id AS sql_id, prev_child_number AS child_number FROM v$session WHERE audsid = SYS_CONTEXT('USERENV', 'SESSIONID')"
 const DISPLAY_SQL = `SELECT t.plan_table_output AS p FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR(:1, :2, '${ACTUAL_FORMAT}')) t`
+/** `DBMS_XPLAN` prints only `object_name`; the plan tables also know the owner. */
+const PLAN_TABLE_OWNERS_SQL = 'SELECT DISTINCT object_owner, object_name FROM plan_table WHERE statement_id = :1 AND object_name IS NOT NULL'
+const CURSOR_PLAN_OWNERS_SQL = 'SELECT DISTINCT object_owner, object_name FROM v$sql_plan WHERE sql_id = :1 AND child_number = :2 AND object_name IS NOT NULL'
 
 function planNumber(cell: string | undefined): number | undefined {
   if (cell === undefined) return undefined
@@ -112,6 +116,40 @@ export function hasRuntimeStatistics(text: string): boolean {
   return headerLine !== undefined && headerLine.split('|').map((cell) => cell.trim()).includes('A-Rows')
 }
 
+/**
+ * `DBMS_XPLAN` names plan objects by `object_name` only. When two objects in one plan share a name
+ * across schemas (`DC.T` and `HR.T`), the normalized tree cannot tell them apart, so the plan is
+ * refused by name instead of pointing the workbench at the wrong table.
+ */
+export function ambiguousPlanObjects(rows: readonly Record<string, unknown>[]): string[] {
+  const owners = new Map<string, Set<string>>()
+  for (const row of rows) {
+    const name = rowValue(row, 'OBJECT_NAME')
+    const owner = rowValue(row, 'OBJECT_OWNER')
+    if (name === null || name === undefined || owner === null || owner === undefined) continue
+    const set = owners.get(String(name)) ?? new Set<string>()
+    set.add(String(owner).toUpperCase())
+    owners.set(String(name), set)
+  }
+  return [...owners].filter(([, set]) => set.size > 1).map(([name]) => name)
+}
+
+async function refuseAmbiguousObjects(query: OracleQuery, sql: string, binds: readonly unknown[], signal: AbortSignal, tolerant: boolean): Promise<void> {
+  let rows: Record<string, unknown>[]
+  try {
+    rows = await query(sql, binds, signal)
+  } catch (error) {
+    // The owner check is a refinement: a tenant that cannot read V$SQL_PLAN still gets its plan text.
+    const kind = classifyOracleError(error).kind
+    if (!tolerant || (kind !== 'permission' && kind !== 'not-found')) throw error
+    return
+  }
+  const names = ambiguousPlanObjects(rows)
+  if (names.length === 0) return
+  throw fault('data', 'DC-PLAN-AMBIGUOUS', `The plan names objects that cannot be told apart from their bare names (${names.join(', ')}); DBMS_XPLAN prints no owner.`, false,
+    { hint: 'Two schemas in this statement own an object with the same name; the plan tree would point at the wrong one.' })
+}
+
 /** One line about the root (Id 0) step: what the optimizer expected and, for an actual plan, what happened. */
 function summaryOf(tree: PlanTree | undefined, analyze: boolean): PlanSummary | undefined {
   const root = tree?.nodes[0]
@@ -153,6 +191,7 @@ export async function explainOracleActualPlan(query: OracleQuery, sql: string, s
   const sqlId = found[0] === undefined ? undefined : rowValue(found[0], 'SQL_ID')
   const child = found[0] === undefined ? undefined : rowValue(found[0], 'CHILD_NUMBER')
   if (typeof sqlId !== 'string' || sqlId === '') throw fault('unknown', 'DC-PLAN-EMPTY', 'The session reported no previous cursor for the statement; its actual plan is not available.')
+  await refuseAmbiguousObjects(query, CURSOR_PLAN_OWNERS_SQL, [sqlId, typeof child === 'number' ? child : Number(child ?? 0)], signal, true)
   const rows = await query(DISPLAY_SQL, [sqlId, typeof child === 'number' ? child : Number(child ?? 0)], signal)
   const text = rows.map((row) => String(rowValue(row, 'P') ?? '')).join('\n').replace(/\s+$/, '')
   const tree = normalizeOraclePlan(text)
@@ -177,6 +216,8 @@ export function createPlannerFacet(ctx: { readonly query: OracleQuery }): Planne
       let primaryError: unknown
       try {
         await ctx.query(`EXPLAIN PLAN SET STATEMENT_ID = '${statementId}' FOR ${sql}`, [], options.signal)
+        // The owner check reads the plan rows before the display text (a refused plan still cleans up).
+        await refuseAmbiguousObjects(ctx.query, PLAN_TABLE_OWNERS_SQL, [statementId], options.signal, false)
         const rows = await ctx.query(
           `SELECT plan_table_output AS p FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, '${statementId}', 'BASIC +ROWS +COST +PREDICATE')) t`,
           [], options.signal,

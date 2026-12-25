@@ -1,179 +1,151 @@
 # @dsh-data-center/driver-oracle 实现说明
 
-> 两个产品 `oracle` / `oceanbase-oracle`，node-oracledb 6.10 Thin 模式，Easy Connect `host:port/service`，Oracle 最低 12c。OB-Oracle 与 Oracle 共用同一实现、按同一套声明启用，但**未真库验证**：公开社区版镜像建不了 Oracle 租户，属商业企业版能力（`docs/数据库管理插件-支持矩阵-v2.md` §9）。接口概念见 [DriverPack 接入指南](../driver-sdk/docs/DRIVER-PACK-GUIDE.md)，本文只讲这个包怎么做。
+> 两个产品 `oracle` / `oceanbase-oracle`，node-oracledb 6.10 Thin 模式（`lib` 已构建，不改 SDK），Easy Connect `host:port/service`，Oracle 最低 12c。Oracle 路径已在 **Oracle 23ai Free（23.26.3.0.0，`gvenzl/oracle-free:23-slim`）** 真库验证（`test/integration/oracle-matrix.integration.test.ts`，`DC_ORACLE_URL`）；**OceanBase Oracle 模式没有真机**，与 Oracle 共用实现、按 profile 启用，OB 相关分支只由单元测试覆盖（伪造 NJS / ORA 错误），见「待真机验证」。接口概念见 [DriverPack 接入指南](../driver-sdk/docs/DRIVER-PACK-GUIDE.md)。
 
-驱动 id `oracledb`、版本 `1.0.0`、Cordis 插件名 `dc-driver-oracle`；`oracledb` 打进 bundle，预算 hard 8 MiB / warn 7 MiB（`manifest.ts`、`index.ts`、`cordis.patch.yml`、`package.json`）。
+驱动 id `oracledb`、版本 `1.0.0`、Cordis 插件名 `dc-driver-oracle`；`oracledb` 打进 bundle，预算 hard 8 MiB / warn 7 MiB。
 
-## 产品与能力
+## 文件
 
-产品差异只在 `profile.ts` 的一张表里，运行时没有 `if (product)`：
+| 文件 | 职责 |
+|---|---|
+| `manifest.ts` / `profile.ts` | 能力声明、SQL 词法 profile、两产品差异表 |
+| `runtime.ts` / `config.ts` / `schema.ts` | 连接：校验、拨号、NLS、`CURRENT_SCHEMA`（小写名大写重试） |
+| `session.ts` | 执行、游标续取、取消、事务镜像、编译诊断、`setNamespace` |
+| `oracledb.ts` / `oracledb-types.ts` | node-oracledb 的窄接口与模块级 fetch 设置 |
+| `values.ts` | 值编解码（CellValue ⇄ 原生值） |
+| `dialect.ts` | 字面量、占位符、编辑 hooks |
+| `errors.ts` / `compile.ts` | 错误分类；PL/SQL 编译诊断与发往服务器的语句文本 |
+| `catalog.ts` | 目录、同义词链、例程、会话管理 |
+| `planner.ts` | EXPLAIN PLAN / 实际计划与 `DC-PLAN-AMBIGUOUS` |
 
-| 产品 | icon | `minimumMajor` | NLS 初始化 | 版本探测 | 回退 | 维护 schema 怎么剔除 |
-|---|---|---|---|---|---|---|
-| `oracle` | `OR` `#C74634` | 12 | 一条合并的 `ALTER SESSION SET NLS_DATE_FORMAT … NLS_TIMESTAMP_TZ_FORMAT`，失败即连接失败 | `product_component_version`（仅 Database 组件）→ 全部组件 → `v$version` | 无 | `all_users.oracle_maintained = 'N'`（server） |
-| `oceanbase-oracle` | `OB` `#0A6EBD`，带内圈 | 无 | 三条分开的语句，失败容忍 | `ob_version()` → `product_component_version` → `v$version` | `SET TRANSACTION` 不识别 → `SELECT 1 FROM DUAL`；`DBMS_METADATA` 缺失 → `SHOW CREATE` | 静态列表 `OB_MAINTAINED_SCHEMAS`（`catalog.ts`） |
+## 结果模型（apiVersion 3）
 
-NLS 格式统一成 `YYYY-MM-DD HH24:MI:SS[.FF][ TZH:TZM]`，让 DATE / TIMESTAMP 以 ISO 风格文本到达。版本串取点分形式，否则按 `versionPatterns`（`Release x.y`、`Nc`），否则原文（`session.ts` `cleanVersion`）。
+- 一次 `execute` 直接发 `conn.execute(sql, binds, { outFormat: ARRAY, extendedMetaData: true, maxRows: maxRows + 1, fetchArraySize: fetchSize, autoCommit: !managed, resultSet, fetchTypeHandler })`。无列 → `status{commandTag, affectedRows}`；有列 → `rows`，`hasMore` 是唯一续取开关；`continuable` 且是行语句（首关键字 ∈ SELECT/WITH/TABLE/VALUES/EXPLAIN/SHOW/DESCRIBE/DESC 且非锁读）才开 `resultSet` 游标，`getRows(maxRows + 1)` 多出的一行留作 `#pendingRawRow`。
+- 占位符 `:1 … :n`，`params` 经 `oracleValueCodec.encode` 按位置绑定。`outParams` / 多结果集不支持（未声明 `paramModes` / `nextResultSet`）。
+- `warnings[]`：DDL 的 `result.warning`（`NJS-700`）与 PL/SQL 编译器警告（下文「编译诊断」）。
+- 发往服务器的文本（`compile.ts` `wireSqlOf`）：用户文本原样，两处例外——`CREATE` 的 PL/SQL 单元以 `END` 结尾时补上终止符 `;`（共用切分器会去掉尾随 `;`，Oracle 的 PL/SQL DDL 语法要求它）；带 `maxCellBytes` 的请求在末尾加标记注释 `\n/* dc:cell-limit */`（node-oracledb 按 SQL 文本缓存语句及其 LOB 取回类型，受限读与不受限读不能共用一条缓存）。
 
-13 个能力全部声明 `available: true`（`manifest.ts`）：
+## 时间精度路径（实测结论）
 
-| 能力 | limits | 实现 | probe 门禁（`session.ts`） |
-|---|---|---|---|
-| `query.execute` | — | `conn.execute`，`OUT_FORMAT_ARRAY` + `extendedMetaData` | oracle：主版本 < 12 → `unavailable(version)`；OB 无版本门禁 |
-| `query.cancel` | `mode: protocol` | `conn.break()`（6.10 没有 `cancel()`） | 无 |
-| `result.continue` | `mode: cursor` | `resultSet: true` + `getRows` | 无 |
-| `transaction.managed` | — | `SET TRANSACTION READ WRITE / READ ONLY`、`conn.commit / rollback` | 无 |
-| `catalog.browse` | — | `all_users`、`all_objects`、`all_tab_columns`、`all_constraints`、`all_indexes`、`all_tab_comments` | 无 |
-| `catalog.ddl` | — | `DBMS_METADATA.GET_DDL`；OB 回退 `SHOW CREATE` | 无 |
-| `catalog.routines` | — | `all_objects` + `all_source` | 无 |
-| `catalog.search` | — | `all_objects` + `LIKE … ESCAPE '\'` | 无 |
-| `planner.estimated` | — | `EXPLAIN PLAN` + `DBMS_XPLAN.DISPLAY` | `SELECT 1 AS ok FROM plan_table WHERE ROWNUM = 1` |
-| `planner.analyze` | — | `FETCH FIRST 1000 ROWS ONLY` 包装 + `DISPLAY_CURSOR` | 对 `SELECT 1 AS ok FROM dual` 实跑整条路径 |
-| `session.list` | — | `v$session`（语句文本可选自 `v$sql`） | `SELECT 1 AS ok FROM v$session WHERE ROWNUM = 1` |
-| `session.kill` | — | `ALTER SYSTEM KILL SESSION 'sid,serial#' IMMEDIATE` | 与 `session.list` 共用 `V$SESSION` 门禁 |
-| `data.edit` | — | `buildSimpleEdit` + Oracle hooks（`dialect.ts`） | 无 |
+真库实测 node-oracledb 6.10 Thin（23ai）：
 
-门禁的降级规则：`permission` 或 ORA-00942 / 01031 / 01039 → `unavailable(privilege)`，其它失败 → `unavailable(probe-failed)`；`disconnect` / `cancelled` / `protocol` 原样抛出，不当成「没有权限」。
+| 设置 | `TIMESTAMP(6)` = `.789123456` 的返回 |
+|---|---|
+| 默认（无 `fetchAsString`） | JS `Date`，**毫秒**（`.789`） |
+| `fetchAsString: [DB_TYPE_TIMESTAMP]` / `fetchInfo{type:STRING}` / `fetchTypeHandler→STRING` | `Date#toString()`：`Mon Jan 01 2024 12:34:56 GMT+0800 (中国标准时间)` —— 微秒与时区都丢，且不是任何 NLS 格式 |
 
-## 连接
+所以驱动**不再**把 TIMESTAMP 设成 STRING 取回，而是走 `Date`：
 
-| 字段 | 必填 | 默认 | 校验（`config.ts`） |
-|---|---|---|---|
-| `host` | 是 | `localhost` | 正则 `^[A-Za-z0-9_](?:[A-Za-z0-9._-]*[A-Za-z0-9_])?$`、≤ 253；含协议 / 端口 / 路径 / 空格一律拒绝（防注入连接串） |
-| `port` | 否 | `1521` | 1–65535 整数，数字字符串也接受 |
-| `user` | 是 | — | 非空、无控制字符；OB 可填 `user@tenant#cluster`，只进 `user` 参数，不进连接串 |
-| `service` | 是 | — | `^[A-Za-z0-9][A-Za-z0-9._-]*$`、≤ 255 |
-| `tls` | 否 | `prefer` | `disabled` / `prefer` / `require` |
-| `password`（秘密槽） | 否 | — | 非字符串时报 issue；issue 文案从不含秘密值 |
+- `DATE` / `TIMESTAMP` / `TIMESTAMP WITH LOCAL TIME ZONE`：node-oracledb 用 Node 进程时区的字段填 `Date`，本地 getter 读回的就是库里的墙上时间 → `temporal{subtype:'timestamp', value:'YYYY-MM-DD HH:MM:SS.mmm', precision:3}`。Oracle `DATE` 带时间，映射为 `timestamp`。
+- `TIMESTAMP WITH TIME ZONE`：`Date` 是瞬时，用**本地偏移**渲染 `… +08:00`（`subtype:'timestamptz'`）；DB 侧原时区（`TZR`）在 Thin 的 `Date` 路径拿不到。
+- 微秒在 JS `Date` 路径**不保真**（23ai `TIMESTAMP(6)` 只剩毫秒）；要微秒需用户 `TO_CHAR(col, '…FF6')`，README 明示这是 Thin 模式的限制。
+- 绑定：`temporal` 以文本绑定；连接时 `NLS_DATE_FORMAT='YYYY-MM-DD HH24:MI:SS'`、`NLS_TIMESTAMP_FORMAT='…FF'`、`NLS_TIMESTAMP_TZ_FORMAT='…FF TZH:TZM'`，所以 `YYYY-MM-DD HH:MM:SS[.ffffff] ±HH:MM` 文本隐式转换正确（真库验证 `+08:00`、`Z`、`-05:30`）。
+- `INTERVAL DAY TO SECOND` / `YEAR TO MONTH`：node-oracledb 给对象 `{days,hours,minutes,seconds,fseconds}` / `{years,months}`，转成 PostgreSQL 文本 `1 day 02:03:04.5` / `1 year 6 mons`（负值 `-03:00:00`、`-1 year 6 mons`）；绑定回 `INTERVAL '…'` 文本（`1 02:03:04`、`1-6`）。manifest `literals.intervalLiteral` 改为 **`unit-text`**（Oracle 没有 ISO 8601 持续时间字面量），`dialect.literal()` 渲染 `INTERVAL '1 02:03:04' DAY TO SECOND` / `INTERVAL '1-6' YEAR TO MONTH`。
 
-`validateConnection` = `readOracleConfig(options, secrets).issues`，纯静态校验，不连库。
+## 值映射（`values.ts`）
 
-`connect`（`runtime.ts`）：
+模块级 fetch：`fetchAsString = [NUMBER, DB_TYPE_JSON]`、`fetchAsBuffer = []`。CLOB/NCLOB/BLOB 由每次 execute 的 `fetchTypeHandler` 决定：无 `maxCellBytes` → 字符串 / Buffer；有上限 → 保留 `Lob` 定位符，`getData(1, maxCellBytes)` 只读前多少字节（CLOB 按 UCS-2 码元），超长标 `truncated: true`；游标页同理，待定行只读一次。
 
-- `namespace` 超过一层 → `protocol DC-NAMESPACE-LEVELS`；options 不合法 → `protocol DC-OPTIONS`（带全部 issue）。
-- 连接串由 `connectStringFor` 拼：`[tcps://]host:port/service`，只有通过校验的 host / service 能进去。`tlsProtocols`：`disabled` → `tcp`；`require` → `tcps`；`prefer` → 先 `tcps` 再 `tcp`。回退时若错误码是 1017 / 28000 / 28001 / 28002 / 28003（凭据已到达活服务器），不再换传输，直接报错。
-- `connectTimeout` = `connectMs`（无效则 15 000 ms）。dial 用 `raceAbort` 包住：signal 中止 → `cancelled DC-CONNECT-CANCELLED`；超时 → `timeout DC-CONNECT-TIMEOUT`；迟到的连接在 `onLate` 里 `close()`，不泄漏。
-- 建连后按 profile 顺序执行 NLS 语句，再 `SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA' / 'SID')` 取默认 schema 与本会话 SID（后者用于 `v$session` 里排除自己）。
-- `timeouts.statementMs` > 0 时立刻设 `conn.callTimeout = <ms>`（`runtime.ts`，NLS 语句也受它约束）：node-oracledb Thin 对每次往返计时，到期自己发 break 并抛 `NJS-123`「call timeout of N ms exceeded」（归 `timeout`，可重试），语句不依赖 Host 的 signal 也能结束；连接没有这个属性时放弃，probe 的 `facts.statementTimeout` 报 `server` / `host`。
-- `namespace` 非空 → `ALTER SESSION SET CURRENT_SCHEMA = "<schema>"`（标识符引用，测试覆盖 `app "q"`）；默认 schema = 请求值，否则登录 schema，否则 `user.toUpperCase()`。任一步失败都先 `conn.close()` 再抛。
-- 只读：`access === 'read-only'` 只记到环境里，仅在手动事务 `begin` 时发 `SET TRANSACTION READ ONLY`；probe 报 `readOnlyEnforcement: 'policy-only'`——代码里没有会话级只读开关。
-
-对 `oracledb` 的隔离（`oracledb.ts`、`oracledb-types.ts`）：包没有类型声明，`// @ts-ignore` 引入一次，`oracledb-types.ts` 手写用到的窄接口（`execute / commit / rollback / close / break / transactionInProgress`）。代码不调用 `initOracleClient`；probe 的 facts 报 `thin: true`，manifest 描述为 Thin 连接。模块加载时设 `fetchAsString = [NUMBER, CLOB, NCLOB, DB_TYPE_TIMESTAMP, DB_TYPE_JSON]`、`fetchAsBuffer = [BLOB]`（NUMBER 必须是精确文本、时间保留亚毫秒）；设置被拒绝就保留默认，decode 对两种表示都能处理。`createOracleRuntime(productId, { getConnection })` 的 `getConnection` 是测试桩。
-
-## 会话与执行
-
-一个 `OracleSession` 包一条 `OraConnection`：`#busy` 互斥（并发调用 → `protocol DC-BUSY`），`#managed` / `#txActive` 跟事务，`#broken` 一旦置位后续调用一律 `DC-SESSION-BROKEN`，`close()` 幂等（`session.ts`）。
-
-- **等待模型** `#awaitWork`：signal 中止时调用 `cancel('user')` 让服务器 `break`，但**不提前 reject**，等驱动自己的 promise 落定；signal 已中止则统一抛 `cancelled DC-CANCELLED`。驱动自身没有计时器：语句超时由 Host 触发 signal，再加上建连时设置的 `callTimeout` 作为连接自己的界限（两者同一个毫秒值，谁先到都结束为 `timeout`）。
-- **execute**：一次一条直接发 `conn.execute(sql, binds, { outFormat: OUT_FORMAT_ARRAY, extendedMetaData: true, maxRows: maxRows + 1, fetchArraySize: fetchSize, autoCommit: !managed, resultSet: useCursor })`。`maxRows` 向下取整，`fetchSize` < 1 时取 100；`params` 经 `oracleValueCodec.encode` 后按位置绑定（占位符 `:1 … :n`），没有 LOB 专项绑定选项：`bytes` 是 `Buffer`，`json` 是字符串。
-- **行语句与游标**：首关键字 ∈ `SELECT WITH TABLE VALUES EXPLAIN SHOW DESCRIBE DESC` 且不是 `FOR UPDATE / FOR SHARE` 锁读才算行语句；`continuable` 且行语句才开 `resultSet`。非游标路径多取一行判断 `hasMore` 再切掉；游标路径 `getRows(maxRows + 1)`，多于 `maxRows` 才保留游标，第 `maxRows + 1` 行存为 `#pendingRawRow`，返回 `hasMore: true, continuation: true`；取尽则立刻关游标、`continuation: false`。
-- **affectedRows / insertId**：`affectedRows` = `rowsAffected`（无列的 DML 至少给 0）；没有 `insertId`。
-- **续取（cursor）** `#fetchMore`：`getRows(count)` 后拼上 pending 行，`hasMore = 总数 > count`，多出的一行成为新 pending；取完关 `resultSet` 并清空。关闭时机：取尽、下一次 `execute` 前、`continuation.close()`、`session.close()`。游标已关再取 → `DC-CURSOR-CLOSED`；`maxRows < 1` → `DC-FETCH-COUNT`。
-- **取消**：只在 `#busy` 时发一次 `conn.break()`（`#cancelPromise` 去重）。语句随后以 ORA-01013 落定 → 分类为 `cancelled`，连接可继续用；`break()` 自己抛错 → `#broken` 置位，之后 `DC-SESSION-BROKEN`。`close()` 时若还忙，先 `break` 再 `close`。
-- **probe**：`#probeVersion` 按 profile 顺序取第一个非空版本；主版本 < `minimumMajor` → `query.execute unavailable(version)`。`planner.estimated` 由 `#optionalProbe` 读一次 `plan_table`；`planner.analyze` 由 `#probeActualPlan` 对 `SELECT 1 AS ok FROM dual` 跑完整的实际计划路径（权限不足时消息写明「Actual plans need readable V$ views for DBMS_XPLAN.DISPLAY_CURSOR」）；`v$session` 不可读 → `session.list` 与 `session.kill` 同时降级。facts 固定为 `{ readOnlyEnforcement: 'policy-only', stringEscapes: 'standard', thin: true, cancelMode: 'protocol', statementTimeout }`，features 由 `deriveFeatureStates(product, overrides)` 生成。
-- **事务**：`begin` 置 `#managed`，之后所有语句 `autoCommit: false`；发 `SET TRANSACTION READ WRITE`（只读连接发 `READ ONLY`）；OB 遇到 `isUnknownStatementError`（语法类或 PLS-00201）改发 `SELECT 1 FROM DUAL`，首条 DML 开启事务。`commit / rollback` 直接 `conn.commit / rollback`，之后清标志。`inTransaction()` 回 `#txActive`，每条语句后 `#syncAfterStatement` 更新：`COMMIT / ROLLBACK` 与隐式提交集合（`CREATE ALTER DROP TRUNCATE RENAME GRANT REVOKE ANALYZE AUDIT COMMENT PURGE`）→ false；managed → true；否则读 `conn.transactionInProgress`，拿不到就按 `BEGIN` 或 DML 关键字判断。`BEGIN … END` 块本身算 `unchanged`。
-
-## 值与类型
-
-原生类型 → `LogicalType`（`values.ts` `logicalTypeForNativeType`；`DB_TYPE_X` 形式取 `X`）：
-
-| 原生类型 | LogicalType | 备注 |
+| 原生 | LogicalType / Cell | 备注 |
 |---|---|---|
-| `NUMBER` `NUMERIC` `DECIMAL` `DEC` | `decimal` | 一律 decimal；`NUMBER(p)` / `NUMBER(p,s)` 只用来给 cell 附 `scale`（s 缺省 0） |
-| `INTEGER` `INT` `SMALLINT` `BIGINT` `PLS_INTEGER` `BINARY_INTEGER` `NATURAL(N)` `POSITIVE(N)` `SIGNTYPE` | `integer` | |
-| `FLOAT` `BINARY_FLOAT` `BINARY_DOUBLE` `REAL` | `number` | |
-| `TIMESTAMP[(n)]` → `timestamp`；`WITH TIME ZONE` / `LOCAL TIME ZONE` → `timestamptz`；`DATE` → `timestamp` | | Oracle 的 `DATE` 带时间 |
-| `INTERVAL …` | `interval` | 原样文本 |
-| `VARCHAR2` `NVARCHAR2` `VARCHAR` `CHAR` `NCHAR` `CLOB` `NCLOB` `LONG` `TEXT` `STRING` `ROWID` `UROWID` | `text` | |
-| `RAW` `LONG RAW` `BLOB` | `bytes` | |
-| `JSON` | `json` | `BOOLEAN` / `BOOL` → `bool`；其它（`SDO_GEOMETRY`、`XMLTYPE`）→ `unknown` |
+| `NUMBER`（含 `FLOAT`、`REAL`） | `decimal`（服务器精确文本，`.5`、`-.5` 原样） | 只有 `NUMBER(p[,s])` 且 p>0 才拼精度：node-oracledb 对无标度 NUMBER 报 `precision 0 / scale -127`，**不拼**成 `NUMBER(0,-127)` |
+| `BINARY_FLOAT` / `BINARY_DOUBLE` | `number`；`NaN`/`Infinity`/`-Infinity`（JS 数或 STRING 取回的文本）→ `float-special` | 绑定回 `NaN` 等文本 |
+| 23ai `BOOLEAN` | `bool`（node-oracledb 返回 JS boolean；1/0、`'true'` 也认） | 绑定 1/0（23ai 验证） |
+| `TIMESTAMP[(n)]` / `DATE` | `timestamp`（毫秒） | `precision` 来自元数据 |
+| `TIMESTAMP … WITH [LOCAL] TIME ZONE` | `timestamptz`，本地偏移 | |
+| `INTERVAL …` | `interval`，PG 文本 | |
+| `VARCHAR2/NVARCHAR2/CHAR/NCHAR/CLOB/NCLOB/LONG` | `text`（CHAR 保留 Oracle 的空格填充） | |
+| `RAW/LONG RAW/BLOB` | `bytes`（`length` 为解码字节数，截断时等于上限） | |
+| `JSON` | `json{raw}`（服务器自己的文本，Oracle 会重新序列化；大整数精确） | |
+| 其它（`XMLTYPE`、`SDO_GEOMETRY`…） | `opaque{reason:'unsupported-type'}` | |
 
-结果列元数据：`NUMBER` 带 precision 时 `nativeType` 拼成 `NUMBER(p[,s])`；`editable: false`、`nullable` 取 `meta.nullable !== false`、`ordinal` 从 0 起（`columnMetadataFromOracleMeta`）。
+列元数据：`VARCHAR2/CHAR/RAW` 的 `length` 来自 `byteSize`；`NUMBER(p,s)` → `precision/scale`；`TIMESTAMP(n)` → `precision`。`encode`：`int64/decimal` 以字符串绑定（不经 JS number）、`bytes` → Buffer、`json` → 原文、`array/opaque` → `unsupported`。
 
-- **decode**：NUMBER 文本原样进 `decimal`（精度不丢，测试用 36 位小数钉住），列的 `logicalType` 是 `integer` 时进 `int64`；非法数字文本 → `opaque`。时间字符串按 ISO 风格正则识别并取小数位为 `precision`（≤ 9），`Date` 对象也会格式化，解析不了 → `opaque`（display 截 500 字）。`logicalType` 为 `unknown` 时先按 `nativeType` 再推一次。
-- **encode**：`int64` / `decimal` 以字符串绑定（不经 JS number）；`bool` → `1 / 0`；`bytes` → `Buffer`；`json` → JSON 字符串；`temporal` → 文本；`array` → `unsupported DC-BIND-ARRAY`，`opaque` → `unsupported DC-BIND-OPAQUE`。
-- **literal**（`dialect.ts`，只用于预览与 INSERT 导出）：`bool` → `1 / 0`；`bytes` → `HEXTORAW('hex')`（manifest 的 `literals.bytesLiteral` 同为 `function HEXTORAW`）；`date` → `DATE '…'`，`time` → `TIMESTAMP '1970-01-01 …'`，`timestamp` / `timestamptz` → `TIMESTAMP '…'`，`interval` 与 `json` → 字符串字面量；`array` / `opaque` → `unsupported DC-LITERAL-UNSUPPORTED`。
+## 错误分类（`errors.ts`）
 
-## 目录（catalog）
-
-| 方法 | 查什么 | 来源 / 退回 |
-|---|---|---|
-| `namespaces` | `SELECT username FROM all_users WHERE oracle_maintained = 'N'` | 列不存在（`isUnknownIdentifierError`）→ 去掉过滤，用 `OB_MAINTAINED_SCHEMAS` 剔除；结果必含默认 schema（`isDefault: true`） |
-| `objects` | `all_objects` LEFT JOIN `all_tables`（`num_rows`）LEFT JOIN `all_tab_comments`（`comments`），类型 `TABLE / VIEW / MATERIALIZED VIEW`，排除 `BIN$%` 回收站对象 | `generated` 列不存在 → 去掉该条件；`rowsEstimate` ← `NUM_ROWS`，`comment` ← `ALL_TAB_COMMENTS` |
-| `describe` | `all_objects` 定类型（`TABLE → VIEW → …` 优先）；列 `all_tab_columns`；主键 `all_constraints` P + `all_cons_columns`；索引 `all_indexes` + `all_ind_columns`；外键 `all_constraints` R 四表连接；注释 `all_tab_comments` | 找不到对象 → `not-found DC-OBJECT-NOT-FOUND`；`virtual_column / identity_column / hidden_column` 缺失 → 退回基本列 |
-| `ddl` | `SELECT dbms_metadata.get_ddl(:type, :name, :owner) FROM dual` | 空结果 → `unsupported DC-DDL-EMPTY`；OB 且对象是表 / 视图且 PLS-00201 → `SHOW CREATE TABLE|VIEW "owner"."name"`，取最长的那列 |
-| `routines` | `all_objects` 中 `PROCEDURE / FUNCTION / PACKAGE`，排除 `BIN$%` | `generated` 退回同上；`FUNCTION` → `function`，其余 → `procedure` |
-| `routineSource` | `all_objects` 定类型（`FUNCTION → PROCEDURE → PACKAGE → PACKAGE BODY`），`all_source … ORDER BY line`，`text` 直接拼接 | 无源码可见 → `permission DC-ROUTINE-SOURCE` |
-| `search` | `all_objects`，`UPPER(object_name) LIKE UPPER(:1) ESCAPE '\'`（转义 `\ % _`），`ROWNUM <= cap`（≤ 1000，默认 200） | 指定 namespace → `owner =`；否则 oracle 用 `oracle_maintained = 'N' OR username = 默认`，OB 用静态 `NOT IN`，列不存在再退静态列表 |
-
-`describe` 的列：类型名按字典拼法 `NUMBER(p,s)` / `VARCHAR2(char_length)` / `RAW(length)` / `TIMESTAMP(scale)`（`oracleTypeName`）；`editable = 非虚拟且非 identity`，`generated = 虚拟列`，隐藏列过滤掉。索引按名分组折叠，列与主键完全一致 → `primary`，`SPATIAL` → `spatial`，`TEXT / FULLTEXT` → `fulltext`，函数索引标 `partial`。
-
-**行身份**：`deriveRowIdentity([主键], columns, { uniqueKeyFallback: false })`——没有 rowid 别名，也不拿唯一索引回退，只有约束主键能定位行；无主键的表不能做表数据编辑。
-
-## 执行计划（planner）
-
-**估计计划**（`analyze: false`）：`EXPLAIN PLAN SET STATEMENT_ID = 'DC_<时间36进制>_<序号>' FOR <sql>`（大写、≤ 30 字符），再 `SELECT plan_table_output FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, '<id>', 'BASIC +ROWS +COST +PREDICATE'))`；`finally` 里 `DELETE FROM plan_table WHERE statement_id = :1` 清掉自己那一行（语句被取消时不再碰会话、跳过清理；清理失败不影响结果）。`PLAN_TABLE` 是真实表，所以必须清理。
-
-**实际计划**（`analyze: true`，`explainOracleActualPlan`）——Oracle 没有 `EXPLAIN ANALYZE`，路径是：
-
-1. 包装：`SELECT /*+ GATHER_PLAN_STATISTICS */ * FROM (<sql>\n) FETCH FIRST 1000 ROWS ONLY`（`actualPlanStatement`，`ACTUAL_PLAN_ROW_CAP = 1000`）。结尾补换行，防尾随 `--` 注释吞掉右括号；用户的 SQL 与自带 hint 原样在内层。
-2. 真跑：`maxRows = 1001`，比服务端上限多一行，保证看到游标自然结束。
-3. 定位：`SELECT prev_sql_id, prev_child_number FROM v$session WHERE audsid = SYS_CONTEXT('USERENV', 'SESSIONID')`。没有游标 → `unknown DC-PLAN-EMPTY`。
-4. 读回：`TABLE(DBMS_XPLAN.DISPLAY_CURSOR(:1, :2, 'ALLSTATS LAST +COST'))`；树空 → `DC-PLAN-EMPTY`；表头没有 `A-Rows` 列 → `DC-PLAN-NO-STATS`（hint 没生效，拿到的只是估计计划）。
-
-为什么是这条路（`planner.ts` 注释，真库踩出来的两个坑）：
-
-- **不能用会话级 `STATISTICS_LEVEL = ALL`**：语句只要在实例里任何会话以 TYPICAL 解析过（最典型：先在 SQL 标签跑过再点「执行计划」），Oracle 就复用那个不采集统计的旧子游标，不生成新 child。带 `GATHER_PLAN_STATISTICS` 提示的文本是另一个 SQL_ID，才稳定采集。测试断言整条路径里从不出现 `STATISTICS_LEVEL`。
-- **不能靠客户端 `maxRows` 截断**：被取消的游标不发布运行时统计，`PREV_SQL_ID` 也不指向它。所以限行交给服务端 `FETCH FIRST`，游标自然结束。
-- **不能按 `V$SQL.SQL_TEXT` 匹配**：它把换行换成空格；`PREV_SQL_ID` 在语句自然结束后才可靠，所以执行与定位之间不能碰会话（取消后也什么都不查）。
-
-解析（`normalizeOraclePlan`）：找含 `| Id |` 与 `Operation` 的表头行，按列名定位 `Id / Operation / Name / Rows|E-Rows / Cost / A-Rows / A-Time`；`Id` 去掉 `*`（Predicate Information 的标记），深度 = `Operation` 前导空格数 − 1；`TABLE ACCESS*` → `table`，`INDEX*` → `index`；`A-Time` 的 `00:00:00.01` → 10 ms，也认 `12us / 1.5ms / 2s`（`planTimeMs`）；上限 60 节点 / 30 表（SDK `planNormalizer` 默认）。`summary` 取根节点（Id 0）的成本 / 估计行 / 实际行 / 实际耗时，并说明 `A-Rows / A-Time` 只描述前 1000 行。估计计划与实际计划共用这一个解析器。
-
-## 服务器会话（sessions）
-
-- `list`：`v$session WHERE type = 'USER'`，知道本会话 SID 时 `AND s.sid <> :1` 排除自己，`ORDER BY last_call_et DESC`。先试带 `sql_id` 的 full 列，列不存在就改 basic 并记住。`self: true` 由 connect 时取到的 SID 判定。语句文本可选：`SELECT sql_id, MIN(sql_text) FROM v$sql WHERE sql_id IN (…) GROUP BY sql_id`，读不到（非断连）就留 `statement: null`。
-- `kill`：id 必须是非负整数（`DC-SESSION-ID`）；杀自己 → `DC-SESSION-SELF`；sid 不在最近一次列表里 → `not-found DC-SESSION-NOT-FOUND`；然后 `ALTER SYSTEM KILL SESSION '<sid>,<serial#>' IMMEDIATE`（serial# 来自上一次 `list`）。
-
-## 数据编辑（edit）
-
-`buildSimpleEdit` 的 hooks（`dialect.ts`）：`quoteIdentifier` 用 `"`，`qualify` 成 `"SCHEMA"."TABLE"`，占位符 `:n`（SDK 传 1 起位置，减 1 后交给 `oracleDialect.placeholder`），`literal` 同上，`keyComparison` 未设置，摘要是英文（`INSERT n values into …` / `UPDATE … · n values · key …` / `DELETE FROM … · key …`）。
-
-`comparable` = `oracleComparable`：**只有 character 与 bool 列参与乐观比对的 WHERE**。原因（注释）：node-oracledb 可能把 DATE / TIMESTAMP 作为 JS `Date` 返回（丢亚毫秒）、把 NUMBER / FLOAT 作为 JS number（大整数与小数被舍入），把这些读出来的值再绑定回去不能保证复现存值，所以不能用来加宽 WHERE；LOB、LONG、JSON、XMLTYPE 则是 `=` 不支持或文本形态不忠实。测试钉住：`NUMBER` / `TIMESTAMP` / `RAW` / `CLOB` / `JSON` 全部 false，一次 UPDATE 的 `expected` 只剩 `"NAME" = :3 AND "FLAG" = :4`。
-
-## 错误分类
-
-`classifyOracleError`（`errors.ts`）按 ORA 号查表；`driverCode` 用原始 code，没有就 `ORA-xxxxx`。已是 `DriverFault` 的原样返回。
+`classifyOracleError`：已是 DriverFault 的原样返回；有 `errorNum` 的永不 `unknown`。
 
 | 条件 | kind |
 |---|---|
 | 1013 | `cancelled` |
 | 1017、28000–28003 | `auth` |
-| 942、1031、1039、4043 | `permission` |
-| 904、2289 | `not-found` |
-| 1、2290–2294、1400、12899、1438、22905 | `constraint` |
-| 3113、3114、3135、12170、1012、12541、12150、12154、12505、12514、12521、12528、12543、12560、12564 | `disconnect` |
-| 54、60、4021、8177、1555、30006 | `transient`（唯一 `retryable: true` 的一类） |
-| 900–989，除 942 | `syntax` |
-| 消息含 `PLS-00201` / `must be declared` | `unsupported` |
-| `NJS-5xx`，或消息含 not connected / connection closed·lost·reset / end-of-file on communication channel | `disconnect` |
-| `NJS-` 码且消息含 timeout（`callTimeout` 到期的 NJS-123） | `timeout`（唯一可重试的另一类） |
-| 其它 | `unknown` |
+| 1031、1039、1456（READ ONLY 事务内写） | `permission` |
+| 904、942、1918、2289、4043、4080、1435（用户/模式不存在） | `not-found`（904/1918 带 `details.column`） |
+| 1、955、1400、1408、2266、2267、2290–2294、2300、2436、12899、1438、22905 | `constraint` |
+| 3113、3114、3135、12170、1012、1034、1089、12541、12150、12154、12505、12514、12521、12528、12543、12560、12564、12571、12638、12161、28547、**12100–12599** | `disconnect` |
+| 54、60（死锁）、2049、4021、8177、1555、30006、4030、4031、006xx、7445 | `transient`（`retryable: true`） |
+| 900–999（除 904/942/955） | `syntax` |
+| 014xx、017xx、018xx、019xx、040xx、065xx、200xx、01xxx 及其它带号错误 | `data`（精确覆盖：1086、1453、4063、4098） |
+| `PLS-00201`（`must be declared`） | `data`（用户单元的编译错误）；`isUnknownIdentifierError` 仍识别它供 OB 回退 |
+| `NJS-040/123/510`、`DPI-1067` | `timeout`；`NJS-045` → `transient`；`NJS-000/5xx` → `disconnect`；其它 `NJS-0xx/9xx`（绑定数不符等）→ `data` |
+| 无号无码 | `unknown` |
 
-会话层：`disconnect` 与 `protocol`（`DC-BUSY` 除外）把会话标 `#broken`。`isUnknownIdentifierError`（904 / 905 / 906 / 933 / 934 / 936 或 `syntax`）是目录 / 会话查询「列不存在就退回」的判据。
+`details`：`position` = node-oracledb 0 基 `offset` + 1；00001（23ai 消息带表和列）、01400、12899 → `table`/`column`；00001/02290/02291/02292/… → `constraint`，表名不在消息里时从 `describe()` 记住的「约束→表」缓存补（`rememberConstraintTable`）；1438/1453/1456/1086 给 `hint`。
 
-## 测试与验证
+会话层：`disconnect`/`protocol` 把会话标 `#broken`。
 
-- `test/drivers/oracle.test.ts`：假 `oracledb`——`FakeConnection` 记录每次 `execute` 的 sql / binds / options，`handler` 按 SQL 应答，`break / commit / rollback / close` 计数；`FakeResultSet` 的 `getRows` 切片、close 计数。连接层用 `createOracleRuntime(id, { getConnection })` 注入，会话层直接 `new OracleSession(conn, env)`。覆盖 manifest、入口、连接校验（含注入用例）、codec、dialect、错误分类、edit、execute / 续取 / 取消 / 事务、probe 降级、`describe` 折叠、`CURRENT_SCHEMA`、两条计划路径。
-- 合约套件样本：`execute SELECT 1 FROM dual`、namespace `['APP']`、`describe / ddl { namespace: ['APP'], name: 'ITEMS' }`、一条 insert edit；断言两产品 13 个能力全部 present 且非 `unknown`，`planner.analyze` 的 `exercised` 为 false（probe 已经跑过）。
-- `test/plan-normalization.test.ts`：Oracle 23ai Free 实测的 `ALLSTATS LAST +COST` 形状（`|*  2 |` 标记谓词步骤）与 `planTimeMs`。
-- 真库矩阵 `test/integration/driver-matrix.integration.test.ts`：`DC_ORACLE_URL`（`oracle://user:pass@host:port/service`，tls disabled）与 `DC_OB_ORACLE_URL`，未设置即 skip。流程：connect → probe → `SELECT 1` → 续取 5 行 3 批并在同会话复用 → namespaces / objects / describe → 估计计划与实际计划（树须带 `actualRows`）→ routines / search / sessions → 事务 commit 与 rollback。已验证版本按支持矩阵 §9：Oracle AI Database 26ai Free 23.26.3.0.0（`gvenzl/oracle-free:23-slim`，@1521/FREEPDB1）；OB-Oracle 未验证。
+## 连接与会话
 
-## 已知限制
+- `connect`：`callTimeout = statementMs` 在握手前设好（NLS 与 `CURRENT_SCHEMA` 也受限）；NLS 语句、`SYS_CONTEXT` 探测、`ALTER SESSION SET CURRENT_SCHEMA` 都经 `raceAbort`（signal 中止 → `cancelled`，超过 `connectMs` → `timeout`），迟到的连接在 `onLate` 关闭。
+- 小写模式名：`"dc_s5"` 报 ORA-01435 时按字典拼写重试 `"DC_S5"`；目录与 `defaultSchema` 用服务器接受的那个拼写（绑定比较大小写敏感）。
+- `setNamespace(namespace)`：不重连，直接 `ALTER SESSION SET CURRENT_SCHEMA`（同样大写重试），目录默认模式随之切换。`ping()` = `SELECT 1 FROM dual`；`reset()` 关游标 + 回滚。
+- 在途跟踪：`#inFlight` 计数，`cancel()` 只在有语句在途时 `break()`——实测对**空闲**连接 `break()` 会让**下一条**语句报 ORA-01013；若 break 发出后语句却正常结束（未被消费），驱动先发 `SELECT 1 FROM dual` 吸收残留的 break。
+- 取消的实测边界：普通 SQL 立刻被打断（ORA-01013 → `cancelled`）；PL/SQL 块（如 `DBMS_SESSION.SLEEP`）要等块返回才看到中断；`callTimeout` 到期 → `NJS-123`（`timeout`，可重试）；之后会话都可用。
 
-- OB-Oracle 只是「按 Oracle 模式启用」，拿到企业版租户后用 `DC_OB_ORACLE_URL` 复核。
-- PL/SQL 匿名块是共用切分器的已知限制：`BEGIN / DECLARE` 归 `maintain`（可能写），`/` 故意不作批分隔符（`manifest.ts`）。
-- 只读只有策略层；无主键的表不能编辑；乐观比对只有字符与 bool 列参与。
-- 实际计划的 `A-Rows / A-Time` 只描述前 1000 行，且需要可读的 `V$` 目录；估计计划需要可读的 `PLAN_TABLE`。
-- `array` / `opaque` 不能绑定也不能渲染为字面量；`namespace` 只有一层。
-- `callTimeout` 到期时 PL/SQL 块（如 `DBMS_SESSION.SLEEP`）要等块自己返回才看到中断（实测 3 s 的 sleep 在 3.0 s 以 NJS-123 结束），普通 SQL 则在 2.0 s 左右被打断；两者之后会话都可用。
-- 会话语句文本依赖 `v$sql` 可读；`fetchAsString` 被拒绝时回退默认表示（decode 两种都认）。
+## 事务
+
+- `begin([isolation, readOnly])`：`SET TRANSACTION ISOLATION LEVEL READ COMMITTED|SERIALIZABLE`，只读连接或 `readOnly` → `SET TRANSACTION READ ONLY`（`readOnlyBegin: true`）；其它隔离级别 → `unsupported DC-ISOLATION-UNSUPPORTED`；OB 不识别 `SET TRANSACTION` 时回退 `SELECT 1 FROM DUAL`（`beginFallback`）。事务内所有语句 `autoCommit: false`。
+- `status()`：`{ open, aborted: false, isolation? }`。Oracle 没有「已中止」状态；`open` 以 `conn.transactionInProgress` 为准（DDL 隐式提交、死锁回滚整笔事务都如实反映），拿不到标志时按 `transactionEffect` + 隐式提交关键字（`CREATE ALTER DROP TRUNCATE GRANT REVOKE COMMENT RENAME PURGE AUDIT NOAUDIT ANALYZE`）本地判断。`isolation` 来自 begin 选项或手写 `SET TRANSACTION`。
+- `savepoint(name)` / `rollbackTo(name)`：`SAVEPOINT "x"` / `ROLLBACK TO SAVEPOINT "x"`（`limits.savepoints: true`；名字规则同 Host，`^[A-Za-z_][A-Za-z0-9_]{0,63}$`，否则 `unsupported DC_SAVEPOINT_NAME`）。
+- `commit()` 返回 `{ commandTag: 'COMMIT' }`：事务已不存在时 Oracle 的 COMMIT 也是成功的空操作，`open` 置 false。隐式提交后 managed 模式仍保持（后续 DML 又开新事务，须先 commit/rollback 才能 begin）。
+- 实测事实：语句级失败（除零、ORA-01086）不关闭事务；ORA-00060 只回滚语句，事务仍在；autocommit 下手写 `SET TRANSACTION` 立即被提交（`open: false`）；`v$ses_optimizer_env` 把 READ COMMITTED 拼成 `read_commited`。
+
+## 编译诊断（`compile.ts`）
+
+Oracle 对编译失败的 `CREATE OR REPLACE PROCEDURE/FUNCTION/PACKAGE [BODY]/TRIGGER/TYPE BODY`、`CREATE FORCE VIEW`、`ALTER … COMPILE` 回「成功」并带 `result.warning{code:'NJS-700'}`。驱动解析语句头的单元名/类型（支持 `OR REPLACE`、`EDITIONABLE`、`FORCE`、带引号名、`schema.name`），执行后读 `ALL_ERRORS`（`sequence > 0`，`type IN (...)`）：
+
+- `ATTRIBUTE = 'ERROR'` → 抛 `data`（driverCode `NJS-700`）：`DC.S5_BAD [procedure] was created with compilation errors (ORA-24344): PLS-00201: identifier 'NOPE' must be declared (line 1, col 31)`，`details.hint` 提示对象 INVALID；`PL/SQL: …` 附属行不重复。
+- `ATTRIBUTE = 'WARNING'`（`PLW-*`，需会话 `PLSQL_WARNINGS` 打开）→ `warnings[]`（level `warning`，`code` 为 `PLW-xxxxx`）。
+
+匿名块的 `dbms_output.put_line` 不取回（23ai 没有 `DBMS_OUTPUT.ISENABLED`，不启用/关闭用户会话的输出缓冲）。
+
+## 目录（`catalog.ts`）
+
+| 方法 | 做法 |
+|---|---|
+| `namespaces` | `all_users WHERE oracle_maintained='N'`（OB 静态列表回退），默认模式 `isDefault` |
+| `objects({kinds})` | `all_objects` 中 TABLE / VIEW / MATERIALIZED VIEW / SEQUENCE / TRIGGER / TYPE / SYNONYM（例程由 `routines()`）。物化视图在 `all_objects` 同时有 TABLE 行，用 `all_mviews` 关联只列一次；嵌套表与 `generated='Y'` 的分区对象排除。`details`：序列 `{minValue,maxValue,incrementBy,cycle,order,cacheSize,lastNumber}`、触发器 `{table,timing,event,status}`、同义词 `{target:{schema,name[,dbLink]}}`（链尾）、类型 `{hasBody}` |
+| `describe` | 同义词先沿 `all_synonyms` 解析到基表（≤ 5 层，DB 链接 → `unsupported DC-SYNONYM-DBLINK`），`ref` 指向基表。列：`all_tab_cols`（ALL_TAB_COLUMNS 没有 `VIRTUAL_COLUMN`，而且 23ai 会多出 JSON 隐藏列 `SYS_IME_OSON_*`，用它过滤 `HIDDEN_COLUMN`）+ `all_col_comments` + `DATA_DEFAULT`（identity 列不给默认值）；主键/索引（`ALL_CONSTRAINTS.INDEX_NAME` 识别 P/U 约束索引，`DESCEND` 方向，函数索引 `partial`）；FK + `DELETE_RULE`；CHECK（`SEARCH_CONDITION_VC`，缺则 LONG `SEARCH_CONDITION`，`IS NOT NULL` 不算）；触发器（`BEFORE/AFTER/INSTEAD OF`、`INSERT, UPDATE`）；分区（`all_part_tables` + `all_part_key_columns` → `{strategy:'RANGE'|'RANGE/HASH', key}`）；表/列注释。旧字典缺列时退基本查询 |
+| 行身份 | `deriveRowIdentity(…, { uniqueKeyFallback:false, rowidAliases:['ROWID'] })`：有主键用主键；堆表/物化视图无主键 → `{kind:'rowid', columns:['ROWID']}` 并在 `columns` 末尾补伪列 `{name:'ROWID', logicalType:'text', editable:false, generated:true}`；视图不给 ROWID。唯一键候选仍列在 `rowIdentityCandidates`。`edit.build` 的 WHERE 为 `"ROWID" = :1`，绑定字符串即可（无需 `CHARTOROWID`，真库验证 UPDATE/DELETE） |
+| `ddl` | `DBMS_METADATA.get_ddl`（序列、触发器、类型同样可用）；同义词取基对象；OB 回退 `SHOW CREATE` |
+| `routines({kinds})` | PROCEDURE / FUNCTION / PACKAGE（`hasBody`）/ PACKAGE BODY；独立例程带 `signature`（`all_arguments`，如 `(number, varchar2)`；独立子程序不能重载，重载只在包内） |
+| `routineSource` | `name` 或 `name(signature)`，`ref.kind` 可指定 `package` / `package-body`（同名时默认显示规格）；签名不匹配 → `not-found` 并列出候选 |
+| `search` | `all_objects` LIKE，含新类型 |
+| `sessions.list` | `v$session`：`waitEvent = WAIT_CLASS:EVENT`，`blockedBy` = `BLOCKING_SESSION` + `FINAL_BLOCKING_SESSION`，本会话也列出并标 `self`（按 `AUDSID` 判定）；语句文本可选自 `v$sql`；`EVENT`/`BLOCKING_SESSION` 列不存在退基本查询 |
+| `sessions.kill` | 仅 `terminate`（`ALTER SYSTEM KILL SESSION 'sid,serial#' IMMEDIATE`），`cancel` → `unsupported`（`limits.modes:['terminate']`）。开发者账号（`DB_DEVELOPER_ROLE`）没有 ALTER SYSTEM：真库上是 `permission ORA-01031` |
+
+## 执行计划
+
+估计计划 `EXPLAIN PLAN + DBMS_XPLAN.DISPLAY`、实际计划（`GATHER_PLAN_STATISTICS` 包装 + `FETCH FIRST 1000` + `DISPLAY_CURSOR`，`PREV_SQL_ID` 定位）路径不变。新增：读计划前查 `plan_table` / `v$sql_plan` 的 `object_owner, object_name`，同一裸名对应多个 schema 时抛 `data DC-PLAN-AMBIGUOUS`（`DBMS_XPLAN` 只打印 `object_name`，树会指错表；估计计划仍清理 PLAN_TABLE 行；实际计划的 V$SQL_PLAN 不可读时跳过该检查）。`FOR UPDATE` 由 Host 门禁拒绝，驱动不特殊处理。
+
+## 字面量与编辑（`dialect.ts`）
+
+`literal()`：`NULL`、bool → `1/0`、`float-special` → `NaN/Infinity`、`bytes` → `HEXTORAW('hex')`、`date` → `DATE '…'`、`timestamp/timestamptz` → `TIMESTAMP '… [.fff] [+HH:MM]'`（ISO `T` 与 `Z` 改写成 Oracle 语法）、interval → `INTERVAL '…' DAY TO SECOND | YEAR TO MONTH`、json → 字符串；截断值、`array`、`opaque` → `undefined`。`comparable`（乐观并发 WHERE）：文本、bool、NUMBER 系（精确文本）、RAW 可比；DATE/TIMESTAMP（毫秒）、LOB/LONG/JSON/XMLTYPE 不可比。
+
+## 样本表与测试
+
+- `test/drivers/oracle-samples.ts`：`errorSamples` 80 条（ORA / PLS / NJS 伪造错误 → kind、retryable、details）、`lexicalSamples` 97 条（`q'[a;b]'`、`nq'…'`、`'it''s'`、带 `;` 的引号标识符、嵌套注释、`--`、匿名块、嵌套子程序、前向声明、CREATE PROCEDURE/FUNCTION/TRIGGER/PACKAGE [BODY]/TYPE [BODY]、`/` 终止符、MERGE、WITH、GRANT、`COMMENT ON … IS 'a;b'`、仅注释、无尾随 `;`、连续 `;`、CRLF）。`test/drivers/oracle.test.ts` 用 `checkErrorSamples` / `checkLexicalSamples` 与合约套件跑它们。
+- `test/drivers/oracle.test.ts`（51 项）：假 `oracledb`（`FakeConnection`/`FakeResultSet`/`FakeLob`），覆盖 manifest、入口、连接校验、fetch 设置、codec、截断、列元数据、字面量、错误样本、编辑（含 ROWID 键）、execute/游标/LOB 续取、取消与残留 break 吸收、事务（保存点、隔离、只读、DDL 隐式提交、服务器标志）、OB 回退、编译诊断、probe 降级、目录（含同义词链、ROWID 身份、折叠函数）、会话（等待事件、阻塞者）、`setNamespace`、连接（小写模式重试、握手可取消）、合约套件、计划（含 `DC-PLAN-AMBIGUOUS`）。
+- `test/integration/oracle-matrix.integration.test.ts`（13 项，`DC_ORACLE_URL`）：夹具重建；全类型往返；LOB 截断；事务矩阵；PL/SQL 编译诊断；错误分类矩阵（约束 details、位置、取消、callTimeout 超时、死锁 ORA-00060）；会话管理（等待事件、阻塞者、kill 的权限拒绝）；目录（新类型、describe 全项、同义词链、例程、搜索）；ROWID 编辑；计划（估计/实际/锁读/歧义）；`setNamespace` + ping/reset；续取；清理。
+- `test/integration/driver-matrix.integration.test.ts` 的 Oracle 两项（`DC_ORACLE_URL`、`DC_OB_ORACLE_URL`）保持不变。
+
+## 限制与待真机验证
+
+- **微秒 / DB 侧时区**：Thin 模式 `Date` 路径只有毫秒，`timestamptz` 用本地偏移渲染；需要微秒请 `TO_CHAR`。
+- **OceanBase Oracle 模式**：无真机。NJS/ORA 分类、`SET TRANSACTION` 回退、`SHOW CREATE` 回退、静态维护 schema 列表、`EVENT/BLOCKING_SESSION` 缺列的基本查询回退只由单元测试覆盖；OB 的 `EXPLAIN`/`V$` 可用性、`DBMS_METADATA` 是否存在待真机复核。
+- `DC-PLAN-AMBIGUOUS` 的真库用例需要两个 schema 下的同名表：`dc`（DB_DEVELOPER_ROLE）不能 `CREATE USER`，矩阵里该用例在权限不足时跳过，由单元测试覆盖。
+- `ALTER SYSTEM KILL SESSION` 需 ALTER SYSTEM 权限；开发者账号得到 `permission`。
+- CHAR 保留 Oracle 的空格填充；JSON 列拿到的是服务器重新序列化后的文本（非用户原文）。
+- 独立子程序不能重载；`routines()` 的 `signature` 只对独立例程，包内重载不单列。
+- 匿名块的 `dbms_output` 不取回；多结果集 / OUT 参数不支持；`namespace` 只有一层。
+- `WITH FUNCTION …` 内联 PL/SQL 函数的切分是共用切分器的已知限制（SDK），样本表未收录。

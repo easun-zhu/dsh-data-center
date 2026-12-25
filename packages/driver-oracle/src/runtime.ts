@@ -3,9 +3,9 @@ import { raceAbort } from '@dsh-data-center/driver-sdk/runtime'
 import type { OraConnection, OracleModule } from './oracledb-types.ts'
 import { oracle as oracledb } from './oracledb.ts'
 import { connectStringFor, readOracleConfig, tlsProtocols, validateOracleConnection, type OracleConnectionConfig } from './config.ts'
-import { classifyOracleError, fault, oraNumber } from './errors.ts'
+import { classifyOracleError, fault, isMissingSchemaError, oraNumber } from './errors.ts'
 import { profileOf, type OracleProfile } from './profile.ts'
-import { oracleDialect } from './dialect.ts'
+import { currentSchemaStatement, upperCasedSchema } from './schema.ts'
 import { oracleValueCodec } from './values.ts'
 import { OracleSession } from './session.ts'
 
@@ -63,12 +63,46 @@ function connectAttempt(getConnection: OracleModule['getConnection'], config: Or
   })
 }
 
-async function probeCurrentSchema(conn: OraConnection): Promise<{ schema?: string; sid?: number }> {
+/**
+ * A session-level statement of the connect handshake (NLS formats, CURRENT_SCHEMA). Every one is
+ * cancellable and bounded by the connect timeout: `raceAbort` stops waiting on the signal or the
+ * deadline while the caller closes a connection whose handshake did not finish.
+ */
+async function sessionStatement(conn: OraConnection, sql: string, timeoutMs: number, signal: AbortSignal): Promise<void> {
+  await raceAbort(conn.execute(sql, [], { outFormat: oracledb.OUT_FORMAT_OBJECT }), signal, {
+    abortedError: () => fault('cancelled', 'DC-CONNECT-CANCELLED', 'Connecting was cancelled.'),
+    timeoutMs,
+    timeoutError: () => fault('timeout', 'DC-CONNECT-TIMEOUT', `Connecting timed out after ${timeoutMs} ms.`),
+  })
+}
+
+/**
+ * `ALTER SESSION SET CURRENT_SCHEMA`, retried with the dictionary's upper-case spelling of the
+ * schema when the server says the user does not exist (ORA-01435). Returns the spelling that
+ * took effect: binds compare case-sensitively, so the catalog must use the one the server knows.
+ */
+export async function applyCurrentSchema(conn: OraConnection, schema: string, timeoutMs: number, signal: AbortSignal): Promise<string> {
   try {
-    const result = await conn.execute(
+    await sessionStatement(conn, currentSchemaStatement(schema), timeoutMs, signal)
+    return schema
+  } catch (error) {
+    const upper = upperCasedSchema(schema)
+    if (signal.aborted || !isMissingSchemaError(error) || upper === undefined) throw classifyOracleError(error)
+    try {
+      await sessionStatement(conn, currentSchemaStatement(upper), timeoutMs, signal)
+      return upper
+    } catch (retryError) {
+      throw classifyOracleError(retryError)
+    }
+  }
+}
+
+async function probeCurrentSchema(conn: OraConnection, timeoutMs: number, signal: AbortSignal): Promise<{ schema?: string; sid?: number }> {
+  try {
+    const result = await raceAbort(conn.execute(
       "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AS schema_name, SYS_CONTEXT('USERENV', 'SID') AS sid FROM dual",
       [], { outFormat: oracledb.OUT_FORMAT_OBJECT, maxRows: 1 },
-    )
+    ), signal, { timeoutMs, timeoutError: () => fault('timeout', 'DC-CONNECT-TIMEOUT', `Connecting timed out after ${timeoutMs} ms.`) })
     const row = (result.rows?.[0] ?? {}) as Record<string, unknown>
     const schema = row.schema_name ?? row.SCHEMA_NAME
     const sid = row.sid ?? row.SID
@@ -76,19 +110,22 @@ async function probeCurrentSchema(conn: OraConnection): Promise<{ schema?: strin
       ...(typeof schema === 'string' && schema !== '' ? { schema } : {}),
       ...(sid !== undefined && sid !== null && Number.isFinite(Number(sid)) ? { sid: Number(sid) } : {}),
     }
-  } catch {
+  } catch (error) {
+    if (signal.aborted) throw error
+    const classified = classifyOracleError(error)
+    if (classified.kind === 'disconnect' || classified.kind === 'protocol') throw classified
     return {}
   }
 }
 
-async function setupConnection(conn: OraConnection, profile: OracleProfile): Promise<{ schema?: string; sid?: number }> {
+async function setupConnection(conn: OraConnection, profile: OracleProfile, timeoutMs: number, signal: AbortSignal): Promise<{ schema?: string; sid?: number }> {
   // A product whose NLS form is not validated must not fail the connect on it (the decoder handles defaults).
   for (const statement of profile.nlsSetup) {
-    const setup = conn.execute(statement, [], { outFormat: oracledb.OUT_FORMAT_OBJECT })
-    if (profile.nlsSetupTolerant) await setup.catch(() => undefined)
+    const setup = sessionStatement(conn, statement, timeoutMs, signal)
+    if (profile.nlsSetupTolerant) await setup.catch((error: unknown) => { if (signal.aborted) throw error })
     else await setup
   }
-  return probeCurrentSchema(conn)
+  return probeCurrentSchema(conn, timeoutMs, signal)
 }
 
 function createRuntime(profile: OracleProfile, deps: OracleRuntimeDeps): ProductRuntime {
@@ -105,28 +142,22 @@ function createRuntime(profile: OracleProfile, deps: OracleRuntimeDeps): Product
         throw fault('protocol', 'DC-OPTIONS', `Invalid Oracle connection options: ${issues.map((issue) => `${issue.path}: ${issue.message}`).join('; ')}`)
       }
       const timeoutMs = connectTimeoutMs(request.timeouts.connectMs)
-      let conn: OraConnection
+      const conn = await openOnce(getConnection, config, 'try', timeoutMs, request.signal)
       try {
-        conn = await openOnce(getConnection, config, 'try', timeoutMs, request.signal)
-      } catch (error) {
-        throw error
-      }
-      try {
-        // Bound every round trip on the connection itself: a statement then ends (NJS-123, broken like a
+        // Bound every round trip on the connection itself before the handshake runs (the NLS
+        // statements and CURRENT_SCHEMA included): a statement then ends (NJS-123, broken like a
         // cancel) even if the Host's signal arrives late. A connection without the attribute keeps the Host timer.
         let statementTimeout: 'server' | 'host' = 'host'
         const statementMs = statementTimeoutMs(request.timeouts?.statementMs)
         if (statementMs !== undefined) {
           try { conn.callTimeout = statementMs; statementTimeout = 'server' } catch { /* not supported: the Host timer remains */ }
         }
-        const info = await setupConnection(conn, profile)
+        const info = await setupConnection(conn, profile, timeoutMs, request.signal)
         if (request.signal.aborted) throw fault('cancelled', 'DC-CONNECT-CANCELLED', 'Connecting was cancelled.')
         const requestedNamespace = request.namespace[0]?.trim()
         // The target's schema is where unqualified names of a run resolve, as the catalog and the SQL tab show it.
-        if (requestedNamespace !== undefined && requestedNamespace !== '') {
-          await conn.execute(`ALTER SESSION SET CURRENT_SCHEMA = ${oracleDialect.quoteIdentifier(requestedNamespace)}`, [], { outFormat: oracledb.OUT_FORMAT_OBJECT })
-        }
-        const defaultSchema = requestedNamespace !== undefined && requestedNamespace !== '' ? requestedNamespace : (info.schema ?? config.user.toUpperCase())
+        let defaultSchema = requestedNamespace !== undefined && requestedNamespace !== '' ? requestedNamespace : (info.schema ?? config.user.toUpperCase())
+        if (requestedNamespace !== undefined && requestedNamespace !== '') defaultSchema = await applyCurrentSchema(conn, requestedNamespace, timeoutMs, request.signal)
         return new OracleSession(conn, {
           profile, config, defaultSchema, readOnly: request.access === 'read-only',
           ...(info.sid === undefined ? {} : { selfSid: info.sid }),

@@ -2,6 +2,7 @@ import type { CellValue, ColumnMetadata, DialectRuntime, EditBuildRequest, EditF
 import { buildSimpleEdit, quoteIdentifier as quoteWith, type EditDialectHooks } from '@dsh-data-center/driver-sdk/runtime'
 import { bytesFromBase64Cell } from '@dsh-data-center/driver-sdk/cells'
 import { fault } from './errors.ts'
+import { oracleIntervalLiteral } from './values.ts'
 
 function quoteIdentifier(name: string): string {
   return quoteWith(name, '"')
@@ -14,25 +15,44 @@ function qualify(ref: ObjectRef): string {
 
 const DECIMAL = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
 
-function literal(value: CellValue): string | undefined {
+/** `TIMESTAMP '2024-01-01 12:00:00.5 +08:00'`: an ISO `T` separator and `Z` are spelled the way Oracle's literal grammar reads them. */
+export function oracleTimestampLiteral(value: string, withZone: boolean): string {
+  const match = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?(?:\.\d{1,9})?)\s*(Z|[+-]\d{2}:?\d{2})?$/i.exec(value.trim())
+  if (match === null) return `TIMESTAMP '${value.replaceAll("'", "''")}'`
+  const zone = match[3] === undefined ? '' : match[3]!.toUpperCase() === 'Z' ? ' +00:00' : ` ${match[3]!.replace(/^([+-]\d{2})(\d{2})$/, '$1:$2')}`
+  return `TIMESTAMP '${match[1]} ${match[2]}${withZone ? zone : ''}'`
+}
+
+/**
+ * PostgreSQL interval text (`1 day 02:03:04`, `1 year 6 mons`) as Oracle's `INTERVAL '…' DAY TO
+ * SECOND` / `YEAR TO MONTH` literal; undefined when the text spells a mixed-sign interval neither
+ * product writes as one literal.
+ */
+export function oracleIntervalSqlLiteral(text: string): string | undefined {
+  const value = oracleIntervalLiteral(text)
+  if (value === undefined) return undefined
+  return /^[-+]?\d+-\d+$/.test(value) ? `INTERVAL '${value}' YEAR TO MONTH` : `INTERVAL '${value}' DAY TO SECOND`
+}
+
+export function literal(value: CellValue): string | undefined {
   switch (value.kind) {
     case 'null': return 'NULL'
     case 'bool': return value.value ? '1' : '0'
     case 'number': return Number.isFinite(value.value) ? String(value.value) : faultNumber()
+    case 'float-special': return value.value
     case 'int64': return /^-?\d+$/.test(value.value) ? value.value : faultLiteral()
     case 'decimal': return DECIMAL.test(value.value) ? value.value : faultLiteral()
-    case 'text': return `'${value.value.replaceAll("'", "''")}'`
-    case 'bytes': return `HEXTORAW('${Buffer.from(bytesFromBase64Cell(value)).toString('hex')}')`
+    case 'text': return value.truncated === true ? undefined : `'${value.value.replaceAll("'", "''")}'`
+    case 'bytes': return value.truncated === true ? undefined : `HEXTORAW('${Buffer.from(bytesFromBase64Cell(value)).toString('hex')}')`
     case 'temporal': {
-      const text = value.value.replaceAll("'", "''")
-      if (value.subtype === 'date') return `DATE '${text}'`
-      if (value.subtype === 'time') return `TIMESTAMP '1970-01-01 ${text}'`
-      if (value.subtype === 'timestamp' || value.subtype === 'timestamptz') return `TIMESTAMP '${text}'`
-      return `'${text}'`
+      if (value.subtype === 'interval') return oracleIntervalSqlLiteral(value.value)
+      if (value.subtype === 'date') return `DATE '${value.value.replaceAll("'", "''")}'`
+      if (value.subtype === 'time') return oracleTimestampLiteral(`1970-01-01 ${value.value}`, false)
+      return oracleTimestampLiteral(value.value, value.subtype === 'timestamptz')
     }
     case 'json': return `'${value.raw.replaceAll("'", "''")}'`
-    // No faithful literal for arrays, opaque native values or the IEEE specials: the exporter skips them.
-    case 'float-special': case 'array': case 'opaque': return undefined
+    // No faithful literal for arrays, opaque native values or a value cut at maxCellBytes: the exporter skips them.
+    case 'array': case 'opaque': return undefined
   }
 }
 
@@ -51,17 +71,20 @@ export const oracleDialect: DialectRuntime = {
 }
 
 /**
- * node-oracledb may hand back DATE/TIMESTAMP as JS Date (sub-millisecond fractions lost),
- * NUMBER/FLOAT as JS number (large integers and decimals rounded) and RAW/BLOB as bytes. Binding
- * those read values back cannot be trusted to reproduce the stored value, so they must not widen
- * the optimistic `WHERE`: only plain character and boolean columns take part. LOBs, LONG, JSON and
- * XMLTYPE are also excluded because `=` is unsupported or their textual form is not faithful.
+ * Columns whose read value binds back exactly and compares with `=`: character data, booleans, the
+ * NUMBER family (fetched as Oracle's exact text) and RAW (exact bytes). DATE / TIMESTAMP arrive as a
+ * JS `Date` with millisecond precision and cannot reproduce a stored microsecond value; LOBs, LONG,
+ * JSON and XMLTYPE either do not support `=` or have no faithful textual form.
  */
 export function oracleComparable(column: Pick<ColumnMetadata, 'nativeType' | 'logicalType'>): boolean {
-  if (column.logicalType !== 'text' && column.logicalType !== 'bool') return false
-  const nativeType = column.nativeType.trim().toUpperCase()
-  if (/^(?:TIMESTAMP|DATE\b|INTERVAL\b|NUMBER\b|NUMERIC\b|DECIMAL\b|DEC\b|FLOAT\b|REAL\b|BINARY_|RAW\b|LONG\b)/.test(nativeType)) return false
-  return !/(?:N?CLOB|BLOB|BFILE|JSON|XMLTYPE)\b/.test(nativeType)
+  if (column.logicalType === 'text' || column.logicalType === 'bool') {
+    const nativeType = column.nativeType.trim().toUpperCase()
+    if (/^(?:TIMESTAMP|DATE\b|INTERVAL\b)/.test(nativeType)) return false
+    return !/(?:N?CLOB|BLOB|BFILE|JSON|XMLTYPE|LONG\b)/.test(nativeType)
+  }
+  if (column.logicalType === 'decimal' || column.logicalType === 'number' || column.logicalType === 'integer') return /^(?:NUMBER|FLOAT|BINARY_FLOAT|BINARY_DOUBLE|REAL)\b/.test(column.nativeType.trim().toUpperCase())
+  if (column.logicalType === 'bytes') return /^RAW\b/.test(column.nativeType.trim().toUpperCase())
+  return false
 }
 
 const editHooks: EditDialectHooks = {
