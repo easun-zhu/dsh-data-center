@@ -1,30 +1,65 @@
-/** ProductRuntime factories and the DriverContribution loaded by the Cordis plugin entry. */
+/**
+ * ProductRuntime factories and the DriverContribution loaded by the Cordis plugin entry. Connecting asks
+ * mysql2 for a connection; with `tls: prefer` a failed TLS handshake gets one plaintext retry, which is
+ * reported to `onWarning` (the Host's log) and in the session's `probe().facts.tls`.
+ */
 import mysql from 'mysql2/promise'
-import type { Connection as MysqlConnection } from 'mysql2/promise'
+import type { Connection as MysqlConnection, ConnectionOptions } from 'mysql2/promise'
 import type { ConnectRequest, DriverContribution, DriverSession, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import { raceAbort } from '@dsh-data-center/driver-sdk/runtime'
 import { valueCodec } from './codec.ts'
 import { connectionOptionsFor, resolveConnectConfig, validateConnectionInput } from './config.ts'
-import { DriverFault, cancelledFault, classifyMysqlError } from './errors.ts'
+import { DriverFault, cancelledFault, classifyMysqlError, errorMessage, isTlsHandshakeFailure } from './errors.ts'
 import { manifest } from './manifest.ts'
 import { MYSQL_PROFILES, isMysqlProductId, type MysqlProductProfile } from './profiles.ts'
 import { MysqlSession } from './session.ts'
 
-async function connectWithSignal(request: ConnectRequest, profile: MysqlProductProfile): Promise<MysqlSession> {
+export interface MysqlRuntimeDeps {
+  /** Test seam: replaces `mysql.createConnection` for the primary connection. */
+  readonly createConnection?: (options: ConnectionOptions) => Promise<MysqlConnection>
+  /** Receives non-fatal warnings (a `prefer` TLS handshake that fell back to plaintext). */
+  readonly onWarning?: (message: string) => void
+}
+
+const defaultCreateConnection = (options: ConnectionOptions): Promise<MysqlConnection> => mysql.createConnection({ ...options }) as Promise<MysqlConnection>
+const defaultWarning = (message: string): void => { console.warn(message) }
+
+/** One dial bounded by the signal: a connection that finishes after the caller stopped waiting is destroyed, never leaked. */
+async function dial(create: (options: ConnectionOptions) => Promise<MysqlConnection>, options: ConnectionOptions, signal: AbortSignal): Promise<MysqlConnection> {
+  return await raceAbort(create({ ...options }), signal, {
+    abortedError: () => cancelledFault('Connecting was cancelled.'),
+    onLate: (settled) => { if (settled.ok) { try { settled.value.destroy() } catch { /* closed */ } } },
+  })
+}
+
+export async function connectWithSignal(request: ConnectRequest, profile: MysqlProductProfile, deps: MysqlRuntimeDeps = {}): Promise<MysqlSession> {
   if (request.signal.aborted) throw cancelledFault('Connecting was cancelled.')
   if (request.productId !== profile.productId) {
     throw new DriverFault('protocol', `This runtime serves product "${profile.productId}", not "${String(request.productId)}".`, { driverCode: 'DC_PRODUCT_MISMATCH' })
   }
+  const create = deps.createConnection ?? defaultCreateConnection
+  const warn = deps.onWarning ?? defaultWarning
   const config = resolveConnectConfig(request)
   const connectionOptions = connectionOptionsFor(config)
   // The dial is never abandoned: if the caller stops waiting, a connection that still arrives is destroyed.
-  const conn = await raceAbort(mysql.createConnection({ ...connectionOptions }) as Promise<MysqlConnection>, request.signal, {
-    abortedError: () => cancelledFault('Connecting was cancelled.'),
-    onLate: (settled) => { if (settled.ok) { try { settled.value.destroy() } catch { /* closed */ } } },
-  })
+  let conn: MysqlConnection
+  let tls: 'tls' | 'plaintext-fallback' | undefined = config.tls === 'disabled' ? undefined : 'tls'
+  try {
+    conn = await dial(create, connectionOptions, request.signal)
+  } catch (error) {
+    if (request.signal.aborted) throw cancelledFault('Connecting was cancelled.')
+    // `prefer` wants TLS but not at the price of the connection: a server without TLS (or with a broken
+    // handshake) is contacted once more in plaintext, and the downgrade is said out loud.
+    if (config.tls !== 'prefer' || !isTlsHandshakeFailure(error)) throw error
+    const plain = { ...connectionOptions } as Record<string, unknown>
+    delete plain.ssl
+    warn(`db.mysql.tls-fallback: TLS handshake with ${config.host}:${config.port} failed (${errorMessage(error)}); connecting without TLS as tls=prefer allows`)
+    conn = await dial(create, plain as ConnectionOptions, request.signal)
+    tls = 'plaintext-fallback'
+  }
   try {
     conn.on('error', () => undefined)
-    const session = new MysqlSession(conn, config, profile, connectionOptions)
+    const session = new MysqlSession(conn, config, profile, connectionOptions, { tls })
     await session.initialize(request.signal)
     if (request.signal.aborted) { await session.close(); throw cancelledFault('Connecting was cancelled.') }
     return session
@@ -35,10 +70,10 @@ async function connectWithSignal(request: ConnectRequest, profile: MysqlProductP
   }
 }
 
-export function createProductRuntime(profile: MysqlProductProfile): ProductRuntime {
+export function createProductRuntime(profile: MysqlProductProfile, deps: MysqlRuntimeDeps = {}): ProductRuntime {
   return {
     validateConnection: async (input) => validateConnectionInput(input, profile),
-    connect: async (request: ConnectRequest): Promise<DriverSession> => await connectWithSignal(request, profile),
+    connect: async (request: ConnectRequest): Promise<DriverSession> => await connectWithSignal(request, profile, deps),
     valueCodec,
     classifyError: classifyMysqlError,
   }

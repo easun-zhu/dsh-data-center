@@ -30,8 +30,10 @@ function parseTarget(target: Target, url: string): Pick<ConnectRequest, 'options
     return { options: { host, port, user, service, tls: 'disabled' }, secrets: password === '' ? {} : { password } }
   }
   const database = parsed.pathname.replace(/^\/+/, '')
+  // `prefer` negotiates TLS when the server offers it and falls back to plaintext otherwise; with
+  // `disabled` a cold caching_sha2_password cache refuses the handshake (PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED).
   const options = target.kind === 'mysql'
-    ? { host, port, user, tls: 'disabled', ...(database === '' ? {} : { database }) }
+    ? { host, port, user, tls: 'prefer', ...(database === '' ? {} : { database }) }
     : { host, port, user, ...(database === '' ? {} : { database }), ssl: 'disabled' }
   return { options, secrets: password === '' ? {} : { password } }
 }

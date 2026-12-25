@@ -178,3 +178,111 @@ export function planOutcomeFromAnalyzeText(text: string): PlanOutcome {
   const summary = analyzeSummary(tree)
   return { format: 'text', text, ...(tree === undefined ? {} : { tree }), ...(summary === undefined ? {} : { summary }) }
 }
+
+/* -------------------------------------------------------------------------- */
+/* Traditional tabular output                                                */
+/* -------------------------------------------------------------------------- */
+
+type PlanRow = Record<string, unknown>
+
+function cellText(value: unknown): string {
+  if (value === null || value === undefined) return 'NULL'
+  return Buffer.isBuffer(value) ? value.toString('utf8') : typeof value === 'object' ? JSON.stringify(value) : String(value)
+}
+
+/**
+ * The traditional EXPLAIN table as column-aligned text (the `mysql` client's layout): the header, a rule
+ * of dashes the width of every column, then one line per row. `rows` are object rows; `columns` their order.
+ */
+export function formatPlanTable(rows: readonly PlanRow[], columns: readonly string[]): string {
+  const cells = rows.map((row) => columns.map((column) => cellText(row[column])))
+  const widths = columns.map((column, index) => Math.max(column.length, ...cells.map((row) => (row[index] ?? '').length)))
+  const line = (values: readonly string[]): string => values.map((value, index) => (value ?? '').padEnd(widths[index] ?? 0)).join('  ').trimEnd()
+  return [line(columns), widths.map((width) => '-'.repeat(width)).join('  '), ...cells.map((row) => line(row))].join('\n')
+}
+
+/**
+ * A tree from the traditional EXPLAIN table: one node per row, `operation` = the access type (`type`),
+ * `table` / `index` / `estimatedRows` from the columns of the same names; rows of a subquery, derived table
+ * or union (`id` other than the first row's) sit one level below the primary block.
+ */
+export function planOutcomeFromLegacyTable(rows: readonly PlanRow[], columns: readonly string[]): PlanOutcome {
+  const text = formatPlanTable(rows, columns)
+  if (rows.length === 0) return { format: 'text', text }
+  const plan = planNormalizer()
+  const primaryId = rows[0]?.id
+  for (const row of rows) {
+    const table = typeof row.table === 'string' && row.table !== '' && !row.table.startsWith('<') ? row.table : undefined
+    const key = typeof row.key === 'string' && row.key !== '' ? row.key : undefined
+    const estimatedRows = numberish(row.rows)
+    const depth = row.id === primaryId ? 0 : 1
+    if (!plan.addNode({
+      depth, operation: cellText(row.type), ...(table === undefined ? {} : { table }),
+      ...(key === undefined ? {} : { index: key }), ...(estimatedRows === undefined ? {} : { estimatedRows }),
+    })) break
+    if (table !== undefined) plan.addTable({ name: table, ...(key === undefined ? {} : { index: key }), ...(estimatedRows === undefined ? {} : { estimatedRows }) })
+  }
+  return { format: 'text', text, ...(plan.tree() === undefined ? {} : { tree: plan.tree() }) }
+}
+
+/**
+ * OceanBase's `EXPLAIN` / `EXPLAIN ANALYZE` answer: a dashed table whose rows are `|ID|OPERATOR|NAME|EST. ROWS|COST|TIME|`,
+ * the operator indented two spaces per tree level, followed by `Outputs & filters:` prose. Recognised by the
+ * header line; anything else stays text. `TIME` (analyze) is in ms or µs.
+ */
+const OB_TABLE_ROW = /^\|(.+)\|\s*$/
+const OB_TIME = /^\s*(\d+(?:\.\d+)?)\s*(ms|µs|us|s)?\s*$/i
+
+export function normalizeObPlanTable(text: string): { readonly tree: PlanTree; readonly analyze: boolean } | undefined {
+  const lines = text.split('\n').map((line) => line.trimEnd())
+  const headerIndex = lines.findIndex((line) => OB_TABLE_ROW.test(line) && /\bOPERATOR\b/.test(line) && /\bNAME\b/.test(line))
+  if (headerIndex < 0) return undefined
+  const header = lines[headerIndex]!.split('|').map((cell) => cell.trim()).filter((cell) => cell !== '')
+  const at = (name: string): number => header.findIndex((cell) => cell.toUpperCase().replace(/\s+/g, ' ') === name)
+  const operatorAt = at('OPERATOR')
+  const nameAt = at('NAME')
+  const estAt = at('EST. ROWS')
+  const timeAt = at('TIME')
+  const actualAt = at('ACTUAL ROWS')
+  if (operatorAt < 0) return undefined
+  const analyze = timeAt >= 0 || actualAt >= 0
+  const plan = planNormalizer()
+  for (const line of lines.slice(headerIndex + 1)) {
+    const match = OB_TABLE_ROW.exec(line)
+    if (match === null) break
+    const cells = match[1]!.split('|').map((cell) => cell.trim())
+    if (cells.every((cell) => cell === '' || /^-+$/.test(cell))) continue
+    const operator = cells[operatorAt] ?? ''
+    if (operator === '') continue
+    const rawOperator = match[1]!.split('|')[operatorAt] ?? ''
+    const depth = Math.floor((rawOperator.length - rawOperator.trimStart().length) / 2)
+    const table = nameAt >= 0 && cells[nameAt] !== '' ? cells[nameAt] : undefined
+    const estimatedRows = estAt >= 0 ? numberish(cells[estAt]) : undefined
+    const actualRows = actualAt >= 0 ? numberish(cells[actualAt]) : undefined
+    const time = timeAt >= 0 ? OB_TIME.exec(cells[timeAt] ?? '') : null
+    const amount = time === null ? undefined : Number(time[1])
+    const unit = time?.[2]?.toLowerCase()
+    const actualTimeMs = amount === undefined ? undefined : unit === 'µs' || unit === 'us' ? Math.round(amount / 1000 * 1e6) / 1e6 : unit === 's' ? amount * 1000 : amount
+    if (!plan.addNode({
+      depth, operation: operator, ...(table === undefined ? {} : { table }),
+      ...(estimatedRows === undefined ? {} : { estimatedRows }), ...(actualRows === undefined ? {} : { actualRows }),
+      ...(actualTimeMs === undefined ? {} : { actualTimeMs }),
+    })) break
+    if (table !== undefined) plan.addTable({ name: table, ...(estimatedRows === undefined ? {} : { estimatedRows }), ...(actualRows === undefined ? {} : { actualRows }) })
+  }
+  const tree = plan.tree()
+  return tree === undefined ? undefined : { tree, analyze }
+}
+
+/** `EXPLAIN ANALYZE` text from either product: MySQL's iterator tree or OceanBase's dashed table. */
+export function analyzeOutcome(text: string): PlanOutcome {
+  const ob = normalizeObPlanTable(text)
+  if (ob !== undefined) {
+    const root = ob.tree.nodes[0]
+    return {
+      format: 'text', text, tree: ob.tree,
+      ...(root === undefined ? {} : { summary: analyzeSummary(ob.tree) }),
+    }
+  }
+  return planOutcomeFromAnalyzeText(text)
+}

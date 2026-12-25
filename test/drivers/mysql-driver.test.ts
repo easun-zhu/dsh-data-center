@@ -2,21 +2,25 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { validateManifest } from '@dsh-data-center/driver-sdk/runtime'
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
+import { driverId, productId } from '@dsh-data-center/driver-sdk/wire'
+import { checkErrorSamples, checkLexicalSamples, checkOutcome, runContractSuite } from '@dsh-data-center/driver-sdk/contract'
 import { columnsFromFields, decodeRows, isGeneratedExtra, logicalTypeForDataType, valueCodec } from '../../packages/driver-mysql/src/codec.ts'
-import { connectionOptionsFor, resolveConnectConfig } from '../../packages/driver-mysql/src/config.ts'
-import { buildEdit, dialectRuntime, literal, quoteIdentifier } from '../../packages/driver-mysql/src/dialect.ts'
-import { classifyMysqlError, DriverFault } from '../../packages/driver-mysql/src/errors.ts'
+import { connectionOptionsFor, resolveConnectConfig, sslForTls, tlsMaterialFor } from '../../packages/driver-mysql/src/config.ts'
+import { buildEdit, createDialectRuntime, dialectForSqlMode, dialectRuntime, literal, quoteIdentifier, quoteString } from '../../packages/driver-mysql/src/dialect.ts'
+import { classifyMysqlError, DriverFault, errorDetails, isTlsHandshakeFailure, isWrapRefusal } from '../../packages/driver-mysql/src/errors.ts'
 import * as plugin from '../../packages/driver-mysql/src/index.ts'
 import { manifest, MYSQL_DRIVER_ID, MYSQL_DRIVER_VERSION } from '../../packages/driver-mysql/src/manifest.ts'
 import { MYSQL_PROFILES, MYSQL_PRODUCT_IDS } from '../../packages/driver-mysql/src/profiles.ts'
 import { createProductRuntime, loadProduct } from '../../packages/driver-mysql/src/runtime.ts'
+import { analyzeOutcome, formatPlanTable, normalizeObPlanTable, planOutcomeFromLegacyTable } from '../../packages/driver-mysql/src/planner.ts'
 import { MysqlSession, stringEscapesFromSqlMode } from '../../packages/driver-mysql/src/session.ts'
 import {
-  causesImplicitCommit, isPaginateCandidate, leadingKeyword, mysqlTransactionEffect, paginateRead,
+  causesImplicitCommit, isolationFromSetTransaction, isPaginateCandidate, leadingKeyword, mainStatementOfWith, mysqlTransactionEffect, paginateRead,
+  placeholderPositions, setsSqlMode,
 } from '../../packages/driver-mysql/src/sql.ts'
-import { checkOutcome, runContractSuite } from '@dsh-data-center/driver-sdk/contract'
 import type { ProductManifest } from '@dsh-data-center/driver-sdk/wire'
 import type { DriverSession } from '@dsh-data-center/driver-sdk/runtime'
+import { errorSamples, lexicalSamples } from './mysql-samples.ts'
 
 const FEATURE_IDS = [
   'query.execute', 'query.cancel', 'result.continue', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.routines',
@@ -46,18 +50,26 @@ test('mysql manifest: one apiVersion-3 pack with two products and all declared f
     assert.deepEqual(Object.keys(product.features).sort(), [...FEATURE_IDS].sort())
     for (const [id, feature] of Object.entries(product.features)) assert.equal(feature.available, true, `${product.id}/${id}`)
     // `limits` appears only where the feature has facts to add; absent means none.
-    assert.deepEqual(product.features['query.execute'].limits, undefined, 'execute declares no further limits')
+    assert.deepEqual(product.features['query.execute'].limits, { paramModes: ['in', 'out', 'inout'] }, 'CALL parameters may be OUT / INOUT')
     assert.deepEqual(product.features['planner.estimated'].limits, undefined)
     assert.deepEqual(product.features['data.edit'].limits, undefined)
     assert.deepEqual(product.features['catalog.ddl'].limits, undefined)
     assert.deepEqual(product.features['query.cancel'].limits, { mode: 'protocol' })
-    assert.deepEqual(product.features['result.continue'].limits, { mode: 'offset' })
+    assert.deepEqual(product.features['result.continue'].limits, { mode: 'offset', nextResultSet: true })
     assert.deepEqual(product.features['transaction.managed'].limits, {
-      isolations: ['read-uncommitted', 'read-committed', 'repeatable-read', 'serializable'], savepoints: false, readOnlyBegin: true,
+      isolations: ['read-uncommitted', 'read-committed', 'repeatable-read', 'serializable'], savepoints: true, readOnlyBegin: true,
     })
-    assert.deepEqual(product.features['session.kill'].limits, { modes: ['terminate'] })
+    assert.deepEqual(product.features['session.kill'].limits, { modes: ['cancel', 'terminate'] })
     assert.deepEqual(product.namespaces, [{ key: 'database', label: '数据库', required: true }], 'the optional database option means the tab must pick a database before executing')
     assert.deepEqual(product.secretSlots.map((slot) => [slot.key, slot.required]), [['password', false]])
+    const tls = product.fields.find((field) => field.key === 'tls')
+    assert.deepEqual(tls?.options?.map((option) => option.value), ['disabled', 'prefer', 'require', 'verify-ca', 'verify-full'])
+    for (const key of ['sslCa', 'sslCert', 'sslKey']) {
+      const field = product.fields.find((candidate) => candidate.key === key)
+      assert.equal(field?.kind, 'path', key)
+      // The material applies to every TLS mode except disabled, and `visibleWhen` compares one value only, so they stay visible.
+      assert.equal(field?.visibleWhen, undefined, key)
+    }
   }
 })
 
@@ -78,7 +90,7 @@ test('mysql manifest: shared connection fields, Chinese labels, authoring v2 fac
     assert.notEqual(fields.get('database')?.required, true)
     assert.equal(fields.get('tls')?.kind, 'enum')
     assert.equal(fields.get('tls')?.default, 'prefer')
-    assert.deepEqual(fields.get('tls')?.options?.map((option) => option.value), ['disabled', 'prefer', 'require'])
+    assert.deepEqual(fields.get('tls')?.options?.map((option) => option.value), ['disabled', 'prefer', 'require', 'verify-ca', 'verify-full'])
     const authoring = product.authoring
     assert.equal(authoring.version, 2)
     assert.deepEqual(authoring.lineComments, ['--', '#'])
@@ -205,6 +217,40 @@ test('column metadata from mysql2 fields: type codes, nullability, identity, bin
   assert.equal(unknownColumns[0]?.editable, false)
 })
 
+test('column metadata from mysql2 fields: declared bounds from columnLength / decimals, unsigned, and the table column a result column comes from', () => {
+  // Widths as an 8.4 server sends them: DECIMAL(10,2) → 12, DECIMAL(7,0) → 8 signed / 7 unsigned, VARCHAR(20) utf8mb4 → 80,
+  // DATETIME(3) → 26 with decimals 3, FLOAT(10,2) → 10 with decimals 2, plain DOUBLE → 22 with decimals 31.
+  const columns = columnsFromFields([
+    { name: 'amount', type: 246, columnLength: 12, decimals: 2, flags: 0, table: 'dc_t', orgTable: 'dc_t', orgName: 'amount', db: 'dc_s4' },
+    { name: 'signed7', type: 246, columnLength: 8, decimals: 0, flags: 0 },
+    { name: 'unsigned7', type: 246, columnLength: 7, decimals: 0, flags: 32 },
+    { name: 'label', type: 253, columnLength: 80, decimals: 0, flags: 0, characterSet: 224, table: 'dc_t', orgTable: 'dc_t', orgName: 'label', db: 'dc_s4' },
+    { name: 'created', type: 12, columnLength: 26, decimals: 3, flags: 128 },
+    { name: 'ratio', type: 4, columnLength: 10, decimals: 2, flags: 0 },
+    { name: 'ratio_free', type: 5, columnLength: 22, decimals: 31, flags: 0 },
+    { name: 'big', type: 8, columnLength: 20, decimals: 0, flags: 32 },
+    { name: 'nxt', type: 8, columnLength: 9, decimals: 0, flags: 129, table: '', orgTable: '', orgName: '', db: '' },
+  ])
+  assert.deepEqual(columns.map((column) => [column.name, column.precision, column.scale, column.length, column.unsigned]), [
+    ['amount', 10, 2, undefined, undefined],
+    ['signed7', 7, undefined, undefined, undefined],
+    ['unsigned7', 7, undefined, undefined, true],
+    ['label', undefined, undefined, 20, undefined],
+    ['created', 3, undefined, undefined, undefined],
+    ['ratio', 10, 2, undefined, undefined],
+    ['ratio_free', undefined, undefined, undefined, undefined],
+    ['big', undefined, undefined, undefined, true],
+    ['nxt', undefined, undefined, undefined, undefined],
+  ])
+  assert.deepEqual(columns[0]?.source, { namespace: 'dc_s4', table: 'dc_t', column: 'amount' })
+  assert.deepEqual(columns[3]?.source, { namespace: 'dc_s4', table: 'dc_t', column: 'label' })
+  assert.equal(columns[8]?.source, undefined, 'an expression column has no table source')
+  // A paged read wraps the statement in a derived table: the alias shows in `table`, the real origin in `orgTable`.
+  const paged = columnsFromFields([{ name: 'id', type: 8, flags: 1, table: 'dc_page', orgTable: 'parent', orgName: 'id', db: 'dc_s4' }])
+  assert.deepEqual(paged[0]?.source, { namespace: 'dc_s4', table: 'parent', column: 'id' })
+  assert.equal(columnsFromFields([{ name: 'nxt', type: 8, flags: 1, table: 'dc_page', orgTable: '', orgName: 'nxt', db: '' }])[0]?.source, undefined)
+})
+
 test('catalog logical types and generated-column detection follow information_schema values', () => {
   assert.equal(logicalTypeForDataType('bigint', 'bigint(20) unsigned'), 'integer')
   assert.equal(logicalTypeForDataType('tinyint', 'tinyint(1)'), 'integer')
@@ -232,7 +278,7 @@ test('decodeRows uses columns and preserves row width', () => {
   ])
 })
 
-test('bounded reads: first-keyword scanning ignores comments and only SELECT/VALUES/TABLE paginate', () => {
+test('bounded reads: first-keyword scanning ignores comments; SELECT/VALUES/TABLE and WITH … SELECT paginate, WITH … DML does not', () => {
   assert.equal(leadingKeyword('  -- a comment\n SELECT 1'), 'SELECT')
   assert.equal(leadingKeyword('# comment\n/* block */ values row(1)'), 'VALUES')
   assert.equal(leadingKeyword('/* x */ TABLE t'), 'TABLE')
@@ -241,15 +287,45 @@ test('bounded reads: first-keyword scanning ignores comments and only SELECT/VAL
   assert.equal(isPaginateCandidate('/* hint */ SELECT * FROM t'), true)
   assert.equal(isPaginateCandidate('VALUES ROW(1, 2)'), true)
   assert.equal(isPaginateCandidate('TABLE t'), true)
-  for (const sql of ['SHOW TABLES', 'EXPLAIN SELECT 1', 'DESCRIBE t', 'DESC t', 'INSERT INTO t VALUES (1)', 'WITH x AS (SELECT 1) SELECT * FROM x', 'UPDATE t SET a = 1']) {
+  assert.equal(isPaginateCandidate('WITH x AS (SELECT 1) SELECT * FROM x'), true, 'a CTE read nests as a derived table')
+  assert.equal(isPaginateCandidate('WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 3) SELECT n FROM s'), true)
+  assert.equal(mainStatementOfWith('WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c'), 'INSERT')
+  assert.equal(mainStatementOfWith('WITH c AS (SELECT 1) UPDATE t SET a = 1'), 'UPDATE')
+  assert.equal(mainStatementOfWith('WITH c AS (SELECT 1) DELETE FROM t'), 'DELETE')
+  assert.equal(mainStatementOfWith("WITH c AS (SELECT 'update' AS w) SELECT w FROM c"), 'SELECT', 'words inside the CTE body are at depth 1')
+  assert.equal(mainStatementOfWith('WITH c AS (SELECT 1) SELECT * FROM c FOR UPDATE'), 'SELECT', 'a locking read is still a read')
+  assert.equal(mainStatementOfWith('WITH c AS (SELECT 1) FOR UPDATE'), undefined, 'not a valid statement: no DML keyword')
+  for (const sql of ['SHOW TABLES', 'EXPLAIN SELECT 1', 'DESCRIBE t', 'DESC t', 'INSERT INTO t VALUES (1)', 'WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x', 'WITH x AS (SELECT 1) UPDATE t SET a = 1', 'UPDATE t SET a = 1', 'CALL p()']) {
     assert.equal(isPaginateCandidate(sql), false, sql)
   }
   assert.equal(paginateRead('SELECT * FROM t', 10, 0), 'SELECT * FROM (SELECT * FROM t) AS `dc_page` LIMIT 11 OFFSET 0')
   assert.equal(paginateRead('SELECT 1;', 99, 20), 'SELECT * FROM (SELECT 1) AS `dc_page` LIMIT 100 OFFSET 20')
   assert.equal(paginateRead("SELECT ';' AS x", 2, 3), "SELECT * FROM (SELECT ';' AS x) AS `dc_page` LIMIT 3 OFFSET 3")
+  // A trailing line comment would swallow the wrapper's `) AS dc_page LIMIT …`: a newline is added first.
+  assert.equal(paginateRead('SELECT 1 -- note', 1, 0), 'SELECT * FROM (SELECT 1 -- note\n) AS `dc_page` LIMIT 2 OFFSET 0')
+  assert.equal(paginateRead('SELECT 1 # note;', 1, 0), 'SELECT * FROM (SELECT 1 # note\n) AS `dc_page` LIMIT 2 OFFSET 0')
+  assert.equal(paginateRead('SELECT 1 -- note\n', 1, 0), 'SELECT * FROM (SELECT 1 -- note\n) AS `dc_page` LIMIT 2 OFFSET 0', 'a comment that already ends its line is left alone')
+  assert.equal(paginateRead("SELECT '-- not a comment'", 1, 0), "SELECT * FROM (SELECT '-- not a comment') AS `dc_page` LIMIT 2 OFFSET 0")
+  assert.equal(paginateRead('WITH c AS (SELECT 1) SELECT * FROM c', 2, 0), 'SELECT * FROM (WITH c AS (SELECT 1) SELECT * FROM c) AS `dc_page` LIMIT 3 OFFSET 0')
   assert.throws(() => paginateRead('SELECT 1', -1, 0), RangeError)
   assert.throws(() => paginateRead('SELECT 1', 1, -3), RangeError)
   assert.throws(() => paginateRead('SELECT 1', 1.5, 0), RangeError)
+})
+
+test('placeholder positions skip strings, quoted identifiers and comments; sql_mode / isolation statements are recognised', () => {
+  assert.deepEqual(placeholderPositions('CALL p(?, "?", @x, ?) -- ?'), [7, 19])
+  assert.deepEqual(placeholderPositions("SELECT '?', `a?b`, ?"), [19])
+  assert.deepEqual(placeholderPositions('SELECT /* ? */ 1 # ?'), [])
+  assert.equal(setsSqlMode("SET SESSION sql_mode = 'STRICT_TRANS_TABLES'"), true)
+  assert.equal(setsSqlMode("SET @@sql_mode = 'NO_BACKSLASH_ESCAPES'"), true)
+  assert.equal(setsSqlMode("SET sql_mode = ''"), true)
+  assert.equal(setsSqlMode("SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE"), false)
+  assert.equal(setsSqlMode('SET NAMES utf8mb4'), false)
+  assert.deepEqual(isolationFromSetTransaction('SET TRANSACTION ISOLATION LEVEL SERIALIZABLE'), { scope: 'next', level: 'serializable' })
+  assert.deepEqual(isolationFromSetTransaction('SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED'), { scope: 'session', level: 'read-committed' })
+  assert.deepEqual(isolationFromSetTransaction("SET @@session.transaction_isolation = 'REPEATABLE-READ'"), { scope: 'session', level: 'repeatable-read' })
+  assert.equal(isolationFromSetTransaction('SET GLOBAL TRANSACTION ISOLATION LEVEL SERIALIZABLE'), undefined, 'a global change does not touch this session')
+  assert.equal(isolationFromSetTransaction('SET TRANSACTION ISOLATION LEVEL SNAPSHOT'), undefined)
 })
 
 test('sql_mode fact and manual transaction transitions', () => {
@@ -288,6 +364,20 @@ test('dialect: quoting, placeholders and safe literal previews', () => {
   assert.equal(literal({ kind: 'json', raw: '{"id":12345678901234567890}' }), `'{"id":12345678901234567890}'`)
   assert.equal(literal({ kind: 'opaque', typeName: 'X', display: 'x' }), undefined)
   assert.equal(literal({ kind: 'float-special', value: 'Infinity' }), undefined)
+})
+
+test('dialect: the session-bound runtime escapes strings the way sql_mode allows', () => {
+  assert.equal(quoteString("O'Brien\\x\n"), "'O''Brien\\\\x\\n'")
+  assert.equal(quoteString("O'Brien\\x\n", 'standard'), "'O''Brien\\x\n'", 'NO_BACKSLASH_ESCAPES: only the quote doubles, control characters travel raw')
+  const standard = dialectForSqlMode('STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES')
+  const backslash = dialectForSqlMode('STRICT_TRANS_TABLES')
+  assert.equal(backslash.literal(text("a\\b")), "'a\\\\b'")
+  assert.equal(standard.literal(text("a\\b")), "'a\\b'")
+  assert.equal(standard.literal(text("it's")), "'it''s'")
+  assert.equal(standard.literal({ kind: 'json', raw: '{"a":"q\\\\b"}' }), `'{"a":"q\\\\b"}'`)
+  assert.equal(standard.paginateRead?.('SELECT 1', 1, 0), 'SELECT * FROM (SELECT 1) AS `dc_page` LIMIT 2 OFFSET 0', 'quoting and pagination are mode-independent')
+  assert.equal(createDialectRuntime('backslash').quoteIdentifier('x'), '`x`')
+  assert.equal(dialectRuntime.literal(text('a\\b')), "'a\\\\b'", 'the default runtime assumes backslash escapes')
 })
 
 test('edit build: parameterised INSERT/UPDATE/DELETE with literal previews and JSON-safe comparisons', async () => {
@@ -345,8 +435,12 @@ test('error mapping covers auth, permission, syntax, constraint, cancellation, d
   assert.equal(permission.sqlState, '42000')
   assert.equal(mapped({ code: 'ER_PARSE_ERROR', errno: 1064, sqlState: '42000' }).kind, 'syntax')
   assert.equal(mapped({ code: 'ER_SYNTAX_ERROR', errno: 1149 }).kind, 'syntax')
-  for (const code of ['ER_DUP_ENTRY', 'ER_NO_REFERENCED_ROW', 'ER_ROW_IS_REFERENCED', 'ER_BAD_NULL_ERROR', 'ER_DATA_TOO_LONG']) {
+  for (const code of ['ER_DUP_ENTRY', 'ER_NO_REFERENCED_ROW', 'ER_ROW_IS_REFERENCED', 'ER_BAD_NULL_ERROR', 'ER_CHECK_CONSTRAINT_VIOLATED']) {
     assert.equal(mapped({ code }).kind, 'constraint', code)
+  }
+  // Value and conversion problems are `data` (SQLSTATE 22*), not constraint violations.
+  for (const code of ['ER_DATA_TOO_LONG', 'ER_TRUNCATED_WRONG_VALUE', 'ER_DIVISION_BY_ZERO', 'ER_WARN_DATA_OUT_OF_RANGE', 'ER_NO_DB_ERROR', 'ER_TABLE_EXISTS_ERROR']) {
+    assert.equal(mapped({ code }).kind, 'data', code)
   }
   assert.equal(mapped({ code: 'ER_QUERY_INTERRUPTED', errno: 1317 }).kind, 'cancelled')
   assert.equal(mapped({ code: 'PROTOCOL_CONNECTION_LOST' }).kind, 'disconnect')
@@ -357,7 +451,17 @@ test('error mapping covers auth, permission, syntax, constraint, cancellation, d
   assert.equal(mapped({ code: 'ER_NOT_SUPPORTED_YET', errno: 1235 }).kind, 'unsupported')
   assert.equal(mapped({ code: 'ER_UNKNOWN_STORAGE_ENGINE', errno: 1286 }).kind, 'unsupported')
   assert.equal(mapped({ errno: 1062, sqlState: '23000', message: 'dup' }).kind, 'constraint')
+  assert.equal(mapped({ errno: 1193, sqlState: 'HY000', message: 'Unknown system variable' }).kind, 'syntax')
+  assert.equal(mapped({ errno: 1060, sqlState: '42S21', message: 'Duplicate column name' }).kind, 'syntax')
+  assert.equal(mapped({ errno: 1205, sqlState: 'HY000', message: 'Lock wait timeout exceeded' }).kind, 'transient')
+  assert.equal(mapped({ errno: 3024, sqlState: 'HY000', message: 'maximum statement execution time exceeded' }).kind, 'timeout')
+  assert.equal(mapped({ errno: 2003, message: "Can't connect to MySQL server on 'h'" }).kind, 'disconnect')
+  assert.equal(mapped({ errno: 2002, message: "Can't connect to local MySQL server" }).kind, 'transient')
+  // A server code the tables do not know still gets a class: HY000 has none, so it is a statement-level data error.
+  assert.equal(mapped({ code: 'ER_BRAND_NEW', errno: 9998, sqlState: 'HY000', message: 'brand new' }).kind, 'data')
+  assert.equal(mapped({ code: 'ER_BRAND_NEW', errno: 9999, sqlState: '42S02', message: 'no such table' }).kind, 'not-found')
   assert.equal(mapped(new Error('something else')).kind, 'unknown')
+  assert.equal(mapped(new Error("Can't add new command when connection is in closed state")).kind, 'disconnect')
   const fault = mapped(new DriverFault('unsupported', 'no cursor', { driverCode: 'DC_NO_CURSOR' }))
   assert.deepEqual({ kind: fault.kind, driverCode: fault.driverCode, retryable: fault.retryable },
     { kind: 'unsupported', driverCode: 'DC_NO_CURSOR', retryable: false })
@@ -366,6 +470,58 @@ test('error mapping covers auth, permission, syntax, constraint, cancellation, d
   assert.equal(mapped({ code: 'ER_LOCK_DEADLOCK' }).retryable, true)
   assert.equal(mapped({ errno: 1289 }).kind, 'unsupported')
   assert.equal(mapped({ errno: 1146 }).kind, 'not-found')
+})
+
+test('error sample table: the contract suite\'s checker passes for every faked server, client and OceanBase error', () => {
+  assert.ok(errorSamples.length >= 25, `error samples: ${errorSamples.length}`)
+  assert.deepEqual(checkErrorSamples(classifyMysqlError, errorSamples), [])
+  const runtime = createProductRuntime(MYSQL_PROFILES.mysql)
+  assert.deepEqual(checkErrorSamples(runtime.classifyError, errorSamples), [])
+  // OceanBase numbers reach us negative or as the 16-bit two's complement; both map to the same class and code.
+  const wire = classifyMysqlError({ errno: 61524, sqlState: 'HY000', sqlMessage: 'Timeout' })
+  assert.equal(wire.kind, 'timeout')
+  assert.equal(wire.driverCode, 'OB_TIMEOUT')
+  assert.equal(wire.retryable, true)
+  assert.equal(classifyMysqlError({ errno: 61524 }).driverCode, 'OB_TIMEOUT')
+  // libuv's negative errnos (ECONNREFUSED = -4078) are client codes, not OceanBase numbers.
+  assert.equal(classifyMysqlError({ code: 'ECONNREFUSED', errno: -4078, message: 'connect ECONNREFUSED' }).kind, 'disconnect')
+})
+
+test('error details come from the server text: duplicate key, foreign key, unknown column / table, NOT NULL, check', () => {
+  assert.deepEqual(errorDetails(1062, "Duplicate entry '1' for key 'dc_t.PRIMARY'"), { constraint: 'PRIMARY', table: 'dc_t' })
+  assert.deepEqual(errorDetails(1062, "Duplicate entry 'a' for key 'uq_name'"), { constraint: 'uq_name' })
+  assert.deepEqual(errorDetails(1452, 'Cannot add or update a child row: a foreign key constraint fails `dc_s4`.`child`, CONSTRAINT `fk_child` FOREIGN KEY (`pid`) REFERENCES `dc_s4`.`parent` (`id`)'),
+    { constraint: 'fk_child', table: 'child', column: 'pid' })
+  assert.deepEqual(errorDetails(1451, 'Cannot delete or update a parent row: a foreign key constraint fails (`db`.`child`, CONSTRAINT `fk_child` FOREIGN KEY (`pid`) REFERENCES `parent` (`id`))'),
+    { constraint: 'fk_child', table: 'child', column: 'pid' }, 'the table named is the one carrying the constraint')
+  assert.deepEqual(errorDetails(1054, "Unknown column 'nope' in 'field list'"), { column: 'nope' })
+  assert.deepEqual(errorDetails(1054, "Unknown column 't.nope' in 'on clause'"), { table: 't', column: 'nope' })
+  assert.deepEqual(errorDetails(1146, "Table 'dc_s4.dc_nope' doesn't exist"), { table: 'dc_nope' })
+  assert.deepEqual(errorDetails(1049, "Unknown database 'dc_nope'"), { table: 'dc_nope' })
+  assert.deepEqual(errorDetails(1048, "Column 'name' cannot be null"), { column: 'name' })
+  assert.deepEqual(errorDetails(3819, "Check constraint 'dc_t_chk_1' is violated."), { constraint: 'dc_t_chk_1' })
+  assert.deepEqual(errorDetails(1305, 'SAVEPOINT sp_never does not exist'), { constraint: 'sp_never' })
+  assert.equal(errorDetails(1062, 'Duplicate entry for something unexpected'), undefined)
+  assert.equal(errorDetails(9999, 'anything'), undefined)
+  const classified = classifyMysqlError({ code: 'ER_DUP_ENTRY', errno: 1062, sqlState: '23000', sqlMessage: "Duplicate entry '7-9' for key 'child.fk_child'" })
+  assert.deepEqual(classified.details, { constraint: 'fk_child', table: 'child' })
+})
+
+test('wrap refusals and TLS handshake failures are recognised by code and by errno', () => {
+  for (const errno of [1064, 1149, 1221, 1060, 3954, 1234, 1248, 1146, 1054, 1046, 1305]) {
+    assert.equal(isWrapRefusal({ code: 'ER_X', errno, sqlState: '42000' }), true, String(errno))
+  }
+  for (const code of ['ER_PARSE_ERROR', 'ER_DUP_FIELDNAME', 'ER_DERIVED_MUST_HAVE_ALIAS', 'ER_NO_SUCH_TABLE']) {
+    assert.equal(isWrapRefusal({ code }), true, code)
+  }
+  assert.equal(isWrapRefusal({ code: 'ER_DUP_ENTRY', errno: 1062 }), false, 'a constraint violation is the statement\'s own error, not the wrapper\'s')
+  assert.equal(isWrapRefusal({ code: 'ER_LOCK_DEADLOCK', errno: 1213 }), false)
+  assert.equal(isTlsHandshakeFailure({ code: 'HANDSHAKE_NO_SSL_SUPPORT' }), true)
+  assert.equal(isTlsHandshakeFailure({ code: 'HANDSHAKE_SSL_ERROR', message: 'self-signed certificate in certificate chain' }), true)
+  assert.equal(isTlsHandshakeFailure({ code: 'ERR_TLS_CERT_ALTNAME_INVALID' }), true)
+  assert.equal(isTlsHandshakeFailure({ code: 'ER_ACCESS_DENIED_ERROR' }), false)
+  assert.equal(classifyMysqlError({ code: 'HANDSHAKE_NO_SSL_SUPPORT', message: 'Server does not support secure connection' }).kind, 'unsupported')
+  assert.equal(classifyMysqlError({ code: 'HANDSHAKE_SSL_ERROR', message: 'self-signed certificate in certificate chain' }).kind, 'protocol')
 })
 
 test('runtime facade: validateConnection, codec exposure and lazy product loading; the dialect lives on the session', async () => {
@@ -442,8 +598,15 @@ test('the session-bound dialect exposes quoting, paginateRead and literal render
   const session = contractSession(manifest.products[0]!, '8.0.36') as MysqlSession
   assert.equal(session.dialect, dialectRuntime)
   assert.equal(session.facets.transaction !== undefined && typeof session.facets.transaction.status, 'function')
-  assert.equal(session.facets.transaction?.savepoint, undefined, 'no savepoint facet is declared')
-  assert.equal(session.facets.continuation?.next, undefined, 'offset continuation has no next-result-set')
+  assert.equal(typeof session.facets.transaction?.savepoint, 'function', 'savepoints are declared and implemented')
+  assert.equal(typeof session.facets.continuation?.next, 'function', 'a multi-result CALL exposes its later sets through next()')
+})
+
+test('lexical sample table: the shared splitter under the MySQL authoring profile', () => {
+  assert.ok(lexicalSamples.length >= 30, `lexical samples: ${lexicalSamples.length}`)
+  for (const product of manifest.products) assert.deepEqual(checkLexicalSamples(product.authoring, lexicalSamples), [])
+  const runtime = createProductRuntime(MYSQL_PROFILES['oceanbase-mysql'])
+  assert.equal(runtime.classifyError({ errno: -5065, sqlState: '70100', message: 'Query execution was interrupted' }).kind, 'cancelled')
 })
 
 /** Answers every statement the contract suite issues through a MysqlSession backed by a fake connection. */
@@ -451,22 +614,40 @@ function contractSession(product: ProductManifest, version: string): DriverSessi
   const idField: { name: string; type: number; flags: number } = { name: 'id', type: 8, flags: 1 }
   const rows = (values: Record<string, unknown>[], asArray = false): unknown[] => (asArray ? values.map((row) => Object.values(row)) : values)
   const createTable = 'CREATE TABLE items (id bigint NOT NULL)'
+  const ids = [1, 2, 3, 4, 5]
+  const idRows = (slice: number[], asArray: boolean): unknown[] => (asArray ? slice.map((id) => [String(id)]) : slice.map((id) => ({ id: String(id) })))
   // The fake server tracks `@@session.in_transaction` so `status()` has a truth to report.
   let inTransaction = 0
   // No explicit tuple return type here: Node's type stripper mis-parses that combination.
-  function respond(options: { sql: string; rowsAsArray?: boolean }) {
+  function respond(options: { sql: string; rowsAsArray?: boolean; values?: unknown[] }) {
     const sql = options.sql
     const asArray = options.rowsAsArray === true
     if (sql.startsWith('SELECT VERSION()')) return [rows([{ version }], asArray), []]
     if (sql.startsWith('SELECT @@sql_mode')) return [rows([{ sql_mode: 'STRICT_TRANS_TABLES' }], asArray), []]
+    if (sql.startsWith('SELECT @@transaction_isolation')) return [rows([{ v: 'REPEATABLE-READ' }], asArray), []]
+    if (sql.startsWith('SELECT @@aurora_version')) throw Object.assign(new Error("Unknown system variable 'aurora_version'"), { code: 'ER_UNKNOWN_SYSTEM_VARIABLE', errno: 1193, sqlState: 'HY000' })
     if (sql.includes('@@session.in_transaction')) return [rows([{ in_transaction: inTransaction }], asArray), []]
     if (sql === 'BEGIN' || sql === 'START TRANSACTION READ ONLY') { inTransaction = 1; return [{ affectedRows: 0, insertId: 0 }, undefined] }
     if (sql === 'COMMIT' || sql === 'ROLLBACK') { inTransaction = 0; return [{ affectedRows: 0, insertId: 0 }, undefined] }
-    if (sql.startsWith('EXPLAIN') || sql.includes('information_schema.ROUTINES') || sql.includes('information_schema.SCHEMATA')) return [[], undefined]
+    if (sql.startsWith('SAVEPOINT') || sql.startsWith('ROLLBACK TO SAVEPOINT')) return [{ affectedRows: 0, insertId: 0 }, undefined]
+    if (sql.startsWith('EXPLAIN') || sql.includes('information_schema.ROUTINES') || sql.includes('information_schema.SCHEMATA') || sql.includes('information_schema.PARAMETERS')) return [[], undefined]
     if (sql.startsWith('SELECT TABLE_TYPE AS type, TABLE_COMMENT')) return [rows([{ type: 'BASE TABLE', comment: 'items' }]), undefined]
     if (sql.startsWith('SELECT TABLE_TYPE AS type FROM')) return [rows([{ type: 'BASE TABLE' }]), undefined]
     if (sql.startsWith('SHOW CREATE TABLE')) return [rows([{ 'Create Table': createTable }]), undefined]
-    if (sql.includes('dc_page')) return [rows([{ id: '1' }, { id: '2' }], asArray), [idField]]
+    if (sql === 'SHOW WARNINGS') return [[], undefined]
+    if (sql.startsWith('INSERT INTO items')) throw Object.assign(new Error("Duplicate entry '1' for key 'items.PRIMARY'"), { code: 'ER_DUP_ENTRY', errno: 1062, sqlState: '23000', sqlMessage: "Duplicate entry '1' for key 'items.PRIMARY'" })
+    if (sql.startsWith('SELECT INFO AS info')) return [[{ info: null }], []]
+    if (sql.includes('dc_page')) {
+      const match = /LIMIT (\d+) OFFSET (\d+)$/.exec(sql)
+      const limit = Number(match?.[1] ?? 1)
+      const offset = Number(match?.[2] ?? 0)
+      return [idRows(ids.slice(offset, offset + limit), asArray), [idField]]
+    }
+    if (sql.startsWith('SELECT * FROM t')) return [idRows(ids, asArray), [idField]]
+    // `CALL dc_pick(?, @dc_out_1)`: one rows set and the call's own OK packet, as mysql2's text protocol hands them back.
+    if (sql.startsWith('CALL dc_pick')) return [[idRows([21], true), { fieldCount: 0, affectedRows: 0, insertId: 0, warningStatus: 0 }], [[idField], undefined]]
+    if (sql.startsWith('SET @dc_out_1')) return [{ affectedRows: 0, insertId: 0 }, undefined]
+    if (sql.startsWith('SELECT @dc_out_1')) return [[['42']], [{ name: 'p1', type: 8, flags: 0 }]]
     return [[], undefined]
   }
   const fake = {
@@ -474,8 +655,8 @@ function contractSession(product: ProductManifest, version: string): DriverSessi
     on: () => undefined,
     destroy: () => undefined,
     end: async () => undefined,
-    execute: async (options: { sql: string; rowsAsArray?: boolean }) => respond(options),
-    query: async (options: { sql: string; rowsAsArray?: boolean }) => respond(options),
+    execute: async (options: { sql: string; rowsAsArray?: boolean; values?: unknown[] }) => respond(options),
+    query: async (options: { sql: string; rowsAsArray?: boolean; values?: unknown[] }) => respond(options),
   }
   return new MysqlSession(fake as never, {
     host: 'localhost', port: 3306, user: 'root', tls: 'disabled', connectTimeout: 1000, statementMs: 0, readOnly: false,
@@ -500,11 +681,38 @@ test('mysql connect config: connection options explicitly request CLIENT_FOUND_R
   const options = connectionOptionsFor(config)
   assert.ok(Array.isArray(options.flags), 'mysql2 ConnectionOptions.flags is a string array')
   assert.ok(options.flags?.includes('FOUND_ROWS'), 'FOUND_ROWS is requested so affectedRows counts matched, not changed, rows')
+  assert.ok(options.flags?.includes('-LOCAL_FILES'), 'LOCAL_FILES is removed from mysql2\'s defaults: the server can never ask for a local file')
   assert.equal(options.multipleStatements, false)
   assert.equal(options.jsonStrings, true)
 })
 
-test('driver contract suite: manifest, probe and facets agree for both products', async () => {
+test('connect config: TLS modes map onto mysql2 ssl options, PEM material is read from the configured paths, LOCAL_FILES is disabled', () => {
+  const base = { secrets: {}, timeouts: { connectMs: 1000, statementMs: 1000 }, access: 'read-write' as const }
+  const configFor = (tls: string, extra: Record<string, unknown> = {}) => resolveConnectConfig({ ...base, options: { host: 'h', port: 3306, user: 'root', tls, ...extra } })
+  const files: Record<string, string> = { '/ca.pem': 'CA', '/cert.pem': 'CERT', '/key.pem': 'KEY' }
+  const read = (path: string): string => { const text = files[path]; if (text === undefined) throw new Error('ENOENT'); return text }
+  assert.equal(sslForTls('disabled'), undefined)
+  assert.deepEqual(sslForTls('prefer'), { rejectUnauthorized: false, verifyIdentity: false })
+  assert.deepEqual(sslForTls('require'), { rejectUnauthorized: false, verifyIdentity: false }, 'require encrypts without verifying')
+  assert.deepEqual(sslForTls('verify-ca'), { rejectUnauthorized: true, verifyIdentity: false }, 'verify-ca checks the chain, not the host name')
+  assert.deepEqual(sslForTls('verify-full'), { rejectUnauthorized: true, verifyIdentity: true })
+  assert.equal(connectionOptionsFor(configFor('disabled')).ssl, undefined)
+  assert.deepEqual(connectionOptionsFor(configFor('require')).ssl, { rejectUnauthorized: false, verifyIdentity: false })
+  assert.deepEqual(connectionOptionsFor(configFor('verify-full', { sslCa: '/ca.pem', sslCert: '/cert.pem', sslKey: '/key.pem' }), read).ssl, {
+    rejectUnauthorized: true, verifyIdentity: true, ca: 'CA', cert: 'CERT', key: 'KEY',
+  })
+  // The files are read through the injected reader; a missing file is a configuration fault, not a disconnect.
+  const material = tlsMaterialFor({ sslCa: '/ca.pem', sslKey: '/key.pem' }, read)
+  assert.deepEqual(material, { ca: 'CA', key: 'KEY' })
+  assert.throws(() => tlsMaterialFor({ sslCa: '/missing.pem' }, read), (error: unknown) => error instanceof DriverFault && error.kind === 'protocol' && error.driverCode === 'DC_TLS_FILE')
+  assert.throws(() => connectionOptionsFor(configFor('verify-ca', { sslCa: '/missing.pem' }), read), (error: unknown) => error instanceof DriverFault && error.driverCode === 'DC_TLS_FILE')
+  assert.deepEqual(tlsMaterialFor({}), {})
+  for (const options of [configFor('require'), configFor('verify-ca')]) assert.ok(connectionOptionsFor(options).flags?.includes('-LOCAL_FILES'))
+  assert.throws(() => configFor('verify'), /tls must be one of/)
+  assert.equal(resolveConnectConfig({ ...base, options: { host: 'h', user: 'root', tls: 'prefer', sslCa: '  ' } }).sslCa, undefined, 'a blank path is no path')
+})
+
+test('driver contract suite: manifest, probe and facets agree for both products, with the sample tables, a long read, a failing statement and a multi-result CALL', async () => {
   const report = await runContractSuite(plugin.contribution, {
     knownFeatureIds: new Set(FEATURE_IDS),
     // EXPLAIN ANALYZE is gated by version for the mysql product (8.0.18+); OceanBase is probed.
@@ -514,12 +722,20 @@ test('driver contract suite: manifest, probe and facets agree for both products'
       execute: { sql: 'SELECT * FROM t', maxRows: 1 },
       describe: { namespace: ['shop'], name: 'items' },
       ddl: { namespace: ['shop'], name: 'items' },
+      // More rows than the suite's 2-row pages, so the offset continuation is exercised to exhaustion.
+      longRead: 'SELECT * FROM t ORDER BY id',
+      // A statement the server rejects with a constraint error; a MySQL transaction stays open after it.
+      failingStatement: 'INSERT INTO items VALUES (1)',
+      // A procedure with an OUT parameter: one rows set plus the call's own status, and `p1` from the user variable.
+      multiResult: { sql: 'CALL dc_pick(?, ?)', params: [int('21'), { kind: 'null' }], paramModes: ['in', 'out'], resultSets: 2, outParams: ['p1'] },
       edit: {
         table: { namespace: ['shop'], name: 'items' }, columns: [INT, TEXT, JSON_COLUMN],
         rowIdentity: { columns: ['id'], kind: 'primary-key' },
         operation: { kind: 'insert', values: { name: text('contract') } },
       },
     },
+    errorSamples,
+    lexicalSamples,
   })
   assert.deepEqual(report.map((entry) => entry.productId), ['mysql', 'oceanbase-mysql'])
   for (const product of report) {
@@ -530,7 +746,7 @@ test('driver contract suite: manifest, probe and facets agree for both products'
       assert.notEqual(feature.probeState, 'unknown', `${product.productId}/${feature.id}`)
       assert.notEqual(feature.probeState, 'missing', `${product.productId}/${feature.id}`)
     }
-    for (const id of ['query.execute', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.routines', 'catalog.search', 'planner.estimated', 'session.list', 'data.edit']) {
+    for (const id of ['query.execute', 'result.continue', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.routines', 'catalog.search', 'planner.estimated', 'session.list', 'data.edit']) {
       assert.equal(product.features.find((feature) => feature.id === id)?.exercised, true, `${product.productId}/${id} should be exercised`)
     }
     assert.equal(product.features.find((feature) => feature.id === 'planner.analyze')?.probeState, 'supported')
@@ -548,4 +764,104 @@ test('driver contract suite: an older mysql server reports EXPLAIN ANALYZE as ve
   // A statement without a result set is a `status` result with a synthesised tag and the server's counters.
   assert.deepEqual(checkOutcome({ results: [{ kind: 'status', commandTag: 'UPDATE', affectedRows: 3, changedRows: 2, warnings: [] }] }), [])
   assert.ok(checkOutcome({ results: [{ kind: 'status', commandTag: 'X', affectedRows: -1, warnings: [] }] }).length > 0, 'a negative counter is refused')
+})
+
+test('connect: tls=prefer falls back to plaintext once when the TLS handshake fails, and says so; other modes surface the failure', async () => {
+  const attempts: { host: string; ssl?: unknown }[] = []
+  const warnings: string[] = []
+  const makeFake = (): unknown => ({
+    threadId: 77, on: () => undefined, destroy: () => undefined, end: async () => undefined,
+    execute: async (options: { sql: string }) => (options.sql.startsWith('SELECT VERSION()') ? [[{ version: '8.4.13' }], []] : [[], undefined]),
+    query: async () => [[], undefined],
+  })
+  const request = (tls: string) => ({
+    connectionId: 'c', revision: 1, driverId: driverId('mysql2'), productId: productId('mysql'), namespace: [] as string[], access: 'read-write' as const,
+    options: { host: 'db.example', port: 3306, user: 'root', tls }, secrets: { password: 'x' }, timeouts: { connectMs: 1000, statementMs: 0 }, signal: new AbortController().signal,
+  })
+  // 1. The server has no TLS: `prefer` retries without ssl and the probe reports the downgrade.
+  const noTls = createProductRuntime(MYSQL_PROFILES.mysql, {
+    createConnection: async (options) => {
+      attempts.push({ host: options.host ?? '', ssl: options.ssl })
+      if (options.ssl !== undefined) throw Object.assign(new Error('Server does not support secure connection'), { code: 'HANDSHAKE_NO_SSL_SUPPORT', fatal: true })
+      return makeFake() as never
+    },
+    onWarning: (message) => { warnings.push(message) },
+  })
+  const session = await noTls.connect(request('prefer')) as MysqlSession
+  try {
+    assert.equal(attempts.length, 2, 'exactly one retry')
+    assert.notEqual(attempts[0]?.ssl, undefined, 'the first attempt asks for TLS')
+    assert.equal(attempts[1]?.ssl, undefined, 'the retry is plaintext')
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0]!, /tls-fallback.*db\.example:3306.*Server does not support secure connection/)
+    const probe = await session.probe(new AbortController().signal)
+    assert.equal(probe.facts.tls, 'plaintext-fallback')
+  } finally { await session.close() }
+  // 2. A certificate failure with verify-full is not retried: the handshake error is the answer.
+  attempts.length = 0
+  const strict = createProductRuntime(MYSQL_PROFILES.mysql, {
+    createConnection: async (options) => {
+      attempts.push({ host: options.host ?? '', ssl: options.ssl })
+      throw Object.assign(new Error('self-signed certificate in certificate chain'), { code: 'HANDSHAKE_SSL_ERROR', fatal: true })
+    },
+    onWarning: (message) => { warnings.push(message) },
+  })
+  await assert.rejects(strict.connect(request('verify-full')), (error: unknown) => error instanceof Error && error.message.includes('self-signed certificate'))
+  assert.equal(attempts.length, 1)
+  assert.equal(warnings.length, 1, 'no fallback, no warning')
+  // 3. Any other failure of a `prefer` dial is not a TLS matter and is not retried either.
+  const refused = createProductRuntime(MYSQL_PROFILES.mysql, {
+    createConnection: async () => { throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED', errno: -4078 }) },
+    onWarning: (message) => { warnings.push(message) },
+  })
+  await assert.rejects(refused.connect(request('prefer')), (error: unknown) => error instanceof Error && error.message.includes('ECONNREFUSED'))
+  assert.equal(warnings.length, 1)
+})
+
+test('plans: the traditional EXPLAIN table is rendered column-aligned and read into access-type nodes; OceanBase\'s dashed table is understood', () => {
+  const columns = ['id', 'select_type', 'table', 'type', 'possible_keys', 'key', 'rows', 'Extra']
+  const rows = [
+    { id: '1', select_type: 'PRIMARY', table: 'dc_t', type: 'ref', possible_keys: 'uq_name', key: 'uq_name', rows: '1', Extra: null },
+    { id: '2', select_type: 'SUBQUERY', table: '<derived3>', type: 'ALL', possible_keys: null, key: null, rows: '3', Extra: 'Using where' },
+  ]
+  const outcome = planOutcomeFromLegacyTable(rows, columns)
+  assert.equal(outcome.format, 'text')
+  assert.ok(outcome.text.startsWith('id  select_type  table       type  possible_keys  key      rows  Extra\n--  -----------  ----------  ----  -------------  -------  ----  -----------\n'), outcome.text)
+  assert.ok(outcome.text.includes('1   PRIMARY      dc_t        ref   uq_name        uq_name  1     NULL'))
+  assert.ok(outcome.text.includes('2   SUBQUERY     <derived3>  ALL   NULL           NULL     3     Using where'))
+  assert.deepEqual(outcome.tree?.nodes, [
+    { depth: 0, operation: 'ref', table: 'dc_t', index: 'uq_name', estimatedRows: 1 },
+    { depth: 1, operation: 'ALL', estimatedRows: 3 },
+  ])
+  assert.deepEqual(outcome.tree?.tables, [{ name: 'dc_t', index: 'uq_name', estimatedRows: 1 }])
+  assert.equal(planOutcomeFromLegacyTable([], columns).tree, undefined, 'no rows, no tree')
+  assert.ok(planOutcomeFromLegacyTable([], columns).text.startsWith('id  select_type'), 'the header still names the columns')
+  assert.equal(formatPlanTable([{ a: 1, b: 'x' }, { a: 22, b: null }], ['a', 'b']), 'a   b\n--  ----\n1   x\n22  NULL', 'columns are as wide as their widest cell')
+
+  // OceanBase EXPLAIN ANALYZE: `|ID|OPERATOR|NAME|EST. ROWS|COST|TIME|` with two-space indentation per level.
+  const ob = [
+    '|ID|OPERATOR      |NAME|EST. ROWS|COST|TIME      |',
+    '|--|--------------|----|----------|----|----------|',
+    '|0 |SCALAR GROUP BY|    |1         |    |144.941 µs|',
+    '|1 | TABLE SCAN   |T   |1         |49  |1.234 ms  |',
+    '|2 |  SUBPLAN SCAN |VIEW1|1        |49  |          |',
+    '=====================================',
+    'Outputs & filters:',
+    '-------------------------------------',
+    '  0 - output([T.C1]), filter(nil),',
+  ].join('\n')
+  const analyzed = analyzeOutcome(ob)
+  assert.equal(analyzed.format, 'text')
+  assert.equal(analyzed.text, ob)
+  assert.deepEqual(analyzed.tree?.nodes, [
+    { depth: 0, operation: 'SCALAR GROUP BY', estimatedRows: 1, actualTimeMs: 0.144941 },
+    { depth: 0, operation: 'TABLE SCAN', table: 'T', estimatedRows: 1, actualTimeMs: 1.234 },
+    { depth: 1, operation: 'SUBPLAN SCAN', table: 'VIEW1', estimatedRows: 1 },
+  ])
+  assert.deepEqual(analyzed.tree?.tables.map((table) => table.name), ['T', 'VIEW1'])
+  assert.equal(analyzed.summary?.estimatedRows, 1)
+  assert.equal(normalizeObPlanTable('-> Rows fetched before execution  (cost=0..0 rows=1)'), undefined, 'MySQL tree text is not an OB table')
+  // MySQL's own iterator tree still parses through the same entry point.
+  const mysql = analyzeOutcome('-> Rows fetched before execution  (cost=0..0 rows=1) (actual time=0.00345..0.0035 rows=1 loops=1)\n')
+  assert.equal(mysql.tree?.nodes[0]?.actualRows, 1)
 })

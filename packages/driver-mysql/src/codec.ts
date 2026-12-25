@@ -11,7 +11,16 @@ export interface FieldLike {
   readonly flags?: number | readonly string[]
   readonly charsetNr?: number
   readonly characterSet?: number
+  /** Display width in bytes as the server sends it (mysql2 `columnLength`): DECIMAL(p,s) → p + 2, VARCHAR(n) × charset bytes, INT → 11 / 10. */
   readonly columnLength?: number
+  /** Scale for DECIMAL / FLOAT(p,s) / fractional-seconds digits for temporal types; 31 means "not applicable" on FLOAT / DOUBLE. */
+  readonly decimals?: number
+  /** The table column a result column comes from (empty for expressions). */
+  readonly table?: string
+  readonly orgTable?: string
+  readonly orgName?: string
+  readonly db?: string
+  readonly schema?: string
 }
 
 interface TypeInfo { readonly native: string; readonly logical: LogicalType }
@@ -55,11 +64,21 @@ export const TYPE_INFO: Readonly<Record<number, TypeInfo>> = {
 }
 
 const NOT_NULL = 1
+const UNSIGNED_FLAG = 32
 const BINARY_FLAG = 128
 const ENUM_FLAG = 256
 const AUTO_INCREMENT = 512
 const SET_FLAG = 2048
 const BINARY_CHARSET = 63
+/** Bytes per character of the charsets whose columnLength converts to a character count; unknown charsets report no length. */
+const BYTES_PER_CHAR: Readonly<Record<number, number>> = {
+  1: 2, 5: 1, 8: 1, 11: 1, 13: 2, 19: 2, 24: 2, 28: 2, 33: 3, 35: 2, 38: 2, 45: 4, 47: 1, 48: 1, 49: 1, 50: 1, 51: 1, 52: 1, 53: 1,
+  54: 2, 55: 2, 56: 2, 57: 2, 58: 2, 59: 2, 60: 1, 61: 2, 83: 3, 92: 2, 94: 2, 95: 2, 97: 2, 224: 4, 246: 1, 255: 4,
+}
+const DECIMAL_TYPE_CODES = new Set([0, 246])
+const FLOAT_TYPES = new Set([4, 5])
+const TEMPORAL_TYPES = new Set([7, 11, 12, 14, 17, 18, 19])
+const TEXT_TYPES = new Set([15, 249, 250, 251, 252, 253, 254])
 
 function hasFlag(flags: FieldLike['flags'], name: string, bit: number): boolean {
   if (typeof flags === 'number') return (flags & bit) !== 0
@@ -73,6 +92,8 @@ export function columnFromField(field: FieldLike, ordinal: number): ColumnMetada
   let nativeType = base.native
   let logicalType = base.logical
   const charset = field.charsetNr ?? field.characterSet
+  const length = field.columnLength
+  const decimals = field.decimals
   // charset 63 is the binary collation; BINARY_FLAG alone is also set on some _bin text collations.
   const binaryCharset = charset === BINARY_CHARSET || (charset === undefined && hasFlag(field.flags, 'BINARY', BINARY_FLAG))
   const enumOrSet = hasFlag(field.flags, 'ENUM', ENUM_FLAG) || hasFlag(field.flags, 'SET', SET_FLAG)
@@ -81,6 +102,10 @@ export function columnFromField(field: FieldLike, ordinal: number): ColumnMetada
     logicalType = 'bytes'
   }
   const nullable = !hasFlag(field.flags, 'NOT_NULL', NOT_NULL)
+  const unsigned = hasFlag(field.flags, 'UNSIGNED', UNSIGNED_FLAG)
+  const precisionScale = numericBounds(code, length, decimals, unsigned)
+  const charLength = declaredLength(code, length, charset, binaryCharset && !enumOrSet)
+  const source = fieldSource(field)
   const generated = false
   return {
     name: field.name,
@@ -91,7 +116,108 @@ export function columnFromField(field: FieldLike, ordinal: number): ColumnMetada
     editable: logicalType !== 'unknown',
     generated,
     identity: hasFlag(field.flags, 'AUTO_INCREMENT', AUTO_INCREMENT),
+    ...(precisionScale === undefined ? {} : precisionScale),
+    ...(charLength === undefined ? {} : { length: charLength }),
+    ...(unsigned ? { unsigned: true } : {}),
+    ...(source === undefined ? {} : { source }),
   }
+}
+
+/**
+ * Declared numeric bounds from the wire: DECIMAL(p,s) is sent as `columnLength = p + 2` (sign and point)
+ * when `s > 0`, else `p + 1` (signed) / `p` (unsigned) — an approximation of the declared precision, not a
+ * server statement of it; FLOAT(p,s) / DOUBLE(p,s) carry `p` in `columnLength` and `s` in `decimals` (31 =
+ * no declared scale); temporal types carry their fractional-seconds digits in `decimals`.
+ */
+function numericBounds(code: number, length: number | undefined, decimals: number | undefined, unsigned: boolean): Pick<ColumnMetadata, 'precision' | 'scale'> | undefined {
+  if (length === undefined) return undefined
+  if (DECIMAL_TYPE_CODES.has(code)) {
+    if (decimals === undefined) return undefined
+    const precision = decimals > 0 ? length - 2 : length - (unsigned ? 0 : 1)
+    return { ...(precision > 0 ? { precision } : {}), ...(decimals > 0 ? { scale: decimals } : {}) }
+  }
+  if (FLOAT_TYPES.has(code)) {
+    if (decimals === undefined || decimals === 31) return undefined
+    return { ...(length > 0 ? { precision: length } : {}), ...(decimals > 0 ? { scale: decimals } : {}) }
+  }
+  if (TEMPORAL_TYPES.has(code) && decimals !== undefined && decimals > 0) return { precision: decimals }
+  return undefined
+}
+
+/**
+ * Character (or byte) count of text / binary / BIT columns: the wire width divided by the charset's bytes
+ * per character for text types (utf8mb4 = 4, so `VARCHAR(20)` arrives as 80), as is for binary data, bits for BIT.
+ */
+function declaredLength(code: number, length: number | undefined, charset: number | undefined, binary: boolean): number | undefined {
+  if (length === undefined || length <= 0) return undefined
+  if (code === 16) return length
+  if (!TEXT_TYPES.has(code)) return undefined
+  if (binary) return length
+  if (charset === undefined) return length / 4
+  const perChar = BYTES_PER_CHAR[charset]
+  return perChar === undefined ? undefined : Math.ceil(length / perChar)
+}
+
+/**
+ * `{ table, column, namespace }` when the result column is a plain table column; expressions have none. Only the
+ * *original* table counts (`orgTable`): a derived table's alias (`table`) is reported for its columns too, which is
+ * how a paged read (`SELECT * FROM (…) AS dc_page`) keeps pointing at the real table.
+ */
+function fieldSource(field: FieldLike): ColumnMetadata['source'] {
+  const table = field.orgTable ?? ''
+  const column = field.orgName ?? ''
+  if (table === '' || column === '') return undefined
+  const namespace = field.db ?? field.schema
+  return { ...(namespace === undefined || namespace === '' ? {} : { namespace }), table, column }
+}
+
+/**
+ * Columns of the OUT-parameter read (`SELECT @dc_out_1 AS p1 …`): a user variable's string value arrives as a
+ * BLOB / VAR_STRING, often under the binary collation, so string-typed fields are read as text here regardless
+ * of the type or collation the server attached to the variable. Other types keep their wire type.
+ */
+export function outParamColumns(fields: readonly FieldLike[] | undefined): ColumnMetadata[] {
+  const STRINGISH = new Set([15, 249, 250, 251, 252, 253, 254])
+  return (fields ?? []).map((field, ordinal) => {
+    const column = columnFromField(field, ordinal)
+    const type = field.type ?? field.columnType ?? -1
+    return STRINGISH.has(type) ? { ...column, nativeType: 'VARCHAR', logicalType: 'text' as const, editable: true } : column
+  })
+}
+
+/**
+ * Declared bounds of a table column from information_schema.COLUMNS: DECIMAL / numeric → `NUMERIC_PRECISION`
+ * and `NUMERIC_SCALE`, text → `CHARACTER_MAXIMUM_LENGTH`, `unsigned` from COLUMN_TYPE, and the fractional-seconds
+ * digits of a DATETIME / TIMESTAMP / TIME as `precision`. Numbers arrive as strings.
+ */
+export function catalogColumnBounds(
+  dataType: string, columnType: string, numericPrecision: unknown, numericScale: unknown, charMaxLength: unknown, datetimePrecision: unknown,
+): Pick<ColumnMetadata, 'precision' | 'scale' | 'length' | 'unsigned'> {
+  const type = dataType.trim().toLowerCase()
+  const out: { precision?: number; scale?: number; length?: number; unsigned?: boolean } = {}
+  const precision = numberOfText(numericPrecision)
+  const scale = numberOfText(numericScale)
+  if (DECIMAL_TYPES.has(type)) {
+    if (precision !== undefined) out.precision = precision
+    if (scale !== undefined && scale > 0) out.scale = scale
+  } else if (NUMBER_TYPES.has(type) && scale !== undefined && scale > 0 && scale < 31) {
+    if (precision !== undefined) out.precision = precision
+    out.scale = scale
+  }
+  if (type === 'datetime' || type === 'timestamp' || type === 'time') {
+    const digits = numberOfText(datetimePrecision)
+    if (digits !== undefined && digits > 0) out.precision = digits
+  }
+  const length = numberOfText(charMaxLength)
+  if (length !== undefined && length > 0) out.length = length
+  if (/\bunsigned\b/i.test(columnType)) out.unsigned = true
+  return out
+}
+
+function numberOfText(value: unknown): number | undefined {
+  if (value === null || value === undefined || value === '') return undefined
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : undefined
 }
 
 export function columnsFromFields(fields: readonly FieldLike[] | undefined | null): ColumnMetadata[] {

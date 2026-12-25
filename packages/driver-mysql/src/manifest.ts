@@ -101,14 +101,16 @@ export const mysqlAuthoring: SqlAuthoringProfile = {
  */
 export function declaredFeatures(): Readonly<Record<string, DeclaredFeature>> {
   return {
-    'query.execute': { available: true },
+    // `paramModes` lets `CALL p(?, ?)` declare OUT / INOUT parameters; they come back as `outParams`.
+    'query.execute': { available: true, limits: { paramModes: ['in', 'out', 'inout'] } },
     'query.cancel': { available: true, limits: { mode: 'protocol' } },
-    'result.continue': { available: true, limits: { mode: 'offset' } },
-    // MySQL accepts every InnoDB isolation level on `begin`; no savepoint facet yet. `readOnly` begins with
-    // `START TRANSACTION READ ONLY`.
+    // Pages re-run the statement with LIMIT / OFFSET; a multi-result `CALL` reveals its later sets through `next()`.
+    'result.continue': { available: true, limits: { mode: 'offset', nextResultSet: true } },
+    // MySQL accepts every InnoDB isolation level on `begin`; `readOnly` begins with
+    // `START TRANSACTION READ ONLY`; savepoints are `SAVEPOINT` / `ROLLBACK TO SAVEPOINT`.
     'transaction.managed': {
       available: true,
-      limits: { isolations: ['read-uncommitted', 'read-committed', 'repeatable-read', 'serializable'], savepoints: false, readOnlyBegin: true },
+      limits: { isolations: ['read-uncommitted', 'read-committed', 'repeatable-read', 'serializable'], savepoints: true, readOnlyBegin: true },
     },
     'catalog.browse': { available: true },
     'catalog.ddl': { available: true },
@@ -117,8 +119,8 @@ export function declaredFeatures(): Readonly<Record<string, DeclaredFeature>> {
     'planner.estimated': { available: true },
     'planner.analyze': { available: true },
     'session.list': { available: true },
-    // `KILL CONNECTION` only; `KILL QUERY` for the `cancel` mode is a later step.
-    'session.kill': { available: true, limits: { modes: ['terminate'] } },
+    // `cancel` is `KILL QUERY <id>` (the statement stops, the session stays), `terminate` is `KILL <id>`.
+    'session.kill': { available: true, limits: { modes: ['cancel', 'terminate'] } },
     'data.edit': { available: true },
   }
 }
@@ -133,10 +135,18 @@ function connectionFields(): FieldSpec[] {
       key: 'tls', label: 'TLS', kind: 'enum', default: 'prefer',
       options: [
         { value: 'disabled', label: '禁用' },
-        { value: 'prefer', label: '优先 TLS（不校验证书）' },
-        { value: 'require', label: '要求 TLS（校验证书）' },
+        { value: 'prefer', label: '优先 TLS（不校验证书；握手失败回退明文）' },
+        { value: 'require', label: '要求 TLS（只加密，不校验证书）' },
+        { value: 'verify-ca', label: '校验证书链（不校验主机名）' },
+        { value: 'verify-full', label: '校验证书链与主机名' },
       ],
+      help: 'verify-ca / verify-full 用 sslCa（PEM）作信任锚，未填时使用系统根证书。',
+      section: 'TLS',
     },
+    // Always visible: `visibleWhen` compares one value only, and the material applies to every mode except disabled.
+    { key: 'sslCa', label: 'CA 证书', kind: 'path', role: 'path', placeholder: '/path/to/ca.pem', help: '受信任 CA 的 PEM 文件；verify-ca / verify-full 用它校验服务器证书链。', section: 'TLS' },
+    { key: 'sslCert', label: '客户端证书', kind: 'path', role: 'path', placeholder: '/path/to/client-cert.pem', help: '客户端证书（PEM），服务器要求双向 TLS 时填写。', section: 'TLS' },
+    { key: 'sslKey', label: '客户端私钥', kind: 'path', role: 'path', placeholder: '/path/to/client-key.pem', help: '客户端私钥（PEM），与 sslCert 配对。', section: 'TLS' },
   ]
 }
 

@@ -1,11 +1,18 @@
 /** Connection option parsing and mysql2 connection configuration. */
+import { readFileSync } from 'node:fs'
 import type { ConnectionIssue, JsonObject } from '@dsh-data-center/driver-sdk/wire'
 import type { ConnectRequest, ConnectionDraft } from '@dsh-data-center/driver-sdk/runtime'
 import type { ConnectionOptions } from 'mysql2/promise'
 import { DriverFault } from './errors.ts'
 import type { MysqlProductProfile } from './profiles.ts'
 
-export type TlsMode = 'disabled' | 'prefer' | 'require'
+/**
+ * TLS modes in libpq's vocabulary: `prefer` tries TLS without verifying and falls back to plaintext when
+ * the handshake fails; `require` encrypts but does not verify; `verify-ca` checks the chain (the given CA
+ * or the system roots) and not the host name; `verify-full` checks both.
+ */
+export type TlsMode = 'disabled' | 'prefer' | 'require' | 'verify-ca' | 'verify-full'
+export const TLS_MODES: readonly TlsMode[] = Object.freeze(['disabled', 'prefer', 'require', 'verify-ca', 'verify-full'])
 
 /** Fidelity flags every primary connection uses. jsonStrings keeps JSON text distinguishable from SQL NULL. */
 export const FIDELITY = {
@@ -26,6 +33,10 @@ export interface MysqlConnectConfig {
   /** Server-side statement bound in milliseconds; 0 leaves the Host's timer as the only bound. */
   readonly statementMs: number
   readonly readOnly: boolean
+  /** PEM file paths for `require` (client certificate) and the `verify-*` modes (trust anchor); absent uses the system roots. */
+  readonly sslCa?: string
+  readonly sslCert?: string
+  readonly sslKey?: string
 }
 
 function invalid(message: string): DriverFault {
@@ -34,8 +45,14 @@ function invalid(message: string): DriverFault {
 
 function tlsOf(value: unknown): TlsMode {
   if (value === undefined || value === null) return 'prefer'
-  if (value === 'disabled' || value === 'prefer' || value === 'require') return value
-  throw invalid('tls must be one of: disabled, prefer, require.')
+  if ((TLS_MODES as readonly string[]).includes(value as string)) return value as TlsMode
+  throw invalid(`tls must be one of: ${TLS_MODES.join(', ')}.`)
+}
+
+function optionalPath(value: unknown, key: string): string | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') throw invalid(`${key} must be a file path string.`)
+  return value.trim() === '' ? undefined : value.trim()
 }
 
 /** Parse validated connection options into the runtime configuration (defaults mirror the manifest). */
@@ -68,6 +85,9 @@ export function resolveConnectConfig(request: Pick<ConnectRequest, 'options' | '
     if (databaseValue !== '') database = databaseValue
   }
   const tls = tlsOf(options.tls)
+  const sslCa = optionalPath(options.sslCa, 'sslCa')
+  const sslCert = optionalPath(options.sslCert, 'sslCert')
+  const sslKey = optionalPath(options.sslKey, 'sslKey')
   const password = request.secrets?.password
   const connectMs = request.timeouts?.connectMs
   const connectTimeout = typeof connectMs === 'number' && Number.isFinite(connectMs) && connectMs > 0 ? Math.trunc(connectMs) : 10_000
@@ -78,15 +98,41 @@ export function resolveConnectConfig(request: Pick<ConnectRequest, 'options' | '
     readOnly: request.access === 'read-only',
     ...(typeof password === 'string' ? { password } : {}),
     ...(database === undefined ? {} : { database }),
+    ...(sslCa === undefined ? {} : { sslCa }),
+    ...(sslCert === undefined ? {} : { sslCert }),
+    ...(sslKey === undefined ? {} : { sslKey }),
   }
 }
 
-export function sslForTls(tls: TlsMode): { rejectUnauthorized: boolean } | undefined {
+/**
+ * The mysql2 `ssl` object for a mode: mysql2 verifies the certificate chain when `rejectUnauthorized`
+ * is set and additionally checks the host name only when `verifyIdentity` is set (its default is off).
+ */
+export function sslForTls(tls: TlsMode): { rejectUnauthorized: boolean; verifyIdentity: boolean } | undefined {
   if (tls === 'disabled') return undefined
-  return { rejectUnauthorized: tls === 'require' }
+  const verified = tls === 'verify-ca' || tls === 'verify-full'
+  return { rejectUnauthorized: verified, verifyIdentity: tls === 'verify-full' }
 }
 
-export function connectionOptionsFor(config: MysqlConnectConfig): ConnectionOptions {
+/** PEM material read from the configured paths; a file that cannot be read is a configuration error, not a disconnect. */
+export function tlsMaterialFor(config: Pick<MysqlConnectConfig, 'sslCa' | 'sslCert' | 'sslKey'>, read: (path: string) => string = defaultRead): { ca?: string; cert?: string; key?: string } {
+  const material: { ca?: string; cert?: string; key?: string } = {}
+  for (const [key, path] of [['ca', config.sslCa], ['cert', config.sslCert], ['key', config.sslKey]] as const) {
+    if (path === undefined) continue
+    let text: string
+    try { text = read(path) } catch (error) {
+      throw new DriverFault('protocol', `Cannot read the TLS ${key} file "${path}": ${error instanceof Error ? error.message : String(error)}`, { driverCode: 'DC_TLS_FILE' })
+    }
+    if (text.trim() !== '') material[key] = text
+  }
+  return material
+}
+
+function defaultRead(path: string): string {
+  return readFileSync(path, 'utf8')
+}
+
+export function connectionOptionsFor(config: MysqlConnectConfig, read: (path: string) => string = defaultRead): ConnectionOptions {
   const options: Record<string, unknown> = {
     host: config.host,
     port: config.port,
@@ -97,14 +143,18 @@ export function connectionOptionsFor(config: MysqlConnectConfig): ConnectionOpti
     jsonStrings: true,
     // CLIENT_FOUND_ROWS makes affectedRows report matched rows, not changed rows: an UPDATE that
     // matches the optimistic WHERE but writes an identical value must not be mistaken for a conflict.
-    // The flag is additive to mysql2's defaults, so it stays pinned even if those defaults change.
-    flags: ['FOUND_ROWS'],
+    // `-LOCAL_FILES` removes CLIENT_LOCAL_FILES from mysql2's defaults: the server can then never ask
+    // this client to stream a local file (`LOAD DATA LOCAL INFILE` is refused at the capability level).
+    flags: ['FOUND_ROWS', '-LOCAL_FILES'],
     ...FIDELITY,
   }
   if (config.password !== undefined) options.password = config.password
   if (config.database !== undefined && config.database !== '') options.database = config.database
   const ssl = sslForTls(config.tls)
-  if (ssl !== undefined) options.ssl = ssl
+  if (ssl !== undefined) {
+    const material = tlsMaterialFor(config, read)
+    options.ssl = { ...ssl, ...(material.ca === undefined ? {} : { ca: material.ca }), ...(material.cert === undefined ? {} : { cert: material.cert }), ...(material.key === undefined ? {} : { key: material.key }) }
+  }
   return options as ConnectionOptions
 }
 
@@ -134,8 +184,12 @@ export function validateConnectionInput(input: ConnectionDraft, profile: MysqlPr
     issues.push({ path: 'database', message: 'Database must be a string when provided.' })
   }
   const tls = options.tls
-  if (tls !== undefined && tls !== null && tls !== 'disabled' && tls !== 'prefer' && tls !== 'require') {
-    issues.push({ path: 'tls', message: 'TLS must be one of: disabled, prefer, require.' })
+  if (tls !== undefined && tls !== null && !(TLS_MODES as readonly string[]).includes(tls as string)) {
+    issues.push({ path: 'tls', message: `TLS must be one of: ${TLS_MODES.join(', ')}.` })
+  }
+  for (const key of ['sslCa', 'sslCert', 'sslKey'] as const) {
+    const value = options[key]
+    if (value !== undefined && value !== null && typeof value !== 'string') issues.push({ path: key, message: `${key} must be a file path string when provided.` })
   }
   const password = input.secrets?.password
   if (password !== undefined && typeof password !== 'string') {
