@@ -1,0 +1,87 @@
+/**
+ * Headless controller behind the settings page's 驱动包 section: lists the Host's driver
+ * catalog, loads a local `node-pack` DriverPack from an absolute directory through the Host's
+ * external registry (`validateManifest` runs there; the pack's module-level code is the user's
+ * responsibility, which is why the view asks for a trust confirmation first) and unloads a pack
+ * that was loaded this way. The Host answers every call with the whole catalog, so the view never
+ * patches the list itself. Like `diagnostics.ts`, this is the one place the settings view touches
+ * the API client (architecture rule R16).
+ */
+import { useCallback, useEffect, useState } from 'react'
+import type { DriverCatalogView, DriverPackView } from '../../shared/types.ts'
+import { toUiError, type UiError } from '../api.ts'
+import type { DatabaseApi } from '../generated-api.ts'
+import type { LocalizedText } from '@dsh-data-center/driver-sdk/wire'
+
+export type DriverRegistryApi = Pick<DatabaseApi, 'listDrivers' | 'loadExternalDriver' | 'unloadExternalDriver'>
+/** What the settings entry hands over: the full API client in production; a diagnostics-only object in tests that predate the registry. */
+export type SettingsApi = Partial<DriverRegistryApi>
+
+export interface DriverRegistry {
+  readonly packs: readonly DriverPackView[]
+  readonly apiVersion: number | undefined
+  readonly loading: boolean
+  /** The pack id a load / unload is in flight for (loads use the typed path). */
+  readonly busy: string | undefined
+  readonly error: UiError | undefined
+  /** Imports a `node-pack` from an absolute directory; resolves false when the Host refused it. */
+  load(path: string): Promise<boolean>
+  /** Unregisters an externally loaded pack (its sessions are evicted first); resolves false on refusal. */
+  unload(driverId: string): Promise<boolean>
+  reload(): Promise<void>
+}
+
+/** Packs not mounted by the Host itself: the ones the user added through this section. */
+export function externalPacks(packs: readonly DriverPackView[]): readonly DriverPackView[] {
+  return packs.filter((pack) => pack.source !== undefined)
+}
+
+/** A manifest's localised text in the Chinese-first order the settings page shows (no dependency on the workbench helpers: this module also loads in the shell). */
+export function localised(text: LocalizedText | undefined, fallback: string): string {
+  return typeof text === 'string' ? text : text?.zh ?? text?.en ?? fallback
+}
+
+export function driverPackLabel(pack: DriverPackView): string {
+  return localised(pack.label, pack.id)
+}
+
+export function useDriverRegistry(settingsApi: SettingsApi | undefined): DriverRegistry {
+  const api = settingsApi !== undefined && typeof settingsApi.listDrivers === 'function' && typeof settingsApi.loadExternalDriver === 'function' && typeof settingsApi.unloadExternalDriver === 'function'
+    ? settingsApi as DriverRegistryApi
+    : undefined
+  const [catalog, setCatalog] = useState<DriverCatalogView>()
+  const [loading, setLoading] = useState(false)
+  const [busy, setBusy] = useState<string>()
+  const [error, setError] = useState<UiError>()
+  const available = api !== undefined
+  useEffect(() => {
+    if (!available) return
+    let cancelled = false
+    setLoading(true)
+    void api!.listDrivers().then((view) => { if (!cancelled) setCatalog(view) })
+      .catch((cause) => { if (!cancelled) setError(toUiError(cause)) })
+      .finally(() => { if (!cancelled) setLoading(false) })
+    return () => { cancelled = true }
+  }, [api, available])
+  const apply = (view: DriverCatalogView): void => { setCatalog(view); setError(undefined) }
+  const load = useCallback(async (path: string): Promise<boolean> => {
+    if (api === undefined) return false
+    setBusy(path); setError(undefined)
+    try { apply(await api.loadExternalDriver({ path })); return true }
+    catch (cause) { setError(toUiError(cause)); return false }
+    finally { setBusy(undefined) }
+  }, [api])
+  const unload = useCallback(async (driverId: string): Promise<boolean> => {
+    if (api === undefined) return false
+    setBusy(driverId); setError(undefined)
+    try { apply(await api.unloadExternalDriver({ driverId })); return true }
+    catch (cause) { setError(toUiError(cause)); return false }
+    finally { setBusy(undefined) }
+  }, [api])
+  const reload = useCallback(async (): Promise<void> => {
+    if (api === undefined) return
+    setLoading(true)
+    try { apply(await api.listDrivers()) } catch (cause) { setError(toUiError(cause)) } finally { setLoading(false) }
+  }, [api])
+  return { packs: catalog?.packs ?? [], apiVersion: catalog?.apiVersion, loading, busy, error, load, unload, reload }
+}

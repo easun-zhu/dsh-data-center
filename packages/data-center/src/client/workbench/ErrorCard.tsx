@@ -24,7 +24,7 @@ export function ErrorCard({ error, compact = false, className, testId }: { reado
   )
   if (compact) {
     return (
-      <span className={cx('dc-error', className)} style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }} data-dc-error-card="compact" data-dc-error-code={facts.code} {...(testId === undefined ? {} : { [testId]: '' })}>
+      <span className={cx('dc-error', className)} style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }} data-dc-error-card="compact" data-dc-error-code={facts.code} data-dc-error-kind={facts.kind} {...(testId === undefined ? {} : { [testId]: '' })}>
         {kindPill} {headline}{codes !== '' && <span className="dc-muted">{codes}</span>}
         {lines.length > 0 && <span className="dc-muted"> · {lines.join(' · ')}</span>}
         {hint !== undefined && <span className="dc-warn"> · {t('提示：{hint}', { hint })}</span>}
@@ -32,7 +32,7 @@ export function ErrorCard({ error, compact = false, className, testId }: { reado
     )
   }
   return (
-    <div className={cx('dc-error', className)} role="alert" style={{ padding: '4px 10px', flex: 'none', display: 'flex', flexDirection: 'column', gap: 2 }} data-dc-error-card="" data-dc-error-code={facts.code} {...(testId === undefined ? {} : { [testId]: '' })}>
+    <div className={cx('dc-error', className)} role="alert" style={{ padding: '4px 10px', flex: 'none', display: 'flex', flexDirection: 'column', gap: 2 }} data-dc-error-card="" data-dc-error-code={facts.code} data-dc-error-kind={facts.kind} {...(testId === undefined ? {} : { [testId]: '' })}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
         {kindPill}
         <span style={{ minWidth: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{headline}<span className="dc-muted">{codes}</span></span>

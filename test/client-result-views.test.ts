@@ -38,6 +38,16 @@ test('registering the same kind twice replaces the contribution and only the liv
   assert.equal(registry.get('messages'), second, 'a stale disposer never removes a newer contribution')
 })
 
+test('items that name a statement are interleaved by it; items without one keep registry order after them', () => {
+  const registry = createResultViewRegistry()
+  const item = (kind: ResultViewContribution['kind'], key: string, orderKey?: number): ResultViewItem => ({ kind, key, orderKey, label: key, closeLabel: 'x', dataKind: 'data' })
+  registry.register({ kind: 'result', order: 10, items: () => [item('result', 'r1', 0), item('result', 'r2', 0), item('result', 'r3', 2)], render: () => null })
+  registry.register({ kind: 'status', order: 15, items: () => [item('status', '1', 1)], render: () => null })
+  registry.register({ kind: 'plan', order: 20, items: () => [item('plan', '99')], render: () => null })
+  registry.register({ kind: 'messages', order: 30, items: () => [item('messages', '')], render: () => null })
+  assert.deepEqual(collectResultItems(registry, ctx).map((entry) => `${entry.kind}:${entry.key}`), ['result:r1', 'result:r2', 'status:1', 'result:r3', 'plan:99', 'messages:'])
+})
+
 const event = (seq: number): RunEvent => ({ type: 'statement/started', seq, runId: 'run' as never, at: 0, traceId: 'tr_test_trace_0001', index: 0 })
 const terminalEvent = (seq: number): RunEvent => ({ type: 'run/terminal', seq, runId: 'run' as never, at: 0, traceId: 'tr_test_trace_0001', state: 'completed', leaseDisposition: 'released', resultIds: [], statements: [] })
 

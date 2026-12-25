@@ -71,7 +71,8 @@ for (const file of ['packages/data-center/lib/index.js', 'packages/data-center/l
 // Core budgets live here; each DriverPack declares its own under package.json "dshDataCenter".budgetBytes.
 const budgets = [
   // Client entry budgets: the shell stays tiny; each lazy chunk has its own hard cap.
-  ['packages/data-center/lib/client.js', kib(128), kib(112)],
+  // The shell also mounts the settings page (driver registry, error cards); v3 grew it past the old 112 KiB warning line.
+  ['packages/data-center/lib/client.js', kib(136), kib(120)],
   // v3 result area / transaction bar / settings grew the lazy chunks; the caps leave room for the Client steps.
   ['packages/data-center/lib/client.workbench.js', kib(384), kib(360)],
   ['packages/data-center/lib/client.editor.js', kib(512), kib(480)],

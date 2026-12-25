@@ -319,7 +319,7 @@ npm run verify        # build + typecheck + test + check
 npm run test:e2e:browser   # 真实无头 Chromium/Edge E2E（不计入默认 npm test）
 ```
 
-Client 按入口拆包并各有硬预算：`lib/client.js`（ModuleLoader 外壳，128 KiB）、`client.workbench.js`（384 KiB）、`client.editor.js`（CodeMirror，512 KiB）、`client.i18n-en.js`（128 KiB）；可选块走 dsh 原生包内 chunk 协议按需加载。
+Client 按入口拆包并各有硬预算：`lib/client.js`（ModuleLoader 外壳 + 设置页，136 KiB）、`client.workbench.js`（384 KiB）、`client.editor.js`（CodeMirror，512 KiB）、`client.i18n-en.js`（128 KiB）；可选块走 dsh 原生包内 chunk 协议按需加载。
 
 ### 包边界（检查器强制）
 

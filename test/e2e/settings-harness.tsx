@@ -16,6 +16,7 @@ import { EN_TEXT_A } from '../../packages/data-center/src/client/i18n-text-a.ts'
 import { EN_TEXT_B } from '../../packages/data-center/src/client/i18n-text-b.ts'
 import css from '../../packages/data-center/src/client/workbench.css'
 import type { AiPolicy, PreferencesView, RuntimeLimitsView } from '../../packages/data-center/src/shared/types.ts'
+import type { DriverCatalogView, DriverPackView } from '../../packages/data-center/src/shared/types.ts'
 
 interface RowSnapshot { key: string; label: string; hint: string; shownKey: string; now?: string; cells: string[] }
 interface TableSnapshot { headers: string[]; groups: string[]; rows: RowSnapshot[]; commonHints: string[] }
@@ -27,6 +28,7 @@ interface SettingsHarnessState {
   checks: Record<string, boolean>
   zh?: TableSnapshot
   en?: TableSnapshot
+  driverCalls?: string[]
 }
 
 const state: SettingsHarnessState = { done: false, phase: 'boot', errors: [], checks: {} }
@@ -69,6 +71,29 @@ Object.assign(ranges, {
 })
 for (const key of LIMIT_KEYS) if (ranges[key] === undefined) ranges[key] = { min: 1, max: 1_000, defaultValue: limits[key]! }
 const runtime: RuntimeLimitsView = { limits, ranges, source: 'config' }
+
+// The driver registry section talks to the Host's catalog: one built-in pack, one external pack.
+// Loading appends a pack, unloading removes it; every answer is the whole catalog, as on the Host.
+type Product = DriverPackView['products'][number]
+const builtIn: DriverPackView = { id: 'sqlite', version: '1.0.0', label: 'SQLite', products: [{ manifest: { id: 'sqlite', label: { zh: 'SQLite' } } } as unknown as Product] }
+const external: DriverPackView = { id: 'custom', version: '0.1.0', label: { zh: '自定义驱动' }, products: [{ manifest: { id: 'custom-db', label: { zh: '自定义库' } } } as unknown as Product], source: { kind: 'node-pack', path: 'E:\\packs\\custom' } }
+const loaded: DriverPackView = { ...external, id: 'extra', label: 'Extra', source: { kind: 'node-pack', path: 'E:\\packs\\extra' } }
+let catalog: DriverCatalogView = { apiVersion: 3, packs: [builtIn, external] }
+const driverCalls: string[] = []
+const api = {
+  diagnostics: async () => ({ version: 'test', metrics: { at: 0, openSessions: 0, busySessions: 0, idleSessions: 0, zombieSessions: 0, activeRuns: 0, queuedRuns: 0, resultSources: 0, activeTransactions: 0, taskQueue: 0, generations: [], counters: {} }, config: runtime, drivers: catalog }),
+  listDrivers: async () => catalog,
+  loadExternalDriver: async (req: { readonly path: string }) => {
+    driverCalls.push(`load ${req.path}`)
+    catalog = { apiVersion: 3, packs: [...catalog.packs, loaded] }
+    return catalog
+  },
+  unloadExternalDriver: async (req: { readonly driverId: string }) => {
+    driverCalls.push(`unload ${req.driverId}`)
+    catalog = { apiVersion: 3, packs: catalog.packs.filter((pack) => pack.id !== req.driverId) }
+    return catalog
+  },
+}
 
 const unexpected = (name: string) => async (): Promise<never> => { throw new Error(`unexpected api call: ${name}`) }
 const store = createPreferencesStore({
@@ -127,7 +152,7 @@ async function main(): Promise<void> {
   }
   await ensureEnglishDictionary()
   const root: Root = createRoot(document.getElementById('root')!)
-  root.render(React.createElement('div', { style: { display: 'flex', height: 600 } }, React.createElement(SettingsView, { preferences: store })))
+  root.render(React.createElement('div', { style: { display: 'flex', height: 600 } }, React.createElement(SettingsView, { preferences: store, api })))
   await waitFor(() => document.querySelector('[data-dc-runtime-toggle]') !== null, 10_000, 'settings mount')
   state.phase = 'mounted'
 
@@ -158,6 +183,31 @@ async function main(): Promise<void> {
   state.checks.enReadable = byKey(state.en, 'query.statementTimeoutMs').now === '60 s' && byKey(state.en, 'tasks.artifactTtlMs').now === '1 d'
   state.checks.enHint = byKey(state.en, 'connections.connectTimeoutMs').hint === 'How long opening a database connection may take before it fails with a connect timeout.'
   state.checks.enCommonHints = state.en.commonHints.some((line) => line.startsWith('The longest one SQL statement may run'))
+  state.phase = 'drivers'
+  // 驱动包: the catalog lists built-in and external packs; only external ones can be unloaded.
+  await waitFor(() => document.querySelectorAll('[data-dc-driver-pack]').length === 2, 5_000, 'driver packs listed')
+  state.checks.driverRegistryListed = document.querySelector('[data-dc-driver-unload="custom"]') !== null && document.querySelector('[data-dc-driver-unload="sqlite"]') === null
+    && document.querySelector('[data-dc-driver-pack="custom"]')?.getAttribute('data-dc-driver-external') === ''
+    && (document.querySelector('[data-dc-driver-registry]')?.textContent ?? '').includes('Driver API version 3 · 1 external pack(s)')
+  const typePath = (value: string): void => {
+    const input = document.querySelector<HTMLInputElement>('[data-dc-driver-path]')!
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+  typePath('E:\\packs\\extra')
+  await waitFor(() => document.querySelector<HTMLButtonElement>('[data-dc-driver-load-submit]')?.disabled === false, 2_000, 'load button enabled')
+  document.querySelector<HTMLButtonElement>('[data-dc-driver-load-submit]')!.click()
+  await waitFor(() => document.querySelector('[data-dc-confirm-ok]') !== null, 2_000, 'load confirmation')
+  document.querySelector<HTMLButtonElement>('[data-dc-confirm-ok]')!.click()
+  await waitFor(() => document.querySelectorAll('[data-dc-driver-pack]').length === 3, 5_000, 'pack loaded')
+  state.checks.driverRegistryLoad = driverCalls.includes('load E:\\packs\\extra') && (document.querySelector('[data-dc-driver-notice]')?.textContent ?? '').includes('Loaded driver pack: E:\\packs\\extra')
+    && document.querySelector<HTMLInputElement>('[data-dc-driver-path]')?.value === ''
+  document.querySelector<HTMLButtonElement>('[data-dc-driver-unload="extra"]')!.click()
+  await waitFor(() => document.querySelector('[data-dc-confirm-ok]') !== null, 2_000, 'unload confirmation')
+  document.querySelector<HTMLButtonElement>('[data-dc-confirm-ok]')!.click()
+  await waitFor(() => document.querySelectorAll('[data-dc-driver-pack]').length === 2 && document.querySelector('[data-dc-driver-unload="extra"]') === null, 5_000, 'pack unloaded')
+  state.checks.driverRegistryUnload = driverCalls.includes('unload extra') && document.querySelector('[data-dc-driver-error]') === null
+  state.driverCalls = driverCalls
   state.phase = 'done'
   state.done = true
 }

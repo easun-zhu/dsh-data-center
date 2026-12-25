@@ -123,6 +123,7 @@ const resultTable: ResultViewContribution = {
       const text = resultTabLabel(ctx.statements, ctx.results, item.info.statementIndex, item.info.resultIndex)
       return {
         kind: 'result', key: item.info.resultId, dataKind: empty ? 'messages' : 'data',
+        orderKey: item.info.statementIndex,
         label: <span data-dc-result-kind={empty ? 'messages' : 'data'} data-dc-result-index={item.info.resultIndex} data-dc-statement-index={item.info.statementIndex}>{text}{truncatedWarn(item.info)}</span>,
         closeLabel: t('关闭结果 {index}', { index: item.info.resultIndex + 1 }),
         title: ctx.statements.find((candidate) => candidate.index === item.info.statementIndex)?.sql ?? (multi ? t('语句 {statement}', { statement: item.info.statementIndex + 1 }) : undefined),
@@ -154,7 +155,7 @@ const statusCards: ResultViewContribution = {
   kind: 'status',
   order: 15,
   items: (ctx) => statusFactsOf(factsSource(ctx), ctx.results).map((fact): ResultViewItem => ({
-    kind: 'status', key: String(fact.index), dataKind: 'status',
+    kind: 'status', key: String(fact.index), dataKind: 'status', orderKey: fact.index,
     label: <span data-dc-result-kind="status" data-dc-statement-index={fact.index} className="dc-mono">{fact.commandTag ?? t('语句 {index}', { index: fact.index + 1 })}</span>,
     closeLabel: t('关闭语句 {index} 的结果', { index: fact.index + 1 }),
     title: fact.sql,

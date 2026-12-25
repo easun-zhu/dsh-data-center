@@ -73,6 +73,7 @@ interface SettingsHarnessState {
   phase: string
   errors: string[]
   checks: Record<string, boolean>
+  driverCalls?: string[]
   zh?: { readonly groups: string[]; readonly rows: ReadonlyArray<{ readonly key: string; readonly label: string; readonly hint: string; readonly shownKey: string }> }
   en?: { readonly groups: string[]; readonly rows: ReadonlyArray<{ readonly key: string; readonly label: string; readonly hint: string; readonly shownKey: string }> }
 }
@@ -83,6 +84,15 @@ interface ResultPaneHarnessState {
   errors: string[]
   checks: Record<string, boolean>
   steps: Record<string, { readonly tabs: string[]; readonly selected: string | undefined; readonly planVisible: boolean; readonly planStored: boolean }>
+}
+
+interface PartsHarnessState {
+  done: boolean
+  phase: string
+  errors: string[]
+  checks: Record<string, boolean>
+  txCalls?: string[]
+  beginOptions?: unknown
 }
 
 interface PageState {
@@ -101,6 +111,7 @@ const HARNESS = fileURLToPath(new URL('./browser-harness.tsx', import.meta.url))
 const GRID_HARNESS = fileURLToPath(new URL('./grid-harness.tsx', import.meta.url))
 const SETTINGS_HARNESS = fileURLToPath(new URL('./settings-harness.tsx', import.meta.url))
 const RESULT_PANE_HARNESS = fileURLToPath(new URL('./result-pane-harness.tsx', import.meta.url))
+const PARTS_HARNESS = fileURLToPath(new URL('./workbench-parts-harness.tsx', import.meta.url))
 const SHELL_URL = '/plugins/??dsh-data-center/client.js&rev=e2e-combo'
 
 function findBrowser(): string | undefined {
@@ -328,9 +339,10 @@ test('browser E2E: the settings limits table describes every deployment limit in
     assert.deepEqual(snapshot.errors, [], `page errors: ${snapshot.errors.join(' | ')}`)
     assert.equal(snapshot.phase, 'done')
     assert.ok(requests.includes('/harness.js'))
-    const expected = ['enCommonHints', 'enGroups', 'enHint', 'enReadable', 'enRowsDescribed', 'languageSelectZh', 'tableFitsPanel', 'zhCommonHints', 'zhGroups', 'zhReadable', 'zhRowsDescribed']
+    const expected = ['driverRegistryListed', 'driverRegistryLoad', 'driverRegistryUnload', 'enCommonHints', 'enGroups', 'enHint', 'enReadable', 'enRowsDescribed', 'languageSelectZh', 'tableFitsPanel', 'zhCommonHints', 'zhGroups', 'zhReadable', 'zhRowsDescribed']
     assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every settings check ran')
     for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify({ zh: snapshot.zh?.groups, en: snapshot.en?.groups })}`)
+    assert.deepEqual(snapshot.driverCalls, ['load E:\\packs\\extra', 'unload extra'], 'the registry section drives load and unload through the Host')
     const keys = Object.keys(CONFIG_RANGES)
     assert.equal(snapshot.zh?.rows.length, keys.length, 'every CONFIG_RANGES key gets a row')
     for (const [index, key] of keys.entries()) {
@@ -354,4 +366,19 @@ test('browser E2E: the result pane selects a delivered plan tab and lists output
       'tasksCloseHidesTab', 'tasksTabShowsPanel', 'userPickKept']
     assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every result-pane check ran')
     for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify(snapshot.steps)}`)
+  })
+
+test('browser E2E: the v3 result area shows per-statement result tabs, a command-tag card, summary lines, the overview and structured error cards; the transaction bar drives begin options and savepoints',
+  { skip: SKIP },
+  async () => {
+    assert.ok(existsSync(SHELL), 'run npm run build (or npm run test:e2e:browser) before the browser E2E')
+    const { snapshot } = await runInBrowser<PartsHarnessState>(PARTS_HARNESS, '__dcPartsE2e', () => undefined)
+    assert.deepEqual(snapshot.errors, [], `page errors: ${snapshot.errors.join(' | ')}`)
+    assert.equal(snapshot.phase, 'done')
+    const expected = ['errorCard', 'messageLinkOpensOutput', 'multiResultTabs', 'outputClears', 'secondSetSummaryHasOutParams', 'statementOverview', 'statusCard', 'summaryLine',
+      'txBarAborted', 'txBarBeginOptions', 'txBarBeginOptionsStored', 'txBarOpenFacts', 'txBarSavepoint']
+    assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every workbench-parts check ran')
+    for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}`)
+    assert.deepEqual(snapshot.txCalls, ['savepoint sp1'], 'savepoints go through the transaction API')
+    assert.deepEqual(snapshot.beginOptions, { isolation: 'serializable', readOnly: true }, 'the bar stores the next BEGIN options')
   })

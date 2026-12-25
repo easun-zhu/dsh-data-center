@@ -8,6 +8,8 @@ import type { PreferencesStore } from '../store/preferencesStore.ts'
 import { ConfirmDialog, errorText, ui } from './ui.tsx'
 import { toUiError, type UiError } from '../api.ts'
 import { DIAGNOSTICS_POLL_MS, diagnosticsRows, useDiagnostics, type DiagnosticsApi, type DiagnosticsFeed } from './diagnostics.ts'
+import { useDriverRegistry, type SettingsApi } from './driver-registry.ts'
+import { DriverRegistryPanel } from './DriverRegistryPanel.tsx'
 import { formatClock } from './helpers.ts'
 import { formatLimitMs, formatLimitValue, groupLimits, limitMeta, type LimitMeta } from './limit-labels.ts'
 
@@ -114,7 +116,7 @@ export interface SettingsViewProps {
    * Diagnostics source for the "运行状态（诊断）" section. Pass the same object on every render (as
    * `createDatabaseApi` returns): a new identity restarts the poll. Omitted → section not rendered.
    */
-  readonly api?: DiagnosticsApi
+  readonly api?: DiagnosticsApi & SettingsApi
 }
 
 /** Mounted by the workbench and by the standalone settings entry; both drive the same single preferences writer. */
@@ -130,6 +132,7 @@ export function SettingsView({ preferences, api }: SettingsViewProps): ReactNode
   // Open by default so the section is useful on arrival; collapsing it also stops the poll.
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(true)
   const diagnostics = useDiagnostics(api, diagnosticsOpen)
+  const registry = useDriverRegistry(api)
   const clear = async (): Promise<void> => { setConfirmingClear(false); setHistoryError(undefined); try { await preferences.clearHistory() } catch (cause) { setHistoryError(toUiError(cause)) } }
   if (prefs === undefined || policy === undefined) return <section data-dc-settings="" className="dc-panel dc-muted" style={{ padding: 12 }}>{t('正在读取设置…')}</section>
   const runtime = prefs.runtime
@@ -193,6 +196,7 @@ export function SettingsView({ preferences, api }: SettingsViewProps): ReactNode
         <span>{t('记录我手动运行的 SQL')}</span>
       </label>
       <div><button type="button" className="dc-btn dc-btn-danger" onClick={() => setConfirmingClear(true)} data-dc-settings-history-clear="">{t('清空历史')}</button></div>
+      <DriverRegistryPanel registry={registry} />
       <h4 className="dc-header" style={{ paddingLeft: 0, paddingTop: 10 }} data-dc-settings-runtime="">{t('运行限制（部署配置）')}</h4>
       <p className="dc-muted" style={{ margin: 0 }}>{t('这些上限来自插件的部署配置，保存在 DSH profile 的 cordis.patch.yml；保存后在下一次操作边界生效，不打断已经开始的语句。工作台偏好只能在这个范围内调低。')}</p>
       {COMMON_LIMITS.map((key) => {

@@ -20,6 +20,11 @@ export interface ResultViewItem {
   /** DOM marker for tests and styles (`data` / `messages` / `plan`). */
   readonly dataKind: string
   readonly warn?: boolean
+  /**
+   * Statement position the item belongs to: items of different contributions are interleaved by it
+   * (result sets and command-tag cards appear in statement order); absent keeps registry order.
+   */
+  readonly orderKey?: number
 }
 
 export interface ResultViewActions {
@@ -97,5 +102,11 @@ export function parseResultViewId(registry: ResultViewRegistry, id: string): { r
 export function collectResultItems(registry: ResultViewRegistry, ctx: ResultViewContext): readonly ResultViewItem[] {
   const out: ResultViewItem[] = []
   for (const contribution of registry.list()) out.push(...contribution.items(ctx))
-  return out
+  // Items that name a statement are ordered by it (stable, so sets of one statement keep registry
+  // order and items without a statement — plans, the overview — stay after them).
+  return out.sort((left, right) => {
+    const a = left.orderKey ?? Number.POSITIVE_INFINITY
+    const b = right.orderKey ?? Number.POSITIVE_INFINITY
+    return a === b ? 0 : a - b
+  })
 }
