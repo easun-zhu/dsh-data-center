@@ -57,7 +57,7 @@ function harness(options: { snapshot?: TargetSnapshot } = {}) {
     connect: async () => true,
     snapshotOf: () => options.snapshot,
     results,
-    transactions: { ensureManualTransaction: async () => undefined },
+    transactions: { ensureManualTransaction: async () => undefined, beginOptionsFor: () => undefined },
     runOptions: () => ({}),
     ui: { notify: (message: string) => { notices.push(message) }, dismissNotice: () => undefined, setOverlay: () => undefined },
   })
@@ -163,7 +163,7 @@ function resyncHarness(parts: {
     connect: async () => true,
     snapshotOf: () => undefined,
     results,
-    transactions: { ensureManualTransaction: async () => undefined },
+    transactions: { ensureManualTransaction: async () => undefined, beginOptionsFor: () => undefined },
     runOptions: () => ({}),
     ui: { notify: () => undefined, dismissNotice: () => undefined, setOverlay: () => undefined },
   })
@@ -259,7 +259,7 @@ test('a MySQL target with no database is refused before startRun instead of reac
     connect: async () => true,
     snapshotOf: () => undefined,
     results,
-    transactions: { ensureManualTransaction: async () => undefined } as never,
+    transactions: { ensureManualTransaction: async () => undefined, beginOptionsFor: () => undefined } as never,
     runOptions: () => ({}),
     ui: { notify: () => undefined, dismissNotice: () => undefined, setOverlay: () => undefined },
   })

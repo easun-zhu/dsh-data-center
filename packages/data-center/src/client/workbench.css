@@ -863,3 +863,14 @@ select.dc-input:focus-visible,
 [data-dc-output-entry][data-dc-output-level='warning'] > span:nth-child(2) {
   font-weight: 600;
 }
+
+/* JSON cells keep the server's text; the muted tint tells them apart from plain text (double-click opens the tree). */
+.dc-grid-td-json {
+  color: var(--dsw-alias-label-secondary);
+}
+
+/* The scissors mark a value the driver cut at the single-value limit; its title says how long the original was. */
+.dc-grid-cut {
+  margin-left: 4px;
+  cursor: help;
+}

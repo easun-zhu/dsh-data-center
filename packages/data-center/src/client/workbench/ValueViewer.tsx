@@ -4,6 +4,7 @@ import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire
 import { t } from '../i18n.ts'
 import { Modal, copyText, cx } from './ui.tsx'
 import { buildJsonTree, clipForView, copyPayload, hexDump, initialMode, prettyJson, previewValue, type JsonNode, type ValueMode } from './value-format.ts'
+import { truncatedNotice } from './cell-display.ts'
 
 const HEX_ROWS_SHOWN = 512
 function modeLabel(mode: ValueMode): string {
@@ -71,6 +72,7 @@ export function ValueViewer({ column, value, rowIndex, onClose }: { readonly col
           <span className="dc-muted">{column.logicalType} / {column.nativeType} · {t('第 {row} 行', { row: rowIndex + 1 })}</span>
           <span className="dc-muted" data-dc-value-size="">{value.kind === 'bytes' ? t('{count} 字节', { count: preview.bytes.length }) : t('{count} 字符', { count: preview.text.length })}</span>
           {value.kind === 'null' && <span className="dc-muted">NULL</span>}
+          {truncatedNotice(value) !== undefined && <span className="dc-warn" data-dc-value-truncated="">{truncatedNotice(value)}</span>}
           <span style={{ flex: 1 }} />
           <div role="radiogroup" aria-label={t('查看模式')} style={{ display: 'flex', gap: 2 }}>
             {availableModes.map((candidate) => (

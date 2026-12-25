@@ -14,6 +14,7 @@ import { computePinLayout, gridViewCache, ROW_NUMBER_WIDTH, type FilterRule, typ
 import { bindGridMenu, gridCellTarget, gridColumnTarget, gridRowTarget } from './context-menu.ts'
 import { copyTextOf, toInsert } from './copy-format.ts'
 import { ValueViewer } from './ValueViewer.tsx'
+import { cellDisplay, columnTitle, truncatedNotice } from './cell-display.ts'
 
 type FilterOperator = 'contains' | 'notContains' | 'equals' | 'notEquals' | 'startsWith' | 'endsWith' | 'isEmpty' | 'notEmpty' | 'eq' | 'ne' | 'lt' | 'le' | 'gt' | 'ge'
 type GridSortKey = SortKey
@@ -406,7 +407,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
                   return (
                     <th key={`${column.name}-${column.index}`} {...columnTrigger} className={cx('dc-grid-th', frozen && 'dc-grid-pinned', frozen && column.name === pin.boundary && 'dc-grid-pin-edge')} role="columnheader" aria-colindex={visibleIndex + 2} scope="col" data-dc-column={column.name} aria-sort={direction === 'asc' ? 'ascending' : direction === 'desc' ? 'descending' : 'none'} data-dc-sort={direction}
                       style={frozen ? { left: pin.leftOf.get(column.name) } : undefined}
-                      title={t('{name}\n{native} / {logical}{flags}\n点击排序；Shift+点击追加排序；右键打开列菜单；拖动右边缘调列宽，双击自适应', { name: column.name, native: column.nativeType, logical: column.logicalType, flags: `${column.nullable ? ` · ${t('可空')}` : ''}${column.editable ? ` · ${t('可编辑')}` : ''}${column.generated ? ` · ${t('生成列')}` : ''}${column.identity ? ` · ${t('标识列')}` : ''}` }) + (frozen ? `\n${t('已固定：横向滚动时不动；列头右键可取消')}` : '')}
+                      title={columnTitle(column, `${column.nullable ? ` · ${t('可空')}` : ''}${column.editable ? ` · ${t('可编辑')}` : ''}${column.generated ? ` · ${t('生成列')}` : ''}${column.identity ? ` · ${t('标识列')}` : ''}`, t('点击排序；Shift+点击追加排序；右键打开列菜单；拖动右边缘调列宽，双击自适应')) + (frozen ? `\n${t('已固定：横向滚动时不动；列头右键可取消')}` : '')}
                       onClick={(event) => { if (swallowedClick.current) { swallowedClick.current = false; return } toggleSort(column.name, event.shiftKey) }}>
                       <span className="dc-grid-sort" aria-hidden="true">{direction === 'asc' ? '▲' : direction === 'desc' ? '▼' : ''}{position >= 1 ? position + 1 : ''}</span>{column.name}<span className="dc-grid-muted" style={{ marginLeft: 6 }}>{column.nativeType}</span>
                       <span className="dc-grid-resizer" title={t('拖动调整列宽；双击自适应')} aria-hidden="true" data-dc-resizer={column.name}
@@ -430,17 +431,19 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
                       <th onKeyDown={rowTrigger.onKeyDown} className={cx('dc-grid-th dc-grid-muted', pin.boundary !== undefined && 'dc-grid-pinned')} role="rowheader" scope="row" data-dc-grid-col={0}
                         tabIndex={gridFocus.row === rowIndex && gridFocus.col === 0 ? 0 : -1} onFocus={() => setGridFocus({ row: rowIndex, col: 0 })}
                         style={pin.boundary === undefined ? { position: 'static' } : { left: 0 }}>{rowIndex + 1}</th>
-                      {gridColumns.map((column, visibleIndex) => { const cell = row[column.index] ?? { kind: 'null' as const }; const text = textOf(cell)
+                      {gridColumns.map((column, visibleIndex) => { const cell = row[column.index] ?? { kind: 'null' as const }; const display = cellDisplay(cell)
                         const cellTrigger = contextMenu.getTriggerProps(gridCellTarget(tabKey, rowIndex, column.name), {
                           onContextMenu: (event) => { event.stopPropagation() },
                           onKeyDown: (event) => cellKeyDown(event, rowIndex, visibleIndex + 1, cell, column),
                         })
                         const frozen = pin.frozen.has(column.name)
                         const numericAlign = cell.kind === 'number' || cell.kind === 'int64' || cell.kind === 'decimal'
-                        return <td key={column.index} {...cellTrigger} className={cx('dc-grid-td', frozen && 'dc-grid-pinned', frozen && column.name === pin.boundary && 'dc-grid-pin-edge')} role="gridcell" title={text} data-dc-null={cell.kind === 'null' ? '' : undefined} data-dc-column={column.name}
+                        const cut = display.truncated ? truncatedNotice(cell) : undefined
+                        return <td key={column.index} {...cellTrigger} className={cx('dc-grid-td', frozen && 'dc-grid-pinned', frozen && column.name === pin.boundary && 'dc-grid-pin-edge', cell.kind === 'json' && 'dc-grid-td-json')} role="gridcell" title={display.title} data-dc-null={cell.kind === 'null' ? '' : undefined} data-dc-column={column.name}
+                          data-dc-cell-kind={cell.kind} data-dc-truncated={display.truncated ? '' : undefined} data-dc-clipped={display.clipped ? '' : undefined}
                           data-dc-grid-col={visibleIndex + 1} tabIndex={gridFocus.row === rowIndex && gridFocus.col === visibleIndex + 1 ? 0 : -1} onFocus={() => setGridFocus({ row: rowIndex, col: visibleIndex + 1 })}
                           onDoubleClick={() => setViewing({ column, value: cell, row: rowIndex })}
-                          style={{ ...(numericAlign ? { textAlign: 'right' } : {}), ...(frozen ? { left: pin.leftOf.get(column.name) } : {}) }}>{text}</td>
+                          style={{ ...(numericAlign ? { textAlign: 'right' } : {}), ...(frozen ? { left: pin.leftOf.get(column.name) } : {}) }}>{display.text}{cut !== undefined && <span className="dc-warn dc-grid-cut" data-dc-truncation-mark="" title={cut}>✂</span>}</td>
                       })}
                     </tr>
                   )

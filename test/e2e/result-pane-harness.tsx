@@ -64,7 +64,7 @@ const runs = createRunStore({
   connect: async () => false,
   snapshotOf: () => undefined,
   results: { register: () => undefined, loadRun: unused, releaseRun: () => undefined },
-  transactions: { ensureManualTransaction: unused },
+  transactions: { ensureManualTransaction: unused, beginOptionsFor: () => undefined },
   runOptions: () => ({}),
   ui,
 })

@@ -72,9 +72,10 @@ for (const file of ['packages/data-center/lib/index.js', 'packages/data-center/l
 const budgets = [
   // Client entry budgets: the shell stays tiny; each lazy chunk has its own hard cap.
   ['packages/data-center/lib/client.js', kib(128), kib(112)],
-  ['packages/data-center/lib/client.workbench.js', kib(340), kib(320)],
+  // v3 result area / transaction bar / settings grew the lazy chunks; the caps leave room for the Client steps.
+  ['packages/data-center/lib/client.workbench.js', kib(384), kib(360)],
   ['packages/data-center/lib/client.editor.js', kib(512), kib(480)],
-  ['packages/data-center/lib/client.i18n-en.js', kib(96), kib(88)],
+  ['packages/data-center/lib/client.i18n-en.js', kib(128), kib(120)],
   ['packages/data-center/lib/index.js', kib(3_200), kib(3_000)],
   ['packages/data-center/lib/tools.js', kib(160), kib(128)],
 ]

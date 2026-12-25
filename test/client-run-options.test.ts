@@ -40,7 +40,7 @@ function harness(options?: { readonly storage?: StopOnErrorStorage; readonly run
     connect: async () => true,
     snapshotOf: () => undefined,
     results: { register: () => undefined, loadRun: async () => ({}), releaseRun: () => undefined } as never,
-    transactions: { ensureManualTransaction: async () => undefined },
+    transactions: { ensureManualTransaction: async () => undefined, beginOptionsFor: () => undefined },
     runOptions: options?.runOptions ?? (() => ({})),
     ...(options?.storage === undefined ? {} : { stopOnErrorStorage: options.storage }),
     ui: { notify: () => undefined, dismissNotice: () => undefined, setOverlay: () => undefined },

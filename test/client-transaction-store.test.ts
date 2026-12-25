@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseClientError } from '../packages/data-center/src/client/generated-api.ts'
-import { createTransactionStore } from '../packages/data-center/src/client/store/transactionStore.ts'
+import { createTransactionStore, isolationLabel, transactionLimitsOf } from '../packages/data-center/src/client/store/transactionStore.ts'
 import type { TransactionEvent, TransactionView } from '../packages/data-center/src/shared/types.ts'
 
 const txEvent = (seq: number): TransactionEvent => ({
@@ -199,4 +199,71 @@ test('ensureManualTransaction forwards isolation and read-only to beginTransacti
   assert.equal(opened?.readOnly, true)
   assert.equal(await store.ensureManualTransaction('t1', target, 'tab.sql'), opened, 'an open transaction is reused')
   assert.equal(calls.length, 1)
+})
+
+test('per-tab begin options are remembered for the next manual BEGIN and dropped with the tab', () => {
+  const api = { beginTransaction: unused, savepointTransaction: unused, commitTransaction: unused, rollbackTransaction: unused, listTransactions: async () => [], watchTransactions: unused }
+  const store = createTransactionStore({ api: api as never, ui: { notify: () => undefined }, onError: () => undefined })
+  assert.equal(store.beginOptionsFor('t1'), undefined)
+  store.setBeginOptions('t1', { isolation: 'serializable' })
+  store.setBeginOptions('t1', { readOnly: true })
+  assert.deepEqual(store.beginOptionsFor('t1'), { isolation: 'serializable', readOnly: true }, 'each patch only replaces the field it names')
+  store.setBeginOptions('t1', { isolation: undefined })
+  assert.deepEqual(store.beginOptionsFor('t1'), { readOnly: true })
+  const before = store.store.get()
+  store.setBeginOptions('t1', { readOnly: true })
+  assert.equal(store.store.get(), before, 'an unchanged option does not notify')
+  store.setBeginOptions('t1', { readOnly: undefined })
+  assert.equal(store.beginOptionsFor('t1'), undefined, 'cleared fields mean "server default" again')
+  store.setBeginOptions('t1', { isolation: 'snapshot' })
+  store.forgetTab('t1')
+  assert.equal(store.beginOptionsFor('t1'), undefined)
+})
+
+test('transaction limits are read from the supported feature only, and isolation levels have labels', () => {
+  assert.equal(transactionLimitsOf(undefined), undefined)
+  assert.equal(transactionLimitsOf({ state: 'unavailable', reason: 'unsupported' }), undefined)
+  assert.equal(transactionLimitsOf({ state: 'supported' }), undefined, 'no limits declared')
+  assert.equal(transactionLimitsOf({ state: 'supported', limits: { isolations: ['read-committed'], savepoints: 'yes', readOnlyBegin: false } }), undefined, 'a malformed shape is ignored')
+  assert.deepEqual(
+    transactionLimitsOf({ state: 'supported', limits: { isolations: ['read-committed', 'repeatable-read', 'bogus'], savepoints: true, readOnlyBegin: true } }),
+    { isolations: ['read-committed', 'repeatable-read'], savepoints: true, readOnlyBegin: true },
+  )
+  assert.equal(isolationLabel('read-committed'), '读已提交')
+  assert.equal(isolationLabel('serializable'), '串行化')
+  assert.equal(isolationLabel('custom-level'), 'custom-level')
+})
+
+test('the transaction journal announces an aborted block once and every implicit commit', async () => {
+  const controller = new AbortController()
+  const notifications: string[] = []
+  let arrived!: () => void
+  const delivered = new Promise<void>((resolve) => { arrived = resolve })
+  const aborted = (seq: number, flag: boolean): TransactionEvent => ({ ...txEvent(seq), action: 'aborted', aborted: flag })
+  const api = {
+    beginTransaction: unused, savepointTransaction: unused, commitTransaction: unused, rollbackTransaction: unused,
+    listTransactions: async () => [],
+    watchTransactions: (_afterSeq: number, signal: AbortSignal) => (async function* (): AsyncGenerator<TransactionEvent> {
+      yield aborted(1, true)
+      yield { ...txEvent(2), action: 'savepoint', savepoint: 'sp1' }
+      yield aborted(3, true)
+      yield { ...txEvent(4), action: 'implicit-commit' }
+      yield { ...txEvent(5), action: 'implicit-commit' }
+      arrived()
+      await new Promise<void>((resolve) => { if (signal.aborted) resolve(); else signal.addEventListener('abort', () => { resolve() }, { once: true }) })
+    })(),
+  }
+  const store = createTransactionStore({ api: api as never, ui: { notify: (message: string) => { notifications.push(message) } }, onError: () => undefined })
+  const watching = store.watch(controller.signal)
+  try {
+    await within(delivered, 2_000, controller, 'the journal events')
+    assert.deepEqual(notifications, [
+      '事务中有语句失败：事务已中止，后续语句会被拒绝，提交将实际回滚。',
+      '这条语句隐式提交了事务（例如 DDL）；事务已结束，下一条语句在事务外运行。',
+      '这条语句隐式提交了事务（例如 DDL）；事务已结束，下一条语句在事务外运行。',
+    ])
+  } finally {
+    controller.abort()
+    await watching
+  }
 })

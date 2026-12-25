@@ -63,7 +63,7 @@ export interface RunStoreDependencies {
   readonly connect: (connectionId: string, expectedRevision?: number) => Promise<boolean>
   readonly snapshotOf: (target: TargetRequest | undefined) => TargetSnapshot | undefined
   readonly results: Pick<ResultStore, 'register' | 'loadRun' | 'releaseRun'>
-  readonly transactions: Pick<TransactionStore, 'ensureManualTransaction'>
+  readonly transactions: Pick<TransactionStore, 'ensureManualTransaction' | 'beginOptionsFor'>
   readonly runOptions: () => RunOptions
   /** Override the local-storage backed run-option store (tests / hosts without DOM storage). */
   readonly stopOnErrorStorage?: StopOnErrorStorage
@@ -299,7 +299,7 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
       const previous = state.get().runs[tabId]
       if (previous !== undefined) deps.results.releaseRun(previous.runId)
       try {
-        const transaction = await deps.transactions.ensureManualTransaction(tabId, target, tab.title)
+        const transaction = await deps.transactions.ensureManualTransaction(tabId, target, tab.title, deps.transactions.beginOptionsFor(tabId))
         const options = deps.runOptions()
         const stopOnError = options.stopOnError ?? state.get().stopOnError
         const started = await deps.api.startRun({

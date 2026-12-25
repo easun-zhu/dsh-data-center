@@ -1,10 +1,14 @@
 /**
  * Managed transactions: the Host's list (sequence-guarded reload, so a late poll never overrides a
- * newer commit result), per-tab manual-commit mode and commit / rollback. Failures are reported on
- * the owning tab through `onError` (the run store owns per-tab errors) and the list is re-read after
- * every settle so the UI never keeps a transaction the Host already disposed.
+ * newer commit result), per-tab manual-commit mode with the options the next BEGIN of that tab
+ * uses (isolation level, read-only), commit / rollback and savepoints. Failures are reported on
+ * the owning tab through `onError` (the run store owns per-tab errors) and the list is re-read
+ * after every settle so the UI never keeps a transaction the Host already disposed. The Host's
+ * journal is followed for the changes a user must notice: an aborted transaction block and a
+ * statement that committed implicitly (DDL) and thereby ended the transaction.
  */
 import type { IsolationLevel, TargetRequest, TransactionView } from '../../shared/types.ts'
+import type { FeatureState } from '@dsh-data-center/driver-sdk/wire'
 import { toUiError, type UiError } from '../api.ts'
 import type { DatabaseApi } from '../generated-api.ts'
 import { t } from '../i18n.ts'
@@ -15,6 +19,8 @@ export interface TransactionState {
   readonly transactions: readonly TransactionView[]
   /** Tabs in manual-commit mode: the next run opens a managed transaction. */
   readonly manualTabs: Readonly<Record<string, boolean>>
+  /** Per tab: the isolation level / read-only request the next BEGIN of that tab sends (manual mode). */
+  readonly beginOptions: Readonly<Record<string, TransactionBeginOptions>>
 }
 
 export interface TransactionStoreDependencies {
@@ -67,6 +73,9 @@ export interface TransactionStore {
   activeForTab(tabId: string): TransactionView | undefined
   isManual(tabId: string): boolean
   toggleManual(tabId: string): void
+  /** Remembers how the tab's next manual transaction is opened; only the fields present are changed, `undefined` values mean "server default". */
+  setBeginOptions(tabId: string, options: TransactionBeginOptions): void
+  beginOptionsFor(tabId: string): TransactionBeginOptions | undefined
   /** In manual mode without an active transaction, opens one for the tab before a run; `options` asks for an isolation level / read-only begin. */
   ensureManualTransaction(tabId: string, target: TargetRequest, title: string, options?: TransactionBeginOptions): Promise<TransactionView | undefined>
   commit(tabId: string): Promise<boolean>
@@ -86,8 +95,29 @@ export function selectActiveForTab(transactions: readonly TransactionView[], tab
   return transactions.find((candidate) => candidate.owner.kind === 'tab' && candidate.owner.id === tabId && candidate.state === 'active')
 }
 
+/** `limits` of a supported `transaction.managed` feature, or `undefined` when the driver declared none (or nothing usable). */
+export interface TransactionLimits { readonly isolations: readonly IsolationLevel[]; readonly savepoints: boolean; readonly readOnlyBegin: boolean }
+const ISOLATIONS: readonly string[] = ['read-uncommitted', 'read-committed', 'repeatable-read', 'serializable', 'snapshot']
+export function transactionLimitsOf(feature: FeatureState | undefined): TransactionLimits | undefined {
+  if (feature === undefined || feature.state !== 'supported' || feature.limits === null || typeof feature.limits !== 'object' || Array.isArray(feature.limits)) return undefined
+  const limits = feature.limits as { isolations?: unknown; savepoints?: unknown; readOnlyBegin?: unknown }
+  if (!Array.isArray(limits.isolations) || typeof limits.savepoints !== 'boolean' || typeof limits.readOnlyBegin !== 'boolean') return undefined
+  return { isolations: limits.isolations.filter((level): level is IsolationLevel => typeof level === 'string' && ISOLATIONS.includes(level)), savepoints: limits.savepoints, readOnlyBegin: limits.readOnlyBegin }
+}
+
+export function isolationLabel(level: IsolationLevel | string): string {
+  switch (level) {
+    case 'read-uncommitted': return t('读未提交')
+    case 'read-committed': return t('读已提交')
+    case 'repeatable-read': return t('可重复读')
+    case 'serializable': return t('串行化')
+    case 'snapshot': return t('快照')
+    default: return level
+  }
+}
+
 export function createTransactionStore(deps: TransactionStoreDependencies): TransactionStore {
-  const state = createStateStore<TransactionState>({ transactions: [], manualTabs: {} })
+  const state = createStateStore<TransactionState>({ transactions: [], manualTabs: {}, beginOptions: {} })
   const sequence = new Sequence()
   const activeForTab = (tabId: string): TransactionView | undefined => selectActiveForTab(state.get().transactions, tabId)
   const upsert = (transaction: TransactionView): void => {
@@ -139,6 +169,22 @@ export function createTransactionStore(deps: TransactionStoreDependencies): Tran
     reload,
     activeForTab,
     isManual: (tabId) => state.get().manualTabs[tabId] === true,
+    setBeginOptions: (tabId, options) => {
+      state.update((current) => {
+        const existing = current.beginOptions[tabId]
+        // A field the caller names is set (to `undefined` = server default); an unnamed one is kept.
+        const isolation = 'isolation' in options ? options.isolation : existing?.isolation
+        const readOnly = 'readOnly' in options ? options.readOnly : existing?.readOnly
+        const next: TransactionBeginOptions = { ...(isolation === undefined ? {} : { isolation }), ...(readOnly === undefined ? {} : { readOnly }) }
+        if (existing !== undefined && existing.isolation === next.isolation && existing.readOnly === next.readOnly) return current
+        if (existing === undefined && next.isolation === undefined && next.readOnly === undefined) return current
+        return { ...current, beginOptions: { ...current.beginOptions, [tabId]: next } }
+      })
+    },
+    beginOptionsFor: (tabId) => {
+      const options = state.get().beginOptions[tabId]
+      return options === undefined || (options.isolation === undefined && options.readOnly === undefined) ? undefined : options
+    },
     toggleManual: (tabId) => {
       if (activeForTab(tabId) !== undefined) { deps.ui.notify(t('当前标签有未结束的事务，请先提交或回滚。'), { sticky: true }); return }
       const manual = !state.get().manualTabs[tabId]
@@ -162,13 +208,24 @@ export function createTransactionStore(deps: TransactionStoreDependencies): Tran
     rollback: (tabId) => settle(tabId, (transactionId) => deps.api.rollbackTransaction({ transactionId }), t('事务已回滚。')),
     savepoint: (tabId, name) => savepointCommand(tabId, name, 'savepoint'),
     rollbackTo: (tabId, name) => savepointCommand(tabId, name, 'rollbackTo'),
-    forgetTab: (tabId) => { state.update((current) => ({ ...current, manualTabs: withoutKey(current.manualTabs, tabId) })) },
+    forgetTab: (tabId) => { state.update((current) => ({ ...current, manualTabs: withoutKey(current.manualTabs, tabId), beginOptions: withoutKey(current.beginOptions, tabId) })) },
     watch: async (signal) => {
       let cursor = 0
+      const abortedSeen = new Set<string>()
       while (!signal.aborted) {
         try {
           for await (const event of deps.api.watchTransactions(cursor, signal)) {
             cursor = event.seq
+            // Server facts a user must see at once: a failed statement aborted the block (only
+            // ROLLBACK from here), or a statement committed implicitly and ended the transaction.
+            if (event.action === 'aborted' && event.aborted === true && !abortedSeen.has(event.transactionId)) {
+              abortedSeen.add(event.transactionId)
+              deps.ui.notify(t('事务中有语句失败：事务已中止，后续语句会被拒绝，提交将实际回滚。'), { sticky: true })
+            }
+            if (event.action === 'implicit-commit') {
+              abortedSeen.delete(event.transactionId)
+              deps.ui.notify(t('这条语句隐式提交了事务（例如 DDL）；事务已结束，下一条语句在事务外运行。'))
+            }
             // The event says a transaction changed; the list RPC is the authoritative view.
             await reload()
           }

@@ -11,7 +11,7 @@ import { FEATURE_SLICES } from '../../shared/features.ts'
 import type { WorkbenchStores } from '../store/workbenchStores.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { selectActiveDetail, selectActiveSqlTab } from '../store/editorStore.ts'
-import { selectActiveForTab } from '../store/transactionStore.ts'
+import { isolationLabel, selectActiveForTab } from '../store/transactionStore.ts'
 import { aiSessionLayoutKey } from '../store/preferencesStore.ts'
 import { useWorkbench } from './bridge.ts'
 import { useNamespaces, useTargetSnapshot } from './catalog-hooks.ts'
@@ -20,6 +20,7 @@ import { executeDisabledReason, targetBinding, targetProblemText } from './targe
 import { formatSqlText } from './sql.ts'
 import { isRunLive } from './view-model.ts'
 import { EnvTag, cx, errorText } from './ui.tsx'
+import { TransactionBar } from './TransactionBar.tsx'
 
 const button = { flex: 'none', whiteSpace: 'nowrap' } as const
 const picker = { flex: 'none' } as const
@@ -97,8 +98,20 @@ export function Toolbar(): ReactNode {
   const linkState = sessionError !== undefined ? 'error' : connectingNow ? 'connecting' : session !== undefined && snapshotError !== undefined ? 'error' : session !== undefined ? 'connected' : 'disconnected'
   const aiBound = aiSession !== undefined && aiSession !== ''
   const txSegment = transaction !== undefined
-    ? t('事务中 · {namespace} · {count} 条语句', { namespace: transaction.target.namespace.join('.') || currentNamespace || t('默认'), count: transaction.statementCount }) + (transaction.busy ? ' · busy' : '')
+    ? t('事务中 · {namespace} · {count} 条语句', { namespace: transaction.target.namespace.join('.') || currentNamespace || t('默认'), count: transaction.statementCount })
+      + (transaction.isolation === undefined ? '' : ` · ${isolationLabel(transaction.isolation)}`) + (transaction.readOnly === true ? ` · ${t('只读')}` : '')
+      + (transaction.savepoints.length === 0 ? '' : ` · ${t('保存点 {count}', { count: transaction.savepoints.length })}`) + (transaction.busy ? ' · busy' : '')
     : manual ? t('手动：下一次运行时开启事务') : null
+  // A commit of an aborted block is really a rollback on the server; the user decides with that fact in hand.
+  const commitOrConfirm = async (): Promise<void> => {
+    if (tabId === undefined) return
+    if (transaction?.aborted !== true) { void transactions.commit(tabId); return }
+    const accepted = await stores.ui.confirm({
+      title: t('事务已中止'), confirmLabel: t('仍要提交（服务器将回滚）'), cancelLabel: t('取消'), danger: true,
+      lines: [t('本事务有语句失败，提交实际会回滚。'), t('服务器会以 ROLLBACK 结束这个事务；想保留之前成功的语句，请先回滚到保存点（如果建立过）。')],
+    })
+    if (accepted) void transactions.commit(tabId)
+  }
 
   const pickConnection = (id: string): void => {
     // v2 target rule: this selector is the working connection for new tabs only. Existing tabs keep
@@ -170,12 +183,14 @@ export function Toolbar(): ReactNode {
           <>
             <span className="dc-divider" aria-hidden="true" />
             <button type="button" className="dc-btn" style={button} onClick={() => transactions.toggleManual(tabId!)} disabled={txBusy || txUnsupported !== undefined} title={txUnsupported ?? t('切换这个 SQL 标签的提交模式。自动提交：每次运行结束即释放。手动：下一次运行开启事务，提交 / 回滚结束。')} aria-pressed={manual} data-dc-auto-commit={manual ? 'manual' : 'auto'}>{manual ? t('手动提交') : t('自动提交')}</button>
-            <button type="button" className="dc-btn" style={button} onClick={() => { void transactions.commit(tabId!) }} disabled={transaction === undefined || txBusy} title={t('提交这个标签的事务并释放连接')} data-dc-tx-commit="">{t('提交')}</button>
+            <button type="button" className="dc-btn" style={button} onClick={() => { void commitOrConfirm() }} disabled={transaction === undefined || txBusy}
+              title={transaction?.aborted === true ? t('本事务有语句失败：提交实际会回滚（会先确认）') : t('提交这个标签的事务并释放连接')} data-dc-tx-commit="">{t('提交')}</button>
             <button type="button" className="dc-btn" style={button} onClick={() => { void transactions.rollback(tabId!) }} disabled={transaction === undefined || txBusy} title={t('回滚这个标签的事务')} data-dc-tx-rollback="">{t('回滚')}</button>
           </>
         )}
-        {txSegment !== null && <span className={cx(transaction === undefined && 'dc-muted')} style={{ marginLeft: 'auto', ...(transaction !== undefined ? { color: 'var(--dsw-alias-label-primary)', fontWeight: 500 } : {}) }} data-dc-tx-state={transaction === undefined ? 'none' : 'active'} data-dc-tx-statements={transaction?.statementCount ?? 0}>{txSegment}</span>}
+        {txSegment !== null && <span className={cx(transaction === undefined && 'dc-muted', transaction?.aborted === true && 'dc-error')} style={{ marginLeft: 'auto', ...(transaction !== undefined && transaction.aborted !== true ? { color: 'var(--dsw-alias-label-primary)', fontWeight: 500 } : {}) }} data-dc-tx-state={transaction === undefined ? 'none' : 'active'} data-dc-tx-statements={transaction?.statementCount ?? 0} data-dc-tx-aborted={transaction?.aborted === true ? '' : undefined}>{txSegment}</span>}
       </div>
+      {tabId !== undefined && <TransactionBar tabId={tabId} />}
     </div>
   )
 }

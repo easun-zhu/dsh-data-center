@@ -76,11 +76,12 @@ test('run store: a completed statement emits its server messages; a statement wi
     resultPage: async () => { throw new Error('unused') }, fetchMore: async () => { throw new Error('unused') }, releaseResult: async () => undefined, releaseRunResults: async () => undefined,
   }
   const results = createResultStore({ api: api as never, fetchSize: () => undefined })
+  const begun: unknown[] = []
   const runs = createRunStore({
     api: api as never, results,
     editor: { tabOf: () => tab, selectionOf: () => ({ from: 0, to: 0 }), openSqlInTab: () => tab.id },
     drivers: () => EMPTY_DRIVERS, connections: () => [connection], connect: async () => true, snapshotOf: () => undefined,
-    transactions: { ensureManualTransaction: async () => undefined }, runOptions: () => ({}),
+    transactions: { ensureManualTransaction: async (...args: unknown[]) => { begun.push(args); return undefined }, beginOptionsFor: () => ({ isolation: 'serializable', readOnly: true }) }, runOptions: () => ({}),
     ui: { notify: () => undefined, dismissNotice: () => undefined, setOverlay: () => undefined },
   })
   const emitted: { runId: string; statementIndex: number; diagnostics: readonly unknown[] }[] = []
@@ -89,6 +90,7 @@ test('run store: a completed statement emits its server messages; a statement wi
   await settle()
   assert.equal(runs.runOf(tab.id)?.state, 'completed')
   assert.deepEqual(emitted, [{ runId: 'run-1', statementIndex: 0, diagnostics: [notice('row truncated', 'warning')] }])
+  assert.deepEqual(begun, [[tab.id, tab.targetRef, tab.title, { isolation: 'serializable', readOnly: true }]], 'the tab\'s begin options reach the manual BEGIN')
 })
 
 test('result store: a continuation page emits the messages raised while fetching; a page of a replaced run emits nothing', async () => {
