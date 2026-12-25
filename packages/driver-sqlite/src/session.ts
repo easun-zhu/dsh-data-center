@@ -1,20 +1,17 @@
 /** Host-side SQLite DriverSession: one child-process runner, true cancel, cursor and facets. */
 import type {
-  ContinuationFacet, ContinueRequest, DialectRuntime, DriverSession, DriverSessionFacets, EditFacet, ExecuteRequest, ProbeResult,
-  RowsChunk, StatementOutcome, TransactionBeginOptions, TransactionFacet, TransactionStatus, ValueCodec,
+  ContinuationFacet, ContinueRequest, DialectRuntime, DriverSession, DriverSessionFacets, EditFacet, ExecuteRequest, IsolationLevel,
+  ProbeResult, RowsChunk, StatementOutcome, TransactionBeginOptions, TransactionFacet, TransactionStatus, ValueCodec,
 } from '@dsh-data-center/driver-sdk/runtime'
-import type { CellValue, ColumnMetadata, ResultSet } from '@dsh-data-center/driver-sdk/wire'
-import { deriveFeatureStates, isDriverError, leadingKeyword } from '@dsh-data-center/driver-sdk/runtime'
-import type {
-  EncodedParam, RunnerColumn, RunnerExecuteReply, RunnerFetchReply, RunnerInTransactionReply, RunnerOkReply,
-  RunnerQueryReply, RunnerRequest, RunnerTransactionReply,
-} from './protocol.ts'
+import type { CellValue, ColumnMetadata, JsonObject, ResultSet } from '@dsh-data-center/driver-sdk/wire'
+import { cellToPlainJson, deriveFeatureStates, isDriverError, leadingKeyword } from '@dsh-data-center/driver-sdk/runtime'
+import type { EncodedParam, RunnerColumn, RunnerExecuteReply, RunnerFetchReply, RunnerInTransactionReply, RunnerOkReply, RunnerQueryReply, RunnerRequest, RunnerTransactionReply } from './protocol.ts'
+import { positiveLimit } from './protocol.ts'
 import type { RunnerClient } from './runner-client.ts'
-import { RunnerClientError } from './runner-client.ts'
 import { resultColumnMetadata } from './values.ts'
 import {
   DriverFault, cancellationError, disconnectedError, invalidatedSessionError, noCursorError, protocolError,
-  sessionClosedError, timeoutError,
+  sessionClosedError, statementFailure, timeoutError, unsupportedTransactionOption,
 } from './errors.ts'
 import { createCatalogFacet, type CatalogQuery, type SqliteCatalogFacet } from './catalog.ts'
 import { createEditFacet } from './edit.ts'
@@ -74,6 +71,8 @@ export class SqliteSession implements DriverSession {
   #activeCursorId: number | undefined
   #activeCursorColumns: readonly ColumnMetadata[] | undefined
   #activeCursorRunnerColumns: readonly RunnerColumn[] | undefined
+  /** Local transaction fact: the isolation level the open transaction was begun with (hand-run or managed). */
+  #txIsolation: IsolationLevel | undefined
 
   constructor(options: SqliteSessionOptions) {
     this.#client = options.client
@@ -162,7 +161,11 @@ export class SqliteSession implements DriverSession {
         await this.#invalidatePromise
         this.#throwIfUnusable()
       }
-      return await this.#client.request<T>(payload)
+      return await this.#client.request<JsonObject>(payload as unknown as Parameters<RunnerClient['request']>[0]) as unknown as T
+    } catch (error) {
+      // A runner failure carries SQLite codes; tag it as a statement-stage failure so the classifier
+      // knows the database is still open (ATTACH's CANTOPEN is a data error, not a dead session).
+      throw statementFailure(error)
     } finally {
       if (timer !== undefined) clearTimeout(timer)
       signal?.removeEventListener('abort', onExternalAbort)
@@ -175,7 +178,10 @@ export class SqliteSession implements DriverSession {
   ): Promise<CatalogQuery> {
     const reply = await this.#requestWithSignal<RunnerQueryReply>({ kind: 'query', sql, params, maxRows: 100000 }, signal)
     if (reply.kind !== 'query') throw protocolError('Unexpected SQLite query reply.')
-    return { columns: reply.columns, rows: reply.rows }
+    // Catalog queries read names, flags and DDL text: the canonical cells are flattened to plain JSON
+    // (an int64 flag becomes its decimal text) so the catalog never sees a wire object.
+    const columns = reply.columns.map((column, index) => resultColumnMetadata(column, index))
+    return { columns: reply.columns, rows: this.#decodeRows(reply.rows, reply.columns, columns).map((row) => row.map(cellToPlainJson)) }
   }
 
   #decodeRows(
@@ -212,11 +218,16 @@ export class SqliteSession implements DriverSession {
     const maxRows = countOf(request.maxRows, 0)
     const fetchSize = countOf(request.fetchSize, maxRows)
     const offset = countOf(request.offset, 0)
+    // `maxBytes` is the Host's row-byte budget (not yet part of ExecuteRequest); honoured when present.
+    const maxBytes = positiveLimit((request as { maxBytes?: unknown }).maxBytes)
     const reply = await this.#requestWithSignal<RunnerExecuteReply>({
       kind: 'execute', sql: request.sql, params, maxRows, fetchSize, offset,
       continuable: request.continuable === true,
+      ...(request.maxCellBytes === undefined ? {} : { maxCellBytes: positiveLimit(request.maxCellBytes) }),
+      ...(maxBytes === undefined ? {} : { maxBytes }),
     }, request.signal)
     if (reply.kind !== 'execute') throw protocolError('Unexpected SQLite execute reply.')
+    this.#trackTransactionStatement(request.sql)
 
     const columns: ColumnMetadata[] = reply.columns.map((column, index) => resultColumnMetadata(column, index))
     const rows = this.#decodeRows(reply.rows, reply.columns, columns)
@@ -228,7 +239,8 @@ export class SqliteSession implements DriverSession {
       this.#activeCursorRunnerColumns = reply.columns
     }
     const commandTag = commandTagOf(request.sql)
-    // A statement with columns is a read (rows); without columns it is a DML / DDL status.
+    // A statement with columns is a read (rows) — including `WITH … RETURNING`, whose rows replace the
+    // status; without columns it is a DML / DDL status.
     const result: ResultSet = columns.length === 0
       ? {
         kind: 'status', commandTag,
@@ -242,30 +254,45 @@ export class SqliteSession implements DriverSession {
     return { results: [result] }
   }
 
+  /** Local transaction tracking for statements the user runs through `execute()` (BEGIN / COMMIT / …). */
+  #trackTransactionStatement(sql: string): void {
+    const keyword = leadingKeyword(sql, authoring)
+    if (keyword === 'BEGIN' || keyword === 'START') this.#txIsolation = 'serializable'
+    else if (keyword === 'COMMIT' || keyword === 'END' || keyword === 'ROLLBACK') this.#txIsolation = undefined
+  }
+
   #createContinuation(): ContinuationFacet {
     const fetchChunk = async (request: ContinueRequest): Promise<RowsChunk> => {
-        this.#throwIfUnusable()
-        const cursorId = this.#activeCursorId
-        const runnerColumns = this.#activeCursorRunnerColumns
-        const columns = this.#activeCursorColumns
-        if (cursorId === undefined || runnerColumns === undefined || columns === undefined) throw noCursorError()
-        const maxRows = countOf(request.maxRows, 0)
-        const fetchSize = countOf(request.fetchSize, maxRows)
-        let reply: RunnerFetchReply
-        try {
-          reply = await this.#requestWithSignal<RunnerFetchReply>({ kind: 'fetch', cursorId, maxRows, fetchSize }, request.signal)
-        } catch (error) {
-          if (error instanceof RunnerClientError && (error.code === 'DC_NO_ACTIVE_CURSOR' || error.code === 'DC_CURSOR_CLOSED')) {
-            this.#clearActiveCursor()
-            throw noCursorError()
-          }
-          throw error
+      this.#throwIfUnusable()
+      const cursorId = this.#activeCursorId
+      const runnerColumns = this.#activeCursorRunnerColumns
+      const columns = this.#activeCursorColumns
+      if (cursorId === undefined || runnerColumns === undefined || columns === undefined) throw noCursorError()
+      const maxRows = countOf(request.maxRows, 0)
+      const fetchSize = countOf(request.fetchSize, maxRows)
+      const maxBytes = positiveLimit((request as { maxBytes?: unknown }).maxBytes)
+      let reply: RunnerFetchReply
+      try {
+        reply = await this.#requestWithSignal<RunnerFetchReply>({
+          kind: 'fetch', cursorId, maxRows, fetchSize,
+          ...(request.maxCellBytes === undefined ? {} : { maxCellBytes: positiveLimit(request.maxCellBytes) }),
+          ...(maxBytes === undefined ? {} : { maxBytes }),
+        }, request.signal)
+      } catch (error) {
+        // The runner reports a vanished cursor by code; the classifier would call it unsupported, and the
+        // session turns it into the facet's own no-cursor fault after forgetting the stale cursor.
+        const code = (error as { code?: unknown } | null | undefined)?.code
+        if (code === 'DC_NO_ACTIVE_CURSOR' || code === 'DC_CURSOR_CLOSED') {
+          this.#clearActiveCursor()
+          throw noCursorError()
         }
-        if (reply.kind !== 'fetch') throw protocolError('Unexpected SQLite fetch reply.')
-        const rows = this.#decodeRows(reply.rows, runnerColumns, columns)
-        if (!reply.hasMore) this.#clearActiveCursor()
-        return { rows, hasMore: reply.hasMore === true }
+        throw error
       }
+      if (reply.kind !== 'fetch') throw protocolError('Unexpected SQLite fetch reply.')
+      const rows = this.#decodeRows(reply.rows, runnerColumns, columns)
+      if (!reply.hasMore) this.#clearActiveCursor()
+      return { rows, hasMore: reply.hasMore === true }
+    }
     return {
       fetch: (request: ContinueRequest): Promise<RowsChunk> => handled(fetchChunk(request)),
       close: async (): Promise<void> => {
@@ -280,41 +307,51 @@ export class SqliteSession implements DriverSession {
   }
 
   #createTransaction(): TransactionFacet {
-    const run = async (action: 'begin' | 'commit' | 'rollback', signal: AbortSignal): Promise<RunnerTransactionReply> => {
+    const run = async (action: 'begin' | 'commit' | 'rollback', signal: AbortSignal, immediate?: boolean): Promise<RunnerTransactionReply> => {
       this.#throwIfUnusable()
       if (this.#activeCursorId !== undefined) await this.continuation.close()
-      const reply = await this.#requestWithSignal<RunnerTransactionReply>({ kind: 'transaction', action }, signal)
+      const reply = await this.#requestWithSignal<RunnerTransactionReply>({ kind: 'transaction', action, ...(immediate === undefined ? {} : { immediate }) }, signal)
       if (reply.kind !== 'transaction') throw protocolError('Unexpected SQLite transaction reply.')
       return reply
     }
     return {
       begin: async (signal: AbortSignal, options?: TransactionBeginOptions): Promise<void> => {
-        // The runner issues a plain `BEGIN`: SQLite is always serializable (single writer, file locks), so
-        // that level is accepted as the no-op it is; other levels, read-only and IMMEDIATE are not
-        // available through this facet yet.
-        if ((options?.isolation !== undefined && options.isolation !== 'serializable') || options?.readOnly === true || options?.immediate === true) {
-          throw new DriverFault('unsupported', 'SQLite managed transactions begin with a plain BEGIN (serializable); other isolation levels, read-only and immediate are not supported.', {
-            featureId: 'transaction.managed',
-          })
+        // SQLite has exactly one isolation level (serializable: one writer at a time, file locks), so
+        // that value is the no-op it describes; SQLite has no read-only transaction, so `readOnly`
+        // is refused as an unsupported feature path. `immediate` takes the write lock at once.
+        if (options?.isolation !== undefined && options.isolation !== 'serializable') {
+          throw unsupportedTransactionOption('SQLite transactions are always serializable; no other isolation level exists.', 'DC_TX_ISOLATION')
         }
-        const reply = await run('begin', signal)
+        if (options?.readOnly === true) {
+          // The option does not exist here; the feature itself (`transaction.managed`) stays available,
+          // so this is a plain unsupported failure without `featureId`.
+          throw unsupportedTransactionOption('SQLite has no read-only transactions.', 'DC_TX_READ_ONLY')
+        }
+        const reply = await run('begin', signal, options?.immediate === true)
         if (!reply.inTransaction) throw protocolError('SQLite did not enter a transaction after BEGIN.')
+        this.#txIsolation = 'serializable'
       },
       commit: async (signal: AbortSignal): Promise<{ readonly commandTag: 'COMMIT' | 'ROLLBACK' }> => {
         const reply = await run('commit', signal)
         if (reply.inTransaction) throw protocolError('SQLite still reports a transaction after COMMIT.')
+        this.#txIsolation = undefined
         return { commandTag: 'COMMIT' as const }
       },
       rollback: async (signal: AbortSignal): Promise<void> => {
         const reply = await run('rollback', signal)
         if (reply.inTransaction) throw protocolError('SQLite still reports a transaction after ROLLBACK.')
+        this.#txIsolation = undefined
       },
       status: async (): Promise<TransactionStatus> => {
         this.#throwIfUnusable()
         const reply = await this.#requestWithSignal<RunnerInTransactionReply>({ kind: 'inTransaction' }, undefined)
         if (reply.kind !== 'inTransaction') throw protocolError('Unexpected SQLite transaction state reply.')
-        // A failed statement never aborts a SQLite transaction: it stays open and usable, so `aborted` is false.
-        return { open: reply.inTransaction === true, aborted: false }
+        // The runner's `isTransaction` is the truth (it sees hand-run BEGIN / ROLLBACK too); the level is
+        // the local fact of how the open transaction was begun. A failed statement never aborts a SQLite
+        // transaction, so `aborted` is always false.
+        const open = reply.inTransaction === true
+        if (!open) this.#txIsolation = undefined
+        return { open, aborted: false, ...(open ? { isolation: this.#txIsolation ?? 'serializable' } : {}) }
       },
     }
   }
@@ -358,6 +395,7 @@ export class SqliteSession implements DriverSession {
       }
       this.#state = 'closed'
       this.#invalidError ??= sessionClosedError()
+      // The SDK client sends the runner its `shutdown` frame, waits up to the grace period, then kills.
       await this.#client.close(2000).catch(() => undefined)
     })()
     return this.#closePromise

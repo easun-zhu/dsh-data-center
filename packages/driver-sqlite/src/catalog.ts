@@ -1,19 +1,32 @@
-/** SQLite catalog facet: sqlite_master + table-valued PRAGMA functions with bound parameters. */
+/**
+ * SQLite catalog facet: `pragma_table_list` / `sqlite_master` for the object list, table-valued
+ * PRAGMA functions for columns, indexes and foreign keys, the DDL text for CHECK constraints and
+ * trigger headers (`ddl.ts`). Every name crosses as a bound parameter; only schema names are
+ * quoted identifiers (a PRAGMA takes no parameters).
+ */
 import type { CatalogFacet, CatalogObjectsOptions } from '@dsh-data-center/driver-sdk/runtime'
 import type {
-  ColumnMetadata, ForeignKeyInfo, IndexColumn, IndexInfo, NamespaceInfo, ObjectDescription,
-  ObjectInfo, ObjectRef,
+  CheckConstraintInfo, ColumnMetadata, ForeignKeyInfo, IndexColumn, IndexInfo, NamespaceInfo, ObjectDescription,
+  ObjectInfo, ObjectKind, ObjectRef, TriggerSummary,
 } from '@dsh-data-center/driver-sdk/wire'
 import { deriveRowIdentity, groupRows } from '@dsh-data-center/driver-sdk/runtime'
-import type { RunnerColumn } from './protocol.ts'
+import type { EncodedParam, RunnerColumn } from './protocol.ts'
+import { declaredTypeBounds, logicalTypeForNativeType } from './values.ts'
+import { objectNotFoundError } from './errors.ts'
+import { quoteIdentifier } from './dialect.ts'
+import { primaryKeyIsDescending, tableCheckConstraints, triggerHeader } from './ddl.ts'
 
 export interface CatalogQuery {
   readonly columns: readonly RunnerColumn[]
   readonly rows: readonly (readonly unknown[])[]
 }
-import { logicalTypeForNativeType } from './values.ts'
-import { objectNotFoundError } from './errors.ts'
-import { quoteIdentifier } from './dialect.ts'
+
+export interface CatalogDeps {
+  readonly defaultSchema: () => string
+  readonly query: (sql: string, params: readonly EncodedParam[], signal: AbortSignal) => Promise<CatalogQuery>
+}
+
+export type SqliteCatalogFacet = CatalogFacet & Required<Pick<CatalogFacet, 'ddl' | 'search'>>
 
 function text(value: unknown): string {
   return value === null || value === undefined ? '' : String(value)
@@ -53,13 +66,6 @@ function filterKinds(objects: readonly ObjectInfo[], options: CatalogObjectsOpti
   return kinds === undefined ? [...objects] : objects.filter((object) => kinds.includes(object.kind))
 }
 
-export interface CatalogDeps {
-  readonly defaultSchema: () => string
-  readonly query: (sql: string, params: readonly (string | number | bigint | null | Uint8Array)[], signal: AbortSignal) => Promise<CatalogQuery>
-}
-
-export type SqliteCatalogFacet = CatalogFacet & Required<Pick<CatalogFacet, 'ddl' | 'search'>>
-
 export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
   const defaultName = (): string => {
     const value = deps.defaultSchema()
@@ -67,17 +73,27 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
   }
   const master = (schema: string): string => `${quoteIdentifier(schema)}.sqlite_master`
 
-  const listObjects = async (schema: string, signal: AbortSignal): Promise<ObjectInfo[]> => {
-    const result = await deps.query(
-      `SELECT name, type FROM ${master(schema)} WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name`,
-      [], signal,
-    )
-    return recordsOf(result).map((record) => ({
-      name: text(record.name),
-      kind: record.type === 'view' ? 'view' as const : 'table' as const,
-      schema,
-    }))
-  }
+  /**
+   * Every listable object of one schema in one statement: tables and views come from
+   * `pragma_table_list`, whose `type` already tells shadow tables (FTS `*_content` / `*_data` /
+   * `*_idx` / `*_docsize` / `*_config`, rtree `*_node` / `*_parent` / `*_rowid`) apart, so only
+   * real tables, views and the virtual tables themselves are listed; triggers are rows of
+   * `sqlite_master`; `sqlite_sequence` (present once a table uses AUTOINCREMENT) is the sequence.
+   */
+  const listSql = (schema: string): string => [
+    `SELECT name, type, NULL AS tbl_name FROM pragma_table_list WHERE schema = ? AND type IN ('table', 'view', 'virtual') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'`,
+    `UNION ALL SELECT name, 'trigger', tbl_name FROM ${master(schema)} WHERE type = 'trigger'`,
+    `UNION ALL SELECT name, 'sequence', NULL FROM ${master(schema)} WHERE type = 'table' AND name = 'sqlite_sequence'`,
+  ].join(' ')
+
+  const kindOf = (type: string): ObjectKind => (type === 'view' ? 'view' : type === 'trigger' ? 'trigger' : type === 'sequence' ? 'sequence' : 'table')
+
+  const toObjects = (schema: string, result: CatalogQuery): ObjectInfo[] => recordsOf(result).map((record) => ({
+    name: text(record.name),
+    kind: kindOf(text(record.type)),
+    schema,
+    ...(record.type === 'trigger' ? { details: { table: text(record.tbl_name) } } : {}),
+  }))
 
   return {
     async namespaces(signal: AbortSignal): Promise<NamespaceInfo[]> {
@@ -90,7 +106,9 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
     },
 
     async objects(namespace: readonly string[], options: CatalogObjectsOptions, signal: AbortSignal): Promise<ObjectInfo[]> {
-      return filterKinds(await listObjects(normalizeNamespace(namespace, defaultName()), signal), options)
+      const schema = normalizeNamespace(namespace, defaultName())
+      const result = await deps.query(`SELECT name, type, tbl_name FROM (${listSql(schema)}) ORDER BY name`, [schema], signal)
+      return filterKinds(toObjects(schema, result), options)
     },
 
     async describe(ref: ObjectRef, signal: AbortSignal): Promise<ObjectDescription> {
@@ -113,7 +131,13 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
         .filter((entry) => entry.pk > 0)
         .sort((left, right) => left.pk - right.pk)
       const pkColumns = pkEntries.map((entry) => text(entry.row.name))
-      const singlePk = pkColumns.length === 1
+      const singlePkRow = pkEntries.length === 1 ? pkEntries[0]!.row : undefined
+      // A column is an alias of the rowid only when it is the one PRIMARY KEY, declared exactly
+      // `INTEGER` (SQLite's type name, any case) and not `DESC`: `INTEGER PRIMARY KEY DESC` is a real
+      // key with its own auto-index, so it never aliases the rowid.
+      const rowidAlias = kind === 'table' && !withoutRowid && singlePkRow !== undefined
+        && singlePkRow.type != null && String(singlePkRow.type).trim().toUpperCase() === 'INTEGER'
+        && !primaryKeyIsDescending(sqlText, text(singlePkRow.name))
 
       const columns: ColumnMetadata[] = columnRows.map((row, index) => {
         const name = text(row.name)
@@ -121,16 +145,21 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
         const pk = integer(row.pk)
         const hidden = integer(row.hidden)
         const generated = hidden === 2 || hidden === 3
-        const identity = kind === 'table' && !withoutRowid && singlePk && pk > 0 && nativeType.trim().toUpperCase() === 'INTEGER'
+        const identity = rowidAlias && pk > 0
+        const defaultValue = row.dflt_value == null ? undefined : String(row.dflt_value)
+        // Only `notnull` makes a column NOT NULL: SQLite lets a rowid table's PRIMARY KEY column hold
+        // NULL unless it is declared NOT NULL (the rowid alias, which can never be NULL, is the exception).
         return {
           name,
           ordinal: integer(row.cid, index) + 1,
           nativeType,
           logicalType: logicalTypeForNativeType(nativeType),
-          nullable: integer(row.not_null) === 0 && pk === 0,
+          nullable: integer(row.not_null) === 0 && !identity,
           editable: kind === 'table' && !generated && hidden !== 1,
           generated,
           identity,
+          ...declaredTypeBounds(nativeType),
+          ...(defaultValue === undefined ? {} : { defaultValue }),
         }
       })
 
@@ -168,7 +197,7 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
 
       const foreignKeys: ForeignKeyInfo[] = []
       const fkGroups = groupRows(recordsOf(await deps.query(
-        'SELECT id, seq, "table" AS ref_table, "from" AS from_col, "to" AS to_col FROM pragma_foreign_key_list(?, ?) ORDER BY id, seq',
+        'SELECT id, seq, "table" AS ref_table, "from" AS from_col, "to" AS to_col, on_update, on_delete FROM pragma_foreign_key_list(?, ?) ORDER BY id, seq',
         [ref.name, schema], signal,
       )), (row) => text(row.id))
       for (const [id, rows] of [...fkGroups.entries()].sort((left, right) => Number(left[0]) - Number(right[0]))) {
@@ -182,11 +211,30 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
           const parentPk = parentRows.map((row) => text(row.name))
           referencedColumns = referencedColumns.map((name, index) => (name !== undefined && name !== '' ? name : parentPk[index] ?? ''))
         }
+        const action = (value: unknown): string | undefined => {
+          const spelled = text(value).toUpperCase()
+          return spelled === '' || spelled === 'NO ACTION' ? undefined : spelled
+        }
+        const onDelete = action(rows[0]?.on_delete)
+        const onUpdate = action(rows[0]?.on_update)
         foreignKeys.push({
           name: `fk_${id}`, columns: fromColumns,
           references: { namespace: [schema], table: refTable, columns: referencedColumns as string[] },
+          ...(onDelete === undefined ? {} : { onDelete }),
+          ...(onUpdate === undefined ? {} : { onUpdate }),
         })
       }
+
+      // Triggers live in sqlite_master with their table in `tbl_name`; `PRAGMA trigger_list` returns
+      // nothing on this SQLite, so the timing / event come from the trigger's own header.
+      const triggers: TriggerSummary[] = recordsOf(await deps.query(
+        `SELECT name, sql FROM ${master(schema)} WHERE type = 'trigger' AND tbl_name = ? ORDER BY name`, [ref.name], signal,
+      )).flatMap((row) => {
+        const header = row.sql == null ? undefined : triggerHeader(String(row.sql))
+        return header === undefined ? [] : [{ name: text(row.name), timing: header.timing, event: header.event }]
+      })
+
+      const checkConstraints: CheckConstraintInfo[] = kind === 'table' ? tableCheckConstraints(sqlText) : []
 
       // SQLite locates rows by INTEGER PRIMARY KEY or by the implicit rowid; it never trusts a unique index.
       const { rowIdentity } = deriveRowIdentity(indexes, columns, {
@@ -202,21 +250,18 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
         })
       }
 
-      // Table-level CHECK constraints and triggers are not read yet; empty when none or unqueried.
       return {
         ref: { namespace: [schema], name: ref.name, kind }, kind, columns, indexes, foreignKeys, rowIdentity,
-        checkConstraints: [], triggers: [],
+        checkConstraints, triggers,
       }
     },
 
+    /** The stored DDL text of any named object: a table, view, trigger or index. */
     async ddl(ref: ObjectRef, signal: AbortSignal): Promise<string> {
       const schema = normalizeNamespace(ref.namespace, defaultName())
-      const rows = recordsOf(await deps.query(
-        `SELECT sql FROM ${master(schema)} WHERE name = ? AND type IN ('table', 'view')`, [ref.name], signal,
-      ))
+      const rows = recordsOf(await deps.query(`SELECT sql FROM ${master(schema)} WHERE name = ?`, [ref.name], signal))
       const sql = rows[0]?.sql
-      if (rows.length === 0) throw objectNotFoundError(ref.name)
-      if (sql === null || sql === undefined) throw objectNotFoundError(ref.name)
+      if (rows.length === 0 || sql === null || sql === undefined) throw objectNotFoundError(ref.name)
       return String(sql)
     },
 
@@ -228,14 +273,10 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
       if (capped === 0) return []
       const pattern = `%${escapeLike(searchText)}%`
       const result = await deps.query(
-        `SELECT name, type FROM ${master(schema)} WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name LIKE ? ESCAPE '\\' ORDER BY name LIMIT ?`,
-        [pattern, capped], signal,
+        `SELECT name, type, tbl_name FROM (${listSql(schema)}) WHERE name LIKE ? ESCAPE '\\' ORDER BY name LIMIT ?`,
+        [schema, pattern, capped], signal,
       )
-      return filterKinds(recordsOf(result).map((record) => ({
-        name: text(record.name),
-        kind: record.type === 'view' ? 'view' as const : 'table' as const,
-        schema,
-      })), options)
+      return filterKinds(toObjects(schema, result), options)
     },
   }
 }

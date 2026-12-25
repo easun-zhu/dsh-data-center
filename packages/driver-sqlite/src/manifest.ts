@@ -121,8 +121,9 @@ export const featureDeclarations: Readonly<Record<string, DeclaredFeature>> = Ob
   'query.execute': Object.freeze({ available: true }),
   'query.cancel': Object.freeze({ available: true, limits: Object.freeze({ mode: 'destroy-session' }) }),
   'result.continue': Object.freeze({ available: true, limits: Object.freeze({ mode: 'cursor' }) }),
-  // SQLite is serializable by nature (one writer at a time, file locking) and the runner issues a plain
-  // `BEGIN`: no savepoint facet and no read-only begin.
+  // SQLite is serializable by nature (one writer at a time, file locking): that is the only level
+  // `begin({ isolation })` accepts. The runner issues `BEGIN` / `BEGIN IMMEDIATE`; there is no
+  // savepoint facet and SQLite has no read-only transaction.
   'transaction.managed': Object.freeze({
     available: true, limits: Object.freeze({ isolations: ['serializable'], savepoints: false, readOnlyBegin: false }),
   }),
@@ -148,10 +149,22 @@ export const productManifest: ProductManifest = {
       kind: 'path',
       role: 'path',
       required: true,
-      placeholder: ':memory: 或数据库文件路径',
+      placeholder: ':memory:、数据库文件路径或 file: URI',
       help: {
-        zh: 'SQLite 数据库文件路径。填写 :memory: 使用仅当前会话可见的内存数据库；不存在的文件不会自动创建。',
-        en: 'Path to a SQLite database file. Use :memory: for a session-local in-memory database; a missing file is never created implicitly.',
+        zh: 'SQLite 数据库文件路径。填写 :memory: 使用仅当前会话可见的内存数据库；以 file: 开头按 URI 文件名打开（如 file:data.db?mode=ro 只读），由 SQLite 自己解释；普通路径不存在时不会自动创建。',
+        en: 'Path to a SQLite database file. Use :memory: for a session-local in-memory database; a name starting with file: opens as a URI filename interpreted by SQLite itself (for example file:data.db?mode=ro for read-only); a missing plain path is never created implicitly.',
+      },
+    },
+    {
+      key: 'busyTimeoutMs',
+      label: { zh: '忙碌超时（毫秒）', en: 'Busy timeout (ms)' },
+      kind: 'integer',
+      default: 5000,
+      min: 0,
+      max: 600000,
+      help: {
+        zh: '遇到锁时等待的毫秒数（PRAGMA busy_timeout）。0 表示立即返回 SQLITE_BUSY。',
+        en: 'Milliseconds to wait when the database is locked (PRAGMA busy_timeout). 0 returns SQLITE_BUSY at once.',
       },
     },
   ],
