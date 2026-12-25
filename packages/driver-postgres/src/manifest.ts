@@ -8,6 +8,14 @@ export const DRIVER_ID = 'postgres'
 export const PRODUCT_ID = 'postgres'
 export const DRIVER_VERSION = '1.0.0'
 export const MIN_SERVER_VERSION = '12'
+/** The TLS modes the `ssl` field offers, in libpq's meaning (see `runtime.ts` `SslMode`). */
+export const SSL_MODES: readonly SslModeId[] = ['disabled', 'prefer', 'require', 'verify-full']
+export type SslModeId = 'disabled' | 'prefer' | 'require' | 'verify-full'
+
+/** A PEM file field: shown for `verify-full`; with other modes the option is still honoured when set. */
+function tlsFileField(key: 'sslCa' | 'sslCert' | 'sslKey', zh: string, en: string, help: { readonly zh: string; readonly en: string }): FieldSpec {
+  return { key, label: { zh, en }, kind: 'path', sensitive: false, visibleWhen: { field: 'ssl', equals: 'verify-full' }, help }
+}
 
 const fields: readonly FieldSpec[] = [
   { key: 'host', label: { zh: '主机', en: 'Host' }, kind: 'text', role: 'host', required: true, default: 'localhost', placeholder: 'localhost' },
@@ -18,11 +26,24 @@ const fields: readonly FieldSpec[] = [
     key: 'ssl', label: { zh: 'SSL 模式', en: 'SSL mode' }, kind: 'enum', default: 'prefer',
     options: [
       { value: 'disabled', label: { zh: '禁用', en: 'Disabled' } },
-      { value: 'prefer', label: { zh: '优先（不校验证书）', en: 'Prefer (no certificate verification)' } },
-      { value: 'require', label: { zh: '要求（严格校验）', en: 'Require (strict verification)' } },
+      { value: 'prefer', label: { zh: '优先（不校验证书，失败回退明文）', en: 'Prefer (no certificate verification, falls back to plaintext)' } },
+      { value: 'require', label: { zh: '要求（加密，不校验证书）', en: 'Require (encrypted, certificate not verified)' } },
+      { value: 'verify-full', label: { zh: '要求并校验证书与主机名', en: 'Verify certificate chain and host name' } },
     ],
-    help: { zh: 'prefer 请求 TLS 但不校验证书；require 严格校验证书。', en: 'prefer requests TLS without certificate verification; require verifies the certificate.' },
+    help: {
+      zh: 'prefer 先尝试 TLS，握手失败回退明文一次；require 强制加密但不校验证书；verify-full 校验证书链（可用 sslCa 指定 CA，否则用系统信任库）与主机名。',
+      en: 'prefer tries TLS first and falls back to plaintext once; require mandates encryption without verifying the certificate; verify-full verifies the certificate chain (sslCa, else the system store) and the host name.',
+    },
   },
+  tlsFileField('sslCa', 'CA 证书', 'CA certificate', {
+    zh: 'PEM 格式的 CA 证书文件，verify-full 时用它校验服务器证书；留空用系统信任库。', en: 'PEM CA file used by verify-full to verify the server certificate; the system store when empty.',
+  }),
+  tlsFileField('sslCert', '客户端证书', 'Client certificate', {
+    zh: 'PEM 格式的客户端证书文件（服务器要求客户端证书时）。', en: 'PEM client certificate file (when the server requires client certificates).',
+  }),
+  tlsFileField('sslKey', '客户端私钥', 'Client key', {
+    zh: 'PEM 格式的客户端私钥文件，与客户端证书配对。', en: 'PEM client key file that pairs with the client certificate.',
+  }),
 ]
 
 const features: Readonly<Record<string, DeclaredFeature>> = {
@@ -30,10 +51,11 @@ const features: Readonly<Record<string, DeclaredFeature>> = {
   'query.cancel': { available: true, limits: { mode: 'protocol' } },
   'result.continue': { available: true, limits: { mode: 'cursor' } },
   // PostgreSQL has three isolation levels (there is no read uncommitted; snapshot is spelled
-  // repeatable read). No savepoint facet yet; `begin({ readOnly })` opens `BEGIN READ ONLY`.
+  // repeatable read); SAVEPOINT / ROLLBACK TO SAVEPOINT are managed; `begin({ readOnly })` opens
+  // `BEGIN READ ONLY`.
   'transaction.managed': {
     available: true,
-    limits: { isolations: ['read-committed', 'repeatable-read', 'serializable'], savepoints: false, readOnlyBegin: true },
+    limits: { isolations: ['read-committed', 'repeatable-read', 'serializable'], savepoints: true, readOnlyBegin: true },
   },
   'catalog.browse': { available: true, minServerVersion: MIN_SERVER_VERSION },
   'catalog.ddl': { available: true, minServerVersion: MIN_SERVER_VERSION },
@@ -42,8 +64,8 @@ const features: Readonly<Record<string, DeclaredFeature>> = {
   'planner.estimated': { available: true, minServerVersion: MIN_SERVER_VERSION },
   'planner.analyze': { available: true, minServerVersion: MIN_SERVER_VERSION },
   'session.list': { available: true, minServerVersion: MIN_SERVER_VERSION },
-  // pg_terminate_backend only; the `cancel` mode (pg_cancel_backend of another session) is a later step.
-  'session.kill': { available: true, minServerVersion: MIN_SERVER_VERSION, limits: { modes: ['terminate'] } },
+  // cancel → pg_cancel_backend (stops the running statement); terminate → pg_terminate_backend.
+  'session.kill': { available: true, minServerVersion: MIN_SERVER_VERSION, limits: { modes: ['cancel', 'terminate'] } },
   'data.edit': { available: true, minServerVersion: MIN_SERVER_VERSION },
 }
 

@@ -1,7 +1,9 @@
 /** PostgreSQL identifiers, placeholders, cursor-eligible reads and preview-only literal rendering. */
 import type { CellValue, ColumnMetadata, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
 import { leadingKeyword as scanLeadingKeyword, quoteIdentifier as quoteWith, type DialectRuntime, type SqlTriviaSyntax } from '@dsh-data-center/driver-sdk/runtime'
+import { tokenizeSql, type SqlToken } from '@dsh-data-center/driver-sdk/sql'
 import { bytesFromBase64Cell } from '@dsh-data-center/driver-sdk/cells'
+import { makeDriverError } from './errors.ts'
 import { postgresProduct } from './manifest.ts'
 
 export function quoteIdentifier(name: string): string {
@@ -54,14 +56,75 @@ export function firstKeyword(sql: string): string | undefined {
   return scanLeadingKeyword(sql, POSTGRES_TRIVIA, { skipParentheses: true })
 }
 
+/** What a cursor-eligible statement does: `read` only produces rows; `write` is DML … RETURNING. */
+export type CursorPlan = 'read' | 'write'
+
+/** The primary statement of a cursor-eligible text: its leading keyword (`SELECT`, `INSERT`, …) and what it does. */
+export interface CursorStatement { readonly keyword: string; readonly plan: CursorPlan | undefined }
+
+const PRIMARY_READS: ReadonlySet<string> = new Set(['SELECT', 'VALUES', 'TABLE'])
+const PRIMARY_WRITES: ReadonlySet<string> = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE'])
+/** A reserved primary keyword can never be an unquoted CTE name, so it ends the CTE list. */
+const CTE_END_WORDS: ReadonlySet<string> = new Set([...PRIMARY_READS, ...PRIMARY_WRITES])
+
+function primaryStatement(keyword: string, tokens: readonly SqlToken[]): CursorStatement {
+  if (PRIMARY_READS.has(keyword)) return { keyword, plan: 'read' }
+  if (!PRIMARY_WRITES.has(keyword)) return { keyword, plan: undefined }
+  // DML without RETURNING yields no rows: the ordinary path is one round trip cheaper.
+  const returning = tokens.some((token) => token.kind === 'word' && token.upper === 'RETURNING' && token.depth === 0)
+  return { keyword, plan: returning ? 'write' : undefined }
+}
+
+/** The statement after a WITH clause: `WITH [RECURSIVE] name [(cols)] AS [NOT] MATERIALIZED ( … ) [, …] <primary>`. */
+function statementAfterWith(tokens: readonly SqlToken[]): CursorStatement | undefined {
+  const skipNested = (from: number): number => {
+    let at = from
+    while (at < tokens.length && tokens[at]!.depth > 0) at += 1
+    return at
+  }
+  let i = 1
+  if (tokens[i]?.kind === 'word' && tokens[i]!.upper === 'RECURSIVE') i += 1
+  // Loop bound: a script never has hundreds of CTEs; an unreadable shape simply stays off the portal path.
+  for (let guard = 0; guard < 256; guard += 1) {
+    const name = tokens[i]
+    if (name === undefined || name.kind !== 'word' || name.depth !== 0) return undefined
+    if (CTE_END_WORDS.has(name.upper)) return primaryStatement(name.upper, tokens)
+    i = skipNested(i + 1)
+    if (tokens[i]?.kind !== 'word' || tokens[i]!.upper !== 'AS') return undefined
+    i += 1
+    while (tokens[i]?.kind === 'word' && (tokens[i]!.upper === 'NOT' || tokens[i]!.upper === 'MATERIALIZED')) i += 1
+    i = skipNested(i)
+  }
+  return undefined
+}
+
 /**
- * Leading SELECT / VALUES / TABLE are row-returning reads a server-side portal can own. The SQL is
- * executed exactly as written (no wrapping), so bound parameters are allowed; WITH is left to the
- * ordinary path because a data-modifying CTE is not a read.
+ * The primary statement of a cursor-eligible text and whether it may run through a named portal:
+ * `SELECT` / `VALUES` / `TABLE` / `WITH … SELECT` and `INSERT|UPDATE|DELETE|MERGE … RETURNING`
+ * (also behind a WITH). The SQL is executed exactly as written (no wrapping), so bound parameters
+ * are allowed. PostgreSQL runs a data-modifying `RETURNING` statement to completion before its
+ * first row (portal strategy ONE_RETURNING), so paging through it never leaves the write half done.
+ * Anything the lexer cannot read with certainty stays on the ordinary path.
  */
+export function cursorStatement(sql: string): CursorStatement | undefined {
+  let tokens: SqlToken[]
+  try { tokens = tokenizeSql(postgresProduct.authoring, sql) } catch { return undefined }
+  const first = tokens[0]
+  if (first === undefined || first.kind !== 'word') return undefined
+  // `(SELECT 1) UNION (SELECT 2)`: the first word sits inside the opening parenthesis.
+  if (first.depth > 0) return first.upper === 'SELECT' ? { keyword: first.upper, plan: 'read' } : undefined
+  if (first.upper === 'WITH') return statementAfterWith(tokens)
+  return primaryStatement(first.upper, tokens)
+}
+
+/** What the statement does when it is cursor-eligible (`read` / `write`), undefined when it is not. */
+export function cursorPlan(sql: string): CursorPlan | undefined {
+  return cursorStatement(sql)?.plan
+}
+
+/** True for every statement `cursorPlan` would route through a server-side portal. */
 export function isCursorRead(sql: string): boolean {
-  const keyword = firstKeyword(sql)
-  return keyword === 'SELECT' || keyword === 'VALUES' || keyword === 'TABLE'
+  return cursorPlan(sql) !== undefined
 }
 
 function quoteString(text: string): string { return `'${text.replaceAll("'", "''")}'` }
@@ -81,7 +144,7 @@ export function pgArrayLiteralFromCells(values: readonly CellValue[]): string {
       case 'int64': case 'decimal': case 'text': case 'temporal': text = cell.value; break
       case 'json': text = cell.raw; break
       case 'bytes': text = `\\x${bytesHex(cell)}`; break
-      case 'opaque': throw new TypeError(`Cannot render an opaque value as a PostgreSQL array element (${cell.typeName}).`)
+      case 'opaque': throw makeDriverError('unsupported', `Cannot bind an opaque value as a PostgreSQL array element (${cell.typeName}).`, { driverCode: 'DC_OPAQUE_PARAMETER', retryable: false })
     }
     return `"${text.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
   })

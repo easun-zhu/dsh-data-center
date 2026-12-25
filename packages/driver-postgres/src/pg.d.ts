@@ -10,7 +10,7 @@ declare module 'pg' {
     user?: string
     password?: string
     database?: string
-    ssl?: boolean | { rejectUnauthorized?: boolean }
+    ssl?: boolean | { rejectUnauthorized?: boolean; ca?: string; cert?: string; key?: string }
     application_name?: string
     connectionTimeoutMillis?: number
   }
@@ -18,6 +18,9 @@ declare module 'pg' {
   export interface FieldInfo {
     name: string
     dataTypeID: number
+    tableID?: number
+    columnID?: number
+    dataTypeModifier?: number
   }
 
   export interface QueryResultLike {
@@ -41,8 +44,12 @@ declare module 'pg' {
     end(): Promise<void>
     query(config: QueryConfig): Promise<QueryResultLike>
     on(event: 'error', listener: (error: unknown) => void): this
+    on(event: 'notice', listener: (notice: Record<string, unknown>) => void): this
     getTransactionStatus?(): string | null | undefined
-    connection?: { stream?: { destroy(error?: Error): void } }
+    connection?: {
+       stream?: { destroy(error?: Error): void }
+       on(event: string, listener: (message: { text?: string }) => void): unknown
+     }
   }
 
   export const types: {

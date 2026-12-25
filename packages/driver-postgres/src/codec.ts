@@ -1,15 +1,30 @@
-/** PostgreSQL OID mapping and the strict CellValue codec. */
+/**
+ * PostgreSQL OID mapping and the strict CellValue codec. Result columns are typed by OID: the
+ * built-in table below covers the catalog types; session-resolved user types (enums, domains,
+ * composites, ranges, other base types) arrive as `PgTypeInfo` entries the session built from
+ * `pg_type` and hands to `decodeCell` / `columnFromField`.
+ */
 import { types as pgTypes } from 'pg'
 import type { CellValue, ColumnMetadata, FloatSpecial, LogicalType } from '@dsh-data-center/driver-sdk/wire'
-import type { ValueCodec } from '@dsh-data-center/driver-sdk/runtime'
+import type { DriverFault, ValueCodec } from '@dsh-data-center/driver-sdk/runtime'
 import { bytesFromBase64Cell, numberCell } from '@dsh-data-center/driver-sdk/cells'
 import { pgArrayLiteralFromCells } from './dialect.ts'
+import { makeDriverError } from './errors.ts'
 
 export interface PgTypeInfo {
   readonly oid: number
   readonly name: string
   readonly logicalType: LogicalType
+  /** Element OID for array types. */
   readonly arrayElementOid?: number
+  /** Resolved element info for array types (static or session-resolved). */
+  readonly element?: PgTypeInfo
+  /** True for types this driver deliberately does not decode (composites, ranges, pseudo-types). */
+  readonly unsupported?: boolean
+  /** Schema of a session-resolved user type. */
+  readonly schema?: string
+  /** The base type's name of a domain (its typmod belongs to the base type). */
+  readonly baseName?: string
 }
 
 const SCALAR_ROWS: readonly (readonly [number, string, LogicalType])[] = [
@@ -36,7 +51,7 @@ const TYPES_BY_OID = new Map<number, PgTypeInfo>()
 for (const [oid, name, logicalType] of SCALAR_ROWS) TYPES_BY_OID.set(oid, { oid, name, logicalType })
 for (const [oid, elementOid] of ARRAY_ROWS) {
   const element = TYPES_BY_OID.get(elementOid)
-  if (element !== undefined) TYPES_BY_OID.set(oid, { oid, name: `_${element.name}`, logicalType: 'array', arrayElementOid: elementOid })
+  if (element !== undefined) TYPES_BY_OID.set(oid, { oid, name: `_${element.name}`, logicalType: 'array', arrayElementOid: elementOid, element })
 }
 
 const ALIASES: Readonly<Record<string, string>> = {
@@ -57,12 +72,23 @@ for (const info of TYPES_BY_OID.values()) if (info.arrayElementOid !== undefined
 
 const UNKNOWN_TYPES = new Map<number, PgTypeInfo>()
 
-/** Unknown OIDs stay unknown/opaque; there is no text guess. */
+/** A server boolean as the raw text protocol delivers it (`t` / `true` / `1`), or a real boolean. */
+export function serverBool(value: unknown): boolean {
+  if (typeof value === 'boolean') return value
+  if (typeof value !== 'string') return false
+  const lower = value.trim().toLowerCase()
+  return lower === 't' || lower === 'true' || lower === '1' || lower === 'yes' || lower === 'y' || lower === 'on'
+}
+
+/** The built-in table entry for `oid`, or undefined when the OID is a user type the session has to resolve from pg_type. */
+export function builtinTypeInfo(oid: number): PgTypeInfo | undefined { return TYPES_BY_OID.get(oid) }
+
+/** Built-in OIDs come from the table; anything else is an opaque `oid:<n>` until the session resolves it from pg_type. */
 export function pgTypeInfo(oid: number): PgTypeInfo {
-  const known = TYPES_BY_OID.get(oid)
+  const known = builtinTypeInfo(oid)
   if (known !== undefined) return known
   let unknown = UNKNOWN_TYPES.get(oid)
-  if (unknown === undefined) { unknown = { oid, name: `oid:${oid}`, logicalType: 'unknown' }; UNKNOWN_TYPES.set(oid, unknown) }
+  if (unknown === undefined) { unknown = { oid, name: `oid:${oid}`, logicalType: 'unknown', unsupported: true }; UNKNOWN_TYPES.set(oid, unknown) }
   return unknown
 }
 
@@ -84,22 +110,87 @@ export function logicalTypeForUdtName(name: string | null | undefined): LogicalT
   return findTypeInfo(name)?.logicalType ?? 'unknown'
 }
 
-const RAW_TEXT_OIDS = new Set<number>([1082, 1083, 1114, 1184, 1186, 1266, 114, 3802])
-for (const [oid] of ARRAY_ROWS) RAW_TEXT_OIDS.add(oid)
-
-/** Query-level pg type parser overrides: temporal/json/array OIDs arrive as exact server text. */
+/**
+ * Query-level pg type parser override: every text-format value arrives as the exact server text.
+ * The codec decodes from text itself (int8 / numeric stay exact, temporal keeps its precision,
+ * json / jsonb are never `JSON.parse`d and re-serialised by pg, so a JSON integer survives into
+ * `json.raw`), and types pg would otherwise reshape (`point` → `{ x, y }`, money, user types)
+ * keep the spelling the server sent.
+ */
 export const postgresQueryTypes = {
   getTypeParser(oid: number, format?: string): (value: string) => unknown {
-    if ((format === undefined || format === 'text') && RAW_TEXT_OIDS.has(oid)) return (value: string) => value
+    if (format === undefined || format === 'text') return (value: string) => value
     return pgTypes.getTypeParser(oid, format)
   },
 }
 
-export function columnFromField(field: { readonly name: string; readonly dataTypeID: number }, index: number): ColumnMetadata {
-  const info = pgTypeInfo(Number(field.dataTypeID))
+/**
+ * A `pg_type` row as the session's resolver reads it. `kind` is `typtype`: `b` base, `e` enum,
+ * `d` domain, `c` composite, `r` range, `m` multirange, `p` pseudo.
+ */
+export interface PgTypeRow {
+  readonly oid: number
+  readonly name: string
+  readonly kind: string
+  /** `typelem`: element OID for array types (other base types may carry an unrelated typelem). */
+  readonly elementOid: number
+  /** `typbasetype`: base OID for domains. */
+  readonly baseOid: number
+  readonly schema?: string
+}
+
+/**
+ * The type info one `pg_type` row implies, or undefined when it depends on an element / base type
+ * `lookup` does not know yet (the caller resolves that one first and asks again).
+ */
+export function typeInfoFromRow(row: PgTypeRow, lookup: (oid: number) => PgTypeInfo | undefined): PgTypeInfo | undefined {
+  const base: Pick<PgTypeInfo, 'oid' | 'name' | 'schema'> = { oid: row.oid, name: row.name, ...(row.schema === undefined ? {} : { schema: row.schema }) }
+  switch (row.kind) {
+    case 'e': return { ...base, logicalType: 'text' }
+    case 'd': {
+      const foundation = lookup(row.baseOid)
+      return foundation === undefined ? undefined : { ...base, logicalType: foundation.logicalType, baseName: foundation.name }
+    }
+    case 'b': {
+      if (row.name.startsWith('_') && row.elementOid > 0) {
+        const element = lookup(row.elementOid)
+        return element === undefined ? undefined : { ...base, logicalType: 'array', arrayElementOid: row.elementOid, element }
+      }
+      return { ...base, logicalType: 'text' }
+    }
+    case 'c': case 'r': case 'm': case 'p': return { ...base, logicalType: 'unknown', unsupported: true }
+    default: return undefined
+  }
+}
+
+/**
+ * Declared numbers from a type modifier (-1 = none): numeric(p,s) → precision + scale;
+ * varchar / bpchar (n) → length; bit(n) → length; timestamp / time (p) → precision.
+ */
+export function typmodBounds(name: string, typmod: number): Pick<ColumnMetadata, 'precision' | 'scale' | 'length'> {
+  if (!Number.isInteger(typmod) || typmod < 0) return {}
+  switch (name.replace(/^_/, '')) {
+    case 'numeric': { const value = typmod - 4; return { precision: value >> 16, scale: value & 0xffff } }
+    case 'varchar': case 'bpchar': return { length: typmod - 4 }
+    case 'bit': case 'varbit': return { length: typmod }
+    case 'timestamp': case 'timestamptz': case 'time': case 'timetz': return { precision: typmod }
+    default: return {}
+  }
+}
+
+/** One result column from a RowDescription field; `info` is the session-resolved type when the OID is not built in. */
+export function columnFromField(
+  field: { readonly name: string; readonly dataTypeID: number; readonly dataTypeModifier?: number; readonly tableID?: number; readonly columnID?: number },
+  index: number,
+  extra: { readonly info?: PgTypeInfo; readonly source?: ColumnMetadata['source'] } = {},
+): ColumnMetadata {
+  const info = extra.info ?? pgTypeInfo(Number(field.dataTypeID))
+  const modifier = typeof field.dataTypeModifier === 'number' ? field.dataTypeModifier : -1
   return {
     name: String(field.name), ordinal: index + 1, nativeType: info.name, logicalType: info.logicalType,
     nullable: true, editable: info.logicalType !== 'unknown', generated: false, identity: false,
+    ...typmodBounds(info.baseName ?? info.name, modifier),
+    ...(extra.source === undefined ? {} : { source: extra.source }),
   }
 }
 
@@ -107,14 +198,14 @@ export function columnsFromFields(fields: readonly { readonly name: string; read
   return fields.map((field, index) => columnFromField(field, index))
 }
 
-function opaqueCell(raw: unknown, typeName: string): CellValue {
+function opaqueCell(raw: unknown, typeName: string, reason: 'unsupported-type' | undefined = undefined): CellValue {
   let display: string
   if (typeof raw === 'string') display = raw
   else if (raw instanceof Uint8Array) display = `\\x${Buffer.from(raw).toString('hex')}`
   else {
     try { const text = JSON.stringify(raw); display = text === undefined ? String(raw) : text } catch { display = String(raw) }
   }
-  return { kind: 'opaque', typeName: typeName || 'unknown', display }
+  return { kind: 'opaque', typeName: typeName || 'unknown', display, ...(reason === undefined ? {} : { reason }) }
 }
 
 function rawBool(raw: unknown): boolean | undefined {
@@ -278,7 +369,7 @@ function decodeArrayParsed(parsed: readonly unknown[], element: PgTypeInfo): Cel
     value: parsed.map((item): CellValue => {
       if (item === null) return { kind: 'null' }
       if (Array.isArray(item)) return decodeArrayParsed(item, element)
-      return decodeWithInfo(item, element) ?? opaqueCell(item, element.name)
+      return decodeWithInfo(item, element) ?? opaqueCell(item, element.name, element.unsupported === true ? 'unsupported-type' : undefined)
     }),
   }
 }
@@ -292,7 +383,7 @@ function decodeArrayValue(raw: unknown, element: PgTypeInfo): CellValue | undefi
 
 function decodeWithInfo(raw: unknown, info: PgTypeInfo): CellValue | undefined {
   if (raw === null || raw === undefined) return { kind: 'null' }
-  if (info.arrayElementOid !== undefined) return decodeArrayValue(raw, pgTypeInfo(info.arrayElementOid))
+  if (info.arrayElementOid !== undefined) return decodeArrayValue(raw, info.element ?? pgTypeInfo(info.arrayElementOid))
   switch (info.oid) {
     case 16: { const value = rawBool(raw); return value === undefined ? undefined : { kind: 'bool', value } }
     case 17: return rawBytes(raw)
@@ -306,29 +397,12 @@ function decodeWithInfo(raw: unknown, info: PgTypeInfo): CellValue | undefined {
     case 1184: return rawTemporal(raw, 'timestamptz')
     case 1186: return rawTemporal(raw, 'interval')
     case 114: case 3802: return rawJson(raw)
-    default: return info.logicalType === 'text' ? rawTextCell(raw) : undefined
-  }
-}
-
-function decodeUnknownArray(items: readonly unknown[]): CellValue {
-  return {
-    kind: 'array',
-    value: items.map((item): CellValue => {
-      if (item === null) return { kind: 'null' }
-      if (Array.isArray(item)) return decodeUnknownArray(item)
-      if (typeof item === 'boolean') return { kind: 'bool', value: item }
-      if (typeof item === 'number') return numberCell(item)
-      if (typeof item === 'bigint') return { kind: 'int64', value: item.toString() }
-      if (typeof item === 'string') return { kind: 'text', value: item }
-      if (item instanceof Uint8Array) return rawBytes(item)!
-      if (typeof item === 'object') { const json = rawJson(item); if (json !== undefined) return json }
-      return opaqueCell(item, 'array')
-    }),
+    default: return decodeByLogicalType(raw, info.logicalType, info.name)
   }
 }
 
 function decodeByLogicalType(raw: unknown, logicalType: LogicalType, nativeType: string): CellValue {
-  const opaque = (): CellValue => opaqueCell(raw, nativeType || 'unknown')
+  const opaque = (reason: 'unsupported-type' | undefined = undefined): CellValue => opaqueCell(raw, nativeType || 'unknown', reason)
   switch (logicalType) {
     case 'bool': { const value = rawBool(raw); return value === undefined ? opaque() : { kind: 'bool', value } }
     case 'integer': {
@@ -346,41 +420,60 @@ function decodeByLogicalType(raw: unknown, logicalType: LogicalType, nativeType:
     case 'timestamptz': return rawTemporal(raw, 'timestamptz') ?? opaque()
     case 'interval': return rawTemporal(raw, 'interval') ?? opaque()
     case 'json': return rawJson(raw) ?? opaque()
-    case 'array': return Array.isArray(raw) ? decodeUnknownArray(raw) : opaque()
-    default: return opaque()
+    case 'array': {
+      // An array column whose element type is not known: parse the literal and keep the elements as text.
+      if (Array.isArray(raw)) return { kind: 'array', value: raw.map((item) => (item === null ? { kind: 'null' } : decodeByLogicalType(item, 'text', 'text'))) }
+      if (typeof raw === 'string') {
+        const parsed = parsePgArrayLiteral(raw)
+        if (parsed !== undefined) return { kind: 'array', value: parsed.map((item) => (item === null ? { kind: 'null' } : { kind: 'text', value: String(item) })) }
+      }
+      return opaque('unsupported-type')
+    }
+    default: return opaque('unsupported-type')
   }
 }
 
-export function decodeCell(raw: unknown, column: Pick<ColumnMetadata, 'nativeType' | 'logicalType'>): CellValue {
+/**
+ * Decode one raw value. `info` is the resolved type of the column's OID (the session resolves
+ * user types from pg_type); without it the column's native name decides as before.
+ */
+export function decodeCell(raw: unknown, column: Pick<ColumnMetadata, 'nativeType' | 'logicalType'>, info?: PgTypeInfo): CellValue {
   if (raw === null || raw === undefined) return { kind: 'null' }
-  const info = findTypeInfo(column.nativeType)
-  if (info !== undefined) return decodeWithInfo(raw, info) ?? opaqueCell(raw, info.name)
+  const resolved = info ?? findTypeInfo(column.nativeType)
+  if (resolved !== undefined) return decodeWithInfo(raw, resolved) ?? opaqueCell(raw, resolved.name, resolved.unsupported === true ? 'unsupported-type' : undefined)
   return decodeByLogicalType(raw, column.logicalType, column.nativeType)
 }
 
+const badParameter = (message: string): DriverFault => makeDriverError('data', message, { driverCode: 'DC_BAD_PARAM', retryable: false })
+
+/**
+ * Canonical value → pg bind value. Values pg cannot take from this driver (opaque cells, arrays
+ * holding opaque elements) are refused as `unsupported`; malformed numeric text is a `data` fault.
+ * `json` binds its raw server text and IEEE specials bind as PostgreSQL's float8 spellings.
+ */
 export function encodeCell(value: CellValue, column?: ColumnMetadata): unknown {
   void column
   switch (value.kind) {
     case 'null': return null
     case 'bool': return value.value
     case 'number':
-      if (!Number.isFinite(value.value)) throw new TypeError('Cannot bind a non-finite number.')
+      if (!Number.isFinite(value.value)) throw badParameter('Cannot bind a non-finite number.')
       return value.value
     // PostgreSQL reads the float8 spellings `NaN` / `Infinity` / `-Infinity` as text input.
     case 'float-special': return value.value
     case 'int64':
-      if (!/^-?\d+$/.test(value.value)) throw new TypeError(`Invalid int64 value: ${value.value}`)
+      if (!/^-?\d+$/.test(value.value)) throw badParameter(`Invalid int64 value: ${value.value}`)
       return value.value
     case 'decimal':
-      if (!DECIMAL_RE.test(value.value)) throw new TypeError(`Invalid decimal value: ${value.value}`)
+      if (!DECIMAL_RE.test(value.value)) throw badParameter(`Invalid decimal value: ${value.value}`)
       return value.value
     case 'text': return value.value
     case 'bytes': return Buffer.from(bytesFromBase64Cell(value))
     case 'temporal': return value.value
     case 'json': return value.raw
     case 'array': return pgArrayLiteralFromCells(value.value)
-    case 'opaque': throw new TypeError(`Opaque values cannot be bound as parameters (${value.typeName}).`)
+    case 'opaque': throw makeDriverError('unsupported', `Opaque values cannot be bound as parameters (${value.typeName}).`, { driverCode: 'DC_OPAQUE_PARAMETER', retryable: false })
   }
 }
 
-export const postgresValueCodec: ValueCodec = { decode: decodeCell, encode: encodeCell }
+export const postgresValueCodec: ValueCodec = { decode: (raw, column) => decodeCell(raw, column), encode: encodeCell }
