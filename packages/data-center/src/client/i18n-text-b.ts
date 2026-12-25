@@ -486,4 +486,8 @@ export const EN_TEXT_B: Record<string, string> = {
   "关闭结果区": "Close results",
   "关闭结果区并释放这个标签的结果与执行计划；再次执行 SQL 时重新显示": "Close the results area and release this tab's results and execution plan; it shows again on the next SQL run",
   "执行中：先停止再关闭结果区": "Running: stop the run before closing the results area",
+  "保存点名称只能包含字母、数字和下划线，且以字母或下划线开头。": "A savepoint name may only contain letters, digits and underscores, and must start with a letter or underscore.",
+  "保存点已建立：{name}": "Savepoint established: {name}",
+  "已回滚到保存点：{name}": "Rolled back to savepoint {name}",
+  "提交实际被服务器回滚：事务中有语句失败。": "The server rolled the commit back: a statement in the transaction had failed.",
 }

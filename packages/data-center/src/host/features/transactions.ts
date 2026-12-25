@@ -6,6 +6,6 @@ import * as schema from '../../shared/schemas/transaction.ts'
 export const transactionModule: FeatureModule = {
   slice: 'transaction',
   features: [{ id: FEATURE_SLICES.transaction.managed, description: 'Managed transactions on a pinned session.', facet: 'transaction' }],
-  routes: ['beginTransaction', 'commitTransaction', 'rollbackTransaction', 'listTransactions', 'watchTransactions'],
+  routes: ['beginTransaction', 'savepointTransaction', 'rollbackToSavepoint', 'commitTransaction', 'rollbackTransaction', 'listTransactions', 'watchTransactions'],
   schema,
 }

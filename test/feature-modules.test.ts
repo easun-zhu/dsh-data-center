@@ -57,7 +57,7 @@ test('every feature-sliced RPC route is owned by exactly one Host slice', () => 
   const expected = [
     'startRun', 'watchRun', 'runStatus', 'cancelRun',
     'resultPage', 'fetchMore', 'releaseResult', 'releaseRunResults',
-    'beginTransaction', 'commitTransaction', 'rollbackTransaction', 'listTransactions', 'watchTransactions',
+    'beginTransaction', 'savepointTransaction', 'rollbackToSavepoint', 'commitTransaction', 'rollbackTransaction', 'listTransactions', 'watchTransactions',
     'listNamespaces', 'listObjects', 'describeObject', 'getDdl', 'listRoutines', 'getRoutineSource', 'searchObjects',
     'explain',
     'listServerSessions', 'killServerSession',

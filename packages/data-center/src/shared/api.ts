@@ -56,6 +56,10 @@ export interface ApiFunctions {
   releaseRunResults(runId: T.RunWatchRequest['runId']): Promise<void>
 
   beginTransaction(req: T.TransactionBeginRequest): Promise<T.TransactionView>
+  /** Establishes a savepoint inside the open transaction (limits `savepoints`). */
+  savepointTransaction(req: T.TransactionSavepointRequest): Promise<T.TransactionView>
+  /** Rolls the transaction back to a named savepoint; savepoints after it are dropped. */
+  rollbackToSavepoint(req: T.TransactionRollbackToRequest): Promise<T.TransactionView>
   commitTransaction(ref: T.TransactionRef): Promise<T.TransactionView>
   rollbackTransaction(ref: T.TransactionRef): Promise<T.TransactionView>
   listTransactions(): Promise<readonly T.TransactionView[]>
@@ -167,6 +171,8 @@ export const ROUTES = [
   { key: 'releaseRunResults', method: 'releaseRunResults', params: [{ name: 'runId', schema: idSchema() }], result: z.undefined() },
 
   { key: 'beginTransaction', method: 'beginTransaction', params: [{ name: 'req', schema: s.transactionBeginRequestSchema }], result: s.transactionViewSchema },
+  { key: 'savepointTransaction', method: 'savepointTransaction', audit: 'transaction.savepoint', params: [{ name: 'req', schema: s.transactionSavepointRequestSchema }], result: s.transactionViewSchema },
+  { key: 'rollbackToSavepoint', method: 'rollbackToSavepoint', audit: 'transaction.rollback-to', params: [{ name: 'req', schema: s.transactionRollbackToRequestSchema }], result: s.transactionViewSchema },
   { key: 'commitTransaction', method: 'commitTransaction', audit: 'transaction.commit', params: [{ name: 'ref', schema: s.transactionRefSchema }], result: s.transactionViewSchema },
   { key: 'rollbackTransaction', method: 'rollbackTransaction', audit: 'transaction.rollback', params: [{ name: 'ref', schema: s.transactionRefSchema }], result: s.transactionViewSchema },
   { key: 'listTransactions', method: 'listTransactions', params: [], result: z.array(s.transactionViewSchema) },

@@ -84,8 +84,8 @@ export class SessionRuntime implements SessionRuntimePort {
     definition: ResolvedConnection,
     kind: LeaseKind,
     owner: OwnerRef,
-    operation: (session: SessionOperations) => Promise<T>,
-    options: { readonly timeoutMs?: number } = {},
+    operation: (session: SessionOperations, signal: AbortSignal) => Promise<T>,
+    options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {},
   ): Promise<T> {
     const lease = await this.acquire(definition, kind, owner)
     try {
@@ -327,16 +327,21 @@ export class SessionRuntime implements SessionRuntimePort {
    * failure is classified with the product's table (and marks the lease broken when the driver says
    * the session is gone) and rethrown as a DomainError. Every caller that touches the session or a
    * facet goes through here, so no operation can run on an unusable lease or leak a raw error.
+   *
+   * The signal handed to the operation — and merged into every facet signal it passes on — is the
+   * lease's own abort signal, combined with `options.signal` when given: fencing or destroying the
+   * lease aborts the in-flight driver call at once.
    */
   async use<T>(
     lease: Lease,
-    operation: (session: SessionOperations) => Promise<T>,
-    options: { readonly timeoutMs?: number } = {},
+    operation: (session: SessionOperations, signal: AbortSignal) => Promise<T>,
+    options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {},
   ): Promise<T> {
     const state = this.#state(lease)
     this.#assertUsable(state)
     state.phase = 'busy'
     state.lastUsedAt = this.#now()
+    const signal = options.signal === undefined ? state.abort.signal : AbortSignal.any([state.abort.signal, options.signal])
     const timeoutMs = Math.max(1, options.timeoutMs ?? this.#config().query.statementTimeoutMs)
     let timedOut = false
     let timer: DeadlineHandle | undefined
@@ -345,7 +350,7 @@ export class SessionRuntime implements SessionRuntimePort {
     })
     try {
       const value = await Promise.race([
-        Promise.resolve().then(() => operation(sessionOperations(state.session))),
+        Promise.resolve().then(() => operation(sessionOperations(state.session, signal), signal)),
         timeout,
       ])
       if (state.abort.signal.aborted && !state.closed) throw abortError()

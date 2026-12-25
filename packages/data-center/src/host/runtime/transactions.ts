@@ -1,11 +1,18 @@
 /**
  * Host-owned managed transactions. Each transaction pins one session lease. Use of that lease is a
- * strict FIFO mutex: a waiter is handed ownership, never woken into a stampede. commit/rollback are
- * accepted only while no run holds the permit; otherwise callers get `database/tx-busy`.
+ * strict FIFO mutex: a waiter is handed ownership, never woken into a stampede. commit/rollback and
+ * the savepoint commands are accepted only while no run holds the permit; otherwise callers get
+ * `database/tx-busy`.
  *
  * `held` is the permit mutex (a run owns the lease between checkout and finish); it is distinct from
  * the lease's own busy phase, which only SessionRuntime sets while a driver call runs.
+ *
+ * The driver's `status()` is the truth about the server after every statement: a statement that
+ * ended the transaction on its own (DDL on a product that commits implicitly) disposes it here, and
+ * an aborted transaction block (only ROLLBACK accepted) is flagged in the view; a commit is still
+ * sent and the server's answer (`COMMIT` / `ROLLBACK`) is reported as the outcome.
  */
+import type { IsolationLevel, TransactionStatus } from '@dsh-data-center/driver-sdk/wire'
 import type {
   OwnerRef, RunFailure, TargetScope, TransactionEvent, TransactionId, TransactionState, TransactionView,
 } from '../../shared/types.ts'
@@ -17,7 +24,7 @@ import { EventJournal } from './event-journal.ts'
 import type { TerminalSink } from '../terminal-processor.ts'
 import type { FenceReason, Lease, ResolvedConnection } from './lease-table.ts'
 import type { SessionRuntime } from './session-runtime.ts'
-import type { TransactionRuntimePort } from './transaction-runtime-port.ts'
+import { SAVEPOINT_NAME, SAVEPOINT_NAME_MESSAGE, declaredTransactionLimits, type TransactionBeginOptions, type TransactionRuntimePort } from './transaction-runtime-port.ts'
 import { FEATURE_SLICES } from '../../shared/features.ts'
 import { currentTraceId, newTraceId } from '../observability/trace.ts'
 
@@ -43,6 +50,14 @@ interface TransactionEntry {
   state: TransactionState
   held: boolean
   idleExpiresAt: number
+  /** The server only accepts ROLLBACK from now on (a failed statement inside the block). */
+  aborted: boolean
+  isolation?: IsolationLevel
+  readOnly?: boolean
+  /** Established savepoints, oldest first; rolling back to one drops those after it. */
+  savepoints: string[]
+  /** The server's answer to COMMIT; set while the entry is disposed by a commit. */
+  outcome?: 'COMMIT' | 'ROLLBACK'
   error?: RunFailure
   readonly waiters: Waiter[]
 }
@@ -73,6 +88,10 @@ function rejectWaiters(entry: TransactionEntry, error: DomainError): void {
     if (waiter.onAbort !== undefined && waiter.signal !== undefined) waiter.signal.removeEventListener('abort', waiter.onAbort)
     waiter.reject(error)
   }
+}
+
+function featureUnavailable(message: string): DomainError {
+  return new DomainError('database/feature-unavailable', message, { featureId: FEATURE_SLICES.transaction.managed, reason: 'unsupported' })
 }
 
 export class TransactionManager implements TransactionRuntimePort {
@@ -116,18 +135,52 @@ export class TransactionManager implements TransactionRuntimePort {
     if (requester !== undefined) assertOwner(entry.owner, requester, 'transaction', id)
     return this.#view(entry)
   }
-  noteStatement(id: TransactionId, count = 1): void {
+
+  /**
+   * Server truth after a statement of a run that holds the permit. Resolves `true` when the
+   * statement ended the transaction on its own: the entry is disposed and the run keeps the lease
+   * (it continues in autocommit and releases the lease itself when it finishes). No-op for a
+   * transaction that is gone or no longer active.
+   */
+  async noteStatement(id: TransactionId, count: number, status: TransactionStatus): Promise<boolean> {
     const entry = this.#entries.get(id)
-    if (entry !== undefined && entry.state === 'active') {
-      entry.statementCount += count
-      entry.lastUsedAt = this.#now()
+    if (entry === undefined || entry.state !== 'active') return false
+    entry.lastUsedAt = this.#now()
+    if (!status.open) { await this.#implicitCommit(entry); return true }
+    entry.statementCount += count
+    if (status.isolation !== undefined) entry.isolation = status.isolation
+    if (status.aborted !== entry.aborted) {
+      entry.aborted = status.aborted
+      this.#emit(entry, 'aborted')
     }
+    return false
   }
 
-  #emit(entry: TransactionEntry, action: TransactionEvent['action'], error?: RunFailure): void {
+  /** A statement committed the transaction behind the manager's back (DDL on a product that commits implicitly). */
+  async #implicitCommit(entry: TransactionEntry): Promise<void> {
+    entry.state = 'disposed'
+    entry.savepoints = []
+    // A run holds the permit: its lease stays open for the rest of the batch and the run releases
+    // it. Without a holder nothing would ever close the session, so it is released here.
+    if (!entry.held) await this.#sessionRuntime.release(entry.lease, 'released').catch((error) => { this.#logger.warn?.(`db.tx.implicit-commit-release-failed: ${errorMessage(error)}`) })
+    await this.#publishCatalogInvalidated(entry)
+    this.#emit(entry, 'implicit-commit', undefined, { outcome: 'COMMIT' })
+    this.#cleanup(entry)
+  }
+
+  async #publishCatalogInvalidated(entry: TransactionEntry): Promise<void> {
+    await this.#terminals.publishCatalogInvalidated(entry.scope.connectionId).catch((error) => {
+      this.#logger.warn?.(`db.tx.catalog-invalidation-failed: ${errorMessage(error)}`)
+    })
+  }
+
+  /** Every event carries the aborted flag as of the change, so a watcher never has to infer it. */
+  #emit(entry: TransactionEntry, action: TransactionEvent['action'], error?: RunFailure, extra: { readonly outcome?: TransactionEvent['outcome']; readonly savepoint?: string } = {}): void {
     const input = {
-      type: 'tx/state' as const, transactionId: entry.id, state: entry.state, action,
+      type: 'tx/state' as const, transactionId: entry.id, state: entry.state, action, aborted: entry.aborted,
       ...(error === undefined ? {} : { error }),
+      ...(extra.outcome === undefined ? {} : { outcome: extra.outcome }),
+      ...(extra.savepoint === undefined ? {} : { savepoint: extra.savepoint }),
     }
     this.#journalOwners.set(entry.id, entry.owner)
     this.#journalOwnerCounts.set(entry.id, (this.#journalOwnerCounts.get(entry.id) ?? 0) + 1)
@@ -193,12 +246,16 @@ export class TransactionManager implements TransactionRuntimePort {
     return {
       id: entry.id, owner: entry.owner, target: entry.scope, generationId: entry.generationId, traceId: entry.traceId,
       state: entry.state, inTransaction: entry.state === 'active' || entry.state === 'settling', statementCount: entry.statementCount,
+      aborted: entry.aborted, savepoints: [...entry.savepoints],
+      ...(entry.isolation === undefined ? {} : { isolation: entry.isolation }),
+      ...(entry.readOnly === undefined ? {} : { readOnly: entry.readOnly }),
+      ...(entry.outcome === undefined ? {} : { outcome: entry.outcome }),
       busy: entry.held, createdAt: entry.createdAt, lastUsedAt: entry.lastUsedAt, idleExpiresAt: entry.idleExpiresAt,
       ...(entry.error === undefined ? {} : { error: entry.error }),
     }
   }
 
-  async begin(definition: ResolvedConnection, owner: OwnerRef): Promise<TransactionView> {
+  async begin(definition: ResolvedConnection, owner: OwnerRef, options: TransactionBeginOptions = {}): Promise<TransactionView> {
     if (this.#closed) throw new DomainError('database/shutdown', 'The transaction manager is shutting down.')
     const key = ownerKey(owner)
     const inFlight = this.#opening.get(key)
@@ -207,12 +264,12 @@ export class TransactionManager implements TransactionRuntimePort {
       if (inFlight.generationId === generationId) return inFlight.promise
       throw new DomainError('database/tx-busy', 'This owner is already opening a transaction on another target.')
     }
-    const opening = this.#begin(definition, owner, key, generationId)
+    const opening = this.#begin(definition, owner, key, generationId, options)
     this.#opening.set(key, { generationId, promise: opening })
     try { return await opening } finally { if (this.#opening.get(key)?.promise === opening) this.#opening.delete(key) }
   }
 
-  async #begin(definition: ResolvedConnection, owner: OwnerRef, key: string, generationId: string): Promise<TransactionView> {
+  async #begin(definition: ResolvedConnection, owner: OwnerRef, key: string, generationId: string, options: TransactionBeginOptions): Promise<TransactionView> {
     // An owner holds at most one transaction, and it must be on exactly this target (generation):
     // a different namespace, access mode or revision is another target, never silently reused.
     const existingId = this.#byOwner.get(key)
@@ -222,21 +279,29 @@ export class TransactionManager implements TransactionRuntimePort {
       else if (existing.state === 'active' && existing.generationId === generationId) return this.#view(existing)
       else if (existing.state === 'active') throw new DomainError('database/tx-busy', 'This owner already holds a transaction on another target.', { transactionId: existing.id })
     }
+    const limits = declaredTransactionLimits(definition.manifest)
+    if (options.isolation !== undefined && !limits.isolations.includes(options.isolation)) {
+      throw featureUnavailable(`This product does not support the isolation level "${options.isolation}"; it offers: ${limits.isolations.join(', ') || 'none'}.`)
+    }
+    if (options.readOnly === true && !limits.readOnlyBegin) throw featureUnavailable('This product cannot begin a read-only transaction.')
     const lease = await this.#sessionRuntime.acquire(definition, 'transaction', owner)
     try {
       if (!this.#sessionRuntime.hasTransaction(lease)) {
         await this.#sessionRuntime.release(lease, 'released')
-        throw new DomainError('database/feature-unavailable', 'This product does not support managed transactions.', { featureId: FEATURE_SLICES.transaction.managed })
+        throw featureUnavailable('This product does not support managed transactions.')
       }
       const timeout = this.#config().query.statementTimeoutMs
       const abort = new AbortController()
       const timer = this.#scheduler.setTimeout(() => abort.abort(), timeout)
+      let isolation: IsolationLevel | undefined
       try {
         await this.#sessionRuntime.use(lease, async (session) => {
           const transaction = session.transaction
-          if (transaction === undefined) throw new DomainError('database/feature-unavailable', 'This product does not support managed transactions.', { featureId: FEATURE_SLICES.transaction.managed })
-          await transaction.begin(abort.signal)
-          if (!(await transaction.status()).open) throw new DomainError('database/driver', 'The driver did not confirm BEGIN.', {})
+          if (transaction === undefined) throw featureUnavailable('This product does not support managed transactions.')
+          await transaction.begin(abort.signal, options)
+          const status = await transaction.status()
+          if (!status.open) throw new DomainError('database/driver', 'The driver did not confirm BEGIN.', {})
+          isolation = status.isolation
         })
       } finally { timer.clear() }
       const now = this.#now()
@@ -245,6 +310,10 @@ export class TransactionManager implements TransactionRuntimePort {
         traceId: currentTraceId() ?? newTraceId(), lease,
         createdAt: now, lastUsedAt: now, statementCount: 0, state: 'active', held: false,
         idleExpiresAt: now + this.#config().transactions.idleMs, waiters: [],
+        aborted: false, savepoints: [],
+        // What the driver reports after BEGIN wins over what was asked for.
+        ...(isolation === undefined ? (options.isolation === undefined ? {} : { isolation: options.isolation }) : { isolation }),
+        ...(options.readOnly === undefined ? {} : { readOnly: options.readOnly }),
       }
       this.#entries.set(entry.id, entry)
       this.#byOwner.set(key, entry.id)
@@ -346,19 +415,21 @@ export class TransactionManager implements TransactionRuntimePort {
     try {
       await this.#sessionRuntime.use(entry.lease, async (session) => {
         const transaction = session.transaction
-        if (transaction === undefined) throw new DomainError('database/feature-unavailable', 'This product does not support managed transactions.', { featureId: FEATURE_SLICES.transaction.managed })
-        if (action === 'commit') await transaction.commit(abort.signal)
-        else await transaction.rollback(abort.signal)
+        if (transaction === undefined) throw featureUnavailable('This product does not support managed transactions.')
+        if (action === 'commit') {
+          // An aborted transaction is still committed: the server decides, and says so through the tag.
+          entry.outcome = (await transaction.commit(abort.signal)).commandTag
+        } else await transaction.rollback(abort.signal)
         if ((await transaction.status()).open) throw new Error(`The driver still reports a transaction after ${action === 'commit' ? 'COMMIT' : 'ROLLBACK'}.`)
       })
       entry.state = 'disposed'
-      await this.#sessionRuntime.release(entry.lease, action === 'commit' ? 'released' : 'rolled-back')
-      if (action === 'commit') {
-        await this.#terminals.publishCatalogInvalidated(entry.scope.connectionId).catch((error) => {
-          this.#logger.warn?.(`db.tx.catalog-invalidation-failed: ${errorMessage(error)}`)
-        })
-      }
-      this.#emit(entry, reason === 'idle' ? 'idle-rollback' : action)
+      // A commit the server turned into a rollback changed nothing: no catalog invalidation, and the
+      // lease is recorded as rolled back like an explicit one.
+      const committed = action === 'commit' && entry.outcome !== 'ROLLBACK'
+      await this.#sessionRuntime.release(entry.lease, committed ? 'released' : 'rolled-back')
+      if (committed) await this.#publishCatalogInvalidated(entry)
+      entry.savepoints = []
+      this.#emit(entry, reason === 'idle' ? 'idle-rollback' : action, undefined, action === 'commit' ? { outcome: entry.outcome ?? 'COMMIT' } : {})
       const view = this.#view(entry)
       this.#cleanup(entry)
       return view
@@ -381,6 +452,62 @@ export class TransactionManager implements TransactionRuntimePort {
     } finally {
       timer.clear()
       entry.held = false
+    }
+  }
+
+  /**
+   * SAVEPOINT / ROLLBACK TO inside the open transaction. Only a driver whose facet offers the method
+   * and whose manifest says so (`transaction.managed` limits `savepoints: true`) can; the lease is
+   * taken like a settle, so a running statement makes this `database/tx-busy`. The server's status is
+   * read afterwards: a rollback to an earlier savepoint also clears an aborted transaction block.
+   */
+  async savepoint(id: TransactionId, name: string, requester?: OwnerRef): Promise<TransactionView> { return this.#savepoint(id, name, 'savepoint', requester) }
+  async rollbackTo(id: TransactionId, name: string, requester?: OwnerRef): Promise<TransactionView> { return this.#savepoint(id, name, 'rollback-to', requester) }
+
+  async #savepoint(id: TransactionId, name: string, action: 'savepoint' | 'rollback-to', requester?: OwnerRef): Promise<TransactionView> {
+    if (!SAVEPOINT_NAME.test(name)) throw new DomainError('database/bad-request', SAVEPOINT_NAME_MESSAGE, { name })
+    const entry = this.#require(id)
+    if (requester !== undefined) assertOwner(entry.owner, requester, 'transaction', id)
+    if (entry.state !== 'active') throw this.#notActive(entry)
+    if (!declaredTransactionLimits(entry.definition.manifest).savepoints) throw featureUnavailable('This product does not support savepoints.')
+    if (entry.held) throw new DomainError('database/tx-busy', 'The transaction is busy; wait for the current operation to finish.', { transactionId: id })
+    entry.held = true
+    const timeout = this.#config().query.statementTimeoutMs
+    const abort = new AbortController()
+    const timer = this.#scheduler.setTimeout(() => abort.abort(), timeout)
+    try {
+      await this.#sessionRuntime.use(entry.lease, async (session) => {
+        const transaction = session.transaction
+        if (transaction === undefined) throw featureUnavailable('This product does not support managed transactions.')
+        if (action === 'savepoint') {
+          if (transaction.savepoint === undefined) throw featureUnavailable('This product does not support savepoints.')
+          await transaction.savepoint(name, abort.signal)
+        } else {
+          if (transaction.rollbackTo === undefined) throw featureUnavailable('This product does not support savepoints.')
+          await transaction.rollbackTo(name, abort.signal)
+        }
+        const status = await transaction.status()
+        if (!status.open) throw new Error(`The driver reports no open transaction after ${action === 'savepoint' ? 'SAVEPOINT' : 'ROLLBACK TO'}.`)
+        if (status.isolation !== undefined) entry.isolation = status.isolation
+        entry.aborted = status.aborted
+      })
+      if (action === 'savepoint') {
+        // Re-using a name moves the savepoint to the current position, as servers that allow it do.
+        entry.savepoints = [...entry.savepoints.filter((existing) => existing !== name), name]
+      } else {
+        const index = entry.savepoints.indexOf(name)
+        entry.savepoints = index < 0 ? [name] : entry.savepoints.slice(0, index + 1)
+      }
+      this.#emit(entry, action, undefined, { savepoint: name })
+      return this.#view(entry)
+    } catch (error) {
+      // A session the driver reported gone leaves the transaction's state unknown: lose it now
+      // instead of leaving an entry whose every later command fails.
+      if (this.#sessionRuntime.isBroken(entry.lease)) await this.lose(id, error instanceof DomainError ? { code: error.code, message: error.message } : { code: 'database/tx-lost', message: errorMessage(error) }, 'shutdown')
+      throw error
+    } finally {
+      timer.clear()
+      this.releasePermit(entry)
     }
   }
 

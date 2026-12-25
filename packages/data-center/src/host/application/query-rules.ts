@@ -1,12 +1,14 @@
 /**
  * Pure SQL policy shared by manual execution, Agent tools and prepared approval: lexical
  * classification, read-only gates and AI policy. Splitting and lexical scanning come from the
- * Driver SDK's product-neutral scanner; every lexical fact comes from the product's
- * SqlAuthoringProfile. Permission decisions stay here; product vocabulary never appears.
+ * Driver SDK's product-neutral scanner; every lexical fact — which reads lock, which reads write,
+ * which statements end a transaction — comes from the product's SqlAuthoringProfile. Permission
+ * decisions stay here; product vocabulary never appears.
  */
 import type { SqlAuthoringProfile, StatementCategory } from '@dsh-data-center/driver-sdk/wire'
 import type { AiPolicySettings, RiskLevel } from '../../shared/types.ts'
-import { SqlBoundaryError, scanComment, scanQQuote, scanLexicalRun, splitSqlBoundaries } from '@dsh-data-center/driver-sdk/sql'
+import { SqlBoundaryError, scanComment, scanExecutableComment, scanQQuote, scanLexicalRun, splitSqlBoundaries } from '@dsh-data-center/driver-sdk/sql'
+import { implicitCommitFromProfile, leadingKeyword, leadingStatement, transactionEffect } from '@dsh-data-center/driver-sdk/runtime'
 import { DomainError } from '../errors.ts'
 
 export interface SqlSlice {
@@ -19,6 +21,31 @@ export interface SqlSlice {
   readonly risk: RiskLevel
   /** UPDATE/DELETE without a WHERE keyword outside literals and comments. */
   readonly noWhere: boolean
+  /** See {@link SqlClassification.endsTransaction}. */
+  readonly endsTransaction: boolean
+}
+
+/**
+ * Profile patterns compiled once per source text. `validateManifest` refuses a pattern that does
+ * not compile before a driver registers; a bad one that still gets here is skipped, never thrown.
+ */
+const patternCache = new Map<string, RegExp | undefined>()
+function compiledPattern(pattern: string): RegExp | undefined {
+  let compiled = patternCache.get(pattern)
+  if (compiled === undefined && !patternCache.has(pattern)) {
+    try { compiled = new RegExp(pattern, 'i') } catch { compiled = undefined }
+    patternCache.set(pattern, compiled)
+  }
+  return compiled
+}
+
+/** True when any of the profile's patterns (case-insensitive, against the skeleton) matches. */
+function matchesAnyPattern(patterns: readonly string[], skeleton: string): boolean {
+  for (const pattern of patterns) {
+    const regex = compiledPattern(pattern)
+    if (regex !== undefined && regex.test(skeleton)) return true
+  }
+  return false
 }
 
 function skipLeading(profile: SqlAuthoringProfile, text: string, from: number): number {
@@ -47,11 +74,24 @@ function firstKeyword(profile: SqlAuthoringProfile, sql: string): string | undef
  * whitespace and never looks inside a literal: a FOR followed by a comment then UPDATE locks; an
  * identifier split by a comment is two identifiers (not the ANALYZE modifier); `SELECT 'FOR UPDATE'`
  * is a plain read and `SET note = 'where'` has no WHERE clause.
+ *
+ * An executable comment (one opened by a profile `executableComments` marker, such as `/*!`) is the
+ * one comment the server does run: its body enters the skeleton as code, so a lock spelled inside it
+ * is seen. Only the markers and an optional version number after the opener are blanked.
  */
 export function lexicalSkeleton(profile: SqlAuthoringProfile, sql: string): string {
   const chars: string[] = []
   let i = 0
   while (i < sql.length) {
+    const executable = profile.executableComments.length === 0 ? undefined : scanExecutableComment(profile, sql, i)
+    if (executable !== undefined) {
+      const stop = Math.min(executable.end, sql.length)
+      const version = /^\d{5,6}/.exec(sql.slice(executable.body[0], Math.min(executable.body[1], executable.body[0] + 6)))
+      const codeFrom = executable.body[0] + (version?.[0].length ?? 0)
+      for (let k = i; k < stop; k += 1) chars.push(k >= codeFrom && k < executable.body[1] ? sql[k]! : sql[k] === '\n' ? '\n' : ' ')
+      i = stop
+      continue
+    }
     const comment = scanComment(profile, sql, i)
     const qQuote = comment === undefined ? scanQQuote(profile, sql, i) : undefined
     const scan = comment ?? qQuote ?? scanLexicalRun(profile, sql, i)
@@ -80,6 +120,13 @@ export interface SqlClassification {
   readonly categories: readonly StatementCategory[]
   readonly risk: RiskLevel
   readonly noWhere: boolean
+  /**
+   * A successful execution ends an open transaction: explicit control (`COMMIT`, `ROLLBACK`,
+   * `SET autocommit = 1`) or a leading keyword of the profile's `implicitCommitKeywords` (DDL on
+   * products that commit implicitly). Known before execution, so the Client can say so up front;
+   * the Host still trusts only the driver's transaction status afterwards.
+   */
+  readonly endsTransaction: boolean
 }
 
 const DML_WORDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE'])
@@ -260,6 +307,9 @@ export function classifySql(profile: SqlAuthoringProfile, sql: string): SqlClass
   let risk: RiskLevel
   switch (category) {
     case 'read': risk = 'read'; break
+    // The profile's own category for a statement that locks what it reads: a write risk, so read-only
+    // targets and the AI read tool refuse it exactly like DML.
+    case 'read-lock': risk = 'write'; break
     case 'insert': case 'update': case 'delete': case 'create': case 'alter': risk = 'write'; break
     case 'drop': case 'grant': risk = 'danger'; break
     case 'call': case 'maintain': case 'transaction': risk = 'maintain'; break
@@ -268,8 +318,15 @@ export function classifySql(profile: SqlAuthoringProfile, sql: string): SqlClass
     case 'explain': risk = /\bANALY[zs]E\b/i.test(skeleton) ? 'write' : 'read'; break
     case 'unknown': default: risk = 'unknown'
   }
-  if (category === 'read' && /\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b|\bFOR\s+SHARE\b|\bLOCK\s+IN\s+SHARE\s+MODE\b|\bINTO\s+(?:TEMP(?:ORARY)?\s+)?[A-Za-z_"`[]/i.test(skeleton)) risk = 'write'
-  return { category, categories, risk, noWhere }
+  // Which reads lock rows and which reads write is product vocabulary (`FOR KEY SHARE`, `INTO OUTFILE`,
+  // `INTO TEMP`…): the profile's patterns decide, matched against the keyword skeleton.
+  if (category === 'read' && (matchesAnyPattern(profile.lockingReadPatterns, skeleton) || matchesAnyPattern(profile.writingReadPatterns, skeleton))) risk = 'write'
+  const endsTransaction = transactionEffect(sql, {
+    keyword: (text) => leadingKeyword(text, profile),
+    statement: (text) => leadingStatement(text, profile),
+    implicitCommit: implicitCommitFromProfile(profile),
+  }) === 'end'
+  return { category, categories, risk, noWhere, endsTransaction }
 }
 
 /**
@@ -302,6 +359,8 @@ export interface PolicyDecision {
   readonly noWhere: boolean
 }
 
+// `read-lock` deliberately has no switch: an agent is never authorised to run a statement whose
+// purpose is to lock, whatever the other write switches say.
 const CATEGORY_POLICY: Readonly<Partial<Record<StatementCategory, keyof AiPolicySettings>>> = {
   insert: 'allowInsert', update: 'allowUpdate', delete: 'allowDelete', create: 'allowCreate', alter: 'allowAlter',
   drop: 'allowDrop', grant: 'allowGrant', call: 'allowCall', maintain: 'allowMaintain', transaction: 'allowOther', unknown: 'allowOther',

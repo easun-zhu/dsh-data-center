@@ -13,8 +13,9 @@ export interface SessionRuntimePort {
     definition: ResolvedConnection,
     kind: LeaseKind,
     owner: OwnerRef,
-    operation: (session: SessionOperations) => Promise<T>,
-    options?: { readonly timeoutMs?: number },
+    operation: (session: SessionOperations, signal: AbortSignal) => Promise<T>,
+    /** `signal` is merged into every facet signal the operation passes on (see SessionRuntime.use). */
+    options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
   ): Promise<T>
   probeDefinition(definition: ResolvedConnection, owner: OwnerRef, signal: AbortSignal, timeoutMs: number): Promise<ProbeResult>
 }

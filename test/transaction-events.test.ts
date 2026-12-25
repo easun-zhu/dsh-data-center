@@ -32,16 +32,21 @@ test('transaction state changes are journaled: begin, user commit, idle rollback
     const watch = (signal: AbortSignal) => env.kernel.transactionsManager.watch(0, signal)
 
     const tx = await env.kernel.transactionsManager.begin(await env.kernel.resolver.resolve(target), { kind: 'tab', id: 't1' })
+    assert.equal(tx.aborted, false)
+    assert.deepEqual(tx.savepoints, [])
     const began = await nextWhere(0, watch, (event) => event.transactionId === tx.id)
     assert.equal(began.type, 'tx/state')
     assert.equal(began.state, 'active')
     assert.equal(began.action, 'begin')
+    assert.equal(began.aborted, false, 'every event carries the aborted flag as of the change')
 
     const settled = await env.kernel.transactionsManager.commit(tx.id)
     assert.equal(settled.state, 'disposed')
+    assert.equal(settled.outcome, 'COMMIT')
     const committed = await nextWhere(began.seq, watch, (event) => event.transactionId === tx.id)
     assert.equal(committed.action, 'commit')
     assert.equal(committed.state, 'disposed')
+    assert.equal(committed.outcome, 'COMMIT')
 
     // Idle rollback is the sweeper's doing, not the user's.
     const idle = await env.kernel.transactionsManager.begin(await env.kernel.resolver.resolve(target), { kind: 'tab', id: 't2' })

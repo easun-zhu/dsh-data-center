@@ -2,10 +2,17 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseClientError } from '../packages/data-center/src/client/generated-api.ts'
 import { createTransactionStore } from '../packages/data-center/src/client/store/transactionStore.ts'
-import type { TransactionEvent } from '../packages/data-center/src/shared/types.ts'
+import type { TransactionEvent, TransactionView } from '../packages/data-center/src/shared/types.ts'
 
 const txEvent = (seq: number): TransactionEvent => ({
   seq, at: seq, traceId: 'tr_test_trace_0001', type: 'tx/state', transactionId: 'tx_1' as never, state: 'active', action: 'begin',
+})
+
+const view = (overrides: Partial<TransactionView> = {}): TransactionView => ({
+  id: 'tx_1' as never, owner: { kind: 'tab', id: 't1' }, generationId: 'gen_1', traceId: 'tr_test_trace_0001',
+  target: { connectionId: 'c1', connectionRevision: 1, driverId: 'fake', productId: 'fake', driverVersion: '1.0.0', namespace: ['main'], access: 'read-write' },
+  state: 'active', inTransaction: true, statementCount: 1, aborted: false, savepoints: [], busy: false, createdAt: 1, lastUsedAt: 1, idleExpiresAt: 2,
+  ...overrides,
 })
 
 function within<T>(promise: Promise<T>, ms: number, controller: AbortController, label: string): Promise<T> {
@@ -136,4 +143,60 @@ test('transaction watch backs off when a resync error has no usable minSeq', asy
     controller.abort()
     await watching
   }
+})
+
+test('commit reports a server-side ROLLBACK outcome; savepoint and rollbackTo adopt the view the Host answers', async () => {
+  const calls: unknown[] = []
+  const notifications: string[] = []
+  let listed: TransactionView[] = [view()]
+  const api = {
+    beginTransaction: async (req: unknown) => { calls.push(['begin', req]); return view() },
+    savepointTransaction: async (req: unknown) => { calls.push(['savepoint', req]); listed = [view({ savepoints: ['sp1'] })]; return listed[0]! },
+    rollbackToSavepoint: async (req: unknown) => { calls.push(['rollbackTo', req]); listed = [view({ savepoints: [], aborted: false })]; return listed[0]! },
+    commitTransaction: async (ref: unknown) => { calls.push(['commit', ref]); listed = []; return view({ state: 'disposed', inTransaction: false, outcome: 'ROLLBACK' }) },
+    rollbackTransaction: async (ref: unknown) => { calls.push(['rollback', ref]); listed = []; return view({ state: 'disposed', inTransaction: false }) },
+    listTransactions: async () => listed,
+    watchTransactions: unused,
+  }
+  const store = createTransactionStore({ api: api as never, ui: { notify: (message: string) => { notifications.push(message) } }, onError: () => undefined })
+  await store.reload()
+  assert.equal(store.activeForTab('t1')?.aborted, false)
+
+  assert.equal(await store.savepoint('t1', '1 bad'), false, 'an invalid name is refused before any call')
+  assert.deepEqual(calls, [])
+  assert.equal(notifications.at(-1), '保存点名称只能包含字母、数字和下划线，且以字母或下划线开头。')
+
+  assert.equal(await store.savepoint('t1', 'sp1'), true)
+  assert.deepEqual(calls.at(-1), ['savepoint', { target: { connectionId: 'c1', namespace: ['main'] }, transactionId: 'tx_1', name: 'sp1' }])
+  assert.deepEqual(store.activeForTab('t1')?.savepoints, ['sp1'])
+  assert.equal(notifications.at(-1), '保存点已建立：sp1')
+
+  assert.equal(await store.rollbackTo('t1', 'sp1'), true)
+  assert.deepEqual(calls.at(-1), ['rollbackTo', { target: { connectionId: 'c1', namespace: ['main'] }, transactionId: 'tx_1', name: 'sp1' }])
+  assert.deepEqual(store.activeForTab('t1')?.savepoints, [])
+  assert.equal(notifications.at(-1), '已回滚到保存点：sp1')
+
+  assert.equal(await store.commit('t1'), true)
+  assert.deepEqual(calls.at(-1), ['commit', { transactionId: 'tx_1' }])
+  assert.equal(notifications.at(-1), '提交实际被服务器回滚：事务中有语句失败。', 'the server outcome decides the message, not the request')
+  assert.equal(store.activeForTab('t1'), undefined)
+  assert.equal(await store.commit('t1'), false, 'nothing to settle')
+})
+
+test('ensureManualTransaction forwards isolation and read-only to beginTransaction', async () => {
+  const calls: unknown[] = []
+  const api = {
+    beginTransaction: async (req: unknown) => { calls.push(req); return view({ isolation: 'serializable' as const, readOnly: true }) },
+    savepointTransaction: unused, commitTransaction: unused, rollbackTransaction: unused, listTransactions: async () => [], watchTransactions: unused,
+  }
+  const store = createTransactionStore({ api: api as never, ui: { notify: () => undefined }, onError: () => undefined })
+  const target = { connectionId: 'c1', namespace: ['main'] }
+  assert.equal(await store.ensureManualTransaction('t1', target, 'tab.sql'), undefined, 'not in manual mode')
+  store.toggleManual('t1')
+  const opened = await store.ensureManualTransaction('t1', target, 'tab.sql', { isolation: 'read-committed', readOnly: true })
+  assert.deepEqual(calls, [{ target, label: 'tab.sql', isolation: 'read-committed', readOnly: true }])
+  assert.equal(opened?.isolation, 'serializable', 'the view is whatever the Host answered')
+  assert.equal(opened?.readOnly, true)
+  assert.equal(await store.ensureManualTransaction('t1', target, 'tab.sql'), opened, 'an open transaction is reused')
+  assert.equal(calls.length, 1)
 })

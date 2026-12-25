@@ -14,6 +14,7 @@ const statementSummarySchema = z.object({
   status: z.enum(['pending', 'running', 'completed', 'failed', 'skipped']), resultId: z.string().optional(), resultIds: z.array(z.string()).optional(),
   affectedRows: z.number().optional(), changedRows: z.number().optional(), commandTag: z.string().optional(),
   outParams: z.record(z.string(), cellValueSchema).optional(), diagnostics: diagnosticsSchema.optional(),
+  endsTransaction: z.boolean().optional(),
   rowCount: z.number().optional(), durationMs: z.number().optional(), error: failureSchema.optional(),
 }) as unknown as z.ZodType<T.StatementSummary>
 const eventBase = { seq: z.number().int().positive(), runId: z.string(), at: z.number(), traceId: z.string() }

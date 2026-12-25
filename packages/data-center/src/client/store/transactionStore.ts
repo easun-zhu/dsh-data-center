@@ -4,7 +4,7 @@
  * the owning tab through `onError` (the run store owns per-tab errors) and the list is re-read after
  * every settle so the UI never keeps a transaction the Host already disposed.
  */
-import type { TargetRequest, TransactionView } from '../../shared/types.ts'
+import type { IsolationLevel, TargetRequest, TransactionView } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
 import type { DatabaseApi } from '../generated-api.ts'
 import { t } from '../i18n.ts'
@@ -18,12 +18,21 @@ export interface TransactionState {
 }
 
 export interface TransactionStoreDependencies {
-  readonly api: Pick<DatabaseApi, 'beginTransaction' | 'commitTransaction' | 'rollbackTransaction' | 'listTransactions' | 'watchTransactions'>
+  readonly api: Pick<DatabaseApi, 'beginTransaction' | 'savepointTransaction' | 'rollbackToSavepoint' | 'commitTransaction' | 'rollbackTransaction' | 'listTransactions' | 'watchTransactions'>
   readonly ui: Pick<UiStore, 'notify'>
   readonly onError: (tabId: string, error: UiError) => void
 }
 
+/** How the next transaction of a tab is opened; the product's limits decide what it accepts. */
+export interface TransactionBeginOptions {
+  readonly isolation?: IsolationLevel
+  readonly readOnly?: boolean
+}
+
 export interface BeginForTab { readonly target: TargetRequest; readonly label?: string }
+
+/** The Host validates the name too; checking here keeps the message in front of the user without a round trip. */
+const SAVEPOINT_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
 
 /**
  * `toUiError` keeps `details`, but a transport may wrap the DatabaseClientError as a `cause`.
@@ -58,10 +67,14 @@ export interface TransactionStore {
   activeForTab(tabId: string): TransactionView | undefined
   isManual(tabId: string): boolean
   toggleManual(tabId: string): void
-  /** In manual mode without an active transaction, opens one for the tab before a run. */
-  ensureManualTransaction(tabId: string, target: TargetRequest, title: string): Promise<TransactionView | undefined>
+  /** In manual mode without an active transaction, opens one for the tab before a run; `options` asks for an isolation level / read-only begin. */
+  ensureManualTransaction(tabId: string, target: TargetRequest, title: string, options?: TransactionBeginOptions): Promise<TransactionView | undefined>
   commit(tabId: string): Promise<boolean>
   rollback(tabId: string): Promise<boolean>
+  /** SAVEPOINT inside the tab's transaction (products whose limits say `savepoints`). */
+  savepoint(tabId: string, name: string): Promise<boolean>
+  /** ROLLBACK TO a savepoint of the tab's transaction; savepoints after it are dropped. */
+  rollbackTo(tabId: string, name: string): Promise<boolean>
   /** Drops the tab's manual flag (closed tab); its transaction, if any, was settled by the close flow. */
   forgetTab(tabId: string): void
   /** Follows the Host's transaction journal (settled, lost, idle rollback) until `signal` aborts. */
@@ -89,13 +102,30 @@ export function createTransactionStore(deps: TransactionStoreDependencies): Tran
       if (sequence.isCurrent('list', token)) deps.ui.notify(t('事务对账失败：{message}', { message: toUiError(cause).message }), { sticky: true })
     }
   }
-  const settle = async (tabId: string, run: (transactionId: TransactionView['id']) => Promise<TransactionView>, done: string): Promise<boolean> => {
+  const settle = async (tabId: string, run: (transactionId: TransactionView['id']) => Promise<TransactionView>, done: string | ((view: TransactionView) => string)): Promise<boolean> => {
     const transaction = activeForTab(tabId)
     if (transaction === undefined) return false
     try {
-      await run(transaction.id)
+      const view = await run(transaction.id)
       await reload()
-      deps.ui.notify(done)
+      deps.ui.notify(typeof done === 'string' ? done : done(view))
+      return true
+    } catch (cause) {
+      deps.onError(tabId, toUiError(cause))
+      await reload()
+      return false
+    }
+  }
+  /** SAVEPOINT / ROLLBACK TO on the tab's transaction; the Host's answer is the fresh view. */
+  const savepointCommand = async (tabId: string, name: string, command: 'savepoint' | 'rollbackTo'): Promise<boolean> => {
+    const transaction = activeForTab(tabId)
+    if (transaction === undefined) return false
+    if (!SAVEPOINT_NAME.test(name)) { deps.ui.notify(t('保存点名称只能包含字母、数字和下划线，且以字母或下划线开头。'), { sticky: true }); return false }
+    const request = { target: { connectionId: transaction.target.connectionId, ...(transaction.target.namespace.length === 0 ? {} : { namespace: [...transaction.target.namespace] }) }, transactionId: transaction.id, name }
+    try {
+      upsert(command === 'savepoint' ? await deps.api.savepointTransaction(request) : await deps.api.rollbackToSavepoint(request))
+      await reload()
+      deps.ui.notify(command === 'savepoint' ? t('保存点已建立：{name}', { name }) : t('已回滚到保存点：{name}', { name }))
       return true
     } catch (cause) {
       deps.onError(tabId, toUiError(cause))
@@ -115,16 +145,23 @@ export function createTransactionStore(deps: TransactionStoreDependencies): Tran
       state.update((current) => ({ ...current, manualTabs: manual ? { ...current.manualTabs, [tabId]: true } : withoutKey(current.manualTabs, tabId) }))
       deps.ui.notify(manual ? t('手动提交：下一次执行将开启事务。') : t('已切换为自动提交。'))
     },
-    ensureManualTransaction: async (tabId, target, title) => {
+    ensureManualTransaction: async (tabId, target, title, options) => {
       const active = activeForTab(tabId)
       if (active !== undefined) return active
       if (!state.get().manualTabs[tabId]) return undefined
-      const transaction = await deps.api.beginTransaction({ target, label: title })
+      const transaction = await deps.api.beginTransaction({
+        target, label: title,
+        ...(options?.isolation === undefined ? {} : { isolation: options.isolation }),
+        ...(options?.readOnly === undefined ? {} : { readOnly: options.readOnly }),
+      })
       upsert(transaction)
       return transaction
     },
-    commit: (tabId) => settle(tabId, (transactionId) => deps.api.commitTransaction({ transactionId }), t('事务已提交。')),
+    // A commit the server turned into a rollback (an aborted transaction block) is reported as such.
+    commit: (tabId) => settle(tabId, (transactionId) => deps.api.commitTransaction({ transactionId }), (view) => view.outcome === 'ROLLBACK' ? t('提交实际被服务器回滚：事务中有语句失败。') : t('事务已提交。')),
     rollback: (tabId) => settle(tabId, (transactionId) => deps.api.rollbackTransaction({ transactionId }), t('事务已回滚。')),
+    savepoint: (tabId, name) => savepointCommand(tabId, name, 'savepoint'),
+    rollbackTo: (tabId, name) => savepointCommand(tabId, name, 'rollbackTo'),
     forgetTab: (tabId) => { state.update((current) => ({ ...current, manualTabs: withoutKey(current.manualTabs, tabId) })) },
     watch: async (signal) => {
       let cursor = 0

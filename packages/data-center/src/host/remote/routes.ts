@@ -106,8 +106,13 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
     releaseRunResults(caller, runId) { return query.releaseRunResults(runId, actor(caller)) },
 
     beginTransaction(caller, request) {
-      return transactions.begin(request.target, actor(caller))
+      return transactions.begin(request.target, actor(caller), {
+        ...(request.isolation === undefined ? {} : { isolation: request.isolation }),
+        ...(request.readOnly === undefined ? {} : { readOnly: request.readOnly }),
+      })
     },
+    savepointTransaction(caller, request) { return transactions.savepoint(request, actor(caller)) },
+    rollbackToSavepoint(caller, request) { return transactions.rollbackTo(request, actor(caller)) },
     commitTransaction(caller, ref) { return transactions.commit(ref.transactionId, actor(caller)) },
     rollbackTransaction(caller, ref) { return transactions.rollback(ref.transactionId, actor(caller)) },
     async listTransactions(caller) { return transactions.list(actor(caller)) },

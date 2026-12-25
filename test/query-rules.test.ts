@@ -1,9 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { classifySql, lexicalSkeleton, policyDecision, splitSql } from '../packages/data-center/src/host/application/query-rules.ts'
+import { assertReadOnlyAllowed, classifySql, lexicalSkeleton, policyDecision, splitSql } from '../packages/data-center/src/host/application/query-rules.ts'
 
 // Build the profile without reaching into private manifest storage: read it from the contribution.
 const authoring = (await (async () => { const { createFakeDriver } = await import('./helpers/fake-driver.ts'); return createFakeDriver().contribution.manifest.products[0]!.authoring })())
+
+// The stock fake profile has no locking patterns: the core keeps no product regex of its own, so a
+// test that expects a lock to be seen says so through the profile.
+const LOCKING_READ_PATTERNS = ['\\bFOR\\s+(?:NO\\s+KEY\\s+)?UPDATE\\b', '\\bFOR\\s+SHARE\\b', '\\bLOCK\\s+IN\\s+SHARE\\s+MODE\\b']
+const locking = { ...authoring, lockingReadPatterns: LOCKING_READ_PATTERNS }
 
 test('splitSql respects strings, comments, identifiers and statement offsets', () => {
   const sql = "SELECT 'a;b' AS x; -- trailing ;\nUPDATE t SET x = 'it''s'; /* ; */ DELETE FROM t WHERE id = 2"
@@ -12,7 +17,8 @@ test('splitSql respects strings, comments, identifiers and statement offsets', (
   assert.equal(slices[0]!.sql, "SELECT 'a;b' AS x")
   assert.equal(slices[0]!.start, 0)
   assert.equal(slices[1]!.sql.startsWith('-- trailing'), true, 'leading comment stays attached to the slice')
-  assert.equal(classifySql(authoring, 'SELECT * FROM x FOR UPDATE').risk, 'write')
+  assert.equal(classifySql(locking, 'SELECT * FROM x FOR UPDATE').risk, 'write')
+  assert.equal(classifySql(authoring, 'SELECT * FROM x FOR UPDATE').risk, 'read', 'a profile without locking patterns sees a plain read: the core has no regex of its own')
   assert.equal(classifySql(authoring, 'EXPLAIN ANALYZE UPDATE x').risk, 'write')
 })
 
@@ -26,7 +32,7 @@ test('a CTE is classified by what its body does, outside literals and comments',
   assert.equal(classifySql(authoring, 'WITH x AS (UPDATE t SET a=1 WHERE id=1 RETURNING *) SELECT * FROM x').noWhere, false)
   assert.equal(classifySql(authoring, 'WITH x AS (UPDATE t SET a=1 RETURNING *) SELECT * FROM x').noWhere, true)
   assert.equal(classifySql(authoring, 'WITH x AS (INSERT INTO t VALUES (1)) SELECT * FROM x').category, 'insert')
-  assert.equal(classifySql(authoring, 'WITH x AS (SELECT 1) SELECT * FROM x FOR UPDATE').risk, 'write', 'locking reads inside a CTE are still writes')
+  assert.equal(classifySql(locking, 'WITH x AS (SELECT 1) SELECT * FROM x FOR UPDATE').risk, 'write', 'locking reads inside a CTE are still writes')
   assert.equal(splitSql('WITH x AS (SELECT 1) SELECT * FROM x; WITH y AS (DELETE FROM t RETURNING *) SELECT * FROM y', authoring).map((s) => s.category).join(), 'read,delete')
   assert.equal(classifySql(authoring, 'EXPLAIN WITH x AS (SELECT 1) SELECT * FROM x').risk, 'read')
 })
@@ -125,11 +131,11 @@ test('risk regexes read the keyword skeleton: executing EXPLAIN spellings, comme
 })
 
 test('locking reads and missing WHERE are judged outside literals and comments', () => {
-  assert.equal(classifySql(authoring, 'SELECT 1 FOR /* lock */ UPDATE').risk, 'write')
-  assert.equal(classifySql(authoring, 'SELECT 1 -- FOR UPDATE\n').risk, 'read')
-  assert.equal(classifySql(authoring, "SELECT 'FOR UPDATE' AS x").risk, 'read')
-  assert.equal(classifySql(authoring, 'SELECT 1 FOR SHARE').risk, 'write')
-  const dollar = { ...authoring, supportsDollarQuote: true }
+  assert.equal(classifySql(locking, 'SELECT 1 FOR /* lock */ UPDATE').risk, 'write')
+  assert.equal(classifySql(locking, 'SELECT 1 -- FOR UPDATE\n').risk, 'read')
+  assert.equal(classifySql(locking, "SELECT 'FOR UPDATE' AS x").risk, 'read')
+  assert.equal(classifySql(locking, 'SELECT 1 FOR SHARE').risk, 'write')
+  const dollar = { ...locking, supportsDollarQuote: true }
   assert.equal(classifySql(dollar, 'SELECT $$ FOR UPDATE $$').risk, 'read')
   assert.equal(classifySql(dollar, 'SELECT $tag$ ANALYZE $tag$ FOR UPDATE').risk, 'write')
 
@@ -161,15 +167,92 @@ test('lexicalSkeleton preserves length and newlines while blanking comments and 
 
 test('read-only connections reject writes and locking reads before opening a session', async () => {
   const { createTestKernel } = await import('./helpers/kernel.ts')
+  const { createFakeDriver } = await import('./helpers/fake-driver.ts')
   const env = await createTestKernel()
   try {
+    // The stock fake profile has no locking patterns: re-register the driver with the patterns of
+    // this test, which is exactly how a real DriverPack makes its locks visible to the gate.
+    await env.catalog.unregister('fake')
+    const lockingDriver = createFakeDriver()
+    const [product] = lockingDriver.contribution.manifest.products
+    await env.catalog.register({
+      manifest: { ...lockingDriver.contribution.manifest, products: [{ ...product!, authoring: { ...product!.authoring, lockingReadPatterns: LOCKING_READ_PATTERNS } }] },
+      load: (id: string) => lockingDriver.contribution.load(id),
+    })
     const saved = await env.kernel.connectionService.save({ name: '只读库', driverId: 'fake', productId: 'fake', options: {}, readOnly: true })
-    const before = env.driver.runtime.opened.length
+    const before = lockingDriver.runtime.opened.length
     await assert.rejects(() => env.kernel.query.startRun({ target: { connectionId: saved.id }, sql: 'UPDATE t SET x=1' }, { kind: 'user', id: 'u' }), (error: { code?: string }) => error.code === 'database/permission-denied')
-    await assert.rejects(() => env.kernel.query.startRun({ target: { connectionId: saved.id }, sql: 'SELECT * FROM t FOR UPDATE' }, { kind: 'user', id: 'u' }), (error: { code?: string }) => error.code === 'database/permission-denied')
-    assert.equal(env.driver.runtime.opened.length, before + 1, 'only the capability probe opened a session; no write executed')
-    assert.equal(env.driver.runtime.opened.at(-1)?.request.access, 'read-only')
+    await assert.rejects(() => env.kernel.query.startRun({ target: { connectionId: saved.id }, sql: 'SELECT * FROM t FOR UPDATE' }, { kind: 'user', id: 'u' }), (error: { code?: string; details?: { risk?: string } }) => error.code === 'database/permission-denied' && error.details?.risk === 'write')
+    assert.equal(lockingDriver.runtime.opened.length, before + 1, 'only the capability probe opened a session; no write executed')
+    assert.equal(lockingDriver.runtime.opened.at(-1)?.request.access, 'read-only')
   } finally { await env.close() }
+})
+
+test('locking reads, writing reads and read-lock are profile facts; the core keeps no product regex', () => {
+  assert.equal(classifySql(authoring, 'SELECT 1 FOR KEY SHARE').risk, 'read', 'without a pattern the core does not guess a lock')
+  const pg = { ...authoring, lockingReadPatterns: ['\\bFOR\\s+(?:NO\\s+KEY\\s+)?(?:UPDATE|SHARE|KEY\\s+SHARE)\\b'] }
+  assert.equal(classifySql(pg, 'SELECT 1 FOR KEY SHARE').risk, 'write', 'a spelling the old core regex missed is now for the profile to declare')
+  assert.equal(classifySql(pg, 'SELECT 1 FOR /* x */ NO KEY UPDATE').risk, 'write')
+  assert.equal(classifySql(pg, "SELECT 'FOR KEY SHARE' AS x").risk, 'read')
+  const writing = { ...authoring, writingReadPatterns: ['\\bINTO\\s+(?:OUTFILE|DUMPFILE)\\b', '\\bINTO\\s+TEMP(?:ORARY)?\\b'] }
+  assert.equal(classifySql(writing, "SELECT 1 INTO OUTFILE '/tmp/x'").risk, 'write')
+  assert.equal(classifySql(writing, 'SELECT 1 INTO TEMPORARY t').risk, 'write')
+  assert.equal(classifySql(writing, "SELECT 'INTO OUTFILE' AS x").risk, 'read')
+  assert.equal(classifySql(writing, 'SELECT 1 INTO OUTFILE /*x*/').risk, 'write')
+  // A product may also file a locking statement under its own category: write risk, no policy switch.
+  const readLock = { ...authoring, statementCategories: { ...authoring.statementCategories, LOCK: 'read-lock' as const } }
+  const lock = classifySql(readLock, 'LOCK TABLE t IN SHARE MODE')
+  assert.equal(lock.category, 'read-lock')
+  assert.equal(lock.risk, 'write')
+  assert.throws(() => assertReadOnlyAllowed(splitSql('LOCK TABLE t', readLock)), (error: { code?: string; details?: { category?: string } }) => error.code === 'database/permission-denied' && error.details?.category === 'read-lock')
+  const everything = {
+    allowInsert: true, allowUpdate: true, allowDelete: true, allowCreate: true, allowAlter: true, allowDrop: true,
+    allowGrant: true, allowCall: true, allowMaintain: true, allowOther: true, confirmBeforeRun: false, confirmNoWhere: false,
+  }
+  assert.equal(policyDecision(splitSql('LOCK TABLE t', readLock), everything).allowed, false, 'no AI switch authorises a statement whose purpose is to lock')
+  assert.equal(policyDecision(splitSql('LOCK TABLE t', readLock), everything).deniedCategory, 'read-lock')
+})
+
+test('an executable comment is code for the skeleton: a lock spelled inside it is seen', () => {
+  const mysql = { ...authoring, executableComments: ['/*!'], extraStringQuotes: ['"'], lockingReadPatterns: ['\\bFOR\\s+UPDATE\\b'] }
+  const sql = 'SELECT 1 /*! FOR UPDATE */'
+  const skeleton = lexicalSkeleton(mysql, sql)
+  assert.equal(skeleton.length, sql.length, 'the skeleton keeps the statement length')
+  assert.equal(skeleton.replace(/\s+/g, ' ').trim(), 'SELECT 1 FOR UPDATE', 'the comment body survives as code; only the markers are blanked')
+  assert.equal(classifySql(mysql, sql).risk, 'write')
+  assert.equal(classifySql(mysql, 'SELECT 1 /*!80000 FOR UPDATE */').risk, 'write', 'a version number after the marker is blanked as the SDK strips it')
+  assert.equal(lexicalSkeleton(mysql, 'SELECT 1 /*!80000 FOR UPDATE */').includes('80000'), false)
+  assert.equal(classifySql(mysql, 'SELECT 1 /*!40001 FOR UPDATE */ FROM t').risk, 'write')
+  assert.equal(classifySql(mysql, '/*! FOR UPDATE */ SELECT 1').risk, 'write')
+  assert.equal(classifySql(mysql, '/*! FOR UPDATE */ SELECT 1').category, 'read', 'the leading keyword is still read past the comment, as the server reads it')
+  // The same text on a product without executable comments is an ordinary comment.
+  assert.equal(classifySql(locking, sql).risk, 'read')
+  assert.equal(lexicalSkeleton(locking, sql).includes('FOR'), false)
+  // Inside a string the marker is data; a plain comment still hides everything; a line comment stays one.
+  assert.equal(classifySql(mysql, "SELECT '/*! FOR UPDATE */' AS x").risk, 'read')
+  assert.equal(classifySql(mysql, 'SELECT "/*! FOR UPDATE */" AS x').risk, 'read', 'an extra string quote is a string too')
+  assert.equal(classifySql(mysql, 'SELECT 1 /* /*! FOR UPDATE */ */').risk, 'read')
+  assert.equal(classifySql(mysql, 'SELECT 1 -- /*! FOR UPDATE */\n').risk, 'read')
+})
+
+test('endsTransaction: explicit control statements and the profile implicit-commit keywords', () => {
+  const ddl = { ...authoring, implicitCommitKeywords: ['CREATE', 'ALTER', 'DROP', 'TRUNCATE'] }
+  assert.equal(classifySql(ddl, 'CREATE TABLE t (id int)').endsTransaction, true)
+  assert.equal(classifySql(ddl, 'alter table t add c int').endsTransaction, true)
+  assert.equal(classifySql(ddl, 'DROP TABLE t').endsTransaction, true)
+  assert.equal(classifySql(ddl, 'INSERT INTO t VALUES (1)').endsTransaction, false)
+  assert.equal(classifySql(ddl, 'SELECT 1').endsTransaction, false)
+  assert.equal(classifySql(ddl, 'COMMIT').endsTransaction, true)
+  assert.equal(classifySql(ddl, 'ROLLBACK').endsTransaction, true)
+  assert.equal(classifySql(ddl, 'ROLLBACK TO SAVEPOINT sp1').endsTransaction, false, 'a rollback to a savepoint keeps the transaction')
+  assert.equal(classifySql(ddl, 'SAVEPOINT sp1').endsTransaction, false)
+  assert.equal(classifySql(ddl, 'SET autocommit = 1').endsTransaction, true)
+  assert.equal(classifySql(ddl, 'SET autocommit = 0').endsTransaction, false)
+  assert.equal(classifySql(ddl, '/* hint */ CREATE TABLE t (id int)').endsTransaction, true, 'the keyword is read past leading comments')
+  assert.equal(classifySql(ddl, "SELECT 'CREATE TABLE' AS x").endsTransaction, false)
+  assert.equal(classifySql(authoring, 'CREATE TABLE t (id int)').endsTransaction, false, 'a profile without implicit-commit keywords keeps DDL transactional')
+  assert.equal(splitSql('SELECT 1; COMMIT;', ddl)[1]!.endsTransaction, true, 'the slice carries the fact for the run summary')
+  assert.equal(splitSql('SELECT 1', ddl)[0]!.endsTransaction, false)
 })
 
 test('WITH checks every DML category and judges WHERE on each DML clause', () => {

@@ -8,13 +8,13 @@ import type {
   CellValue, ColumnMetadata, ConnectionId, Diagnostic, DriverManifest, EditOperation, EffectiveCapabilities, JsonObject, JsonValue,
   DriverErrorKind,
   ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, RoutineInfo, RoutineSource, RunId, ResultId,
-  ServerSession, StatementCategory, TaskId, TransactionId, ArtifactId, ColumnMetadata as Column,
+  ServerSession, StatementCategory, TaskId, TransactionId, ArtifactId, ColumnMetadata as Column, IsolationLevel,
 } from '@dsh-data-center/driver-sdk/wire'
 
 export type {
   ArtifactId, CellValue, ColumnMetadata, ConnectionId, Diagnostic, DriverManifest, EditOperation, EffectiveCapabilities, JsonObject, JsonValue,
   ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, ResultId, RoutineInfo, RoutineSource, RunId, ServerSession, StatementCategory,
-  TaskId, TransactionId,
+  TaskId, TransactionId, IsolationLevel,
 }
 
 /* ------------------------------ connections ------------------------------ */
@@ -250,6 +250,8 @@ export interface StatementSummary {
   readonly outParams?: Readonly<Record<string, CellValue>>
   /** Server messages raised by the statement (notices, warnings), merged from every result set. */
   readonly diagnostics?: readonly Diagnostic[]
+  /** True when a successful execution ends an open transaction (COMMIT / ROLLBACK, or DDL on a product that commits implicitly). */
+  readonly endsTransaction?: boolean
   readonly rowCount?: number
   readonly durationMs?: number
   readonly error?: RunFailure
@@ -347,6 +349,8 @@ export interface ResultReleaseRequest { readonly resultId: ResultId }
 /* ----------------------------- transactions ------------------------------ */
 
 export type TransactionState = 'active' | 'settling' | 'disposed' | 'lost'
+/** What the server did when asked to commit: `ROLLBACK` when it refused an aborted transaction. */
+export type TransactionOutcome = 'COMMIT' | 'ROLLBACK'
 export interface TransactionView {
   readonly id: TransactionId
   readonly owner: OwnerRef
@@ -357,14 +361,36 @@ export interface TransactionView {
   readonly state: TransactionState
   readonly inTransaction: boolean
   readonly statementCount: number
+  /**
+   * As of the last status read (after BEGIN, after every statement, after a savepoint command): a
+   * statement failed and the server now only accepts ROLLBACK (an aborted transaction block). A commit
+   * is still sent and the server decides (`outcome`). False when the product has no such state.
+   */
+  readonly aborted: boolean
+  /** Isolation level in effect: what the driver reports after BEGIN, else what was requested. */
+  readonly isolation?: IsolationLevel
+  readonly readOnly?: boolean
+  /** Savepoints still established, oldest first; rolling back to one drops those after it. */
+  readonly savepoints: readonly string[]
   readonly busy: boolean
   readonly createdAt: number
   readonly lastUsedAt: number
   readonly idleExpiresAt: number
   readonly error?: RunFailure
+  /** Only on the view `commitTransaction` returns: what the server did. */
+  readonly outcome?: TransactionOutcome
 }
-export interface TransactionBeginRequest { readonly target: TargetRequest; readonly label?: string }
+export interface TransactionBeginRequest {
+  readonly target: TargetRequest
+  readonly label?: string
+  /** Must be one of the product's `transaction.managed` limits `isolations`. */
+  readonly isolation?: IsolationLevel
+  /** Needs limits `readOnlyBegin`. */
+  readonly readOnly?: boolean
+}
 export interface TransactionRef { readonly transactionId: TransactionId }
+export interface TransactionSavepointRequest { readonly target: TargetRequest; readonly transactionId: TransactionId; readonly name: string }
+export interface TransactionRollbackToRequest { readonly target: TargetRequest; readonly transactionId: TransactionId; readonly name: string }
 /** Ordered state changes of every managed transaction, replayable from `afterSeq` like run events. */
 export interface TransactionEvent {
   readonly seq: number
@@ -373,8 +399,19 @@ export interface TransactionEvent {
   readonly type: 'tx/state'
   readonly transactionId: TransactionId
   readonly state: TransactionState
-  /** What caused the state: a user commit/rollback, the idle sweeper, an invalidation or a failure. */
-  readonly action: 'begin' | 'commit' | 'rollback' | 'idle-rollback' | 'lost'
+  /**
+   * What caused the state: a user commit/rollback, the idle sweeper, an invalidation or a failure;
+   * `implicit-commit` when a statement ended the transaction on its own (DDL on products that
+   * commit implicitly), `savepoint` / `rollback-to` for the savepoint commands, `aborted` when the
+   * aborted flag changed (see `aborted`).
+   */
+  readonly action: 'begin' | 'commit' | 'rollback' | 'idle-rollback' | 'implicit-commit' | 'savepoint' | 'rollback-to' | 'aborted' | 'lost'
+  /** Server label of a commit (`ROLLBACK` when it refused an aborted transaction). */
+  readonly outcome?: TransactionOutcome
+  /** The savepoint a `savepoint` / `rollback-to` event names. */
+  readonly savepoint?: string
+  /** The aborted flag after this change. */
+  readonly aborted?: boolean
   readonly error?: RunFailure
 }
 

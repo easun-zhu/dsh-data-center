@@ -38,6 +38,8 @@ export interface SupervisorStatement {
   readonly category: StatementCategory
   readonly risk: RiskLevel
   readonly params?: readonly CellValue[]
+  /** Known up front from the authoring profile: a successful run of this statement ends an open transaction. */
+  readonly endsTransaction?: boolean
 }
 
 /**
@@ -73,6 +75,7 @@ interface MutableStatement {
   category: StatementCategory
   risk: RiskLevel
   status: StatementSummary['status']
+  endsTransaction?: boolean
   resultId?: ResultId
   resultIds?: ResultId[]
   affectedRows?: number
@@ -276,7 +279,10 @@ export class ExecutionSupervisor {
     const run: RunRecord = {
       id, plan, definition: plan.definition, target: plan.definition.scope, generationId: this.#sessionRuntime.generationId(plan.definition),
       traceId, createdAt: now, state: 'queued', journal: new EventJournal(() => this.#now()), resultIds: [],
-      statements: plan.statements.map((statement, index) => ({ index, sql: statement.sql, category: statement.category, risk: statement.risk, status: 'pending' })),
+      statements: plan.statements.map((statement, index) => ({
+        index, sql: statement.sql, category: statement.category, risk: statement.risk, status: 'pending',
+        ...(statement.endsTransaction === undefined ? {} : { endsTransaction: statement.endsTransaction }),
+      })),
       abort: new AbortController(), handedOff: false, forcedCancel: false, resolveForceCancel, forceCancel,
       terminalPromise, resolveTerminal, rejectTerminal, currentIndex: -1, launched: false, finishing: false,
     }
@@ -498,13 +504,21 @@ export class ExecutionSupervisor {
             resultIds: [], ...(outcome.outParams === undefined ? {} : { outParams: outcome.outParams }), ...(diagnostics.length === 0 ? {} : { diagnostics }),
           })
         }
-        if (run.plan.transactionId !== undefined) this.#transactions.noteStatement(run.plan.transactionId, 1)
+        // Server truth after the statement: an implicit commit (DDL) ends the transaction here.
+        await this.#recheckTransaction(run, lease)
         } catch (error) {
           // stopOnError=false: a statement's own failure (syntax, constraint, …) is recorded and the batch
           // continues; cancellation and session-fatal failures still end the run here.
           const failure = failureOf(error)
-          if (run.plan.options.stopOnError !== false || run.cancelReason !== undefined || error instanceof CancellationSignal || isFatalDriverFailure(failure)) throw error
+          if (run.cancelReason !== undefined || error instanceof CancellationSignal || isFatalDriverFailure(failure)) throw error
+          if (run.plan.options.stopOnError !== false) {
+            // The statement failed but the session is intact: a failed statement may still have aborted
+            // the transaction block, and the view should say so before the user decides what to do.
+            if (run.lease !== undefined) await this.#recheckTransaction(run, run.lease, 0).catch((statusError) => { this.#logger.warn?.(`db.tx.status-after-failure-failed: ${errorMessage(statusError)}`) })
+            throw error
+          }
           this.#markCurrentFailed(run, failure)
+          if (run.lease !== undefined) await this.#recheckTransaction(run, run.lease, 0)
         }
       }
     } catch (error) {
@@ -595,6 +609,28 @@ export class ExecutionSupervisor {
     current.status = 'failed'
     current.error = failure
     this.#emit(run, { type: 'statement/failed', index: current.index, error: failure })
+  }
+
+  /**
+   * Server truth after a statement of a managed transaction: an aborted transaction block is flagged
+   * in the view, and a statement that ended the transaction on its own (DDL on a product that commits
+   * implicitly) disposes it right here. The run keeps the lease and goes on in autocommit, releasing
+   * the lease itself when it finishes; a status the driver cannot report fails the run like a
+   * statement failure, because the transaction's state is then unknown. `count` is 0 after a failed
+   * statement: only statements that completed count.
+   */
+  async #recheckTransaction(run: RunRecord, lease: Lease, count = 1): Promise<void> {
+    const transactionId = run.plan.transactionId
+    if (transactionId === undefined || run.txPermit === undefined) return
+    const status = await this.#sessionRuntime.use(lease, async (session) => {
+      const transaction = session.transaction
+      if (transaction === undefined) throw new DomainError('database/internal', 'The session lost its transaction facet.')
+      return transaction.status()
+    })
+    if (await this.#transactions.noteStatement(transactionId, count, status)) {
+      run.txPermit.finish()
+      run.txPermit = undefined
+    }
   }
 
   #emit(run: RunRecord, event: EventInput): void {
@@ -749,7 +785,8 @@ export class ExecutionSupervisor {
       run.state = 'stopping'
       this.#emit(run, { type: 'run/stopping', reason })
       run.abort.abort()
-      if (run.plan.transactionId !== undefined) {
+      // A run whose transaction ended implicitly holds its lease directly, like an autocommit run.
+      if (run.plan.transactionId !== undefined && run.txPermit !== undefined) {
         void this.#transactions.lose(run.plan.transactionId, cancellationFailure(reason).failure, reason).catch(() => undefined)
       } else if (run.lease !== undefined) {
         this.#sessionRuntime.fenceLease(run.lease, reason)

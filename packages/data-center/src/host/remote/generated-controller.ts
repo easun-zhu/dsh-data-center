@@ -178,6 +178,16 @@ export class DatabaseController extends DatabaseRemoteBase {
   }
 
   @Remote
+  savepointTransaction(req: Parameters<ApiFunctions['savepointTransaction']>[0]): ReturnType<ApiFunctions['savepointTransaction']> {
+    return this.unaryRoute('savepointTransaction', [req]) as ReturnType<ApiFunctions['savepointTransaction']>
+  }
+
+  @Remote
+  rollbackToSavepoint(req: Parameters<ApiFunctions['rollbackToSavepoint']>[0]): ReturnType<ApiFunctions['rollbackToSavepoint']> {
+    return this.unaryRoute('rollbackToSavepoint', [req]) as ReturnType<ApiFunctions['rollbackToSavepoint']>
+  }
+
+  @Remote
   commitTransaction(ref: Parameters<ApiFunctions['commitTransaction']>[0]): ReturnType<ApiFunctions['commitTransaction']> {
     return this.unaryRoute('commitTransaction', [ref]) as ReturnType<ApiFunctions['commitTransaction']>
   }

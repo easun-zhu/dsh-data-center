@@ -90,7 +90,10 @@ export class QueryService {
     const fetchSize = clamp(request.fetchSize, preferences.fetchSize, 1, MAX_FETCH_HARD)
     const maxMb = clamp(request.maxMb, preferences.maxMb, 1, MAX_MB_HARD)
     const cfg = this.#config()
-    const statements: QueryRuntimeStatement[] = slices.map((slice) => ({ sql: slice.sql, category: slice.category, risk: slice.risk }))
+    const statements: QueryRuntimeStatement[] = slices.map((slice) => ({
+      sql: slice.sql, category: slice.category, risk: slice.risk,
+      ...(slice.endsTransaction ? { endsTransaction: true } : {}),
+    }))
     return this.#runtime.startRun({
       definition, owner: actor, statements,
       options: {

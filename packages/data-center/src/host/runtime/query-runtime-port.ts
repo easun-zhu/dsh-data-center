@@ -12,6 +12,8 @@ export interface QueryRuntimeStatement {
   readonly risk: RiskLevel
   /** Bound parameter values; only parameterised edit statements use them today. */
   readonly params?: readonly CellValue[]
+  /** From the authoring profile: a successful run of this statement ends an open transaction. */
+  readonly endsTransaction?: boolean
 }
 
 export interface QueryRuntimePlan {
