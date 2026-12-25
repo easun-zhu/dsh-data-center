@@ -55,6 +55,12 @@ export interface ExportWriter {
   row(row: readonly CellValue[], columns: readonly ColumnMetadata[], rowIndex: number): string
   /** Closes the file; `rowsWritten` lets INSERT finish a short final statement. */
   tail(rowsWritten: number): string
+  /**
+   * One line per column whose values the format could not render faithfully (so far only INSERT,
+   * which writes NULL for a value without a literal form). Read after `tail`; absent when the
+   * format never substitutes values.
+   */
+  readonly notes?: () => readonly string[]
 }
 
 export const DEFAULT_ROWS_PER_INSERT = 100
@@ -132,6 +138,7 @@ export function createExportWriter(format: ExportFormat, source: ExportWriterDia
       // A value the dialect cannot render (opaque type, truncated LOB, a special float the product has
       // no literal for) is written as NULL and counted per column; the tail lists every affected column.
       const unrenderable = new Map<string, number>()
+      const noteLines = (): string[] => [...unrenderable].map(([name, count]) => `column "${name}": ${count} value(s) had no literal form and were written as NULL`)
       return {
         format, extension: 'sql', mime: 'text/plain;charset=utf-8',
         head: (columns) => { targetSql(); return `-- ${rowsPerStatement} row(s) per statement\n` },
@@ -160,6 +167,8 @@ export function createExportWriter(format: ExportFormat, source: ExportWriterDia
           const lines = [...unrenderable].map(([name, count]) => `-- ${name}: ${count} value(s) had no literal form and were written as NULL`)
           return `${close}${lines.join('\n')}\n`
         },
+        // The same facts the tail comments carry, as task log lines (the task message counts them).
+        notes: noteLines,
       }
     }
   }

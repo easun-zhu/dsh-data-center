@@ -231,6 +231,68 @@ test('Markdown and INSERT exports share the unique names and the NULL text; INSE
     '-- 10 row(s) per statement\nINSERT INTO "t" ("id", "id_2", "id_2_2", "doc", "note", "flag") VALUES\n(1, 2, 3, \'{"big":12345678901234567890,"small":1.50,"list":[1,2]}\', \'=SUM(A1:A9)\', NULL);\n')
 })
 
+test('INSERT writer reports every column that had values without a literal form through notes(); other formats have none', () => {
+  const column = (name: string, ordinal: number): ColumnMetadata => ({ name, ordinal, nativeType: 'TEXT', logicalType: 'text', nullable: true, editable: false, generated: false, identity: false })
+  const columns = [column('id', 0), column('c', 1), column('c', 2), column('d', 3)]
+  // `c` repeats, so the exported names are `c` and `c_2`; only the second one and `d` are opaque.
+  const opaque = (display: string): CellValue => ({ kind: 'opaque', typeName: 'XML', display })
+  const rows: CellValue[][] = [
+    [{ kind: 'int64', value: '1' }, { kind: 'text', value: 'ok' }, opaque('<a/>'), { kind: 'null' }],
+    [{ kind: 'int64', value: '2' }, { kind: 'null' }, opaque('<b/>'), opaque('<c/>')],
+  ]
+  const dialect = { quoteIdentifier: (name: string) => `"${name}"`, literal: (cell: CellValue) => cell.kind === 'opaque' ? undefined : QUOTING_DIALECT.literal(cell) }
+  const insert = createExportWriter('insert', dialect, { table: 't' })
+  assert.deepEqual(insert.notes?.(), [], 'nothing was rendered as NULL before the first row')
+  const text = insert.head(columns) + rows.map((row, index) => insert.row(row, columns, index)).join('') + insert.tail(rows.length)
+  assert.equal(text, '-- 100 row(s) per statement\nINSERT INTO "t" ("id", "c", "c_2", "d") VALUES\n(1, \'ok\', NULL, NULL),\n(2, NULL, NULL, NULL);\n-- c_2: 2 value(s) had no literal form and were written as NULL\n-- d: 1 value(s) had no literal form and were written as NULL\n')
+  assert.deepEqual(insert.notes?.(), [
+    'column "c_2": 2 value(s) had no literal form and were written as NULL',
+    'column "d": 1 value(s) had no literal form and were written as NULL',
+  ], 'one line per affected column, in first-seen order, with the exported (unique) name')
+  const clean = createExportWriter('insert', QUOTING_DIALECT, { table: 't' })
+  clean.row(SHAPED_ROW, SHAPED_COLUMNS, 0)
+  assert.deepEqual(clean.notes?.(), [], 'a dialect that renders every value leaves no note')
+  for (const format of ['csv', 'json', 'jsonl', 'markdown', 'html', 'xml'] as const) {
+    assert.equal(createExportWriter(format, QUOTING_DIALECT).notes, undefined, `${format} never substitutes values`)
+  }
+})
+
+test('an INSERT export logs one warning per column written as NULL and counts the columns in its message', async () => {
+  const env = await createTestKernel()
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '导出库', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const target = { connectionId: saved.id }
+    const started = await env.kernel.tasks.startExport({ target, sql: 'SELECT OPAQUE', format: 'insert', table: 'docs' })
+    const done = await waitTask(env, started.id)
+    assert.equal(done.state, 'succeeded')
+    assert.equal(done.message, 'Exported 2 rows; 1 column(s) had values written as NULL')
+    const status = env.kernel.tasks.get(started.id as never)
+    const types = status.events.map((event) => event.type)
+    assert.ok(types.indexOf('task/artifact') < types.indexOf('task/log'), 'artifact first, then the warnings')
+    assert.equal(types.at(-1), 'task/terminal', 'the terminal event still closes the log')
+    const logs = status.events.filter((event) => event.type === 'task/log')
+    assert.deepEqual(logs.map((event) => event.type === 'task/log' ? [event.level, event.text] : undefined), [
+      ['warn', 'column "doc": 2 value(s) had no literal form and were written as NULL'],
+    ])
+    assert.equal(await downloadText(env, env.kernel.tasks.artifacts(started.id)[0]!),
+      '-- 100 row(s) per statement\nINSERT INTO "docs" ("id", "doc") VALUES\n(1, NULL),\n(2, NULL);\n-- doc: 2 value(s) had no literal form and were written as NULL\n')
+  } finally { await env.close() }
+})
+
+test('an INSERT export whose dialect renders every value keeps its message and logs no warning', async () => {
+  const env = await createTestKernel({ behavior: { rows: 5 } })
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '导出库', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const started = await env.kernel.tasks.startExport({ target: { connectionId: saved.id }, sql: 'SELECT MANY', format: 'insert', table: 'nums' })
+    const done = await waitTask(env, started.id)
+    assert.equal(done.state, 'succeeded')
+    assert.equal(done.message, 'Exported 5 rows')
+    const events = env.kernel.tasks.get(started.id as never).events
+    assert.equal(events.some((event) => event.type === 'task/log'), false)
+    assert.equal(await downloadText(env, env.kernel.tasks.artifacts(started.id)[0]!), '-- 100 row(s) per statement\nINSERT INTO "nums" ("n") VALUES\n(0),\n(1),\n(2),\n(3),\n(4);\n')
+  } finally { await env.close() }
+})
+
 test('export settings come from the deployment config: CSV formula guard and NULL text reach the artifact; a multi-result statement is reported', async () => {
   const env = await createTestKernel({ config: { ...DEFAULT_RUNTIME_CONFIG, exports: { csvFormulaGuard: true, csvNullText: 'NULL' } } })
   try {

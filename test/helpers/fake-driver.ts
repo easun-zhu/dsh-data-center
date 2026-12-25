@@ -111,7 +111,8 @@ export const FAKE_DIALECT: DialectRuntime = {
   qualify: (ref: ObjectRef) => [...ref.namespace, ref.name].map((part) => `"${part.replaceAll('"', '""')}"`).join('.'),
   placeholder: (index) => `$${index}`,
   paginateRead: (sql, limit, offset) => `SELECT * FROM (${sql}) AS "dc_page" LIMIT ${limit + 1} OFFSET ${offset}`,
-  literal: (value: CellValue) => value.kind === 'null' ? 'NULL' : value.kind === 'text' ? `'${value.value.replaceAll("'", "''")}'` : value.kind === 'number' || value.kind === 'int64' || value.kind === 'decimal' ? (value as { value: string | number }).value.toString() : `'${value.kind}'`,
+  // Like the real dialects, an opaque value has no faithful literal: the export writer writes NULL.
+  literal: (value: CellValue) => value.kind === 'null' ? 'NULL' : value.kind === 'text' ? `'${value.value.replaceAll("'", "''")}'` : value.kind === 'number' || value.kind === 'int64' || value.kind === 'decimal' ? (value as { value: string | number }).value.toString() : value.kind === 'opaque' ? undefined : `'${value.kind}'`,
 }
 
 export class FakeRuntime implements ProductRuntime {
@@ -357,6 +358,16 @@ export class FakeSession implements DriverSession {
       if (sql.includes('LONGCELL')) {
         const columns: ColumnMetadata[] = [{ name: 'body', ordinal: 0, nativeType: 'TEXT', logicalType: 'text', nullable: true, editable: false, generated: false, identity: false }]
         return { results: [{ kind: 'rows', columns, rows: [[{ kind: 'text', value: 'x'.repeat(5_000) }]], hasMore: false, commandTag: 'SELECT', warnings: [] }] }
+      }
+      if (sql.includes('OPAQUE')) {
+        // Export fixture: the opaque column has no literal form, so an INSERT export writes NULL for
+        // every `doc` value and reports that column (file tail comment and task log warning).
+        const columns: ColumnMetadata[] = [
+          { name: 'id', ordinal: 0, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false },
+          { name: 'doc', ordinal: 1, nativeType: 'MYSTERY', logicalType: 'unknown', nullable: true, editable: false, generated: false, identity: false },
+        ]
+        const rows: CellValue[][] = [[this.value(1), { kind: 'opaque', typeName: 'MYSTERY', display: '<x/>' }], [this.value(2), { kind: 'opaque', typeName: 'MYSTERY', display: '<y/>' }]]
+        return { results: [{ kind: 'rows', columns, rows, hasMore: false, commandTag: 'SELECT 2', warnings: [] }] }
       }
       const total = sql.includes('MANY') ? (this.behavior.rows ?? 10) : (sql.includes('ONE') ? 1 : 0)
       const columns: ColumnMetadata[] = [{ name: 'n', ordinal: 0, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false }]

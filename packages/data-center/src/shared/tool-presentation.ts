@@ -12,14 +12,28 @@ export interface ToolConnectionMeta {
   readonly color?: string
 }
 
+/** One server message (notice, warning) of a statement, already clipped for the card. */
+export interface ToolCardDiagnostic {
+  readonly level: string
+  readonly message: string
+}
+
 export interface ToolCardStatement {
   readonly index: number
   readonly sql: string
   readonly categories: readonly string[]
   readonly status: string
   readonly affectedRows?: number
+  /** Rows actually changed where the product reports it apart from matched rows. */
+  readonly changedRows?: number
   readonly rowCount?: number
   readonly durationMs?: number
+  /** Server command tag of the primary result (`SELECT 3`, `INSERT 0 3`, `CREATE TABLE`). */
+  readonly commandTag?: string
+  /** OUT / INOUT parameters of a CALL or anonymous block, by the driver's names; values rendered and clipped. */
+  readonly outParams?: Readonly<Record<string, string>>
+  /** Server messages raised by the statement, at most `CARD_MAX_DIAGNOSTICS`. */
+  readonly diagnostics?: readonly ToolCardDiagnostic[]
 }
 
 export interface ToolCardColumn {
@@ -70,6 +84,8 @@ export function isDbExplainMeta(value: unknown): value is DbExplainMeta {
 export const CARD_MAX_ROWS = 100
 export const CARD_MAX_CELL_CHARS = 200
 export const CARD_MAX_PLAN_CHARS = 20_000
+export const CARD_MAX_DIAGNOSTICS = 20
+export const CARD_MAX_OUT_PARAMS = 50
 
 export function clipCardText(text: string, max = CARD_MAX_CELL_CHARS): string {
   const compact = text.replace(/\s+/g, ' ').trim()

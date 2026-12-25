@@ -1,5 +1,5 @@
 /** Export tasks & artifacts: v2's TaskCenter surface, presented inside the restored results area. */
-import { useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { TaskStatusView } from '../../shared/types.ts'
 import { toUiError } from '../api.ts'
 import { t } from '../i18n.ts'
@@ -7,6 +7,7 @@ import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { formatBytes, formatClock, formatDuration, shortId } from './helpers.ts'
 import { errorText } from './ui.tsx'
+import { taskWarningCount } from './view-model.ts'
 
 export function TasksPanel(): ReactNode {
   const { stores } = useWorkbench()
@@ -14,16 +15,33 @@ export function TasksPanel(): ReactNode {
   const taskList = useStoreSelector(tasks.store, (state) => state.tasks)
   const tasksError = useStoreSelector(tasks.store, (state) => state.error)
   const [logs, setLogs] = useState<Readonly<Record<string, TaskStatusView>>>({})
+  /** Last known warning count per task; survives collapsing the log so the badge stays on the card. */
+  const [warnings, setWarnings] = useState<Readonly<Record<string, number>>>({})
   const [logBusy, setLogBusy] = useState<string>()
   const [logErrors, setLogErrors] = useState<Readonly<Record<string, string>>>({})
-  const loadLog = async (taskId: string): Promise<void> => {
-    setLogBusy(taskId)
+  /** Tasks whose log was already requested once: the automatic fetch never repeats for them. */
+  const requested = useRef(new Set<string>())
+  const fetchLog = useCallback(async (taskId: string): Promise<void> => {
     setLogErrors((current) => { const next = { ...current }; delete next[taskId]; return next })
     try {
       const status = await tasks.getTask(taskId)
       setLogs((current) => ({ ...current, [taskId]: status }))
-    } catch (cause) { setLogErrors((current) => ({ ...current, [taskId]: errorText(toUiError(cause)) })) } finally { setLogBusy(undefined) }
-  }
+      setWarnings((current) => ({ ...current, [taskId]: taskWarningCount(status) }))
+    } catch (cause) { setLogErrors((current) => ({ ...current, [taskId]: errorText(toUiError(cause)) })) }
+  }, [tasks])
+  const loadLog = useCallback(async (taskId: string): Promise<void> => {
+    setLogBusy(taskId)
+    try { await fetchLog(taskId) } finally { setLogBusy(undefined) }
+  }, [fetchLog])
+  // A finished export's warnings (values written as NULL, …) live in its log, which the list does not
+  // carry: fetch each one once so the card can show its ⚠ badge. A log the user collapsed is not
+  // fetched again (the badge keeps the last count); the toggle fetches it on demand.
+  useEffect(() => {
+    const pending = taskList.filter((task) => task.state === 'succeeded' && task.kind === 'export' && logs[task.id] === undefined && !requested.current.has(task.id))
+    if (pending.length === 0) return
+    for (const task of pending) requested.current.add(task.id)
+    void pending.reduce((chain, task) => chain.then(() => fetchLog(task.id)), Promise.resolve())
+  }, [taskList, logs, fetchLog])
   const toggleLog = (taskId: string): void => {
     if (logs[taskId] !== undefined) { setLogs((current) => { const next = { ...current }; delete next[taskId]; return next }) }
     else void loadLog(taskId)
@@ -69,6 +87,9 @@ export function TasksPanel(): ReactNode {
               <strong>{task.title}</strong><span className={badge(task.state)}>{stateLabel(task.state)}</span>
               <span className="dc-muted">{t('{message} · {progress}% · 行 {rows} · {bytes}', { message: task.message, progress: Math.round(task.progress * 100), rows: task.counters.rows ?? 0, bytes: formatBytes(task.counters.bytes) })}</span>
               <span style={{ flex: 1 }} />
+              {(warnings[task.id] ?? 0) > 0 && (
+                <button type="button" className="dc-btn dc-btn-ghost dc-warn" onClick={() => toggleLog(task.id)} title={t('查看任务日志中的警告')} data-dc-task-warnings={warnings[task.id]}>{t('⚠ {count} 条警告', { count: warnings[task.id] })}</button>
+              )}
               {['queued', 'running', 'stopping'].includes(task.state) && <button type="button" className="dc-btn dc-btn-danger" disabled={task.state === 'stopping'} onClick={() => void tasks.cancelTask(task.id)} data-dc-task-cancel="">{t('取消任务')}</button>}
             </div>
             <div style={{ height: 4, background: 'var(--dsw-alias-bg-layer-1)', borderRadius: 2, margin: '4px 0', overflow: 'hidden' }}><div style={{ width: `${Math.round(Math.max(0, Math.min(1, task.progress)) * 100)}%`, height: '100%', background: 'var(--dsw-alias-state-business-primary)' }} /></div>

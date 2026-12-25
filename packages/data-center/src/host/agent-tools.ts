@@ -76,6 +76,8 @@ function intArg(args: Args, key: string, fallback: number, min: number, max: num
 const TOOL_DEFAULT_ROWS = 200
 export const TOOL_MAX_ROWS = 500
 export const TOOL_MAX_CELL_CHARS = 2048
+/** Server messages kept per statement for the model; the card keeps fewer (CARD_MAX_DIAGNOSTICS). */
+export const TOOL_MAX_DIAGNOSTICS = 100
 const MAX_PENDING_MANIFESTS = 1_000
 
 const PROPERTIES = {
@@ -345,8 +347,12 @@ export class AgentToolSet {
       statements: snapshot.statements.map((statement) => ({
         index: statement.index, sql: statement.sql, category: statement.category, risk: statement.risk, status: statement.status,
         ...(statement.affectedRows === undefined ? {} : { affectedRows: statement.affectedRows }),
+        ...(statement.changedRows === undefined ? {} : { changedRows: statement.changedRows }),
         ...(statement.rowCount === undefined ? {} : { rowCount: statement.rowCount }),
         ...(statement.durationMs === undefined ? {} : { durationMs: statement.durationMs }),
+        ...(statement.commandTag === undefined ? {} : { commandTag: statement.commandTag }),
+        ...(statement.outParams === undefined ? {} : { outParams: Object.fromEntries(Object.entries(statement.outParams).map(([name, cell]) => [name, clipCellForTool(cell).cell])) }),
+        ...(statement.diagnostics === undefined ? {} : { diagnostics: statement.diagnostics.slice(0, TOOL_MAX_DIAGNOSTICS).map((diagnostic) => ({ level: diagnostic.level, message: clipToolText(diagnostic.message) })) }),
         ...(statement.error === undefined ? {} : { error: statement.error }),
       })),
       results,
@@ -420,6 +426,11 @@ function connectionMetaFor(kernel: RuntimeKernel, manifest: PreparedManifest): T
     ...(record.environment === undefined || record.environment === '' ? {} : { environment: record.environment }),
     color: record.color,
   }
+}
+
+/** A server message for the model: text cut at the cell cap, never longer. */
+function clipToolText(text: string): string {
+  return text.length <= TOOL_MAX_CELL_CHARS ? text : `${text.slice(0, TOOL_MAX_CELL_CHARS - 1)}…`
 }
 
 export const AGENT_TOOL_NAMES: readonly ToolName[] = TOOL_NAMES

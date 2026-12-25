@@ -609,6 +609,29 @@ textarea.dc-input {
 }
 
 /*
+ * Object type filter chip: the pill as a button. The UA button face is reset (the pill keeps its
+ * own border, radius and font-size); the selected chip reads like the active tab.
+ */
+.dc-pill-button {
+  cursor: pointer;
+  appearance: none;
+  background: transparent;
+  font-family: inherit;
+}
+
+@media (hover: hover) {
+  .dc-pill-button:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.dc-pill-button.dc-tab-active,
+.dc-pill-button.dc-tab-active:hover {
+  background: var(--dsw-alias-interactive-bg-active);
+  color: var(--dsw-alias-label-primary);
+}
+
+/*
  * Environment label (M4 round 5, D27): the connection's tint as a pill — the semantic state token
  * for the text and a 12 % wash of it behind, so light and dark follow DSH without a literal colour.
  * `.dc-env-bar` is the 3 px stripe at the left of a list row; `.dc-env-dot` the colour picker's dot.

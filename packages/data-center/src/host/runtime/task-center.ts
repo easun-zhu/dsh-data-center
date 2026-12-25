@@ -288,12 +288,18 @@ export class TaskCenter implements TaskRuntimePort {
         throw new DomainError('database/bad-request', 'An export needs a statement that returns rows.')
       } else {
         await write(writer.tail(rowsWritten))
+        // Values the dialect had no literal for (INSERT exports) were written as NULL; the writer
+        // reports one line per affected column, which becomes a warning log line each so the fact
+        // is visible in the task log without opening the artifact.
+        const notes = writer.notes?.() ?? []
         const artifact = await output.commit()
         output = undefined
         this.#update(entry, { artifacts: [artifact], counters: { rows: rowsWritten, bytes: artifact.bytes }, progress: 1 })
         this.#emit(entry, { type: 'task/artifact', artifact })
+        for (const text of notes) this.#emit(entry, { type: 'task/log', level: 'warn', text })
         // Only the first result set of a multi-result statement is written; the task says so.
-        this.#update(entry, { message: resultSets > 1 ? `Exported ${rowsWritten} rows (the statement returned ${resultSets} result sets; only the first was exported)` : `Exported ${rowsWritten} rows` })
+        const exported = resultSets > 1 ? `Exported ${rowsWritten} rows (the statement returned ${resultSets} result sets; only the first was exported)` : `Exported ${rowsWritten} rows`
+        this.#update(entry, { message: notes.length === 0 ? exported : `${exported}; ${notes.length} column(s) had values written as NULL` })
       }
     } catch (error) {
       const cancelled = error instanceof TaskCancelled || entry.view.state === 'stopping'

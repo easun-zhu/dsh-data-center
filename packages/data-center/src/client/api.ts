@@ -2,12 +2,17 @@
  * Small, presentation-neutral error helpers shared by the v2 client.
  * Every RPC failure is normalised to a `UiError` with a stable code and message.
  */
+import type { DriverErrorKind } from '@dsh-data-center/driver-sdk/wire'
 import { DatabaseClientError } from './generated-api.ts'
 
 export interface UiError {
   readonly code: string
   readonly message: string
+  /** Driver classification of a run / edit failure (`constraint`, `data`, …); see `error-facts.ts`. */
   readonly details?: unknown
+  readonly kind?: DriverErrorKind
+  readonly driverCode?: string
+  readonly sqlState?: string
   /** Host trace id of the failed invocation, when the error crossed the Remote boundary. */
   readonly traceId?: string
 }

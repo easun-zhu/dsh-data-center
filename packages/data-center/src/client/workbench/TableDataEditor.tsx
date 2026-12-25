@@ -8,6 +8,7 @@ import { toUiError, type UiError } from '../api.ts'
 import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
+import { ErrorCard } from './ErrorCard.tsx'
 import { clearedCell, columnLockReason, editErrorText, featureReason, isSupported, moveCell, rowMatchesFilter, targetKey, type GridKey } from './helpers.ts'
 import { errorText, Modal, ui } from './ui.tsx'
 
@@ -280,7 +281,9 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
           onChange={(event) => setFilter(event.target.value)} data-dc-edit-filter="" />
         {filter !== '' && <span className="dc-muted" data-dc-edit-filter-count="">{t('匹配 {matched} / {total} 行', { matched: visibleRowIndexes.length, total: rows.length })}</span>}
       </div>
-      {error !== undefined && <div className="dc-error" role="alert" data-dc-edit-error="">{editErrorText(error) ?? errorText(error)}</div>}
+      {error !== undefined && (editErrorText(error) ?? undefined) !== undefined
+        ? <div className="dc-error" role="alert" data-dc-edit-error="">{editErrorText(error)}</div>
+        : <ErrorCard error={error} testId="data-dc-edit-error" />}
       {notice !== '' && <div className="dc-ok" role="status" data-dc-edit-notice="">{notice}</div>}
       {loading && rows.length === 0 ? <div className="dc-muted" style={{ padding: 10 }}>{t('正在读取表数据…')}</div> : (
         <div style={{ overflow: 'auto', border: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' }} data-dc-edit-grid="">

@@ -1,6 +1,6 @@
 /** View-model shapes shared by the stores and the workbench components. Pure types plus one accessor. */
 import type { CellValue, ObjectInfo, PlanTree } from '@dsh-data-center/driver-sdk/wire'
-import type { ResultSetInfo, RunEvent, RunId, RunSnapshot, RunState } from '../../shared/types.ts'
+import type { ResultSetInfo, RunEvent, RunId, RunSnapshot, RunState, TaskStatusView } from '../../shared/types.ts'
 import type { UiError } from '../api.ts'
 import { logToArray, type EventLog } from './event-log.ts'
 
@@ -57,4 +57,9 @@ export function isRunLive(run: RunView | undefined): run is RunView {
 
 export function isLiveState(state: RunState | undefined): boolean {
   return state === 'queued' || state === 'running' || state === 'stopping'
+}
+
+/** Warning log lines of one task's event log: what the task card's ⚠ badge counts (0 without a log). */
+export function taskWarningCount(status: TaskStatusView | undefined): number {
+  return status?.events.filter((event) => event.type === 'task/log' && event.level === 'warn').length ?? 0
 }

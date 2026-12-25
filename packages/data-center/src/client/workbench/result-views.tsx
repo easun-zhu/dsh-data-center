@@ -18,6 +18,7 @@ import { useWorkbench } from './bridge.ts'
 import { planQuoteText } from './helpers.ts'
 import { outParamText, type StatementFact, statementCountOf, statementFacts, type StatementFactsSource, statusFactsOf, resultTabLabel, showsStatementOverview } from './statement-facts.ts'
 import { ResultGrid } from './ResultGrid.tsx'
+import { StatementErrorCell } from './ErrorCard.tsx'
 import { type ResultViewContribution, type ResultViewContext, type ResultViewItem } from './resultViewRegistry.ts'
 import type { PlanView } from './view-model.ts'
 
@@ -250,7 +251,7 @@ function MessagesPanel({ ctx }: { readonly ctx: ResultViewContext }): ReactNode 
               {out.length === 0 && diagnostics.length === 0 ? '—' : null}
             </td>
             <td className="dc-td dc-muted">{formatDuration(statement.durationMs)}</td>
-            <td className="dc-td dc-error" style={{ whiteSpace: 'pre-wrap' }}>{error === undefined ? '' : `[${error.code}] ${error.message}${error.driverCode === undefined ? '' : ` (${error.driverCode})`}${error.sqlState === undefined ? '' : ` [${error.sqlState}]`}`}</td>
+            <td className="dc-td" style={{ whiteSpace: 'pre-wrap' }}><StatementErrorCell failure={error} /></td>
           </tr>
         })}
       </tbody></table>

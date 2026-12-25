@@ -23,11 +23,12 @@ import { useTargetSnapshot } from './catalog-hooks.ts'
 import { featureReason, isSupported, manifestFor, missingRequiredNamespace } from './helpers.ts'
 import { HistoryPanel } from './HistoryPanel.tsx'
 import { OutputPanel } from './OutputPanel.tsx'
+import { ErrorCard } from './ErrorCard.tsx'
 import { collectResultItems, parseResultViewId, resultViewId, type ResultViewActions, type ResultViewContext } from './resultViewRegistry.ts'
 import { executeDisabledReason, targetBinding } from './target-binding.ts'
 import { TasksPanel } from './TasksPanel.tsx'
 import { isRunLive } from './view-model.ts'
-import { errorText, panelProps, SPLITTER_STEP, Splitter, TabList, type TabItem } from './ui.tsx'
+import { panelProps, SPLITTER_STEP, Splitter, TabList, type TabItem } from './ui.tsx'
 import { statementsOf, terminalOf } from '../store/runStore.ts'
 import { parseRowsPerInsert, ROWS_PER_INSERT_DEFAULT, ROWS_PER_INSERT_MAX, ROWS_PER_INSERT_MIN } from '../store/taskStore.ts'
 
@@ -59,6 +60,7 @@ export function ResultPane(): ReactNode {
   const closedViews = useStoreSelector(ui.store, (state) => state.closedViews)
   const outputWarnings = useStoreSelector(stores.output.store, (state) => state.entries.filter((entry) => entry.level === 'warning').length)
   const resultsShare = useStoreSelector(preferences.store, (state) => state.layout.resultsShare)
+  const prefs = useStoreSelector(preferences.store, (state) => state.prefs)
   const runResults = useStoreSelector(results.store, (state) => results.resultsOfRun(runId), sameArray)
   const fetching = useStoreSelector(results.store, (state) => state.fetching)
   const connectionList = useStoreSelector(connections.store, (state) => state.connections)
@@ -151,6 +153,13 @@ export function ResultPane(): ReactNode {
     const statement = activeResult === undefined ? undefined : statements.find((candidate) => candidate.index === activeResult.info.statementIndex)
     void tasks.startExport(tabId, format, statement?.sql ?? activeSqlTab?.text, options)
   }
+  // The export menu's tooltip names the deployment export settings in effect (CSV guard, NULL text),
+  // so the user sees what the next CSV will contain without opening the settings page.
+  const exportSettings = prefs?.runtime.settings
+  const exportTitle = `${exportReason ?? t('由 Host 另起后台任务流式导出完整结果（不受已取回行数限制，可离开页面）；CSV 带 BOM，可直接用 Excel 打开')}${exportSettings === undefined ? '' : t(' · CSV 公式防护：{state} · NULL 标记：{value}', {
+    state: exportSettings['exports.csvFormulaGuard'] === false ? t('关') : t('开'),
+    value: typeof exportSettings['exports.csvNullText'] === 'string' && exportSettings['exports.csvNullText'] !== '' ? exportSettings['exports.csvNullText'] : t('（空）'),
+  })}`
   const rowsPerInsert = parseRowsPerInsert(rowsPerInsertText)
   const submitInsert = (): void => {
     const table = insertTableName.trim()
@@ -184,7 +193,7 @@ export function ResultPane(): ReactNode {
           event.currentTarget.value = ''
           if (value === 'insert') { setInsertTable(''); setInsertTableName(''); setRowsPerInsertText(String(ROWS_PER_INSERT_DEFAULT)); return }
           if (value !== '') exportTask(value)
-        }} style={{ width: 'auto', padding: '0 6px', marginLeft: 4 }} title={exportReason ?? t('由 Host 另起后台任务流式导出完整结果（不受已取回行数限制，可离开页面）；CSV 带 BOM，可直接用 Excel 打开')} data-dc-export="" disabled={exportReason !== undefined}>
+        }} style={{ width: 'auto', padding: '0 6px', marginLeft: 4 }} title={exportTitle} data-dc-export="" disabled={exportReason !== undefined}>
           <option value="">{t('导出')}</option>
           <option value="csv">CSV</option><option value="json">JSON</option><option value="jsonl">JSONL</option><option value="markdown">Markdown</option><option value="html">HTML</option><option value="xml">XML</option><option value="insert">{t('INSERT 语句…')}</option>
         </select>
@@ -215,7 +224,7 @@ export function ResultPane(): ReactNode {
           {overlay === 'output' ? <OutputPanel /> : overlay === 'history' ? <HistoryPanel onClose={leaveOverlay} /> : <TasksPanel />}
         </div>
         : <>
-          {error !== undefined && <div className="dc-error" style={{ padding: '4px 10px', flex: 'none' }} role="alert" data-dc-run-error="">{errorText(error)}</div>}
+          <ErrorCard error={error} testId="data-dc-run-error" />
           {running && runResults.length === 0 && <div className="dc-muted" style={{ padding: '6px 10px', flex: 'none' }} role="status" data-dc-run-pending="">{runState === 'stopping' ? t('正在停止…') : t('执行中…')}</div>}
           {noResultView && !running && runResults.length === 0 && plan === undefined && error === undefined && <div className="dc-muted" style={{ padding: '6px 10px', flex: 'none' }}>{t('没有可显示的结果。')}</div>}
           {!noResultView && (

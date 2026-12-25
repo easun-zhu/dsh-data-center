@@ -7,7 +7,7 @@ import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { useTargetSnapshot } from './catalog-hooks.ts'
-import { groupObjectHits, isSupported, objectKindGlyph, objectKindLabel, targetFromConnection, targetKey } from './helpers.ts'
+import { groupObjectHits, isSupported, objectFactText, objectKindGlyph, objectKindLabel, targetFromConnection, targetKey } from './helpers.ts'
 import { errorText } from './ui.tsx'
 
 const SEARCH_DEBOUNCE_MS = 300
@@ -106,19 +106,22 @@ export function ObjectSearchBox({ query, connectionId }: { readonly query: strin
               {group.namespace !== '' && <div className="dc-muted dc-mono" style={{ padding: '2px 10px', fontSize: '0.9em' }} aria-hidden="true">{group.namespace}</div>}
               {group.hits.map((hit) => {
                 const index = flat.indexOf(hit)
-            const hitLabel = hit.schema === undefined || hit.schema === '' ? hit.name : `${hit.schema}.${hit.name}`
-            return (
+                const hitLabel = hit.schema === undefined || hit.schema === '' ? hit.name : `${hit.schema}.${hit.name}`
+                // A synonym's target, a trigger's table, a sequence's numbers: the driver's one line of facts.
+                const fact = objectFactText(hit)
+                return (
               <div key={`${hit.schema ?? ''}.${hit.kind}.${hit.name}`} role="option" aria-selected={index === active} tabIndex={index === active || (active < 0 && index === 0) ? 0 : -1}
                 ref={(element) => { optionRefs.current[index] = element }}
                 data-dc-hit-active={index === active ? '' : undefined}
-                data-dc-hit={`${hit.schema ?? ''}.${hit.kind}.${hit.name}`} data-dc-object-kind={hit.kind} data-dc-object-name={hit.name}
+                data-dc-hit={`${hit.schema ?? ''}.${hit.kind}.${hit.name}`} data-dc-object-kind={hit.kind} data-dc-object-name={hit.name} data-dc-object-target={hit.kind === 'synonym' && fact !== undefined ? fact : undefined}
                 title={t('{label} · {kind} · 点击查看结构，Alt / ⌘+点击查看数据', { label: hitLabel, kind: objectKindLabel(hit.kind) })}
                 onClick={(event) => open(hit, event.altKey || event.metaKey ? 'data' : 'columns')}
                 onFocus={() => setActive(index)}
                 style={{ padding: '2px 10px 2px 18px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6, background: index === active ? 'var(--dsw-alias-interactive-bg-hover)' : undefined }}>
                 <span className="dc-muted dc-mono" style={{ width: 10 }} aria-hidden="true">{objectKindGlyph(hit.kind)}</span>
                 <span className="dc-mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{hitLabel}</span>
-                <span className="dc-muted" style={{ marginLeft: 'auto', whiteSpace: 'nowrap' }}>{objectKindLabel(hit.kind)}</span>
+                {fact !== undefined && <span className="dc-muted" style={{ marginLeft: 'auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={fact}>{fact}</span>}
+                <span className="dc-muted" style={{ marginLeft: fact === undefined ? 'auto' : undefined, whiteSpace: 'nowrap' }}>{objectKindLabel(hit.kind)}</span>
               </div>
             )
               })}

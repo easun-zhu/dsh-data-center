@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { presentationMetaFor, runPresentationMeta } from '../packages/data-center/src/host/tool-presentation.ts'
-import { CARD_MAX_CELL_CHARS, type DbExplainMeta, type DbRunMeta } from '../packages/data-center/src/shared/tool-presentation.ts'
-import { dbExplainCardModel, dbRunCardModel } from '../packages/data-center/src/client/workbench/tool-card-model.ts'
+import { CARD_MAX_CELL_CHARS, CARD_MAX_DIAGNOSTICS, CARD_MAX_OUT_PARAMS, type DbExplainMeta, type DbRunMeta, type ToolCardStatement } from '../packages/data-center/src/shared/tool-presentation.ts'
+import { dbExplainCardModel, dbRunCardModel, statementOutParams, statementRowFacts } from '../packages/data-center/src/client/workbench/tool-card-model.ts'
 import { AgentToolSet } from '../packages/data-center/src/host/agent-tools.ts'
 
 test('run tool metadata is a bounded display projection and never exposes the canonical result buffer', () => {
@@ -54,6 +54,46 @@ test('run card model covers pending, failed, cancelled and missing-metadata fall
   })
   assert.equal(errorMeta.state, 'error')
   assert.equal(errorMeta.error, 'deadlock')
+})
+
+test('statement facts reach the card bounded: command tag, changed rows, rendered OUT parameters and at most 20 clipped messages', () => {
+  const longText = 'y'.repeat(CARD_MAX_CELL_CHARS * 3)
+  const value = {
+    kind: 'dsh-data-center/run', runId: 'run_2', state: 'completed', error: null,
+    statements: [
+      {
+        index: 0, sql: 'CALL report(?)', category: 'call', status: 'completed', commandTag: 'CALL', affectedRows: 2, changedRows: 1, durationMs: 3,
+        outParams: { total: { kind: 'int64', value: '7' }, note: { kind: 'text', value: longText }, flag: { kind: 'null' } },
+        diagnostics: [
+          { level: 'notice', message: 'first result set' },
+          { level: 'warning', message: longText },
+          ...Array.from({ length: 25 }, (_item, index) => ({ level: 'info' as const, message: `row ${String(index)}` })),
+        ],
+      },
+      { index: 1, sql: 'SELECT 1', category: 'read', status: 'completed', rowCount: 1 },
+    ],
+    results: [],
+  }
+  const meta = runPresentationMeta(value) as unknown as DbRunMeta
+  const [call, select] = meta.statements as [ToolCardStatement, ToolCardStatement]
+  assert.equal(call.commandTag, 'CALL')
+  assert.equal(call.affectedRows, 2)
+  assert.equal(call.changedRows, 1)
+  assert.deepEqual(call.outParams, { total: '7', note: `${longText.slice(0, CARD_MAX_CELL_CHARS - 1)}…`, flag: 'NULL' }, 'OUT values use the SDK display text, clipped like a result cell')
+  assert.equal(call.diagnostics?.length, CARD_MAX_DIAGNOSTICS, 'messages are capped')
+  assert.deepEqual(call.diagnostics?.[0], { level: 'notice', message: 'first result set' }, 'code and sqlState stay out of the card')
+  assert.equal(call.diagnostics?.[1]?.message.length, CARD_MAX_CELL_CHARS)
+  assert.equal(select.commandTag, undefined, 'a statement without a tag carries no field')
+  assert.equal(select.outParams, undefined)
+  assert.equal(select.diagnostics, undefined)
+  const wide = runPresentationMeta({ ...value, statements: [{ ...value.statements[0]!, outParams: Object.fromEntries(Array.from({ length: 80 }, (_item, index) => [`p${String(index)}`, { kind: 'int64', value: String(index) }])) }] })
+  assert.equal(Object.keys(wide.statements[0]!.outParams!).length, CARD_MAX_OUT_PARAMS, 'a routine with many OUT parameters is capped')
+
+  // The card model spells the facts: row facts in order, OUT parameters as `name = value` pairs.
+  assert.deepEqual(statementRowFacts(call), ['影响 2 行', '变更 1 行'])
+  assert.deepEqual(statementRowFacts({ index: 0, sql: '', categories: [], status: 'completed', rowCount: 1 }), [], 'a plain read has no row fact and shows its status word instead')
+  assert.deepEqual(statementOutParams(call), [`total = 7`, `note = ${longText.slice(0, CARD_MAX_CELL_CHARS - 1)}…`, 'flag = NULL'])
+  assert.deepEqual(statementOutParams(select), [])
 })
 
 test('explain metadata carries a bounded normalized tree and the explain card uses it without rereading canonical output', () => {

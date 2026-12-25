@@ -1,8 +1,8 @@
 /** Small pure helpers shared by the v2 workbench views. No DOM access, no Node builtins. */
 import { displayValue } from '@dsh-data-center/driver-sdk/cells'
 import type {
-  CellValue, ColumnMetadata, EffectiveCapabilities, FeatureState, FieldSpec, JsonObject, LocalizedText, ObjectInfo, ObjectKind,
-  PlanTree, ProductManifest, SecretSlotSpec,
+  CellValue, ColumnMetadata, EffectiveCapabilities, FeatureState, FieldSpec, JsonObject, JsonValue, LocalizedText, ObjectInfo, ObjectKind,
+  PlanTree, ProductManifest, SecretSlotSpec, SessionKillMode,
 } from '@dsh-data-center/driver-sdk/wire'
 import type { ConnectionView, DriverCatalogView as CatalogView, SecretBinding, SecretStatus, TargetRequest, TransactionView } from '../../shared/types.ts'
 import type { CoreFeatureId } from '../../shared/features.ts'
@@ -147,28 +147,155 @@ export function featureReason(feature: FeatureState | undefined, language = 'zh'
   return message === '' || message === base ? base : t('{base}：{message}', { base, message })
 }
 
+/**
+ * Every catalog object kind in the SDK's declaration order (a local mirror of `OBJECT_KINDS`: the
+ * Client imports the wire module as types only, so its value export is not available here).
+ */
+export const OBJECT_KIND_ORDER: readonly ObjectKind[] = ['table', 'view', 'materialized-view', 'foreign-table', 'sequence', 'trigger', 'type', 'synonym',
+  'procedure', 'function', 'package', 'package-body', 'other']
+
 /** Chinese labels for catalog object kinds; unknown kinds keep their raw name. */
 export function objectKindLabel(kind: string): string {
   switch (kind) {
     case 'table': return t('表')
     case 'view': return t('视图')
     case 'materialized-view': return t('物化视图')
+    case 'foreign-table': return t('外部表')
+    case 'sequence': return t('序列')
+    case 'trigger': return t('触发器')
+    case 'type': return t('类型')
+    case 'synonym': return t('同义词')
     case 'procedure': return t('存储过程')
     case 'function': return t('函数')
+    case 'package': return t('包')
+    case 'package-body': return t('包体')
+    case 'other': return t('其他')
     default: return kind
   }
 }
 
-/** One-letter glyph for compact object lists (search hits). */
+/** One-letter glyph for compact object lists (search hits); one distinct letter per kind. */
 export function objectKindGlyph(kind: string): string {
   switch (kind) {
     case 'table': return 'T'
     case 'view': return 'V'
     case 'materialized-view': return 'M'
+    case 'foreign-table': return 'X'
+    case 'sequence': return 'S'
+    case 'trigger': return 'G'
+    case 'type': return 'Y'
+    case 'synonym': return 'N'
     case 'procedure': return 'P'
     case 'function': return 'F'
-    default: return 'O'
+    case 'package': return 'K'
+    case 'package-body': return 'B'
+    case 'other': return 'O'
+    default: return '?'
   }
+}
+
+/** Kinds whose description carries columns (tables and views): data browsing and SQL skeletons apply to them only. */
+export function objectKindHasColumns(kind: string): boolean {
+  return kind === 'table' || kind === 'view' || kind === 'materialized-view' || kind === 'foreign-table'
+}
+
+/** The kinds present in a listing, in declaration order (a kind outside the catalog vocabulary goes last, in arrival order). */
+export function objectKindsIn(objects: readonly ObjectInfo[]): readonly string[] {
+  const present = new Set(objects.map((object) => object.kind))
+  const known = OBJECT_KIND_ORDER.filter((kind) => present.has(kind))
+  const extra = [...present].filter((kind) => !(OBJECT_KIND_ORDER as readonly string[]).includes(kind))
+  return [...known, ...extra]
+}
+
+/* ------------------------------ object facts (driver `details`) ------------------------------ */
+
+function recordOf(value: JsonValue | undefined): JsonObject | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : undefined
+}
+
+/** A `details` scalar as display text: non-empty strings and finite numbers (a number stays as the server spelled it). */
+function factText(value: JsonValue | undefined): string | undefined {
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : undefined
+  if (typeof value === 'string') return value.trim() === '' ? undefined : value
+  return undefined
+}
+
+/** `start 1 · step 1 · min 1 · max 999 · cycle`: the facts a sequence's `details` carries (start only where the product reports one). */
+function sequenceFact(details: JsonObject): string | undefined {
+  const parts: string[] = []
+  const start = factText(details.start)
+  if (start !== undefined) parts.push(`start ${start}`)
+  const step = factText(details.increment) ?? factText(details.incrementBy)
+  if (step !== undefined) parts.push(`step ${step}`)
+  const min = factText(details.minValue)
+  if (min !== undefined) parts.push(`min ${min}`)
+  const max = factText(details.maxValue)
+  if (max !== undefined) parts.push(`max ${max}`)
+  if (typeof details.cycle === 'boolean') parts.push(details.cycle ? 'cycle' : 'nocycle')
+  return parts.length === 0 ? undefined : parts.join(' · ')
+}
+
+/** `BEFORE INSERT ON t`: timing and event where the product reports them, then the table (a trigger without them reads `ON t`). */
+function triggerFact(details: JsonObject): string | undefined {
+  const head = [factText(details.timing), factText(details.event)].filter((part): part is string => part !== undefined).join(' ')
+  const table = factText(details.table)
+  const parts = head === '' ? [] : [head]
+  if (table !== undefined) parts.push(`ON ${table}`)
+  return parts.length === 0 ? undefined : parts.join(' ')
+}
+
+function synonymTargetOf(synonym: Pick<ObjectInfo, 'details'>): { readonly schema?: string; readonly name: string; readonly dbLink?: string } | undefined {
+  const target = recordOf(recordOf(synonym.details)?.target)
+  const name = factText(target?.name)
+  if (target === undefined || name === undefined) return undefined
+  const schema = factText(target.schema)
+  const dbLink = factText(target.dbLink)
+  return { name, ...(schema === undefined ? {} : { schema }), ...(dbLink === undefined ? {} : { dbLink }) }
+}
+
+/** `→ SCHEMA.NAME`, with `@dbLink` appended when the synonym points over a database link. */
+function synonymFact(synonym: Pick<ObjectInfo, 'details'>): string | undefined {
+  const target = synonymTargetOf(synonym)
+  if (target === undefined) return undefined
+  return `→ ${target.schema === undefined ? target.name : `${target.schema}.${target.name}`}${target.dbLink === undefined ? '' : `@${target.dbLink}`}`
+}
+
+/**
+ * The one-line fact for an object list row, built only from what the driver put in `details`:
+ * sequences (`start · step · min · max · cycle`), triggers (`BEFORE INSERT ON t`), synonyms (`→ SCHEMA.NAME`).
+ * undefined for everything else (tables have their comment and row estimate in their own columns).
+ */
+export function objectFactText(object: Pick<ObjectInfo, 'kind' | 'details'>): string | undefined {
+  const details = recordOf(object.details)
+  if (details === undefined) return undefined
+  switch (object.kind) {
+    case 'sequence': return sequenceFact(details)
+    case 'trigger': return triggerFact(details)
+    case 'synonym': return synonymFact(object)
+    default: return undefined
+  }
+}
+
+/** Where a synonym row leads: the listed object it points to (its real kind), a table reference to describe, or nowhere over a database link. */
+export type SynonymJump =
+  | { readonly kind: 'object'; readonly object: ObjectInfo }
+  | { readonly kind: 'dblink' }
+
+/**
+ * The object a click on `synonym` opens. The target is matched against the current listing by name
+ * and schema (case-insensitive: products with synonyms fold identifiers) so the real kind is kept;
+ * a target in another schema is described as a table reference. A synonym over a database link
+ * cannot be jumped to (the product does not describe remote objects).
+ */
+export function synonymJumpOf(synonym: Pick<ObjectInfo, 'kind' | 'details'>, items: readonly ObjectInfo[]): SynonymJump | undefined {
+  if (synonym.kind !== 'synonym') return undefined
+  const target = synonymTargetOf(synonym)
+  if (target === undefined) return undefined
+  if (target.dbLink !== undefined) return { kind: 'dblink' }
+  const fold = (text: string | undefined): string => (text ?? '').toLowerCase()
+  const listed = items.find((item) => fold(item.name) === target.name.toLowerCase() && fold(item.schema) === fold(target.schema))
+  if (listed !== undefined) return { kind: 'object', object: listed }
+  return { kind: 'object', object: { kind: 'table', name: target.name, ...(target.schema === undefined ? {} : { schema: target.schema }) } }
 }
 
 /** Stable identity of a catalog object reference inside one namespace listing. */
@@ -305,14 +432,34 @@ export function groupObjectHits(hits: readonly ObjectInfo[]): readonly { readonl
   return out
 }
 
-/** The objects a quick filter leaves (name / namespace / kind, words AND, case-insensitive); an empty query leaves the list as it is. */
-export function filterObjects(objects: readonly ObjectInfo[], query: string): readonly ObjectInfo[] {
+/**
+ * The objects a quick filter leaves (name / namespace / kind, words AND, case-insensitive); an
+ * empty query leaves the list as it is. `kinds` (when non-empty) keeps only those kinds first, so
+ * the type chips and the text filter stack.
+ */
+export function filterObjects(objects: readonly ObjectInfo[], query: string, kinds?: readonly string[]): readonly ObjectInfo[] {
+  const byKind = kinds === undefined || kinds.length === 0 ? objects : objects.filter((object) => kinds.includes(object.kind))
   const words = query.trim().toLowerCase().split(/\s+/).filter((word) => word !== '')
-  if (words.length === 0) return objects
-  return objects.filter((object) => {
+  if (words.length === 0) return byKind
+  return byKind.filter((object) => {
     const haystack = `${object.schema ?? ''}.${object.name} ${object.kind} ${objectKindLabel(object.kind)}`.toLowerCase()
     return words.every((word) => haystack.includes(word))
   })
+}
+
+/**
+ * Which `session.kill` modes the product supports: the legal entries of `limits.modes` of a
+ * supported feature. undefined means unknown (feature not supported, not probed, or `limits`
+ * without a modes array) — the panel then offers only the mode every product has, `terminate`.
+ */
+export function sessionKillModesOf(feature: FeatureState | undefined): readonly SessionKillMode[] | undefined {
+  if (feature?.state !== 'supported') return undefined
+  const limits = feature.limits
+  if (limits === null || limits === undefined || typeof limits !== 'object' || Array.isArray(limits)) return undefined
+  const modes = (limits as JsonObject).modes
+  if (!Array.isArray(modes)) return undefined
+  const legal = modes.filter((mode): mode is SessionKillMode => mode === 'cancel' || mode === 'terminate')
+  return legal.length === 0 ? undefined : legal
 }
 
 /** A database held only in memory (options `path` / `file` = `:memory:`): its data goes away when the session ends. */

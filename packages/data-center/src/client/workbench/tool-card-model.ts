@@ -45,6 +45,19 @@ export function parseArgsRaw(argsRaw: string | undefined, args: unknown): string
   try { return sqlOfArgs(JSON.parse(argsRaw) as unknown) } catch { return '' }
 }
 
+/** The row facts of one statement line ("影响 N 行", "变更 M 行") in display order; empty when the server reported neither. */
+export function statementRowFacts(statement: ToolCardStatement): readonly string[] {
+  return [
+    ...(statement.affectedRows === undefined ? [] : [t('影响 {count} 行', { count: statement.affectedRows })]),
+    ...(statement.changedRows === undefined ? [] : [t('变更 {count} 行', { count: statement.changedRows })]),
+  ]
+}
+
+/** `name = value` pairs of a statement's OUT parameters in the Host's order; empty without any. */
+export function statementOutParams(statement: ToolCardStatement): readonly string[] {
+  return Object.entries(statement.outParams ?? {}).map(([name, value]) => `${name} = ${value}`)
+}
+
 function blockError(block: ToolViewBlockLike['block']): string | undefined {
   return block.error?.reason ?? block.error?.message ?? block.content?.find((item) => item.type === 'text')?.text ?? block.error?.code
 }

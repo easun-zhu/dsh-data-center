@@ -5,7 +5,8 @@
  * `finally` can never clear the controller of a newer same-tab run. Pages live in the result
  * store and are tagged with the owning `runId`, so ghost pages from a previous run are dropped.
  */
-import type { ConnectionView, Diagnostic, DriverCatalogView, EditorTabRecord, ExplainResult, RunEvent, RunState, StatementSummary, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
+import type { DriverErrorKind } from '@dsh-data-center/driver-sdk/wire'
+import type { ConnectionView, Diagnostic, DriverCatalogView, DriverErrorDetails, EditorTabRecord, ExplainResult, RunEvent, RunState, StatementSummary, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
 import { FEATURE_SLICES, type CoreFeatureId } from '../../shared/features.ts'
 import { toUiError, type UiError } from '../api.ts'
 import type { DatabaseApi } from '../generated-api.ts'
@@ -100,11 +101,20 @@ export const CONNECTION_FAILED: UiError = { code: 'client/connection-failed', me
 const noTargetError = (): UiError => ({ ...NO_TARGET, message: t('请先给这个 SQL 标签绑定连接目标。') })
 const connectionFailedError = (): UiError => ({ ...CONNECTION_FAILED, message: t('无法建立数据库连接；请查看连接列表里的状态与错误，修正后重试。') })
 
-export function failureUi(failure: { readonly code: string; readonly message: string; readonly driverCode?: string; readonly sqlState?: string } | undefined): UiError | undefined {
+/** A run failure as the tab's error: the classification, vendor code, SQLSTATE and server facts stay structured for the error card. */
+export function failureUi(failure: {
+  readonly code: string; readonly message: string; readonly kind?: DriverErrorKind; readonly driverCode?: string; readonly sqlState?: string
+  readonly details?: DriverErrorDetails; readonly traceId?: string
+} | undefined): UiError | undefined {
   if (failure === undefined) return undefined
   return {
     code: failure.code,
-    message: `${failure.message}${failure.driverCode === undefined ? '' : ` (${failure.driverCode})`}${failure.sqlState === undefined ? '' : ` [${failure.sqlState}]`}`,
+    message: failure.message,
+    ...(failure.kind === undefined ? {} : { kind: failure.kind }),
+    ...(failure.driverCode === undefined ? {} : { driverCode: failure.driverCode }),
+    ...(failure.sqlState === undefined ? {} : { sqlState: failure.sqlState }),
+    ...(failure.details === undefined ? {} : { details: failure.details }),
+    ...(failure.traceId === undefined ? {} : { traceId: failure.traceId }),
   }
 }
 

@@ -74,6 +74,24 @@ test('db_read refuses every executing EXPLAIN spelling before any session execut
   } finally { await env.close() }
 })
 
+test('db_read results carry the statement facts the card shows: command tag, OUT parameters and server messages', async () => {
+  const { env, tools, exec, definition } = await setup()
+  try {
+    const call = exec('db_read', { sql: 'SELECT MULTISETS' }, 'facts')
+    assert.equal((await tools.preExecute(call, pass)).kind, 'allow')
+    const result = await definition('db_read').execute(call.arguments, call as never) as {
+      statements: { readonly commandTag?: string; readonly outParams?: Readonly<Record<string, unknown>>; readonly diagnostics?: readonly { readonly level: string; readonly message: string }[] }[]
+    }
+    assert.equal(result.statements[0]?.commandTag, 'CALL')
+    assert.deepEqual(result.statements[0]?.outParams, { p1: { kind: 'int64', value: '7' } }, 'the model reads OUT parameters as typed cells')
+    assert.deepEqual(result.statements[0]?.diagnostics, [{ level: 'notice', message: 'first result set' }])
+    // The persisted card projection renders the same facts as display text.
+    const meta = definition('db_read').output.presentationMeta!({}, result as never) as { statements: { outParams?: Record<string, string>; diagnostics?: { level: string; message: string }[] }[] }
+    assert.deepEqual(meta.statements[0]?.outParams, { p1: '7' })
+    assert.deepEqual(meta.statements[0]?.diagnostics, [{ level: 'notice', message: 'first result set' }])
+  } finally { await env.close() }
+})
+
 test('a write asks once, the body consumes the manifest once, and a replay is approval-required', async () => {
   const { env, tools, exec, definition } = await setup()
   try {
