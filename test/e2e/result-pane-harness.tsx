@@ -8,8 +8,8 @@
  *   - after the user moves to the result tab, the next plan selects the plan tab again;
  *   - closing the plan tab drops the plan and selects the result tab;
  *   - a plan delivered after that close is selected again (the tab was not left dismissed).
- * History and tasks are the last two tabs of the same strip: selecting them shows their panel
- * while the tab's own result / plan tabs stay listed; their × hides the tab until the editor
+ * Output, history and tasks are the last three tabs of the same strip: selecting one shows its
+ * panel while the tab's own result / plan tabs stay listed; its × hides the tab until the editor
  * header's button lists and selects it again, which also opens the hidden area straight onto it.
  */
 import * as React from 'react'
@@ -23,6 +23,7 @@ import { emptyLog } from '../../packages/data-center/src/client/workbench/event-
 import type { ResultView } from '../../packages/data-center/src/client/workbench/view-model.ts'
 import { createStateStore } from '../../packages/data-center/src/client/store/store.ts'
 import { createRunStore } from '../../packages/data-center/src/client/store/runStore.ts'
+import { createOutputStore } from '../../packages/data-center/src/client/store/outputStore.ts'
 import { createUiStore } from '../../packages/data-center/src/client/store/uiStore.ts'
 import css from '../../packages/data-center/src/client/workbench.css'
 import type { ColumnMetadata, ResultSetInfo } from '../../packages/data-center/src/shared/types.ts'
@@ -58,7 +59,7 @@ const editor = {
 const runs = createRunStore({
   api: { startRun: unused, watchRun: unused, runStatus: unused, cancelRun: unused, explain: unused } as unknown as Parameters<typeof createRunStore>[0]['api'],
   editor: editor as unknown as Parameters<typeof createRunStore>[0]['editor'],
-  drivers: () => ({ apiVersion: 2, packs: [] }) as never,
+  drivers: () => ({ apiVersion: 3, packs: [] }) as never,
   connections: () => [],
   connect: async () => false,
   snapshotOf: () => undefined,
@@ -86,15 +87,16 @@ const context = {
   stores: {
     editor,
     runs,
-    results,
-    ui,
-    preferences: { store: createStateStore({ layout: { resultsShare: '0.45' }, layoutReady: true }), setLayoutValue: () => undefined },
+  results,
+  ui,
+  preferences: { store: createStateStore({ layout: { resultsShare: '0.45' }, layoutReady: true }), setLayoutValue: () => undefined },
+  output: createOutputStore({ describe: () => undefined }),
     tasks: {
       store: createStateStore<{ tasks: readonly unknown[]; error: string | undefined }>({ tasks: [], error: undefined }),
       startExport: async () => undefined, getTask: async () => { throw new Error('unused') }, reload: async () => undefined,
       cancelTask: async () => undefined, downloadArtifact: async () => undefined, deleteArtifact: async () => undefined,
     },
-    connections: { store: createStateStore({ connections: [], drivers: { apiVersion: 2, packs: [] }, sessions: {} }) },
+    connections: { store: createStateStore({ connections: [], drivers: { apiVersion: 3, packs: [] }, sessions: {} }) },
     catalog: { store: createStateStore<{ snapshots: Readonly<Record<string, unknown>> }>({ snapshots: {} }), snapshotOf: () => undefined, ensureSnapshot: async () => undefined },
   },
   resultViews,
@@ -122,8 +124,8 @@ const clickTab = (kind: string): void => {
   element.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }))
 }
 const selectedKind = (): string | undefined => { const selected = selectedTab(); return selected === undefined ? undefined : kindOf(selected) }
-/** The tab's own result / plan tabs plus the fixed history and tasks tabs. */
-const FIXED_TABS = 2
+/** The tab's own result / plan tabs plus the fixed output, history and tasks tabs. */
+const FIXED_TABS = 3
 
 function snapshot(): Snapshot {
   const selected = selectedTab()
@@ -183,15 +185,18 @@ async function main(): Promise<void> {
   state.steps.thirdPlan = snapshot()
   state.checks.planAfterCloseSelected = state.steps.thirdPlan.selected === 'plan' && state.steps.thirdPlan.tabs.length === 2 + FIXED_TABS
 
-  // History and tasks sit at the end of the same strip; selecting one keeps the result / plan tabs listed.
-  state.checks.stripListsFixedTabs = tabs().map(kindOf).join(',') === 'data,plan,history,tasks'
+  // Output, history and tasks sit at the end of the same strip; selecting one keeps the result / plan tabs listed.
+  state.checks.stripListsFixedTabs = tabs().map(kindOf).join(',') === 'data,plan,output,history,tasks'
   clickTab('history')
   await waitFor(() => document.querySelector('[data-dc-results] [data-dc-history]') !== null, 5_000, 'history panel')
-  state.checks.historyTabShowsPanel = selectedTab() !== undefined && kindOf(selectedTab()!) === 'history' && tabs().length === 4
+  state.checks.historyTabShowsPanel = selectedTab() !== undefined && kindOf(selectedTab()!) === 'history' && tabs().length === 5
     && document.querySelector('[data-dc-results] [data-dc-export]') === null
   clickTab('tasks')
   await waitFor(() => document.querySelector('[data-dc-results] [data-dc-tasks]') !== null, 5_000, 'tasks panel')
   state.checks.tasksTabShowsPanel = selectedTab() !== undefined && kindOf(selectedTab()!) === 'tasks' && document.querySelector('[data-dc-results] [data-dc-history]') === null
+  clickTab('output')
+  await waitFor(() => document.querySelector('[data-dc-results] [data-dc-output]') !== null, 5_000, 'output panel')
+  state.checks.outputTabShowsPanel = selectedTab() !== undefined && kindOf(selectedTab()!) === 'output' && document.querySelector('[data-dc-results] [data-dc-tasks]') === null
   clickTab('data')
   await waitFor(() => document.querySelector('[data-dc-results] [data-dc-grid-virtual]') !== null, 5_000, 'result grid back')
   state.checks.resultTabReturns = document.querySelector('[data-dc-results] [data-dc-tasks]') === null && kindOf(selectedTab()!) === 'data'
@@ -204,17 +209,17 @@ async function main(): Promise<void> {
   if (closeHistory === null) throw new Error('the history tab has no close button')
   closeHistory.click()
   await waitFor(() => document.querySelector('[data-dc-results] [data-dc-history]') === null, 5_000, 'history panel gone after close')
-  state.checks.historyCloseHidesTab = tabs().map(kindOf).join(',') === 'data,plan,tasks' && selectedKind() === 'data'
+  state.checks.historyCloseHidesTab = tabs().map(kindOf).join(',') === 'data,plan,output,tasks' && selectedKind() === 'data'
   ui.toggleOverlay('history')
   await waitFor(() => document.querySelector('[data-dc-results] [data-dc-history]') !== null, 5_000, 'history reopened from the header button')
-  state.checks.headerButtonRelistsClosedTab = tabs().map(kindOf).join(',') === 'data,plan,history,tasks' && selectedKind() === 'history'
+  state.checks.headerButtonRelistsClosedTab = tabs().map(kindOf).join(',') === 'data,plan,output,history,tasks' && selectedKind() === 'history'
   ui.toggleOverlay('history')
   await waitFor(() => document.querySelector('[data-dc-results] [data-dc-history]') === null, 5_000, 'history collapsed again')
-  state.checks.headerButtonCollapses = tabs().map(kindOf).join(',') === 'data,plan,history,tasks' && selectedKind() === 'data'
+  state.checks.headerButtonCollapses = tabs().map(kindOf).join(',') === 'data,plan,output,history,tasks' && selectedKind() === 'data'
   const closeTasks = tabs().find((element) => kindOf(element) === 'tasks')!.querySelector<HTMLButtonElement>('.dc-tab-close')
   if (closeTasks === null) throw new Error('the tasks tab has no close button')
   closeTasks.click()
-  await waitFor(() => tabs().map(kindOf).join(',') === 'data,plan,history', 5_000, 'tasks tab hidden')
+  await waitFor(() => tabs().map(kindOf).join(',') === 'data,plan,output,history', 5_000, 'tasks tab hidden')
   state.checks.tasksCloseHidesTab = selectedKind() === 'data'
 
   // A closed tab is still reopenable from the header while the area itself is hidden.
@@ -222,7 +227,7 @@ async function main(): Promise<void> {
   await waitFor(() => document.querySelector('[data-dc-results]') === null, 5_000, 'area hidden after clear')
   ui.toggleOverlay('tasks')
   await waitFor(() => document.querySelector('[data-dc-results] [data-dc-tasks]') !== null, 5_000, 'area reopened on tasks')
-  state.checks.headerToggleOpensHiddenArea = tabs().map(kindOf).join(',') === 'history,tasks' && selectedKind() === 'tasks'
+  state.checks.headerToggleOpensHiddenArea = tabs().map(kindOf).join(',') === 'output,history,tasks' && selectedKind() === 'tasks'
   ui.toggleOverlay('tasks')
   await waitFor(() => document.querySelector('[data-dc-results]') === null, 5_000, 'area hidden after toggle off')
   state.checks.headerToggleCloses = true

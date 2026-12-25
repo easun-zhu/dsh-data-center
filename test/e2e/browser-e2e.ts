@@ -341,7 +341,7 @@ test('browser E2E: the settings limits table describes every deployment limit in
     }
   })
 
-test('browser E2E: the result pane selects a delivered plan tab and lists history / tasks as tabs of the same strip',
+test('browser E2E: the result pane selects a delivered plan tab and lists output / history / tasks as tabs of the same strip',
   { skip: SKIP },
   async () => {
     assert.ok(existsSync(SHELL), 'run npm run build (or npm run test:e2e:browser) before the browser E2E')
@@ -350,7 +350,7 @@ test('browser E2E: the result pane selects a delivered plan tab and lists histor
     assert.equal(snapshot.phase, 'done')
     assert.ok(requests.includes('/harness.js'))
     const expected = ['closeDropsPlan', 'firstPlanSelected', 'headerButtonCollapses', 'headerButtonRelistsClosedTab', 'headerToggleCloses', 'headerToggleOpensHiddenArea',
-      'historyCloseHidesTab', 'historyTabShowsPanel', 'planAfterCloseSelected', 'resultSelectedInitially', 'resultTabReturns', 'secondPlanSelected', 'stripListsFixedTabs',
+      'historyCloseHidesTab', 'historyTabShowsPanel', 'outputTabShowsPanel', 'planAfterCloseSelected', 'resultSelectedInitially', 'resultTabReturns', 'secondPlanSelected', 'stripListsFixedTabs',
       'tasksCloseHidesTab', 'tasksTabShowsPanel', 'userPickKept']
     assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every result-pane check ran')
     for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify(snapshot.steps)}`)

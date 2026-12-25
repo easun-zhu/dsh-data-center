@@ -1,8 +1,8 @@
 /**
  * The result area under the SQL editor: tabbed results / plans / messages (contributions from the
- * result view registry) plus the workbench-wide history and tasks views as the last two tabs of
- * the same strip (each with a × like a result tab; a closed one comes back through the editor
- * header's 历史 / 任务 button). The selected tab follows the user:
+ * result view registry) plus the workbench-wide output, history and tasks views as the last three
+ * tabs of the same strip (each with a × like a result tab; a closed one comes back through the
+ * editor header's 输出 / 历史 / 任务 button). The selected tab follows the user:
  * a new run selects its first item and a new plan (the user clicked 执行计划) selects the plan
  * tab, but new results never yank the user away from a tab they chose. The area exists only while
  * the active tab has something to show (a run, a plan, an error or the history / tasks view being
@@ -16,11 +16,13 @@ import { FEATURE_SLICES } from '../../shared/features.ts'
 import { toUiError } from '../api.ts'
 import { t } from '../i18n.ts'
 import { sameArray, useStoreSelector } from '../store/react.ts'
+import type { FixedView } from '../store/uiStore.ts'
 import { selectActiveSqlTab } from '../store/editorStore.ts'
 import { useWorkbench } from './bridge.ts'
 import { useTargetSnapshot } from './catalog-hooks.ts'
 import { featureReason, isSupported, manifestFor, missingRequiredNamespace } from './helpers.ts'
 import { HistoryPanel } from './HistoryPanel.tsx'
+import { OutputPanel } from './OutputPanel.tsx'
 import { collectResultItems, parseResultViewId, resultViewId, type ResultViewActions, type ResultViewContext } from './resultViewRegistry.ts'
 import { executeDisabledReason, targetBinding } from './target-binding.ts'
 import { TasksPanel } from './TasksPanel.tsx'
@@ -31,9 +33,11 @@ import { parseRowsPerInsert, ROWS_PER_INSERT_DEFAULT, ROWS_PER_INSERT_MAX, ROWS_
 
 function shareOf(raw: string | undefined): number { const n = Number(raw); return raw !== undefined && raw !== '' && Number.isFinite(n) ? Math.min(0.85, Math.max(0.15, n)) : 0.45 }
 const NO_DISMISSED: ReadonlySet<string> = new Set()
-/** Tab ids of the two fixed views; selecting one is the ui store's `overlay` state, so the header buttons and the strip agree. */
+/** Tab ids of the fixed views; selecting one is the ui store's `overlay` state, so the header buttons and the strip agree. */
+const OUTPUT_TAB = 'output'
 const HISTORY_TAB = 'history'
 const TASKS_TAB = 'tasks'
+const FIXED_TABS: readonly string[] = [OUTPUT_TAB, HISTORY_TAB, TASKS_TAB]
 
 interface Choice { readonly runId: RunId | undefined; readonly planAt: number | undefined; readonly key: string | undefined; readonly dismissed: ReadonlySet<string> }
 
@@ -53,6 +57,7 @@ export function ResultPane(): ReactNode {
   const runView = useStoreSelector(runs.store, (state) => (tabId === '' ? undefined : state.runs[tabId]))
   const overlay = useStoreSelector(ui.store, (state) => state.overlay)
   const closedViews = useStoreSelector(ui.store, (state) => state.closedViews)
+  const outputWarnings = useStoreSelector(stores.output.store, (state) => state.entries.filter((entry) => entry.level === 'warning').length)
   const resultsShare = useStoreSelector(preferences.store, (state) => state.layout.resultsShare)
   const runResults = useStoreSelector(results.store, (state) => results.resultsOfRun(runId), sameArray)
   const fetching = useStoreSelector(results.store, (state) => state.fetching)
@@ -104,15 +109,17 @@ export function ResultPane(): ReactNode {
     .filter((item) => !current.dismissed.has(resultViewId(item.kind, item.key)))
     .map((item) => ({ id: resultViewId(item.kind, item.key), label: item.label, closeLabel: item.closeLabel, title: item.title, extra: { 'data-dc-view-kind': item.dataKind } })), [items, current.dismissed])
   const visibleKey = current.key !== undefined && visibleTabs.some((tab) => tab.id === current.key) ? current.key : visibleTabs[0]?.id
-  // History and tasks are not result views: they are always listed after the tab's own items and
-  // their selection is the `overlay` state the editor header toggles as well; a × hides the tab
-  // until that button (or `toggleOverlay`) lists it again.
+  // Output, history and tasks are not result views: they are always listed after the tab's own
+  // items and their selection is the `overlay` state the editor header toggles as well; a × hides
+  // the tab until that button (or `toggleOverlay`) lists it again. The output tab carries the
+  // number of warnings so a message that arrived on another tab is still noticed.
   const paneTabs: readonly TabItem[] = [
     ...visibleTabs,
+    ...(closedViews.includes('output') ? [] : [{ id: OUTPUT_TAB, label: <span data-dc-result-kind="output">{t('输出')}</span>, badge: outputWarnings > 0 ? <span className="dc-warn" data-dc-output-badge={outputWarnings}>{` ⚠${String(outputWarnings)}`}</span> : undefined, closeLabel: t('关闭输出'), title: t('服务器返回的提示与警告（NOTICE、warning、编译警告）；来自所有 SQL 标签'), extra: { 'data-dc-view-kind': 'output' } }]),
     ...(closedViews.includes('history') ? [] : [{ id: HISTORY_TAB, label: <span data-dc-result-kind="history">{t('历史')}</span>, closeLabel: t('关闭历史'), title: t('你手动运行过的 SQL（本机存储；在设置里可关闭或清空）'), extra: { 'data-dc-view-kind': 'history' } }]),
     ...(closedViews.includes('tasks') ? [] : [{ id: TASKS_TAB, label: <span data-dc-result-kind="tasks">{t('任务')}</span>, closeLabel: t('关闭任务'), title: t('导出任务与产物（Host 后台任务）'), extra: { 'data-dc-view-kind': 'tasks' } }]),
   ]
-  const selectedId = overlay === undefined ? visibleKey : overlay === 'history' ? HISTORY_TAB : TASKS_TAB
+  const selectedId = overlay ?? visibleKey
   const activeItem = items.find((item) => resultViewId(item.kind, item.key) === visibleKey)
   const activeContribution = visibleKey === undefined ? undefined : parseResultViewId(resultViews, visibleKey)
   const activeResult = activeContribution?.kind === 'result' ? runResults.find((item) => item.info.resultId === activeContribution.key) : undefined
@@ -123,14 +130,13 @@ export function ResultPane(): ReactNode {
   if (overlay === undefined && runView === undefined && plan === undefined && error === undefined) return null
   const share = shareOf(resultsShare)
   const selectTab = (id: string): void => {
-    if (id === HISTORY_TAB) { ui.setOverlay('history'); return }
-    if (id === TASKS_TAB) { ui.setOverlay('tasks'); return }
+    if (FIXED_TABS.includes(id)) { ui.setOverlay(id as FixedView); return }
     ui.setOverlay(undefined)
     setChoice({ ...current, key: id })
   }
   const onCloseTab = (id: string): void => {
-    if (id === HISTORY_TAB || id === TASKS_TAB) {
-      ui.closeView(id)
+    if (FIXED_TABS.includes(id)) {
+      ui.closeView(id as FixedView)
       if (overlay === id) ui.setOverlay(undefined)
       return
     }
@@ -206,7 +212,7 @@ export function ResultPane(): ReactNode {
       {bar}
       {overlay !== undefined
         ? <div {...panelProps(selectedId)} style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }} data-dc-result-panel={selectedId}>
-          {overlay === 'history' ? <HistoryPanel onClose={leaveOverlay} /> : <TasksPanel />}
+          {overlay === 'output' ? <OutputPanel /> : overlay === 'history' ? <HistoryPanel onClose={leaveOverlay} /> : <TasksPanel />}
         </div>
         : <>
           {error !== undefined && <div className="dc-error" style={{ padding: '4px 10px', flex: 'none' }} role="alert" data-dc-run-error="">{errorText(error)}</div>}

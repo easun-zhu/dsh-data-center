@@ -5,7 +5,7 @@
  * `finally` can never clear the controller of a newer same-tab run. Pages live in the result
  * store and are tagged with the owning `runId`, so ghost pages from a previous run are dropped.
  */
-import type { ConnectionView, DriverCatalogView, EditorTabRecord, ExplainResult, RunEvent, RunState, StatementSummary, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
+import type { ConnectionView, Diagnostic, DriverCatalogView, EditorTabRecord, ExplainResult, RunEvent, RunState, StatementSummary, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
 import { FEATURE_SLICES, type CoreFeatureId } from '../../shared/features.ts'
 import { toUiError, type UiError } from '../api.ts'
 import type { DatabaseApi } from '../generated-api.ts'
@@ -17,7 +17,8 @@ import { executeDisabledReason, targetBinding } from '../workbench/target-bindin
 import { isLiveState, isRunLive, type PlanView, type RunScopeMode, type RunTerminalEvent, type RunView } from '../workbench/view-model.ts'
 import type { EditorStore } from './editorStore.ts'
 import type { ResultStore } from './resultStore.ts'
-import { createStateStore, withoutKey, type StateStore } from './store.ts'
+import { createEmitter, createStateStore, withoutKey, type Emitter, type StateStore } from './store.ts'
+import type { OutputSource } from './outputStore.ts'
 import type { TransactionStore } from './transactionStore.ts'
 import type { UiStore } from './uiStore.ts'
 
@@ -73,6 +74,8 @@ export interface RunStoreDependencies {
 
 export interface RunStore {
   readonly store: StateStore<RunStoreState>
+  /** Server messages of every completed statement (`statement/completed`); the composer feeds them to the output log. */
+  readonly onDiagnostics: Emitter<OutputSource & { readonly diagnostics: readonly Diagnostic[] }>
   execute(tabId: string, scope?: RunScopeMode, sqlOverride?: string): Promise<void>
   cancel(tabId: string): Promise<void>
   /** The actual plan (EXPLAIN ANALYZE): runs the statement, so the Host only accepts reads; the driver must support `planner.analyze`. */
@@ -164,6 +167,7 @@ export function statementsOf(run: RunView | undefined): readonly StatementSummar
 export function createRunStore(deps: RunStoreDependencies): RunStore {
   const state = createStateStore<RunStoreState>({ runs: {}, errors: {}, plans: {}, historyTick: 0, stopOnError: readStopOnErrorPreference(deps.stopOnErrorStorage) })
   const controllers = new Map<string, AbortController>()
+  const onDiagnostics = createEmitter<OutputSource & { readonly diagnostics: readonly Diagnostic[] }>()
 
   const setTabError = (tabId: string, error: UiError | undefined): void => {
     state.update((current) => {
@@ -216,6 +220,9 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
             recoveries = 0
             cursor = Math.max(cursor, event.seq)
             if (event.type === 'result/created') deps.results.register(runId, event.resultId)
+            if (event.type === 'statement/completed' && event.diagnostics !== undefined && event.diagnostics.length > 0) {
+              onDiagnostics.emit({ runId, statementIndex: event.index, diagnostics: event.diagnostics })
+            }
             patch(tabId, runId, (run) => applyRunEvent(run, event))
             if (event.type === 'run/terminal') { terminal = event; break }
           }
@@ -372,6 +379,7 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
 
   return {
     store: state,
+    onDiagnostics,
     setTabError,
     runOf: (tabId) => state.get().runs[tabId],
     hasLiveRun: (tabId) => isRunLive(state.get().runs[tabId]),

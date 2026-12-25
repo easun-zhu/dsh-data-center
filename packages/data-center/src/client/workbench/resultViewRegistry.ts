@@ -9,7 +9,7 @@ import type { ExportTaskRequest, StatementSummary } from '../../shared/types.ts'
 import type { UiError } from '../api.ts'
 import type { PlanView, ResultView, RunTerminalEvent, RunView } from './view-model.ts'
 
-export type ResultViewKind = 'result' | 'plan' | 'messages'
+export type ResultViewKind = 'result' | 'status' | 'plan' | 'messages'
 
 export interface ResultViewItem {
   readonly kind: ResultViewKind

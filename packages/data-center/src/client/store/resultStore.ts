@@ -4,13 +4,14 @@
  * are released and a late page for them is dropped instead of haunting the new run. Releasing a
  * result (single or whole run) also evicts its local grid view.
  */
-import type { ResultPage } from '../../shared/types.ts'
+import type { Diagnostic, ResultPage } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
 import { resultIdOf, runIdOf } from '../ids.ts'
 import type { DatabaseApi } from '../generated-api.ts'
 import { gridViewCache } from '../workbench/grid-views.ts'
 import type { ResultView } from '../workbench/view-model.ts'
-import { createStateStore, withKey, withoutKey, withoutKeys, type StateStore } from './store.ts'
+import { createEmitter, createStateStore, withKey, withoutKey, withoutKeys, type Emitter, type StateStore } from './store.ts'
+import type { OutputSource } from './outputStore.ts'
 
 export interface ResultStoreState {
   readonly results: Readonly<Record<string, ResultView>>
@@ -29,6 +30,8 @@ export interface LoadRunOutcome { readonly error?: UiError }
 
 export interface ResultStore {
   readonly store: StateStore<ResultStoreState>
+  /** Server messages raised while a continuation page was fetched (page `diagnostics`); the composer feeds them to the output log. */
+  readonly onDiagnostics: Emitter<OutputSource & { readonly diagnostics: readonly Diagnostic[] }>
   /** Records that `resultId` belongs to `runId` (before its first page arrives). */
   register(runId: string, resultId: string): void
   /** First page of every result of a run, in order; the first failure is reported, the rest still load. */
@@ -49,13 +52,16 @@ const DEFAULT_PAGE = 200
 
 export function createResultStore(deps: ResultStoreDependencies): ResultStore {
   const state = createStateStore<ResultStoreState>(INITIAL)
+  const onDiagnostics = createEmitter<OutputSource & { readonly diagnostics: readonly Diagnostic[] }>()
   const owns = (runId: string, resultId: string): boolean => state.get().byRun[runId]?.includes(resultId) === true
 
   /** Pages from a run that no longer owns the result (re-run, clear, close) are dropped here. */
   const applyPage = (runId: string, resultId: string, page: ResultPage, append: boolean): boolean => {
     let applied = false
+    let owned = false
     state.update((current) => {
       if (!current.byRun[runId]?.includes(resultId)) return current
+      owned = true
       const existing = current.results[resultId]
       const rows = !append || existing === undefined ? page.rows
         : page.offset >= existing.rows.length ? [...existing.rows, ...page.rows]
@@ -65,6 +71,9 @@ export function createResultStore(deps: ResultStoreDependencies): ResultStore {
       applied = true
       return { ...current, results: { ...current.results, [resultId]: next } }
     })
+    if (owned && page.diagnostics !== undefined && page.diagnostics.length > 0) {
+      onDiagnostics.emit({ runId, statementIndex: page.result.statementIndex, resultIndex: page.result.resultIndex, diagnostics: page.diagnostics })
+    }
     return applied
   }
 
@@ -114,6 +123,7 @@ export function createResultStore(deps: ResultStoreDependencies): ResultStore {
 
   return {
     store: state,
+    onDiagnostics,
     register: (runId, resultId) => {
       state.update((current) => {
         const existing = current.byRun[runId] ?? []

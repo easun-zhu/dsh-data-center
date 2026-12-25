@@ -6,7 +6,7 @@ import { logToArray, type EventLog } from './event-log.ts'
 
 export type WorkbenchMode = 'workbench' | 'settings'
 export type RunScopeMode = 'current' | 'all'
-export type ResultOverlay = 'history' | 'tasks' | undefined
+export type ResultOverlay = 'output' | 'history' | 'tasks' | undefined
 export type RunTerminalEvent = Extract<RunEvent, { type: 'run/terminal' }>
 
 export interface ResultView {

@@ -92,6 +92,7 @@ export function EditorArea(): ReactNode {
         <span className="dc-muted" style={{ marginLeft: 'auto', padding: '0 6px' }}>{t('Ctrl+Enter / Alt+Enter 执行当前语句 · Ctrl+S 保存脚本')}</span>
         {activeSqlTab !== undefined && (
           <>
+            <button type="button" className={`dc-btn dc-btn-ghost${overlay === 'output' ? ' dc-tab-active' : ''}`} style={{ padding: '0 8px' }} aria-pressed={overlay === 'output'} onClick={() => stores.ui.toggleOverlay('output')} title={t('服务器返回的提示与警告（NOTICE、warning、编译警告）；来自所有 SQL 标签')} data-dc-output-toggle="">{t('输出')}</button>
             <button type="button" className={`dc-btn dc-btn-ghost${overlay === 'history' ? ' dc-tab-active' : ''}`} style={{ padding: '0 8px' }} aria-pressed={overlay === 'history'} onClick={() => stores.ui.toggleOverlay('history')} title={t('你手动运行过的 SQL（本机存储；在设置里可关闭或清空）')} data-dc-history-toggle="">{t('历史')}</button>
             <button type="button" className={`dc-btn dc-btn-ghost${overlay === 'tasks' ? ' dc-tab-active' : ''}`} style={{ padding: '0 8px' }} aria-pressed={overlay === 'tasks'} onClick={() => stores.ui.toggleOverlay('tasks')} title={t('导出任务与产物（Host 后台任务）')} data-dc-tasks-toggle="">{t('任务')}</button>
           </>

@@ -841,3 +841,25 @@ select.dc-input:focus-visible,
 .dc-grid-table th.dc-grid-th[data-dc-column] {
   cursor: pointer;
 }
+
+/* ---------- Result area v3: statement summary line, command-tag card and the output tab ---------- */
+
+/* The summary line above a grid: a plain strip (no top border; the tab strip above already draws one). */
+[data-dc-result-summary] {
+  gap: 8px;
+  padding: 3px 8px;
+}
+
+/* A statement card's command tag reads as the headline of the box it sits in. */
+[data-dc-status-card] [data-dc-status-tag] {
+  user-select: text;
+}
+
+/* Output rows: the message is the content; everything else is context in muted monospace. */
+.dc-output-row > span:last-child {
+  user-select: text;
+}
+
+[data-dc-output-entry][data-dc-output-level='warning'] > span:nth-child(2) {
+  font-weight: 600;
+}
