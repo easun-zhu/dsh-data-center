@@ -41,3 +41,10 @@ export interface DriverError {
   readonly featureId?: string
   readonly details?: DriverErrorDetails
 }
+
+/**
+ * Canonical decimal text accepted on the wire and from edit input. Exponents are bounded by their
+ * textual width (not by allocating a value of that magnitude); calculations themselves stay
+ * arbitrary-precision and allocation-free in `cells.ts`.
+ */
+export const DECIMAL_TEXT_PATTERN = /^-?(?:(?:\d+)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d{1,6})?$/

@@ -127,7 +127,16 @@ export function isCursorRead(sql: string): boolean {
   return cursorPlan(sql) !== undefined
 }
 
-function quoteString(text: string): string { return `'${text.replaceAll("'", "''")}'` }
+/**
+ * Text literal as the session's `standard_conforming_strings` requires. When the setting is off
+ * a plain `'…'` treats backslashes as escapes, so use the always-backslash-escaping `E'…'` form
+ * and double the backslashes ourselves. The E form is valid in both modes.
+ */
+function quoteString(text: string, standardConformingStrings = true): string {
+  if (standardConformingStrings) return `'${text.replaceAll("'", "''")}'`
+  const escaped = text.replaceAll('\\', '\\\\').replaceAll("'", "''")
+  return `E'${escaped}'`
+}
 
 function bytesHex(cell: Extract<CellValue, { kind: 'bytes' }>): string { return Buffer.from(bytesFromBase64Cell(cell)).toString('hex') }
 
@@ -156,21 +165,25 @@ export function pgArrayLiteralFromCells(values: readonly CellValue[]): string {
  * preview is complete SQL. Standard-conforming string literals ('' quoting, literal backslashes),
  * which matches the manifest's `stringEscape: 'standard'` and PG's modern default.
  */
-export function literal(value: CellValue, column?: { readonly logicalType?: string }): string | undefined {
+export function literal(value: CellValue, column?: { readonly logicalType?: string }, standardConformingStrings = true): string | undefined {
   switch (value.kind) {
     case 'null': return 'NULL'
     case 'bool': return value.value ? 'TRUE' : 'FALSE'
     case 'number':
-      if (!Number.isFinite(value.value)) throw new TypeError('Cannot render a non-finite number literal.')
+      if (!Number.isFinite(value.value)) return undefined
       return String(value.value)
     // PostgreSQL spells the IEEE specials as float8 text.
     case 'float-special': return `'${value.value}'::float8`
     case 'int64': case 'decimal': return value.value
-    case 'text': return quoteString(value.value)
+    case 'text': return quoteString(value.value, standardConformingStrings)
     case 'bytes': return `decode('${bytesHex(value)}', 'hex')`
-    case 'temporal': return quoteString(value.value)
-    case 'json': return quoteString(value.raw)
-    case 'array': return quoteString(pgArrayLiteralFromCells(value.value))
+    case 'temporal': return quoteString(value.value, standardConformingStrings)
+    case 'json': return quoteString(value.raw, standardConformingStrings)
+    case 'array': {
+      // A value the dialect cannot render (an array holding opaque elements) is left to the
+      // exporter, which writes NULL and counts it — never an exception from the renderer.
+      try { return quoteString(pgArrayLiteralFromCells(value.value), standardConformingStrings) } catch { return undefined }
+    }
     case 'opaque': return undefined
   }
   void column
@@ -181,4 +194,18 @@ export const postgresDialect: DialectRuntime = {
   qualify: qualifyObject,
   placeholder,
   literal,
+}
+
+/**
+ * A session-bound dialect: only the literal form depends on session state. The flag is read lazily
+ * so the session can refresh it when it observes a `SET/RESET standard_conforming_strings`.
+ */
+export function createPostgresDialect(standardConformingStrings: boolean | (() => boolean)): DialectRuntime {
+  const standard = typeof standardConformingStrings === 'function' ? standardConformingStrings : () => standardConformingStrings
+  return {
+    quoteIdentifier,
+    qualify: qualifyObject,
+    placeholder,
+    literal: (value, column) => literal(value, column, standard()),
+  }
 }

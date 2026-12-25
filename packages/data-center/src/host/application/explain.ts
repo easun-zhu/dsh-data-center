@@ -4,7 +4,7 @@ import type { RuntimeConfig } from '../config.ts'
 import type { SessionRuntimePort } from '../runtime/session-runtime-port.ts'
 import type { ConnectionResolver } from './connections.ts'
 import type { CapabilityService } from './capabilities.ts'
-import { classifySql, splitSql } from './query-rules.ts'
+import { classifySql, splitSql, sqlAuthoringForCapabilities } from './query-rules.ts'
 import { FEATURE_SLICES } from '../../shared/features.ts'
 import type { AgentExecutionExpectation, AgentExecutionGuard } from './execution-guard.ts'
 import type { RuntimeEnvironment } from '../runtime/environment.ts'
@@ -33,15 +33,16 @@ export class ExplainService {
   async explain(request: ExplainRequest, options: ExplainExecutionOptions = {}): Promise<ExplainResult> {
     const definition = await this.#resolver.resolve(request.target, options.bindingRole === undefined ? {} : { bindingRole: options.bindingRole })
     this.#guard.assert(definition, options.actor ?? { kind: 'user', id: 'explain' }, options)
-    const slices = splitSql(request.sql, definition.manifest.authoring)
+    const capability = request.analyze === true ? FEATURE_SLICES.planner.analyze : FEATURE_SLICES.planner.estimated
+    const capabilities = await this.#capabilities.get(definition)
+    this.#capabilities.assertSupported(capabilities, capability)
+    const authoring = sqlAuthoringForCapabilities(definition.manifest.authoring, capabilities.facts)
+    const slices = splitSql(request.sql, authoring)
     if (slices.length !== 1) throw new DomainError('database/bad-request', 'EXPLAIN accepts exactly one SQL statement.')
     const slice = slices[0]!
     const analyze = request.analyze === true
-    const risk = classifySql(definition.manifest.authoring, slice.sql).risk
+    const risk = classifySql(authoring, slice.sql).risk
     if (analyze && risk !== 'read') throw new DomainError('database/policy-denied', 'EXPLAIN ANALYZE is only allowed for statements classified as read-only.', { risk })
-    const capability = analyze ? FEATURE_SLICES.planner.analyze : FEATURE_SLICES.planner.estimated
-    const capabilities = await this.#capabilities.get(definition)
-    this.#capabilities.assertSupported(capabilities, capability)
     const outcome = await this.#connections.withSession(
       definition, 'browse', options.actor ?? { kind: 'user', id: 'explain' },
       async (session) => {
@@ -50,7 +51,15 @@ export class ExplainService {
         return withRuntimeDeadline(
           this.#environment,
           Math.max(1_000, this.#config().query.statementTimeoutMs),
-          (signal) => facet.explain(slice.sql, { analyze, signal }),
+          (signal) => facet.explain(slice.sql, {
+            analyze,
+            ...(request.params === undefined ? {} : { params: request.params }),
+            ...(request.verbose === undefined ? {} : { verbose: request.verbose }),
+            ...(request.buffers === undefined ? {} : { buffers: request.buffers }),
+            ...(request.costs === undefined ? {} : { costs: request.costs }),
+            ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+            signal,
+          }),
         )
       },
     )

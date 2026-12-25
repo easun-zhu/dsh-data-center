@@ -3,14 +3,15 @@
  * transactions (ReadyForQuery truth, savepoints), notice buffering, result column typing, probe.
  */
 import { createHash } from 'node:crypto'
+import { rowBytes } from '@dsh-data-center/driver-sdk/cells'
 import type {
   CatalogFacet, ContinuationFacet, ContinueRequest, DialectRuntime, DriverSession, DriverSessionFacets, EditFacet, ExecuteRequest, PlannerFacet, ProbeResult,
   RowsChunk, SessionAdminFacet, StatementOutcome, TransactionBeginOptions, TransactionFacet, TransactionStatus,
 } from '@dsh-data-center/driver-sdk/runtime'
-import { deriveFeatureStates, leadingKeyword, leadingStatement, raceAbort, transactionEffect } from '@dsh-data-center/driver-sdk/runtime'
+import { deriveFeatureStates, leadingKeyword, leadingStatement, raceAbort, transactionEffect, withSqlLexicalOverrides } from '@dsh-data-center/driver-sdk/runtime'
 import type { CellValue, ColumnMetadata, Diagnostic, EffectiveCapabilities, FeatureState, IsolationLevel, ResultSet } from '@dsh-data-center/driver-sdk/wire'
 import { closeClientQuietly, destroyClientStream } from './async-util.ts'
-import { cursorStatement, firstKeyword, postgresDialect, POSTGRES_TRIVIA, quoteIdentifier, type CursorStatement } from './dialect.ts'
+import { createPostgresDialect, cursorStatement, firstKeyword, POSTGRES_TRIVIA, quoteIdentifier, type CursorStatement } from './dialect.ts'
 import { postgresProduct, MIN_SERVER_VERSION } from './manifest.ts'
 import { createSessionAdminFacet } from './admin.ts'
 import { createCatalogFacet } from './catalog.ts'
@@ -19,10 +20,10 @@ import {
   type PostgresField, type PostgresNotice, type PostgresQueryResult, type QueryRunner,
 } from './client.ts'
 import {
-  builtinTypeInfo, columnFromField, decodeCell, encodeCell, postgresQueryTypes, serverBool, typeInfoFromRow, type PgTypeInfo, type PgTypeRow,
+  builtinTypeInfo, columnFromField, decodeCell, encodeCell, limitCell, postgresQueryTypes, serverBool, typeInfoFromRow, type PgTypeInfo, type PgTypeRow,
 } from './codec.ts'
 import { createPgCursor } from './cursor.ts'
-import { postgresEditFacet } from './edit.ts'
+import { createPostgresEditFacet } from './edit.ts'
 import { cancelledError, classifyError, classifyFault, makeDriverError } from './errors.ts'
 import { createPlannerFacet } from './planner.ts'
 
@@ -32,6 +33,8 @@ export interface PostgresSessionOptions {
   readonly access: 'read-only' | 'read-write'
   readonly defaultNamespace?: readonly string[]
   readonly createCancelClient: () => PostgresClientLike
+  /** Extra connection used to read pg_type / pg_attribute while the main client has a portal suspended. */
+  readonly createLookupClient?: () => PostgresClientLike
   readonly cancelTimeoutMs?: number
   /** Deadline for closing a result portal (Close + Sync); a close that overruns it invalidates the session. */
   readonly closeTimeoutMs?: number
@@ -41,6 +44,8 @@ export interface PostgresSessionOptions {
    * `#liftStatementTimeout`) because the server's timer keeps running while a portal is suspended.
    */
   readonly statementTimeoutMs?: number
+  /** Initial session value; refreshed when the session itself changes it. Defaults to on (the PG default). */
+  readonly standardConformingStrings?: boolean
   /** Test seam: replaces pg-cursor; production always uses the portal implementation. */
   readonly createCursor?: PostgresCursorFactory
 }
@@ -50,12 +55,26 @@ interface CursorState {
   readonly sql: string
   /** Page size used when a fetch asks for maxRows <= 0. */
   readonly limit: number
-  readonly columns: readonly ColumnMetadata[]
+  columns: readonly ColumnMetadata[]
   /** Resolved type of every column (by OID), kept so later pages decode like the first. */
-  readonly infos: readonly (PgTypeInfo | undefined)[]
+  infos: readonly (PgTypeInfo | undefined)[]
+  /** RowDescription fields, kept so a portal that completes later can resolve its types. */
+  readonly fields: readonly PostgresField[]
   readonly cursor: PostgresCursorLike
-  /** Look-ahead row already read from the portal and not returned yet. */
-  pending: unknown[]
+  /** Rows already read from the portal and not returned because a row or byte budget was reached. */
+  pending: unknown[][]
+  readonly maxCellBytes?: number
+}
+
+/** An ordinary (non-portal) row result held in memory so maxRows can page it like a portal. */
+interface BufferedState {
+  readonly sql: string
+  readonly limit: number
+  readonly columns: readonly ColumnMetadata[]
+  readonly infos: readonly (PgTypeInfo | undefined)[]
+  readonly raw: readonly (readonly unknown[])[]
+  offset: number
+  readonly maxCellBytes?: number
 }
 
 /** Mirrors the Host's savepoint-name rule; the name is quoted on the wire anyway. */
@@ -70,13 +89,19 @@ const SOURCE_SQL = 'SELECT a.attrelid, a.attnum, n.nspname, c.relname, a.attname
  * What our own backend is running, hashed over the whitespace-normalised full text so a long statement
  * is matched as a whole (the listing itself is cut at `track_activity_query_size`).
  */
-const CANCEL_TARGET_SQL = "SELECT a.query, md5(regexp_replace(a.query, E'\\\\s+', ' ', 'g')), length(a.query), "
+const CANCEL_TARGET_SQL = "SELECT a.query, md5(regexp_replace(a.query, E'\\\\s+', ' ', 'g')), octet_length(a.query), "
   + 'pg_size_bytes(current_setting(\'track_activity_query_size\'))::int '
   + 'FROM pg_stat_activity a WHERE a.pid = $1 AND a.state = \'active\''
 
 function nonNegativeInt(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0
   return Math.min(Math.trunc(value), Number.MAX_SAFE_INTEGER - 1)
+}
+
+/** A positive byte limit or undefined (absent / disabled / nonsense means no truncation). */
+function byteLimit(value: number | undefined): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return undefined
+  return Math.floor(value)
 }
 
 function textOf(value: unknown): string | undefined {
@@ -87,13 +112,14 @@ function textOf(value: unknown): string | undefined {
 /** Whitespace collapsed and trimmed: how two spellings of one statement are compared. */
 export function normalizeStatement(text: string): string { return text.replace(/\s+/g, ' ').trim() }
 
-/** The md5 PostgreSQL computes over the normalised statement text (`md5(query)` server side). */
-export function statementMd5(text: string): string { return createHash('md5').update(normalizeStatement(text)).digest('hex') }
+/** The md5 PostgreSQL computes over `regexp_replace(query, '\s+', ' ', 'g')` (not trimmed). */
+export function statementMd5(text: string): string { return createHash('md5').update(text.replace(/\s+/g, ' ')).digest('hex') }
 
 /**
- * Whether one `pg_stat_activity` row (`query, md5, length, track_size`) describes `target`: the md5
- * of the normalised full text decides; when the listing was truncated (or the hash differs for any
- * other reason) the normalised text that survived must be a prefix of the target.
+ * Whether one `pg_stat_activity` row (`query, md5, octet_length, track_size`) describes `target`.
+ * The md5 of the server's whitespace-normalised text decides. Only when the listing was cut at
+ * `track_activity_query_size` (the byte length says so) may the surviving text be a prefix; a
+ * different complete statement that merely happens to be a prefix must not match.
  */
 export function cancelTargetMatches(row: readonly unknown[], target: string): boolean {
   const [queryText, serverMd5] = row
@@ -101,8 +127,14 @@ export function cancelTargetMatches(row: readonly unknown[], target: string): bo
   const normalized = normalizeStatement(target)
   if (normalized === '') return false
   if (typeof serverMd5 === 'string' && serverMd5.toLowerCase() === statementMd5(target)) return true
-  const listed = normalizeStatement(queryText).trimEnd()
-  return listed.length > 0 && normalized.startsWith(listed)
+  const listed = normalizeStatement(queryText)
+  if (listed === '') return false
+  // A whitespace-only spelling difference still describes the same statement.
+  if (listed === normalized) return true
+  const bytes = Number(row[2])
+  const track = Number(row[3])
+  if (!Number.isFinite(bytes) || !Number.isFinite(track) || track <= 0 || bytes < track) return false
+  return normalized.startsWith(listed)
 }
 
 /** A protocol notice as a statement diagnostic: NOTICE → notice, WARNING → warning, INFO / LOG / DEBUG → info. */
@@ -168,6 +200,11 @@ const PROBE_SQL = 'SELECT current_setting(\'server_version\') AS server_version,
 
 export class PostgresSession implements DriverSession {
   readonly dialect: DialectRuntime
+  get authoring() {
+    return withSqlLexicalOverrides(postgresProduct.authoring, {
+      stringEscape: this.#standardConformingStrings ? 'standard' : 'backslash',
+    })
+  }
   readonly continuation: ContinuationFacet
   readonly transaction: TransactionFacet
   readonly catalog: CatalogFacet
@@ -180,6 +217,7 @@ export class PostgresSession implements DriverSession {
   readonly #access: 'read-only' | 'read-write'
   readonly #defaultNamespace: readonly string[]
   readonly #createCancelClient: () => PostgresClientLike
+  readonly #createLookupClient: (() => PostgresClientLike) | undefined
   readonly #cancelTimeoutMs: number
   readonly #closeTimeoutMs: number
   readonly #statementTimeoutMs: number | undefined
@@ -192,8 +230,15 @@ export class PostgresSession implements DriverSession {
   #invalidReason: string | undefined
   #fatalError: unknown
   #inTransaction = false
+  /** A statement failed while the server transaction was open; cleared only by a successful statement. */
+  #statementAborted = false
+  #endedDisposition: Extract<TransactionStatus, { state: 'ended' }>['disposition'] | undefined
   #isolation: IsolationLevel | undefined
   #cursor: CursorState | undefined
+  #buffer: BufferedState | undefined
+  #lookupClient: PostgresClientLike | undefined
+  #refreshingStandardStrings = false
+  #standardConformingStrings: boolean
   #fetching = false
   #cancelInFlight: Promise<void> | undefined
   /** Statements in flight on the backend, oldest first; the head is what the backend is executing. */
@@ -214,11 +259,13 @@ export class PostgresSession implements DriverSession {
     this.#access = options.access
     this.#defaultNamespace = options.defaultNamespace === undefined ? [] : [...options.defaultNamespace]
     this.#createCancelClient = options.createCancelClient
+    this.#createLookupClient = options.createLookupClient
     this.#cancelTimeoutMs = options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS
     this.#closeTimeoutMs = options.closeTimeoutMs ?? CURSOR_CLOSE_TIMEOUT_MS
     this.#statementTimeoutMs = options.statementTimeoutMs
+    this.#standardConformingStrings = options.standardConformingStrings !== false
     this.#createCursor = options.createCursor ?? createPgCursor
-    this.dialect = postgresDialect
+    this.dialect = createPostgresDialect(() => this.#standardConformingStrings)
     this.continuation = {
       fetch: (request) => this.#fetchContinuation(request),
       close: () => this.#closeCursor(),
@@ -226,65 +273,76 @@ export class PostgresSession implements DriverSession {
     this.transaction = {
       begin: async (signal, options) => {
         await this.#closeCursor()
-        await this.#rawQuery(beginStatement(options), [], signal)
+        await this.#transactionQuery(beginStatement(options), signal)
         this.#inTransaction = true
+        this.#statementAborted = false
+        this.#endedDisposition = undefined
         this.#isolation = options?.isolation
-        this.#takeNotices()
       },
       commit: async (signal) => {
         await this.#closeCursor()
-        this.#takeNotices()
         try {
-          const result = await this.#rawQuery('COMMIT', [], signal)
+          const result = await this.#transactionQuery('COMMIT', signal)
           // ReadyForQuery says whether the transaction ended; the command tag says how (an aborted
           // transaction answers COMMIT with ROLLBACK, not with an error).
           this.#refreshTransaction()
+          this.#statementAborted = false
           this.#isolation = undefined
           const tag = this.#commandTagOf(result.command, 'COMMIT')
-          if (tag === 'COMMIT' || tag === 'ROLLBACK') return { commandTag: tag }
+          if (tag === 'COMMIT') {
+            this.#endedDisposition = 'committed'
+            return { commandTag: tag }
+          }
+          if (tag === 'ROLLBACK') {
+            this.#endedDisposition = 'rolled-back'
+            return { commandTag: tag }
+          }
           throw makeDriverError('disconnect', `PostgreSQL answered COMMIT with "${tag}"; whether the transaction was committed is unknown.`, { driverCode: 'DC_COMMIT_UNKNOWN' })
         } catch (error) {
           this.#refreshTransaction()
           throw error
-        } finally {
-          this.#takeNotices()
         }
       },
       rollback: async (signal) => {
         await this.#closeCursor()
         try {
-          await this.#rawQuery('ROLLBACK', [], signal)
+          await this.#transactionQuery('ROLLBACK', signal)
           this.#inTransaction = false
+          this.#statementAborted = false
+          this.#endedDisposition = 'rolled-back'
           this.#isolation = undefined
         } catch (error) {
           this.#refreshTransaction()
           throw error
-        } finally {
-          this.#takeNotices()
         }
       },
       status: async (): Promise<TransactionStatus> => {
         const open = this.#readInTransaction()
-        return { open, aborted: this.#readAborted(), ...(open && this.#isolation !== undefined ? { isolation: this.#isolation } : {}) }
+        if (open) {
+          return {
+            state: 'open', aborted: this.#readAborted() || this.#statementAborted,
+            ...(this.#isolation === undefined ? {} : { isolation: this.#isolation }),
+          }
+        }
+        if (this.#endedDisposition !== undefined) return { state: 'ended', disposition: this.#endedDisposition }
+        return { state: 'none' }
       },
       savepoint: async (name, signal) => {
         const sql = savepointStatement('SAVEPOINT', name)
         await this.#closeCursor()
-        await this.#rawQuery(sql, [], signal)
-        this.#takeNotices()
+        await this.#transactionQuery(sql, signal)
       },
       rollbackTo: async (name, signal) => {
         const sql = savepointStatement('ROLLBACK TO SAVEPOINT', name)
         await this.#closeCursor()
-        await this.#rawQuery(sql, [], signal)
-        this.#takeNotices()
+        await this.#transactionQuery(sql, signal)
       },
     }
     const runner: QueryRunner = { query: (sql, values = [], signal) => this.#rawQuery(sql, values, signal) }
-    this.catalog = createCatalogFacet(runner, postgresDialect, { defaultNamespace: this.#defaultNamespace })
+    this.catalog = createCatalogFacet(runner, this.dialect, { defaultNamespace: this.#defaultNamespace })
     this.planner = createPlannerFacet(runner)
     this.sessions = createSessionAdminFacet(runner, this.#pid)
-    this.edit = postgresEditFacet
+    this.edit = createPostgresEditFacet(this.dialect)
     this.facets = {
       continuation: this.continuation, transaction: this.transaction, catalog: this.catalog,
       planner: this.planner, sessions: this.sessions, edit: this.edit,
@@ -303,7 +361,7 @@ export class PostgresSession implements DriverSession {
   #assertUsable(): void {
     if (this.#closed) throw makeDriverError('protocol', 'The PostgreSQL session is closed.', { driverCode: 'DC_SESSION_CLOSED', retryable: false })
     if (this.#invalidated) {
-      throw makeDriverError('protocol', this.#invalidReason ?? 'The PostgreSQL session is no longer usable.', { driverCode: 'DC_SESSION_INVALIDATED', retryable: false })
+      throw makeDriverError('disconnect', this.#invalidReason ?? 'The PostgreSQL session is no longer usable.', { driverCode: 'DC_SESSION_INVALIDATED', retryable: false })
     }
     if (this.#fatalError !== undefined) throw classifyError(this.#fatalError)
   }
@@ -323,23 +381,55 @@ export class PostgresSession implements DriverSession {
   #refreshTransaction(): void {
     const status = this.#client.getTransactionStatus?.()
     if (status === 'I' || status === 'T' || status === 'E') {
+      const was = this.#inTransaction
       this.#inTransaction = status !== 'I'
-      if (status === 'I') this.#isolation = undefined
+      if (status === 'I' || !was) this.#isolation = undefined
     }
   }
 
   #settleTransaction(sql: string, succeeded: boolean): void {
     const status = this.#client.getTransactionStatus?.()
-    if (status === 'I' || status === 'T' || status === 'E') { this.#inTransaction = status !== 'I'; return }
+    if (status === 'I' || status === 'T' || status === 'E') {
+      const was = this.#inTransaction
+      this.#inTransaction = status !== 'I'
+      if (status === 'I' || !was) this.#isolation = undefined
+      if (status === 'I' && was) {
+        const effect = transactionEffect(sql, TRANSACTION_RULES)
+        const keyword = leadingKeyword(sql, POSTGRES_TRIVIA)
+        this.#endedDisposition = effect === 'end'
+          ? keyword === 'COMMIT' || keyword === 'END' ? 'committed' : keyword === 'ROLLBACK' || keyword === 'ABORT' ? 'rolled-back' : 'unknown'
+          : 'unknown'
+      }
+      return
+    }
     if (!succeeded) return
     const effect = transactionEffect(sql, TRANSACTION_RULES)
-    if (effect === 'begin') this.#inTransaction = true
-    else if (effect === 'end') { this.#inTransaction = false; this.#isolation = undefined }
+    if (effect === 'begin') { this.#inTransaction = true; this.#endedDisposition = undefined }
+    else if (effect === 'end') {
+      const keyword = leadingKeyword(sql, POSTGRES_TRIVIA)
+      this.#inTransaction = false
+      this.#endedDisposition = keyword === 'COMMIT' || keyword === 'END' ? 'committed' : keyword === 'ROLLBACK' || keyword === 'ABORT' ? 'rolled-back' : 'unknown'
+      this.#isolation = undefined
+    }
   }
 
   /** Every notice buffered so far, detached from the session. */
   #takeNotices(): Diagnostic[] {
     return this.#notices.splice(0, this.#notices.length)
+  }
+
+  /**
+   * Transaction control statements have no result channel for diagnostics. Drop only what those
+   * statements themselves produced; notices already buffered before the call still belong to the
+   * next user statement.
+   */
+  async #transactionQuery(sql: string, signal?: AbortSignal): Promise<PostgresQueryResult> {
+    const mark = this.#notices.length
+    try {
+      return await this.#rawQuery(sql, [], signal)
+    } finally {
+      if (this.#notices.length > mark) this.#notices.splice(mark)
+    }
   }
 
   /** pg's first word of the tag, else the leading keyword (the verbatim wire tag is read where the statement resolves). */
@@ -388,7 +478,7 @@ export class PostgresSession implements DriverSession {
    * callable while the connection is idle (no suspended portal); a lookup that fails leaves the
    * columns as the built-in table knows them ("拿不到省略").
    */
-  async #resolveColumns(fields: readonly PostgresField[]): Promise<{ columns: ColumnMetadata[]; infos: (PgTypeInfo | undefined)[] }> {
+  async #resolveColumns(fields: readonly PostgresField[], external = false): Promise<{ columns: ColumnMetadata[]; infos: (PgTypeInfo | undefined)[] }> {
     const unknownTypes = new Set<number>()
     const unknownTables = new Set<number>()
     for (const field of fields) {
@@ -398,8 +488,8 @@ export class PostgresSession implements DriverSession {
       const tableID = Number(field.tableID ?? 0)
       if (tableID > 0 && !this.#sources.has(tableID)) unknownTables.add(tableID)
     }
-    if (unknownTypes.size > 0) await this.#loadTypes([...unknownTypes])
-    if (unknownTables.size > 0) await this.#loadSources([...unknownTables])
+    if (unknownTypes.size > 0) await this.#loadTypes([...unknownTypes], external)
+    if (unknownTables.size > 0) await this.#loadSources([...unknownTables], external)
     return this.#columnsFromCache(fields)
   }
 
@@ -414,8 +504,44 @@ export class PostgresSession implements DriverSession {
     }
   }
 
-  async #loadTypes(oids: readonly number[]): Promise<void> {
-    const rows = await this.#lookup(TYPE_SQL, oids)
+  /** Lazily dial the lookup connection; undefined means "not configured or not available". */
+  async #ensureLookupClient(): Promise<PostgresClientLike | undefined> {
+    if (this.#lookupClient !== undefined) return this.#lookupClient
+    if (this.#createLookupClient === undefined) return undefined
+    let client: PostgresClientLike | undefined
+    try {
+      client = this.#createLookupClient()
+      client.on('error', () => undefined)
+      await client.connect()
+      this.#lookupClient = client
+      return client
+    } catch {
+      if (client !== undefined) await closeClientQuietly(client, 100).catch(() => undefined)
+      return undefined
+    }
+  }
+
+  /** pg_type / pg_attribute read on the auxiliary connection while the main one owns a suspended portal. */
+  async #lookupExternal(sql: string, oids: readonly number[]): Promise<readonly unknown[][] | undefined> {
+    const client = await this.#ensureLookupClient()
+    if (client === undefined) return undefined
+    try {
+      const result = await client.query({ text: sql, values: [oids], rowMode: 'array', queryMode: 'extended', types: postgresQueryTypes })
+      return result.rows
+    } catch (error) {
+      const kind = classifyError(error).kind
+      if (kind === 'disconnect' || kind === 'protocol') {
+        this.#lookupClient = undefined
+        await closeClientQuietly(client, 100).catch(() => undefined)
+      }
+      return undefined
+    }
+  }
+
+  async #loadTypes(oids: readonly number[], external = false): Promise<void> {
+    const fetch = (target: readonly number[]): Promise<readonly unknown[][] | undefined> =>
+      external ? this.#lookupExternal(TYPE_SQL, target) : this.#lookup(TYPE_SQL, target)
+    const rows = await fetch(oids)
     if (rows === undefined) return
     const remember = (row: readonly unknown[]): void => {
       const oid = Number(row[0])
@@ -434,7 +560,7 @@ export class PostgresSession implements DriverSession {
       if (row.kind === 'd' && row.baseOid > 0 && !this.#knownType(row.baseOid)) dependencies.add(row.baseOid)
     }
     if (dependencies.size > 0) {
-      const more = await this.#lookup(TYPE_SQL, [...dependencies])
+      const more = await fetch([...dependencies])
       if (more !== undefined) for (const row of more) remember(row)
     }
     this.#resolveTypeRows()
@@ -453,10 +579,10 @@ export class PostgresSession implements DriverSession {
     }
   }
 
-  async #loadSources(tableOids: readonly number[]): Promise<void> {
-    for (const oid of tableOids) if (!this.#sources.has(oid)) this.#sources.set(oid, new Map())
-    const rows = await this.#lookup(SOURCE_SQL, tableOids)
+  async #loadSources(tableOids: readonly number[], external = false): Promise<void> {
+    const rows = external ? await this.#lookupExternal(SOURCE_SQL, tableOids) : await this.#lookup(SOURCE_SQL, tableOids)
     if (rows === undefined) return
+    for (const oid of tableOids) if (!this.#sources.has(oid)) this.#sources.set(oid, new Map())
     for (const row of rows) {
       const tableID = Number(row[0])
       const columnID = Number(row[1])
@@ -471,8 +597,32 @@ export class PostgresSession implements DriverSession {
     }
   }
 
-  #decodeRows(rows: readonly unknown[][], columns: readonly ColumnMetadata[], infos: readonly (PgTypeInfo | undefined)[]): CellValue[][] {
-    return rows.map((row) => columns.map((column, index) => decodeCell(row[index], column, infos[index])))
+  #decodeRows(
+    rows: readonly (readonly unknown[])[], columns: readonly ColumnMetadata[], infos: readonly (PgTypeInfo | undefined)[], maxCellBytes?: number,
+  ): CellValue[][] {
+    return rows.map((row) => columns.map((column, index) => limitCell(decodeCell(row[index], column, infos[index]), maxCellBytes)))
+  }
+
+  /**
+   * Decode only as many rows as this page's row and byte budgets admit. The first row is always
+   * returned even when indivisible and larger than the budget; the Host then marks the result cut.
+   */
+  #decodePage(
+    rows: readonly (readonly unknown[])[], columns: readonly ColumnMetadata[], infos: readonly (PgTypeInfo | undefined)[],
+    maxRows: number, maxBytes: number | undefined, maxCellBytes: number | undefined,
+  ): { readonly rows: CellValue[][]; readonly consumed: number } {
+    const decoded: CellValue[][] = []
+    const budget = maxBytes !== undefined && Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : undefined
+    let used = 0
+    for (const raw of rows) {
+      if (decoded.length >= maxRows) break
+      const row = this.#decodeRows([raw], columns, infos, maxCellBytes)[0]!
+      const size = rowBytes(row)
+      if (budget !== undefined && decoded.length > 0 && used + size > budget) break
+      decoded.push(row)
+      used += size
+    }
+    return { rows: decoded, consumed: decoded.length }
   }
 
   /* -------------------------------------------------------------------------- */
@@ -525,6 +675,7 @@ export class PostgresSession implements DriverSession {
     this.#commandTag = undefined
     const release = (): void => { const index = this.#active.indexOf(text); if (index >= 0) this.#active.splice(index, 1) }
     const promise = this.#client.query({ text, values: [...values], rowMode: 'array', queryMode: 'extended', types: postgresQueryTypes })
+    const wasOpen = this.#readInTransaction()
     let result: PostgresQueryResult
     try {
       result = await raceAbort(promise, signal, {
@@ -532,15 +683,55 @@ export class PostgresSession implements DriverSession {
         abortedError: () => cancelledError(),
       })
       this.#settleTransaction(text, true)
+      this.#statementAborted = false
       // The wire listener saw the verbatim tag (`INSERT 0 3`) where pg kept only its first word; read it
       // now, before any catalog lookup runs another statement over the same listener.
       const wireTag = this.#wireTag()
-      return wireTag === undefined ? result : { ...result, command: wireTag }
+      const finalResult = wireTag === undefined ? result : { ...result, command: wireTag }
+      await this.#refreshStandardStrings(text)
+      return finalResult
     } catch (error) {
       this.#settleTransaction(text, false)
+      // pg can reject the query promise just before its ReadyForQuery callback updates the cached
+      // status. A server-side error in an open transaction still puts the block in E for every
+      // subsequent command except ROLLBACK TO / ROLLBACK; retain that fact until success proves recovery.
+      if (wasOpen && this.#readInTransaction()) this.#statementAborted = true
       throw this.#asFault(error)
     } finally {
       release()
+    }
+  }
+
+  /**
+   * `standard_conforming_strings` decides how literals are rendered and how the SDK splits SQL.
+   * The driver sets it to on at connect. Whenever a statement may mutate session GUCs, read the real
+   * value back and adapt the dialect. If that proof fails, retain neither the old profile nor the
+   * connection: the Host safety gate cannot split SQL under an unknown lexical mode.
+   */
+  async #refreshStandardStrings(sql: string): Promise<void> {
+    if (this.#refreshingStandardStrings) return
+    const keyword = leadingKeyword(sql, POSTGRES_TRIVIA)
+    const gucStatement = keyword === 'SET' || keyword === 'RESET' || keyword === 'DISCARD'
+    const mayChange = (gucStatement && (
+      /\bstandard_conforming_strings\b/i.test(sql) || /\b(?:RESET|DISCARD)\s+ALL\b/i.test(sql)
+    )) || keyword === 'CALL' || keyword === 'DO' || keyword === 'EXECUTE' || /\bset_config\s*\(/i.test(sql)
+    if (!mayChange) return
+    this.#refreshingStandardStrings = true
+    try {
+      const shown = await this.#rawQuery('SHOW standard_conforming_strings', [], undefined)
+      const value = shown.rows[0]?.[0]
+      if (typeof value !== 'string' || (value.toLowerCase() !== 'on' && value.toLowerCase() !== 'off')) {
+        throw new Error('SHOW standard_conforming_strings returned no boolean GUC value')
+      }
+      this.#standardConformingStrings = value.toLowerCase() !== 'off'
+    } catch (error) {
+      this.#invalidated = true
+      this.#invalidReason = 'The session lexical mode could not be refreshed after a GUC-changing statement.'
+      throw makeDriverError('protocol', `The session lexical mode is unknown: ${error instanceof Error ? error.message : String(error)}`, {
+        driverCode: 'DC_LEXICAL_CONTEXT_UNKNOWN', retryable: false,
+      })
+    } finally {
+      this.#refreshingStandardStrings = false
     }
   }
 
@@ -590,6 +781,8 @@ export class PostgresSession implements DriverSession {
 
   /** Close the open portal (if any) and settle whether a transaction is still open. */
   async #closeCursor(): Promise<void> {
+    // A buffered (non-portal) result holds no wire resource, but a new statement releases it too.
+    this.#buffer = undefined
     const state = this.#cursor
     if (state === undefined) return
     // Closing talks to the server: say so at once on a closed or invalidated session instead of waiting on it.
@@ -605,16 +798,17 @@ export class PostgresSession implements DriverSession {
 
   async execute(request: ExecuteRequest): Promise<StatementOutcome> {
     this.#assertUsable()
-    // One cursor per connection: a new statement releases the previous portal before it runs.
-    if (this.#cursor !== undefined) await this.#closeCursor()
+    // One continuation per session: a new statement releases the previous portal/buffer before it runs.
+    if (this.#cursor !== undefined || this.#buffer !== undefined) await this.#closeCursor()
     if (request.signal.aborted) throw cancelledError()
     const maxRows = nonNegativeInt(request.maxRows)
+    const maxCellBytes = byteLimit(request.maxCellBytes)
     // Unbindable values are refused before any SQL runs (opaque → unsupported, malformed numbers → data).
     const values = (request.params ?? []).map((cell) => encodeCell(cell))
     const statement = cursorStatement(request.sql)
     try {
       if (statement?.plan !== undefined) {
-        const result = await this.#executeCursor(request.sql, statement, values, maxRows, request.continuable, request.signal)
+        const result = await this.#executeCursor(request.sql, statement, values, maxRows, request.continuable, request.signal, maxCellBytes, request.maxBytes)
         return { results: [{ ...result, warnings: this.#takeNotices() }] }
       }
       const result = await this.#rawQuery(request.sql, values, request.signal)
@@ -624,8 +818,15 @@ export class PostgresSession implements DriverSession {
         const status: Extract<ResultSet, { kind: 'status' }> = { kind: 'status', commandTag, affectedRows: affectedRowsOf(result.rowCount, commandTag), warnings: this.#takeNotices() }
         return { results: [status] }
       }
+      // Ordinary (non-portal) statements can still return many rows (SHOW ALL, EXPLAIN, CALL …).
+      // Apply maxRows and keep a continuable in-memory tail so the same hasMore/fetch contract holds.
+      const decoded = this.#decodePage(result.rows, columns, infos, maxRows, request.maxBytes, maxCellBytes)
+      const hasMore = result.rows.length > decoded.consumed
+      if (hasMore && request.continuable) {
+        this.#buffer = { sql: request.sql, limit: maxRows, columns, infos, raw: result.rows, offset: decoded.consumed, ...(maxCellBytes === undefined ? {} : { maxCellBytes }) }
+      }
       const rows: Extract<ResultSet, { kind: 'rows' }> = {
-        kind: 'rows', columns, rows: this.#decodeRows(result.rows, columns, infos), hasMore: false, commandTag, warnings: this.#takeNotices(),
+        kind: 'rows', columns, rows: decoded.rows, hasMore, commandTag, warnings: this.#takeNotices(),
       }
       return { results: [rows] }
     } catch (error) {
@@ -642,9 +843,17 @@ export class PostgresSession implements DriverSession {
    */
   async #executeCursor(
     sql: string, statement: CursorStatement, values: readonly unknown[], maxRows: number, continuable: boolean, signal: AbortSignal,
+    maxCellBytes?: number, maxBytes?: number,
   ): Promise<Extract<ResultSet, { kind: 'rows' }>> {
     if (continuable) await this.#liftStatementTimeout()
-    const cursor = this.#createCursor(this.#client, sql, values)
+    let cursor: PostgresCursorLike
+    try {
+      cursor = this.#createCursor(this.#client, sql, values)
+    } catch (error) {
+      // A factory failure before the portal exists must not leave statement_timeout lifted at 0.
+      await this.#restoreStatementTimeoutBestEffort()
+      throw this.#asFault(error)
+    }
     let batch: { rows: unknown[][]; tag: string | undefined }
     try {
       batch = await this.#readCursor(cursor, sql, maxRows + 1, signal)
@@ -661,11 +870,14 @@ export class PostgresSession implements DriverSession {
     // completed (the connection is idle again); a suspended portal keeps the client busy.
     const completed = cursor.done ?? rawRows.length < maxRows + 1
     const fields = cursor.fields
-    const { columns, infos } = completed ? await this.#resolveColumns(fields) : this.#columnsFromCache(fields)
+    // A suspended portal owns the main client, so user types / table sources are resolved on the
+    // auxiliary lookup connection rather than freezing unknown OIDs as `oid:<n>` for every page.
+    const { columns, infos } = completed ? await this.#resolveColumns(fields) : await this.#resolveColumns(fields, true)
     // `hasMore` is a data fact: the look-ahead row says the server has more, whether or not the
     // caller asked for a continuable result. Only a continuable request keeps the portal open.
-    const hasMore = rawRows.length > maxRows
-    const rows = this.#decodeRows(rawRows.slice(0, maxRows), columns, infos)
+    const decoded = this.#decodePage(rawRows, columns, infos, maxRows, maxBytes, maxCellBytes)
+    const rows = decoded.rows
+    const hasMore = rawRows.length > decoded.consumed
     // While the portal is suspended the server has not answered CommandComplete: the tag is the
     // primary statement's keyword (`SELECT` for `WITH … SELECT`, `INSERT` for `… RETURNING`).
     const commandTag = wireTag ?? (completed ? this.#commandTagOf(cursor.command, sql) : statement.keyword)
@@ -674,13 +886,14 @@ export class PostgresSession implements DriverSession {
       try { await this.#closePortal(cursor) } finally { this.#refreshTransaction(); await this.#restoreStatementTimeout() }
       return { kind: 'rows', columns, rows, hasMore, commandTag, warnings: [] }
     }
-    this.#cursor = { sql, limit: maxRows, columns, infos, cursor, pending: rawRows[maxRows]! }
+    this.#cursor = {
+      sql, limit: maxRows, columns, infos, fields, cursor, pending: rawRows.slice(decoded.consumed),
+      ...(maxCellBytes === undefined ? {} : { maxCellBytes }),
+    }
     return { kind: 'rows', columns, rows, hasMore, commandTag, warnings: [] }
   }
 
   async #fetchContinuation(request: ContinueRequest): Promise<RowsChunk> {
-    const state = this.#cursor
-    if (state === undefined) return { rows: [], hasMore: false, warnings: [] }
     this.#assertUsable()
     if (request.signal.aborted) throw cancelledError()
     if (this.#fetching) {
@@ -689,29 +902,63 @@ export class PostgresSession implements DriverSession {
     this.#fetching = true
     try {
       const requested = nonNegativeInt(request.maxRows)
-      const limit = requested > 0 ? requested : state.limit
-      if (limit <= 0) return { rows: [], hasMore: true, warnings: [] }
-      let raw: unknown[][]
-      try {
-        raw = (await this.#readCursor(state.cursor, state.sql, limit, request.signal)).rows
-      } catch (error) {
-        // A cancelled or failed fetch kills the portal with the statement; drop it either way.
-        if (this.#cursor === state) this.#cursor = undefined
-        await this.#closePortal(state.cursor).catch(() => undefined)
-        await this.#restoreStatementTimeoutBestEffort()
-        this.#refreshTransaction()
-        throw error
+      const state = this.#cursor
+      if (state === undefined) {
+        const buffered = this.#buffer
+        if (buffered === undefined) {
+          throw makeDriverError('unsupported', 'No continuation cursor is active for this session.', { driverCode: 'DC_NO_ACTIVE_CURSOR', retryable: false })
+        }
+        const limit = requested > 0 ? requested : buffered.limit
+        if (limit <= 0) throw makeDriverError('protocol', 'A continuation fetch needs a positive maxRows.', { driverCode: 'DC_CONTINUATION_EMPTY', retryable: false })
+        const end = Math.min(buffered.offset + limit, buffered.raw.length)
+        const maxCellBytes = request.maxCellBytes === undefined ? buffered.maxCellBytes : byteLimit(request.maxCellBytes)
+        const decoded = this.#decodePage(buffered.raw.slice(buffered.offset, end), buffered.columns, buffered.infos, limit, request.maxBytes, maxCellBytes)
+        buffered.offset += decoded.consumed
+        const hasMore = buffered.offset < buffered.raw.length
+        if (!hasMore && this.#buffer === buffered) this.#buffer = undefined
+        return {
+          rows: decoded.rows,
+          hasMore, warnings: this.#takeNotices(),
+        }
       }
-      const all = [state.pending, ...raw]
-      const hasMore = all.length > limit
-      const page = hasMore ? all.slice(0, limit) : all
-      if (hasMore) {
-        state.pending = all[limit]!
-      } else {
+      const limit = requested > 0 ? requested : state.limit
+      if (limit <= 0) throw makeDriverError('protocol', 'A continuation fetch needs a positive maxRows.', { driverCode: 'DC_CONTINUATION_EMPTY', retryable: false })
+      const maxCellBytes = request.maxCellBytes === undefined ? state.maxCellBytes : byteLimit(request.maxCellBytes)
+      let raw: unknown[][] = []
+      // Keep at most one look-ahead row beyond this page. A previous byte-budget cut may already
+      // leave enough buffered rows, in which case no portal read is needed.
+      const wanted = Math.max(0, limit + 1 - state.pending.length)
+      if (wanted > 0) {
+        try {
+          raw = (await this.#readCursor(state.cursor, state.sql, wanted, request.signal)).rows
+        } catch (error) {
+          // A cancelled or failed fetch kills the portal with the statement; drop it either way.
+          if (this.#cursor === state) this.#cursor = undefined
+          await this.#closePortal(state.cursor).catch(() => undefined)
+          await this.#restoreStatementTimeoutBestEffort()
+          this.#refreshTransaction()
+          throw error
+        }
+      }
+      const all = [...state.pending, ...raw]
+      const decoded = this.#decodePage(all, state.columns, state.infos, limit, request.maxBytes, maxCellBytes)
+      const remaining = all.slice(decoded.consumed)
+      const hasMore = remaining.length > 0
+      state.pending = remaining
+      if (!hasMore) {
         if (this.#cursor === state) this.#cursor = undefined
         try { await this.#closePortal(state.cursor) } finally { this.#refreshTransaction(); await this.#restoreStatementTimeout() }
+        // The statement is complete and the main client is idle again: an auxiliary lookup that was
+        // unavailable on the first page can still upgrade the remaining pages before decoding them.
+        if (state.infos.some((info) => info === undefined)) {
+          try {
+            const resolved = await this.#resolveColumns(state.fields)
+            state.columns = resolved.columns
+            state.infos = resolved.infos
+          } catch { /* keep the cached columns; a later statement retries the lookups */ }
+        }
       }
-      return { rows: this.#decodeRows(page, state.columns, state.infos), hasMore, warnings: this.#takeNotices() }
+      return { rows: decoded.rows, hasMore, warnings: this.#takeNotices() }
     } catch (error) {
       this.#takeNotices()
       throw error
@@ -730,6 +977,7 @@ export class PostgresSession implements DriverSession {
   async #doCancel(target: string): Promise<void> {
     if (this.#closed) return
     let killer: PostgresClientLike | undefined
+    let outcome: 'cancelled' | 'finished' | 'failed' | 'timeout' = 'failed'
     try {
       killer = this.#createCancelClient()
       const client = killer
@@ -747,7 +995,6 @@ export class PostgresSession implements DriverSession {
         return 'cancelled'
       })()
       void work.catch(() => undefined)
-      let outcome: 'cancelled' | 'finished' | 'failed' | 'timeout'
       try {
         outcome = await raceAbort(work, undefined, {
           timeoutMs: Math.max(50, this.#cancelTimeoutMs),
@@ -758,19 +1005,21 @@ export class PostgresSession implements DriverSession {
         const driver = classifyError(error)
         outcome = driver.driverCode === 'DC_CANCEL_DEADLINE' ? 'timeout' : 'failed'
       }
-      if (outcome === 'finished') return
-      if (outcome !== 'cancelled') {
-        this.#invalidReason = outcome === 'timeout'
-          ? 'The statement cancellation could not be confirmed before the cancel deadline.'
-          : 'The statement cancellation could not be sent.'
-        this.#invalidated = true
-      }
     } catch {
       this.#invalidReason = 'The statement cancellation could not be sent.'
       this.#invalidated = true
+      outcome = 'failed'
     } finally {
       if (killer !== undefined) await closeClientQuietly(killer, 250)
     }
+    if (outcome === 'finished' || outcome === 'cancelled') return
+    this.#invalidReason = outcome === 'timeout'
+      ? 'The statement cancellation could not be confirmed before the cancel deadline.'
+      : 'The statement cancellation could not be sent.'
+    this.#invalidated = true
+    throw makeDriverError('disconnect', this.#invalidReason, {
+      driverCode: outcome === 'timeout' ? 'DC_CANCEL_TIMEOUT' : 'DC_CANCEL_UNCONFIRMED', retryable: false,
+    })
   }
 
   cancel(_reason: 'user' | 'timeout' | 'target-invalidated' | 'shutdown' | 'client-disconnected'): Promise<void> {
@@ -788,7 +1037,13 @@ export class PostgresSession implements DriverSession {
     this.#closed = true
     // Ending a client with a suspended portal destroys the socket, which releases the portal too.
     this.#cursor = undefined
-    this.#closePromise = closeClientQuietly(this.#client)
+    this.#buffer = undefined
+    const lookup = this.#lookupClient
+    this.#lookupClient = undefined
+    this.#closePromise = Promise.all([
+      closeClientQuietly(this.#client),
+      ...(lookup === undefined ? [] : [closeClientQuietly(lookup, 200)]),
+    ]).then(() => undefined)
     return this.#closePromise
   }
 
@@ -809,6 +1064,7 @@ export class PostgresSession implements DriverSession {
     const major = versionNumber !== undefined ? Math.floor(versionNumber / 10000) : (Number.isFinite(fallbackMajor) ? fallbackMajor : 0)
     const versionText = textOf(row[2]) ?? ''
     const standardConforming = (textOf(row[3]) ?? '').toLowerCase()
+    if (standardConforming === 'on' || standardConforming === 'off') this.#standardConformingStrings = standardConforming === 'on'
     const transactionReadOnly = (textOf(row[4]) ?? '').toLowerCase()
     const defaultTransactionReadOnly = (textOf(row[5]) ?? '').toLowerCase()
     const database = textOf(row[6])

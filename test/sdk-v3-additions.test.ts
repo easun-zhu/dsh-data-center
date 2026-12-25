@@ -10,18 +10,23 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   cellValueSchema, columnMetadataSchema, driverErrorSchema, fieldSpecSchema, objectInfoSchema, serverSessionSchema,
-  sqlAuthoringProfileSchema, transactionStatusSchema, resultSetSchema, type CellValue, type SqlAuthoringProfile,
+  sqlAuthoringProfileSchema, transactionStatusSchema, resultSetSchema, rowsChunkSchema, type CellValue, type DriverManifest, type SqlAuthoringProfile,
 } from '@dsh-data-center/driver-sdk/wire'
-import { cellMatches, compareCells, parseEditText, sortRows } from '@dsh-data-center/driver-sdk/cells'
+import { cellMatches, compareCells, compareDecimals, isDecimalText, parseEditText, sortRows } from '@dsh-data-center/driver-sdk/cells'
 import {
   DriverFault, asDriverError, buildBatchInsert, buildSimpleEdit, cellToPlainJson, classifyBySqlState,
   hasServerCode, isTruncatedCell, isDriverError, numberCell, parseJsonCell, retryableByKind, SidecarClient, SidecarReplyError,
-  temporalInstant, implicitCommitFromProfile, type DialectRuntime, type EditBuildRequest, type ProductRuntime,
+  temporalInstant, implicitCommitFromProfile, withSqlLexicalOverrides, validateManifest, leadingKeyword, lineCommentRequiresWhitespace, literalOrUndefined,
+  type DialectRuntime, type DriverSession, type EditBuildRequest, type ExecuteRequest, type ProductRuntime,
 } from '@dsh-data-center/driver-sdk/runtime'
 import {
-  checkDiagnostics, checkErrorSamples, checkLexicalSamples, checkResultSet, checkTransactionStatus, type ErrorSample,
+  checkDiagnostics, checkErrorSamples, checkLexicalSamples, checkResultSet, checkTransactionStatus, checkOutcome,
+  checkStatementInvariants, checkRowsChunk, checkBatchPlan, sqlPlaceholderTokens,
+  runContractSuite, ContractViolationError, type ErrorSample,
 } from '@dsh-data-center/driver-sdk/contract'
-import { executableCommentBody, splitSqlBoundaries, SqlBoundaryError, tokenizeSql } from '@dsh-data-center/driver-sdk/sql'
+import {
+  executableCommentBody, expandExecutableComments, splitSqlBoundaries, SqlBoundaryError, tokenizeSql,
+} from '@dsh-data-center/driver-sdk/sql'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const fixture = resolve(here, 'helpers', 'echo-sidecar.ts')
@@ -226,8 +231,10 @@ test('object kinds are closed; columns, fields, sessions and statuses accept the
   assert.equal(fieldSpecSchema.safeParse({ key: 'vars', label: 'Vars', kind: 'keyValue', role: 'sessionVariables' }).success, true)
   assert.equal(serverSessionSchema.safeParse({ id: 7, waitEvent: 'Lock', blockedBy: [3, '4'] }).success, true)
   assert.equal(serverSessionSchema.safeParse({ id: 7, waitEvent: null }).success, true)
-  assert.equal(transactionStatusSchema.safeParse({ open: true, aborted: true, isolation: 'serializable' }).success, true)
-  assert.equal(transactionStatusSchema.safeParse({ open: true, aborted: 'yes' }).success, false)
+  assert.equal(transactionStatusSchema.safeParse({ state: 'open', aborted: true, isolation: 'serializable' }).success, true)
+  assert.equal(transactionStatusSchema.safeParse({ state: 'open', aborted: 'yes' }).success, false)
+  assert.equal(transactionStatusSchema.safeParse({ state: 'ended', disposition: 'error-rollback' }).success, true)
+  assert.equal(transactionStatusSchema.safeParse({ state: 'ended', disposition: 'unknown' }).success, false, 'unknown needs a reason')
   assert.equal(sqlAuthoringProfileSchema.safeParse(plain).success, true)
   assert.equal(sqlAuthoringProfileSchema.safeParse({ ...plain, version: 1 }).success, false, 'version 1 profiles are refused with apiVersion 3')
   assert.equal(sqlAuthoringProfileSchema.safeParse({ ...plain, batchTerminator: undefined }).success, false)
@@ -243,7 +250,9 @@ test('a status result always carries affectedRows; a rows result with hasMore ne
   assert.deepEqual(checkResultSet({ kind: 'rows', columns: [{ name: 'a', ordinal: 0, nativeType: 'INT', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false }], rows: [[{ kind: 'number', value: 1 }, { kind: 'number', value: 2 }]], hasMore: false, commandTag: 'SELECT', warnings: [] }), ['result set: row 0 has 2 cells; expected 1'])
   assert.deepEqual(checkDiagnostics([{ level: 'notice', message: 'x' }]), [])
   assert.equal(checkDiagnostics([{ level: 'verbose', message: 'x' }]).length, 1)
-  assert.deepEqual(checkTransactionStatus({ open: false, aborted: false }), [])
+  assert.deepEqual(checkTransactionStatus({ state: 'none' }), [])
+  assert.deepEqual(checkTransactionStatus({ state: 'ended', disposition: 'rolled-back' }), [])
+  assert.equal(checkTransactionStatus({ open: false, aborted: false }).length, 1, 'the ambiguous boolean shape is rejected')
 })
 
 /* -------------------------------------------------------------------------- */
@@ -466,4 +475,221 @@ test('sidecar: kill stops the process at once; close is idempotent', async () =>
 test('a dialect whose literal returns undefined is a valid DialectRuntime', () => {
   const dialect: DialectRuntime = { ...hooks, placeholder: (index) => `?${index}` }
   assert.equal(dialect.literal({ kind: 'opaque', typeName: 'X', display: 'x' }), undefined)
+})
+
+/* -------------------------------------------------------------------------- */
+/* Review regressions: SQL scanner                                             */
+/* -------------------------------------------------------------------------- */
+
+test('PostgreSQL escape-string prefixes are ASCII case-insensitive; Oracle WITH local functions stay one block', () => {
+  const sql = "SELECT e'a\\'; DROP TABLE victim; --'; SELECT 2"
+  assert.deepEqual(statements(sql, postgres), ["SELECT e'a\\'; DROP TABLE victim; --'", 'SELECT 2'])
+  assert.deepEqual(statements("SELECT E'a\\'; DROP TABLE victim; --'; SELECT 2", postgres), ["SELECT E'a\\'; DROP TABLE victim; --'", 'SELECT 2'])
+  const withFunction = "WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f FROM dual; SELECT 2 FROM dual"
+  assert.deepEqual(statements(withFunction, oracle), ['WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f FROM dual', 'SELECT 2 FROM dual'])
+  assert.deepEqual(statements("WITH PROCEDURE p IS BEGIN NULL; END; SELECT 1 FROM dual", oracle), ['WITH PROCEDURE p IS BEGIN NULL; END; SELECT 1 FROM dual'])
+})
+
+test('executable comments are tokenized as code at original offsets and split fragments stay executable', () => {
+  const standalone = '/*!50000 DROP TABLE victim */'
+  assert.deepEqual(statements(standalone, mysql), [standalone])
+  assert.deepEqual(tokenizeSql(mysql, standalone).map((token) => token.upper), ['DROP', 'TABLE', 'VICTIM'])
+  assert.equal(leadingKeyword(standalone, mysql), 'DROP')
+  assert.equal(leadingKeyword('/*!50000 */ SELECT 1', mysql), 'SELECT')
+  assert.equal(leadingKeyword('/*!   */ SELECT 1', mysql), 'SELECT')
+  const expanded = expandExecutableComments(mysql, standalone)
+  assert.equal(expanded.length, standalone.length)
+  assert.match(expanded, /^\s+DROP TABLE victim\s+$/)
+  assert.deepEqual(statements('/*!50000 SELECT 1; SELECT 2 */;', mysql), ['/*!50000 SELECT 1 */', '/*!50000 SELECT 2 */'])
+  assert.deepEqual(statements('SELECT 1 # not a comment under this test profile', mysql), ['SELECT 1 # not a comment under this test profile'])
+})
+
+test('line-comment whitespace is configurable per marker; a dynamic lexical profile changes MySQL escaping', () => {
+  const markerProfile: SqlAuthoringProfile = { ...mysql, lineCommentWhitespaceMarkers: ['--'] }
+  assert.deepEqual(statements("SELECT 1 # a;b'c\n; SELECT 2 -- ; still comment\n; SELECT 3", markerProfile), ["SELECT 1 # a;b'c", 'SELECT 2 -- ; still comment', 'SELECT 3'])
+  assert.deepEqual(statements('SELECT 1 # ; ignore\n; SELECT 2', markerProfile), ['SELECT 1 # ; ignore', 'SELECT 2'])
+  assert.equal(lineCommentRequiresWhitespace(markerProfile, '--'), true)
+  assert.equal(lineCommentRequiresWhitespace(markerProfile, '#'), false)
+  const payload = "SELECT 'a\\' INTO OUTFILE '/tmp/x' -- '"
+  assert.equal(tokenizeSql(mysql, payload).some((token) => token.upper === 'OUTFILE'), false)
+  const effective = withSqlLexicalOverrides(mysql, { stringEscape: 'standard' })
+  assert.equal(tokenizeSql(effective, payload).some((token) => token.upper === 'OUTFILE'), true)
+  assert.equal(tokenizeSql(mysql, payload).some((token) => token.upper === 'OUTFILE'), false, 'override is pure')
+  assert.equal(mysql.stringEscape, 'backslash')
+  assert.equal(sqlAuthoringProfileSchema.safeParse(markerProfile).success, true)
+  assert.deepEqual(statements('SELECT 1\ngo 2\nSELECT 2', { ...sqlserver, batchTerminator: 'GO' }), ['SELECT 1', 'SELECT 2'])
+  assert.deepEqual(statements('SELECT 1; -- tail\nSELECT 2 /* tail ; */;', markerProfile), ['SELECT 1', '-- tail\nSELECT 2 /* tail ; */'])
+})
+
+/* -------------------------------------------------------------------------- */
+/* Review regressions: values, invariants, manifest, contract                 */
+/* -------------------------------------------------------------------------- */
+
+test('decimal comparison handles exponent-form negative zero and extreme exponents without allocation', () => {
+  for (const zero of ['-0', '-0.0', '-0e1', '-0.0e2', '-0.00e3', '-000e10']) {
+    assert.equal(compareDecimals(zero, '0'), 0, zero)
+    assert.equal(compareCells({ kind: 'decimal', value: zero }, { kind: 'number', value: 0 }), 0, zero)
+  }
+  assert.equal(compareDecimals('1.2', '1.19'), 1)
+  assert.equal(compareDecimals('19', '19.1'), -1)
+  assert.equal(compareDecimals('-1.2', '-1.19'), -1)
+  assert.equal(compareDecimals('1.2e-3', '0.0012'), 0)
+  assert.equal(isDecimalText('1e1000000000'), false)
+  assert.equal(parseEditText('1e1000000000', { logicalType: 'decimal' }), undefined)
+  assert.equal(cellValueSchema.safeParse({ kind: 'decimal', value: '1e1000000000' }).success, false)
+  assert.doesNotThrow(() => compareDecimals('1e1000000000', '1'))
+  assert.equal(compareDecimals('1e1000000000', '1'), 1)
+  assert.equal(compareDecimals('1e-1000000000', '0'), 1)
+})
+
+test('buildBatch skips every truncated/opaque expected value and rejects empty insert shapes', () => {
+  const plan = buildSimpleEdit({
+    table, rowIdentity: identity, columns,
+    operation: {
+      kind: 'update', key: { id: { kind: 'int64', value: '1' } }, values: { name: { kind: 'text', value: 'new' } },
+      expected: { name: { kind: 'text', value: 'old', truncated: true }, doc: { kind: 'bytes', base64: 'AAAA', length: 3, truncated: true } },
+    },
+  }, hooks)
+  assert.equal(plan.statements[0]!.sql, 'UPDATE "t" SET "name" = $1 WHERE "id" = $2')
+  assert.equal(plan.statements[0]!.params.length, 2)
+  assert.throws(() => buildBatchInsert([{ table, rowIdentity: identity, columns, operation: { kind: 'insert', values: {} } }], hooks), /at least one column/)
+})
+
+test('literalOrUndefined recursively turns opaque/truncated/non-finite/unrenderable cells into undefined', () => {
+  const text = (value: string): string => `'${value}'`
+  assert.equal(literalOrUndefined({ kind: 'text', value: 'x' }, () => text('x')), "'x'")
+  assert.equal(literalOrUndefined({ kind: 'opaque', typeName: 'X', display: 'x' }, () => { throw new Error('must not run') }), undefined)
+  assert.equal(literalOrUndefined({ kind: 'text', value: 'prefix', truncated: true }, () => text('prefix')), undefined)
+  assert.equal(literalOrUndefined({ kind: 'array', value: [{ kind: 'number', value: 1 }, { kind: 'opaque', typeName: 'X', display: 'x' }] }, () => '[1]'), undefined)
+  assert.equal(literalOrUndefined({ kind: 'number', value: Number.POSITIVE_INFINITY }, () => '1e999'), undefined)
+  assert.equal(literalOrUndefined({ kind: 'int64', value: '1' }, () => { throw new RangeError('no literal') }), undefined)
+  assert.equal(literalOrUndefined({ kind: 'json', raw: '{"a":1}' }, () => "'{\"a\":1}'"), "'{\"a\":1}'")
+})
+
+test('bytes length is enforced by the cell schema/outcome/contract and nested invariants; warnings are required', () => {
+  const badBytes = { kind: 'bytes' as const, base64: 'AAAA', length: 999, truncated: true as const }
+  assert.equal(cellValueSchema.safeParse(badBytes).success, false)
+  const column = { name: 'a', ordinal: 0, nativeType: 'BLOB', logicalType: 'bytes' as const, nullable: false, editable: false, generated: false, identity: false }
+  const outcome = { results: [{ kind: 'rows' as const, columns: [column], rows: [[badBytes]], hasMore: false, commandTag: 'SELECT', warnings: [] }] }
+  assert.ok(checkOutcome(outcome).length > 0)
+  assert.ok(checkStatementInvariants(outcome).length > 0)
+  assert.equal(checkRowsChunk({ rows: [[]], hasMore: false }).length, 1, 'warnings is required')
+  assert.equal(rowsChunkSchema.safeParse({ rows: [[]], hasMore: false }).success, false)
+  assert.deepEqual(checkRowsChunk({ rows: [], hasMore: false, warnings: [] }), [])
+  const nested = { kind: 'array' as const, value: [{ kind: 'array' as const, value: [badBytes] }] }
+  const out = { results: [{ kind: 'rows' as const, columns: [], rows: [], hasMore: false, commandTag: 'SELECT', warnings: [] }], outParams: { p1: nested } }
+  assert.ok(checkStatementInvariants(out).some((problem) => problem.includes('outParams.p1')))
+})
+
+test('buildBatch plan checks placeholder occurrences, numbering and parameter order', () => {
+  const request = (id: string, name: string): EditBuildRequest => ({ table, rowIdentity: identity, columns, operation: { kind: 'insert', values: { name: { kind: 'text', value: name }, id: { kind: 'int64', value: id } } } })
+  const requests = [request('1', 'a'), request('2', 'b'), request('3', 'c')]
+  const good = buildBatchInsert(requests, hooks)
+  assert.deepEqual(checkBatchPlan(good, requests), [])
+  assert.deepEqual(sqlPlaceholderTokens("SELECT '$1', ? -- ?\n AND x=:2 AND y=$3 AND z='?' /* ? */"), ['?', ':2', '$3'])
+  const badSql = { statements: [{ ...good.statements[0]!, sql: 'INSERT INTO "t" ("id", "name") VALUES ($1, $1), ($1, $1), ($1, $1)' }] }
+  assert.ok(checkBatchPlan(badSql, requests).some((problem) => problem.includes('placeholder')))
+  const wrongOrder = { statements: [{ ...good.statements[0]!, params: [...good.statements[0]!.params].reverse() }] }
+  assert.ok(checkBatchPlan(wrongOrder, requests).some((problem) => problem.includes('order')))
+})
+
+test('manifest validation rejects unknown fields, unmatched namespaces, unknown limit fields and undeclared whitespace markers', () => {
+  const authoring: SqlAuthoringProfile = { ...plain, lineComments: ['--', '#'], lineCommentWhitespaceMarkers: ['--'] }
+  const features = {
+    'query.execute': { available: true }, 'query.cancel': { available: true, limits: { mode: 'protocol' as const } },
+    'transaction.managed': { available: true, limits: { isolations: ['read-committed' as const], savepoints: false, readOnlyBegin: false } },
+  }
+  const manifest = (patch: Record<string, unknown> = {}): DriverManifest => ({
+    apiVersion: 3, id: 'probe' as never, version: '1.0.0', label: 'Probe',
+    products: [{
+      id: 'p' as never, label: 'P', namespaces: [{ key: 'database', label: 'DB' }],
+      fields: [{ key: 'database', label: 'DB', kind: 'text', role: 'database' }], secretSlots: [], authoring, features,
+      ...patch,
+    }],
+  })
+  const known = new Set(Object.keys(features))
+  assert.deepEqual(validateManifest(manifest(), known), [])
+  assert.ok(validateManifest(manifest({ fields: [] }), known).some((issue) => issue.message.includes('no corresponding field')))
+  assert.ok(validateManifest(manifest({ fields: [{ key: 'database', label: 'DB', kind: 'text', role: 'user' }] }), known).some((issue) => issue.message.includes('database or service')))
+  assert.ok(validateManifest(manifest({ extra: true }), known).some((issue) => issue.path === 'products.0'))
+  assert.ok(validateManifest(manifest({ authoring: { ...authoring, bogus: true } }), known).some((issue) => issue.path.includes('authoring')))
+  assert.ok(validateManifest(manifest({ authoring: { ...authoring, lineCommentWhitespaceMarkers: ['#', 'NOPE'] } }), known).some((issue) => issue.message.includes('not declared')))
+  const badLimits = { ...features, 'transaction.managed': { available: true, limits: { isolations: ['read-committed'], savepoints: false, readOnlyBegin: false, readonly: true } } }
+  assert.ok(validateManifest(manifest({ features: badLimits, fields: [{ key: 'database', label: 'DB', kind: 'text', role: 'database' }] }), known).some((issue) => issue.path.includes('limits')))
+  assert.ok(validateManifest(manifest({ features: { ...features, 'session.list': { available: true, limits: { nonsense: true } } } }), new Set([...known, 'session.list'])).some((issue) => issue.path.includes('limits')))
+})
+
+test('sidecar reserves id/ok and start rejects missing executables and dead instances', async () => {
+  const sidecar = spawnFixture()
+  await sidecar.start()
+  try {
+    await assert.rejects(sidecar.request({ id: 999, kind: 'echo' }), (error: unknown) => isDriverError(error) && error.driverCode === 'DC_SIDECAR_RESERVED_FIELD')
+    await assert.rejects(sidecar.request({ ok: true, kind: 'echo' }), (error: unknown) => isDriverError(error) && error.driverCode === 'DC_SIDECAR_RESERVED_FIELD')
+    assert.deepEqual(await sidecar.request({ kind: 'echo', n: 1 }), { kind: 'echo', echoed: { n: 1 } })
+  } finally { await sidecar.close() }
+  await assert.rejects(sidecar.start(), (error: unknown) => isDriverError(error) && error.kind === 'disconnect')
+  const missing = new SidecarClient({ spawn: { command: 'dsh-no-such-sidecar-command-zz' }, label: 'missing' })
+  await assert.rejects(missing.start(), (error: unknown) => isDriverError(error) && error.kind === 'disconnect' && error.driverCode === 'DC_SIDECAR_ERROR')
+  assert.equal(missing.dead, true)
+  await assert.rejects(missing.start(), (error: unknown) => isDriverError(error) && error.kind === 'disconnect')
+  await missing.close()
+})
+
+test('strict contract mode exercises real cancel/warning paths and reports missing samples instead of passing them', async () => {
+  const column = { name: 'n', ordinal: 0, nativeType: 'INTEGER', logicalType: 'integer' as const, nullable: false, editable: false, generated: false, identity: false }
+  const features = {
+    'query.execute': { available: true }, 'query.cancel': { available: true, limits: { mode: 'protocol' as const } },
+    'transaction.managed': { available: true, limits: { isolations: ['read-committed' as const], savepoints: false, readOnlyBegin: false } },
+  }
+  const manifest: DriverManifest = {
+    apiVersion: 3, id: 'sdk-probe' as never, version: '1.0.0', label: 'SDK probe',
+    products: [{ id: 'sdk-probe' as never, label: 'Probe', namespaces: [], fields: [], secretSlots: [], authoring: plain, features }],
+  }
+  const makeSession = (): DriverSession => {
+    let open = false
+    let ended: 'committed' | 'rolled-back' | undefined
+    let rejectActive: ((error: unknown) => void) | undefined
+    const dialect: DialectRuntime = { ...hooks, qualify: (ref) => `"${ref.name}"` }
+    const transaction = {
+      begin: async () => { open = true; ended = undefined },
+      commit: async () => { open = false; ended = 'committed'; return { commandTag: 'COMMIT' as const } },
+      rollback: async () => { open = false; ended = 'rolled-back' },
+      status: async () => open
+        ? { state: 'open' as const, aborted: false }
+        : ended === undefined ? { state: 'none' as const } : { state: 'ended' as const, disposition: ended },
+    }
+    return {
+      dialect, authoring: plain, facets: { transaction },
+      probe: async () => ({
+        serverVersion: '1', facts: { readOnlyEnforcement: 'policy-only' as const, stringEscapes: 'standard' as const },
+        features: {
+          'query.execute': { state: 'supported' as const }, 'query.cancel': { state: 'supported' as const, limits: { mode: 'protocol' } },
+          'transaction.managed': { state: 'supported' as const, limits: { isolations: ['read-committed'], savepoints: false, readOnlyBegin: false } },
+        },
+      }),
+      execute: async (request: ExecuteRequest) => {
+        if (request.sql === 'FAIL') throw new DriverFault('data', 'expected failure')
+        if (request.sql === 'BLOCK') return await new Promise((_, reject) => { rejectActive = reject })
+        const warnings = request.sql === 'WARN' ? [{ level: 'warning' as const, message: 'warning' }] : []
+        return { results: [{ kind: 'rows' as const, columns: [column], rows: [[{ kind: 'int64' as const, value: '1' }]], hasMore: false, commandTag: 'SELECT', warnings }] }
+      },
+      cancel: async () => { const reject = rejectActive; rejectActive = undefined; reject?.(new DriverFault('cancelled', 'cancelled by test')) },
+      close: async () => undefined,
+    }
+  }
+  const runtime = { classifyError: (error: unknown) => ({ kind: 'unknown' as const, message: String(error), retryable: false }) }
+  const contribution = { manifest, load: async () => runtime }
+  const samples = {
+    warning: { sql: 'WARN' }, cancel: { sql: 'BLOCK' }, failingStatement: 'FAIL', failingStatementAborts: false,
+  }
+  const errorSamples: readonly ErrorSample[] = [{ label: 'plain', error: new Error('plain'), kind: 'unknown' }]
+  const lexicalSamples = [{ sql: 'SELECT 1; SELECT 2', statements: ['SELECT 1', 'SELECT 2'] }]
+  const report = await runContractSuite(contribution as never, { connect: async () => makeSession(), samples, errorSamples, lexicalSamples, strict: true })
+  assert.equal(report[0]?.features.find((feature) => feature.id === 'query.cancel')?.exercised, true)
+  await assert.rejects(
+    runContractSuite(contribution as never, { connect: async () => makeSession(), samples: {}, errorSamples, lexicalSamples, strict: true }),
+    (error: unknown) => error instanceof ContractViolationError && error.problems.some((problem) => problem.includes('samples.cancel')) && error.problems.some((problem) => problem.includes('samples.warning')) && error.problems.some((problem) => problem.includes('samples.failingStatement')),
+  )
+  const legacy = await runContractSuite(contribution as never, { connect: async () => makeSession(), samples: {}, errorSamples, lexicalSamples })
+  assert.equal(legacy[0]?.features.find((feature) => feature.id === 'query.execute')?.exercised, true)
 })

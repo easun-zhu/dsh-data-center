@@ -6,7 +6,7 @@ import { driverId, productId } from '@dsh-data-center/driver-sdk/wire'
 import { checkErrorSamples, checkLexicalSamples, checkOutcome, runContractSuite } from '@dsh-data-center/driver-sdk/contract'
 import { columnsFromFields, decodeRows, isGeneratedExtra, logicalTypeForDataType, valueCodec } from '../../packages/driver-mysql/src/codec.ts'
 import { connectionOptionsFor, resolveConnectConfig, sslForTls, tlsMaterialFor } from '../../packages/driver-mysql/src/config.ts'
-import { buildEdit, createDialectRuntime, dialectForSqlMode, dialectRuntime, literal, quoteIdentifier, quoteString } from '../../packages/driver-mysql/src/dialect.ts'
+import { buildBatchEditWith, buildEdit, createDialectRuntime, dialectForSqlMode, dialectRuntime, literal, quoteIdentifier, quoteString } from '../../packages/driver-mysql/src/dialect.ts'
 import { classifyMysqlError, DriverFault, errorDetails, isTlsHandshakeFailure, isWrapRefusal } from '../../packages/driver-mysql/src/errors.ts'
 import * as plugin from '../../packages/driver-mysql/src/index.ts'
 import { manifest, MYSQL_DRIVER_ID, MYSQL_DRIVER_VERSION } from '../../packages/driver-mysql/src/manifest.ts'
@@ -52,7 +52,7 @@ test('mysql manifest: one apiVersion-3 pack with two products and all declared f
     // `limits` appears only where the feature has facts to add; absent means none.
     assert.deepEqual(product.features['query.execute'].limits, { paramModes: ['in', 'out', 'inout'] }, 'CALL parameters may be OUT / INOUT')
     assert.deepEqual(product.features['planner.estimated'].limits, undefined)
-    assert.deepEqual(product.features['data.edit'].limits, undefined)
+    assert.deepEqual(product.features['data.edit'].limits, { batchInsert: true })
     assert.deepEqual(product.features['catalog.ddl'].limits, undefined)
     assert.deepEqual(product.features['query.cancel'].limits, { mode: 'protocol' })
     assert.deepEqual(product.features['result.continue'].limits, { mode: 'offset', nextResultSet: true })
@@ -94,6 +94,7 @@ test('mysql manifest: shared connection fields, Chinese labels, authoring v2 fac
     const authoring = product.authoring
     assert.equal(authoring.version, 2)
     assert.deepEqual(authoring.lineComments, ['--', '#'])
+    assert.deepEqual(authoring.lineCommentWhitespaceMarkers, ['--'])
     // `--` needs whitespace after it: `5--3` is subtraction, not a comment.
     assert.equal(authoring.lineCommentRequiresWhitespace, true)
     assert.deepEqual(authoring.blockComments, [{ start: '/*', end: '*/', nested: false }])
@@ -303,7 +304,9 @@ test('bounded reads: first-keyword scanning ignores comments; SELECT/VALUES/TABL
   assert.equal(paginateRead("SELECT ';' AS x", 2, 3), "SELECT * FROM (SELECT ';' AS x) AS `dc_page` LIMIT 3 OFFSET 3")
   // A trailing line comment would swallow the wrapper's `) AS dc_page LIMIT …`: a newline is added first.
   assert.equal(paginateRead('SELECT 1 -- note', 1, 0), 'SELECT * FROM (SELECT 1 -- note\n) AS `dc_page` LIMIT 2 OFFSET 0')
-  assert.equal(paginateRead('SELECT 1 # note;', 1, 0), 'SELECT * FROM (SELECT 1 # note\n) AS `dc_page` LIMIT 2 OFFSET 0')
+  // The `;` is inside the `#` comment, so it is not a statement terminator: only the wrapper's
+  // newline is added, and the commented semicolon stays in the server's comment.
+  assert.equal(paginateRead('SELECT 1 # note;', 1, 0), 'SELECT * FROM (SELECT 1 # note;\n) AS `dc_page` LIMIT 2 OFFSET 0')
   assert.equal(paginateRead('SELECT 1 -- note\n', 1, 0), 'SELECT * FROM (SELECT 1 -- note\n) AS `dc_page` LIMIT 2 OFFSET 0', 'a comment that already ends its line is left alone')
   assert.equal(paginateRead("SELECT '-- not a comment'", 1, 0), "SELECT * FROM (SELECT '-- not a comment') AS `dc_page` LIMIT 2 OFFSET 0")
   assert.equal(paginateRead('WITH c AS (SELECT 1) SELECT * FROM c', 2, 0), 'SELECT * FROM (WITH c AS (SELECT 1) SELECT * FROM c) AS `dc_page` LIMIT 3 OFFSET 0')
@@ -609,8 +612,50 @@ test('lexical sample table: the shared splitter under the MySQL authoring profil
   assert.equal(runtime.classifyError({ errno: -5065, sqlState: '70100', message: 'Query execution was interrupted' }).kind, 'cancelled')
 })
 
+interface MysqlContractWorld {
+  nextThreadId: number
+  readonly running: Map<number, { readonly sql: string; readonly reject: (error: unknown) => void }>
+  readonly sessionIds: WeakMap<DriverSession, number>
+  readonly createSecondary: () => Promise<unknown>
+}
+
+/** Small in-memory server for the contract suite: distinct thread ids plus real blocking cancel/kill semantics. */
+function createMysqlContractWorld(): MysqlContractWorld {
+  const world: MysqlContractWorld = {
+    nextThreadId: 77,
+    running: new Map(),
+    sessionIds: new WeakMap(),
+    createSecondary: async () => ({
+      on: () => undefined,
+      destroy: () => undefined,
+      end: async () => undefined,
+      query: async (sql: string, values?: unknown[]) => {
+        if (sql.startsWith('SELECT INFO AS info')) {
+          const active = world.running.get(Number(values?.[0]))
+          return [[{ info: active?.sql ?? null }], []]
+        }
+        if (sql.startsWith('KILL QUERY ') || sql.startsWith('KILL ')) {
+          const id = Number(sql.replace(/^KILL(?: QUERY)?\s+/, ''))
+          const active = world.running.get(id)
+          if (active !== undefined) {
+            world.running.delete(id)
+            active.reject(Object.assign(new Error('Query execution was interrupted'), sql.startsWith('KILL QUERY ')
+              ? { code: 'ER_QUERY_INTERRUPTED', errno: 1317, sqlState: '70100' }
+              : { code: 'ER_CONNECTION_KILLED', errno: 1927, sqlState: '70100' }))
+          }
+          return [{ affectedRows: 0 }, undefined]
+        }
+        throw new Error(`unexpected secondary MySQL statement: ${sql}`)
+      },
+    }),
+  }
+  return world
+}
+
 /** Answers every statement the contract suite issues through a MysqlSession backed by a fake connection. */
-function contractSession(product: ProductManifest, version: string): DriverSession {
+function contractSession(product: ProductManifest, version: string, world: MysqlContractWorld = createMysqlContractWorld()): DriverSession {
+  const threadId = world.nextThreadId
+  world.nextThreadId += 1
   const idField: { name: string; type: number; flags: number } = { name: 'id', type: 8, flags: 1 }
   const rows = (values: Record<string, unknown>[], asArray = false): unknown[] => (asArray ? values.map((row) => Object.values(row)) : values)
   const createTable = 'CREATE TABLE items (id bigint NOT NULL)'
@@ -634,7 +679,8 @@ function contractSession(product: ProductManifest, version: string): DriverSessi
     if (sql.startsWith('SELECT TABLE_TYPE AS type, TABLE_COMMENT')) return [rows([{ type: 'BASE TABLE', comment: 'items' }]), undefined]
     if (sql.startsWith('SELECT TABLE_TYPE AS type FROM')) return [rows([{ type: 'BASE TABLE' }]), undefined]
     if (sql.startsWith('SHOW CREATE TABLE')) return [rows([{ 'Create Table': createTable }]), undefined]
-    if (sql === 'SHOW WARNINGS') return [[], undefined]
+    if (sql === 'SHOW WARNINGS') return [rows([{ Level: 'Warning', Code: 1265, Message: 'contract warning' }]), []]
+    if (sql === 'DO SLEEP(30)') return new Promise((_, reject) => { world.running.set(threadId, { sql, reject }) })
     if (sql.startsWith('INSERT INTO items')) throw Object.assign(new Error("Duplicate entry '1' for key 'items.PRIMARY'"), { code: 'ER_DUP_ENTRY', errno: 1062, sqlState: '23000', sqlMessage: "Duplicate entry '1' for key 'items.PRIMARY'" })
     if (sql.startsWith('SELECT INFO AS info')) return [[{ info: null }], []]
     if (sql.includes('dc_page')) {
@@ -651,16 +697,18 @@ function contractSession(product: ProductManifest, version: string): DriverSessi
     return [[], undefined]
   }
   const fake = {
-    threadId: 77,
+    threadId,
     on: () => undefined,
     destroy: () => undefined,
     end: async () => undefined,
     execute: async (options: { sql: string; rowsAsArray?: boolean; values?: unknown[] }) => respond(options),
     query: async (options: { sql: string; rowsAsArray?: boolean; values?: unknown[] }) => respond(options),
   }
-  return new MysqlSession(fake as never, {
+  const session = new MysqlSession(fake as never, {
     host: 'localhost', port: 3306, user: 'root', tls: 'disabled', connectTimeout: 1000, statementMs: 0, readOnly: false,
-  }, MYSQL_PROFILES[product.id as keyof typeof MYSQL_PROFILES], {} as never)
+  }, MYSQL_PROFILES[product.id as keyof typeof MYSQL_PROFILES], {} as never, { createSecondary: world.createSecondary as never })
+  world.sessionIds.set(session, threadId)
+  return session
 }
 
 test('mysql connect config: the target namespace is the database the connection opens on', () => {
@@ -713,19 +761,37 @@ test('connect config: TLS modes map onto mysql2 ssl options, PEM material is rea
 })
 
 test('driver contract suite: manifest, probe and facets agree for both products, with the sample tables, a long read, a failing statement and a multi-result CALL', async () => {
+  const world = createMysqlContractWorld()
+  const waitForRunning = async (session: DriverSession): Promise<void> => {
+    const id = world.sessionIds.get(session)
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if (id !== undefined && world.running.has(id)) return
+      await new Promise<void>((resolve) => setImmediate(resolve))
+    }
+    throw new Error('the blocking contract statement never reached the fake server')
+  }
   const report = await runContractSuite(plugin.contribution, {
     knownFeatureIds: new Set(FEATURE_IDS),
+    strict: true,
     // EXPLAIN ANALYZE is gated by version for the mysql product (8.0.18+); OceanBase is probed.
-    connect: async (product: ProductManifest) => contractSession(product, product.id === 'mysql' ? '8.0.36' : '5.7.25-OceanBase_CE-v4.2.1.0'),
+    connect: async (product: ProductManifest) => contractSession(product, product.id === 'mysql' ? '8.0.36' : '5.7.25-OceanBase_CE-v4.2.1.0', world),
     samples: {
       namespace: ['shop'],
       execute: { sql: 'SELECT * FROM t', maxRows: 1 },
+      warning: { sql: 'SELECT * FROM t' },
+      analyze: 'SELECT * FROM t',
       describe: { namespace: ['shop'], name: 'items' },
       ddl: { namespace: ['shop'], name: 'items' },
       // More rows than the suite's 2-row pages, so the offset continuation is exercised to exhaustion.
       longRead: 'SELECT * FROM t ORDER BY id',
       // A statement the server rejects with a constraint error; a MySQL transaction stays open after it.
       failingStatement: 'INSERT INTO items VALUES (1)',
+      failingStatementAborts: false,
+      cancel: { sql: 'DO SLEEP(30)', waitUntilRunning: async (session) => waitForRunning(session) },
+      kill: {
+        sql: 'DO SLEEP(30)', targetId: (_owner, peer) => world.sessionIds.get(peer)!,
+        waitUntilRunning: async (_owner, peer) => waitForRunning(peer),
+      },
       // A procedure with an OUT parameter: one rows set plus the call's own status, and `p1` from the user variable.
       multiResult: { sql: 'CALL dc_pick(?, ?)', params: [int('21'), { kind: 'null' }], paramModes: ['in', 'out'], resultSets: 2, outParams: ['p1'] },
       edit: {
@@ -746,7 +812,7 @@ test('driver contract suite: manifest, probe and facets agree for both products,
       assert.notEqual(feature.probeState, 'unknown', `${product.productId}/${feature.id}`)
       assert.notEqual(feature.probeState, 'missing', `${product.productId}/${feature.id}`)
     }
-    for (const id of ['query.execute', 'result.continue', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.routines', 'catalog.search', 'planner.estimated', 'session.list', 'data.edit']) {
+    for (const id of ['query.execute', 'query.cancel', 'result.continue', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.routines', 'catalog.search', 'planner.estimated', 'planner.analyze', 'session.list', 'session.kill', 'data.edit']) {
       assert.equal(product.features.find((feature) => feature.id === id)?.exercised, true, `${product.productId}/${id} should be exercised`)
     }
     assert.equal(product.features.find((feature) => feature.id === 'planner.analyze')?.probeState, 'supported')
@@ -757,7 +823,14 @@ test('driver contract suite: an older mysql server reports EXPLAIN ANALYZE as ve
   const report = await runContractSuite(plugin.contribution, {
     products: ['mysql'],
     connect: async (product: ProductManifest) => contractSession(product, '5.7.44-log'),
-    samples: { namespace: ['shop'] },
+    samples: {
+      namespace: ['shop'],
+      edit: {
+        table: { namespace: ['shop'], name: 'items' }, columns: [INT, TEXT, JSON_COLUMN],
+        rowIdentity: { columns: ['id'], kind: 'primary-key' },
+        operation: { kind: 'insert', values: { name: text('contract') } },
+      },
+    },
   })
   const analyze = report[0]!.features.find((feature) => feature.id === 'planner.analyze')
   assert.equal(analyze?.probeState, 'unavailable')
@@ -864,4 +937,59 @@ test('plans: the traditional EXPLAIN table is rendered column-aligned and read i
   // MySQL's own iterator tree still parses through the same entry point.
   const mysql = analyzeOutcome('-> Rows fetched before execution  (cost=0..0 rows=1) (actual time=0.00345..0.0035 rows=1 loops=1)\n')
   assert.equal(mysql.tree?.nodes[0]?.actualRows, 1)
+})
+
+test('mysql fixes: TEXT by charset, maxCellBytes truncation and unsigned DECIMAL precision', () => {
+  const columns = columnsFromFields([
+    { name: 'text_value', type: 252, flags: 16, characterSet: 224, columnLength: 262140 },
+    { name: 'blob_value', type: 252, flags: 16, characterSet: 63, columnLength: 10 },
+    { name: 'unsigned_money', type: 246, flags: 32, columnLength: 11, decimals: 2 },
+  ])
+  assert.deepEqual(columns.map((column) => [column.nativeType, column.logicalType]), [
+    ['TEXT', 'text'], ['BLOB', 'bytes'], ['DECIMAL', 'decimal'],
+  ])
+  assert.equal(columns[2]?.precision, 10, 'UNSIGNED DECIMAL(10,2) has no sign byte in the wire width')
+  assert.equal(columns[2]?.scale, 2)
+  const [row] = decodeRows([['héllo', Buffer.from([0, 1, 2, 3, 4, 5]), '1.25']], columns, 4)
+  assert.deepEqual(row?.[0], { kind: 'text', value: 'hél', truncated: true }, 'UTF-8 boundary-safe byte-limited text')
+  assert.deepEqual(row?.[1], { kind: 'bytes', base64: 'AAECAw==', length: 4, truncated: true })
+  assert.deepEqual(row?.[2], { kind: 'decimal', value: '1.25' })
+})
+
+test('mysql fixes: trailing semicolon before comments and # comments without a space', () => {
+  assert.equal(paginateRead('SELECT 1; -- note', 1, 0), 'SELECT * FROM (SELECT 1  -- note\n) AS `dc_page` LIMIT 2 OFFSET 0')
+  assert.equal(paginateRead('SELECT 1; /* note */', 1, 0), 'SELECT * FROM (SELECT 1  /* note */) AS `dc_page` LIMIT 2 OFFSET 0')
+  assert.equal(leadingKeyword('#note\nSELECT 1'), 'SELECT')
+  assert.equal(isPaginateCandidate('#note\nSELECT * FROM t'), true)
+})
+
+test('mysql fixes: # comments do not swallow a following semicolon terminator', () => {
+  assert.equal(paginateRead('SELECT 1 #note; still comment', 1, 0), 'SELECT * FROM (SELECT 1 #note; still comment\n) AS `dc_page` LIMIT 2 OFFSET 0')
+  assert.equal(setsSqlMode("SET time_zone = '+00:00', sql_mode = 'NO_BACKSLASH_ESCAPES'"), true)
+})
+
+test('mysql fixes: buildBatch emits one multi-row INSERT with columns × rows parameters and session escaping', () => {
+  const columns = [INT, TEXT, JSON_COLUMN]
+  const rowIdentity = { columns: ['id'], kind: 'primary-key' as const }
+  const rows = [1, 2, 3].map((id) => ({
+    table: { namespace: ['shop'], name: 'items' }, columns, rowIdentity,
+    operation: {
+      kind: 'insert' as const,
+      values: { id: int(String(id)), name: text(`n'${id}\\x`), doc: { kind: 'json' as const, raw: `{"id":${id}}` } },
+    },
+  }))
+  const standard = buildBatchEditWith('standard')(rows)
+  assert.equal(standard.statements.length, 1)
+  const statement = standard.statements[0]!
+  assert.match(statement.sql, /^INSERT INTO `shop`\.`items` \(`id`, `name`, `doc`\) VALUES \(\?, \?, \?\), \(\?, \?, \?\), \(\?, \?, \?\)$/)
+  assert.equal(statement.params.length, 9)
+  assert.match(statement.preview, /VALUES \(1, 'n''1\\\\x'|VALUES \(1, 'n''1\\x'/)
+})
+
+test('mysql fixes: errno collisions (3940, 1226, 1290) are consistent with server codes', () => {
+  const notFound = classifyMysqlError({ code: 'ER_CONSTRAINT_NOT_FOUND', errno: 3940, sqlState: 'HY000', sqlMessage: "Constraint 'x' does not exist." })
+  assert.equal(notFound.kind, 'not-found')
+  assert.equal(classifyMysqlError({ errno: 3940, sqlState: 'HY000', sqlMessage: "Constraint 'x' does not exist." }).kind, 'not-found')
+  assert.equal(classifyMysqlError({ errno: 1226 }).kind, classifyMysqlError({ code: 'ER_USER_LIMIT_REACHED' }).kind)
+  assert.equal(classifyMysqlError({ errno: 1290 }).kind, 'permission')
 })

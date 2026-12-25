@@ -55,7 +55,7 @@ const KIND_TABLE: readonly { readonly kind: DriverErrorKind; readonly codes: rea
       'ER_SPECIFIC_ACCESS_DENIED_ERROR', 'ER_PROCACCESS_DENIED_ERROR', 'ER_KILL_DENIED_ERROR',
       'ER_CANNOT_USER', 'ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION', 'ER_OPTION_PREVENTS_STATEMENT',
       'ER_NO_PERMISSION_TO_CREATE_USER', 'ER_MUST_CHANGE_PASSWORD', 'ER_USER_LIMIT_REACHED', 'ER_LOCK_ACCESS_DENIED_ERROR',
-    ], errnos: [1044, 1095, 1142, 1143, 1211, 1226, 1227, 1370, 1792, 1820],
+    ], errnos: [1044, 1095, 1142, 1143, 1211, 1226, 1227, 1290, 1370, 1792, 1820],
   },
   {
     kind: 'syntax', codes: [
@@ -69,7 +69,7 @@ const KIND_TABLE: readonly { readonly kind: DriverErrorKind; readonly codes: rea
       'ER_DUP_ENTRY', 'ER_DUP_ENTRY_WITH_KEY_NAME', 'ER_DUP_UNIQUE', 'ER_DUP_KEY', 'ER_NO_REFERENCED_ROW', 'ER_NO_REFERENCED_ROW_2',
       'ER_ROW_IS_REFERENCED', 'ER_ROW_IS_REFERENCED_2', 'ER_BAD_NULL_ERROR', 'ER_CHECK_CONSTRAINT_VIOLATED', 'ER_CHECK_CONSTRAINT_VIOLATED_2',
       'ER_CONSTRAINT_FAILED', 'ER_NO_DEFAULT_FOR_FIELD', 'ER_CANNOT_ADD_FOREIGN', 'ER_SPATIAL_CANT_HAVE_NULL',
-    ], errnos: [1022, 1048, 1062, 1169, 1215, 1216, 1217, 1451, 1452, 1557, 1586, 1761, 1762, 3819, 3940, 4025],
+    ], errnos: [1022, 1048, 1062, 1169, 1215, 1216, 1217, 1451, 1452, 1557, 1586, 1761, 1762, 3819],
   },
   {
     kind: 'data', codes: [
@@ -99,12 +99,13 @@ const KIND_TABLE: readonly { readonly kind: DriverErrorKind; readonly codes: rea
     kind: 'transient', codes: [
       'ETIMEDOUT', 'ER_LOCK_DEADLOCK', 'ER_LOCK_WAIT_TIMEOUT', 'ER_TOO_MANY_USER_CONNECTIONS', 'ER_CON_COUNT_ERROR', 'ER_TOO_MANY_CONNECTIONS',
       'ER_TEMPORARY_ERROR', 'ER_SERVER_OFFLINE_MODE',
-    ], errnos: [1040, 1203, 1205, 1213, 1226, 2002, 3032],
+    ], errnos: [1040, 1203, 1205, 1213, 2002, 3032],
   },
   {
     kind: 'not-found', codes: [
       'ER_NO_SUCH_TABLE', 'ER_NO_SUCH_THREAD', 'ER_BAD_FIELD_ERROR', 'ER_BAD_TABLE_ERROR', 'ER_BAD_DB_ERROR', 'ER_UNKNOWN_TABLE',
       'ER_SP_DOES_NOT_EXIST', 'ER_TRG_DOES_NOT_EXIST', 'ER_EVENT_DOES_NOT_EXIST', 'ER_USER_DOES_NOT_EXIST',
+      'ER_CONSTRAINT_NOT_FOUND',
     ], errnos: [1049, 1051, 1054, 1094, 1109, 1146, 1305, 1356, 1539, 3162],
   },
 ]
@@ -219,7 +220,7 @@ export function errorDetails(errno: number | undefined, message: string): Driver
       const match = /^Column '(.+?)' cannot be null/i.exec(message)
       return match?.[1] === undefined ? undefined : { column: unquote(match[1]) }
     }
-    case 3819: case 3940: case 4025: {
+    case 3819: {
       const match = /(?:constraint|CHECK) '([^']+)'/i.exec(message)
       return match?.[1] === undefined ? undefined : { constraint: unquote(match[1]) }
     }
@@ -289,7 +290,10 @@ export function classifyMysqlError(error: unknown): DriverError {
   }
   // 2. A server code the tables do not know: the SQLSTATE class decides, then the message, then `data`.
   if (kind === undefined && errno !== undefined) {
-    if (sqlState !== undefined) kind = classifyBySqlState(sqlState, SQLSTATE_OVERRIDES, 'data')
+    if (sqlState !== undefined) {
+      const byState = classifyBySqlState(sqlState, SQLSTATE_OVERRIDES)
+      if (byState !== 'unknown') kind = byState
+    }
     if (kind === undefined) kind = kindByMessage(message)
     if (kind === undefined) kind = errno >= 2000 && errno < 3000 ? 'disconnect' : 'data'
     if (driverCode === undefined) driverCode = String(rawErrno)
@@ -343,6 +347,25 @@ export function isWrapRefusal(error: unknown): boolean {
   if (errno !== undefined) return WRAP_REFUSAL_ERRNOS.has(normalizedErrno(errno))
   const code = errorCode(error)
   return code !== undefined && WRAP_REFUSAL_CODES.has(code)
+}
+
+/**
+ * A refusal caused only by the derived-table wrapper's own shape (duplicate derived column names,
+ * missing alias, an option that cannot be nested, unsupported wrapper syntax). These must become
+ * explicit `unsupported`; re-running the original would remove the row bound. Lookup / statement
+ * errors (missing table, unknown column, a real parse error) are rethrown unchanged instead.
+ */
+const WRAP_UNSUPPORTED_ERRNOS: ReadonlySet<number> = new Set([1060, 1210, 1221, 1234, 1235, 1248, 3954])
+const WRAP_UNSUPPORTED_CODES: ReadonlySet<string> = new Set([
+  'ER_DUP_FIELDNAME', 'ER_WRONG_USAGE', 'ER_WRONG_ARGUMENTS', 'ER_CANT_USE_OPTION_HERE', 'ER_NOT_SUPPORTED_YET',
+  'ER_DERIVED_MUST_HAVE_ALIAS', 'ER_MISPLACED_INTO',
+])
+
+export function isWrapUnsupported(error: unknown): boolean {
+  const errno = errorErrno(error)
+  if (errno !== undefined) return WRAP_UNSUPPORTED_ERRNOS.has(normalizedErrno(errno))
+  const code = errorCode(error)
+  return code !== undefined && WRAP_UNSUPPORTED_CODES.has(code)
 }
 
 export function isConnectionFatal(error: unknown): boolean {

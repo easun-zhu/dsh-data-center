@@ -491,9 +491,16 @@ export function formatSqlText(sql: string, profile: SqlAuthoringProfile, options
   return pieces.join('')
 }
 
-/** A follow-up SELECT for "view data" uses only authoring facts (quote character and namespace path). */
-export function previewSelect(profile: SqlAuthoringProfile, namespace: readonly string[], name: string): string {
+/**
+ * A follow-up SELECT for "view data" uses only authoring facts (quote character and namespace
+ * path). `columns` lets the table editor read the described identity columns explicitly — Oracle's
+ * ROWID pseudocolumn is not part of `SELECT *`.
+ */
+export function previewSelect(profile: SqlAuthoringProfile, namespace: readonly string[], name: string, columns?: readonly string[]): string {
   const quote = (identifier: string): string => `${profile.identifierQuote}${identifier.split(profile.identifierQuote).join(profile.identifierQuote + profile.identifierQuote)}${profile.identifierQuote}`
   const path = [...namespace, name].map(quote).join('.')
-  return `SELECT * FROM ${path};`
+  const select = columns === undefined || columns.length === 0
+    ? '*'
+    : columns.map((column) => column.toUpperCase() === 'ROWID' ? 'ROWID' : quote(column)).join(', ')
+  return `SELECT ${select} FROM ${path};`
 }

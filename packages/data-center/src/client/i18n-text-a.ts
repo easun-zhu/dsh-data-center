@@ -237,6 +237,7 @@ export const EN_TEXT_A: Record<string, string> = {
   "使用唯一键 {index}（{columns}）": "Use unique key {index} ({columns})",
   "事务：{count} 条语句": "Transaction: {count} statements",
   "事务错误：{message}": "Transaction error: {message}",
+  "事务错误：": "Transaction error:",
   "事务中 · {namespace} · {count} 条语句": "In transaction · {namespace} · {count} statements",
   "是": "Yes",
   "手动：下一次运行时开启事务": "Manual: next run opens a transaction",

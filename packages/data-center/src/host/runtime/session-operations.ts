@@ -10,7 +10,7 @@
  * waiting for the caller's signal (or a timeout) to notice.
  */
 import type {
-  ContinueRequest, DriverSession, DialectRuntime, EditBuildRequest, ProbeResult, ResultSet, RowsChunk,
+  ContinueRequest, DriverSession, DialectRuntime, EditBuildRequest, ProbeResult, ResultSet, RowsChunk, SqlAuthoringProfile,
 } from '@dsh-data-center/driver-sdk/runtime'
 import type { CatalogFacet, ContinuationFacet, EditFacet, PlannerFacet, SessionAdminFacet, TransactionFacet } from '@dsh-data-center/driver-sdk/runtime'
 import {
@@ -22,6 +22,7 @@ export interface SessionOperations {
   probe(signal: AbortSignal): Promise<ProbeResult>
   /** The session-bound dialect (quoting, placeholders, literal rendering). */
   readonly dialect: DialectRuntime
+  readonly authoring: SqlAuthoringProfile
   readonly continuation?: Pick<ContinuationFacet, 'fetch' | 'close'> & { readonly next?: ContinuationFacet['next'] }
   readonly transaction?: Pick<TransactionFacet, 'begin' | 'commit' | 'rollback' | 'status'> & Pick<TransactionFacet, 'savepoint' | 'rollbackTo'>
   readonly catalog?: Pick<CatalogFacet, 'namespaces' | 'objects' | 'describe' | 'ddl' | 'routines' | 'routineSource' | 'search'>
@@ -45,16 +46,17 @@ export function sessionOperations(session: DriverSession, leaseSignal?: AbortSig
   return {
     probe: async (signal) => checkedProbeResult(await session.probe(merge(signal))),
     dialect: session.dialect,
+    authoring: session.authoring,
     ...(continuation === undefined ? {} : {
       continuation: {
         fetch: async (request: ContinueRequest): Promise<RowsChunk> => checkedRowsChunk(await continuation.fetch({ ...request, signal: merge(request.signal) })),
         ...(continuation.next === undefined ? {} : {
-          next: async (): Promise<ResultSet | undefined> => {
-            const next = await continuation.next!()
+          next: async (signal?: AbortSignal): Promise<ResultSet | undefined> => {
+            const next = await continuation.next!(merge(signal))
             return next === undefined ? undefined : checkedResultSet(next)
           },
         }),
-        close: (): Promise<void> => continuation.close(),
+        close: (signal?: AbortSignal): Promise<void> => continuation.close(merge(signal)),
       },
     }),
     ...(transaction === undefined ? {} : {

@@ -100,13 +100,14 @@ export function kindForOracleNumber(num: number): DriverError['kind'] {
 }
 
 const CLIENT_TIMEOUT = new Set(['NJS-040', 'NJS-123', 'NJS-510', 'DPI-1067'])
-const CLIENT_TRANSIENT = new Set(['NJS-045'])
 const CLIENT_DISCONNECT = new Set(['NJS-000', 'NJS-500', 'NJS-502', 'NJS-503', 'NJS-504', 'NJS-505'])
 
 /** The kind of a node-oracledb client failure (`NJS-…` / `DPI-…`): timeouts, dead connections, refused requests. */
 export function kindForClientCode(code: string, message: string): DriverError['kind'] {
   if (CLIENT_TIMEOUT.has(code)) return 'timeout'
-  if (CLIENT_TRANSIENT.has(code)) return 'transient'
+  // NJS-045 means the optional Thick binary could not be loaded. Retrying the same request can
+  // never succeed: this installation/mode is unsupported, not a transient network condition.
+  if (code === 'NJS-045') return 'unsupported'
   if (CLIENT_DISCONNECT.has(code)) return 'disconnect'
   if (/^NJS-5\d\d$/.test(code)) return 'disconnect'
   if (/timeout|timed out/i.test(message)) return 'timeout'
@@ -146,15 +147,22 @@ function identifierOf(match: RegExpMatchArray, quotedGroup: number): string | un
  */
 const constraintTables = new Map<string, string>()
 const CONSTRAINT_TABLE_CACHE_LIMIT = 2000
+const constraintKey = (constraint: string, owner?: string): string => `${owner === undefined ? '*' : owner.toUpperCase()}\u0000${constraint.toUpperCase()}`
 
-export function rememberConstraintTable(constraint: string, table: string): void {
+export function rememberConstraintTable(constraint: string, table: string, owner?: string): void {
   if (constraintTables.size >= CONSTRAINT_TABLE_CACHE_LIMIT) constraintTables.clear()
-  constraintTables.set(constraint.toUpperCase(), table)
+  constraintTables.set(constraintKey(constraint, owner), table)
 }
 
-/** The table a constraint name was last seen on (through `describe`), or undefined. */
-export function constraintTable(constraint: string | undefined): string | undefined {
-  return constraint === undefined ? undefined : constraintTables.get(constraint.toUpperCase())
+/**
+ * The table a constraint name was last seen on (through `describe`), or undefined. Owner-qualified
+ * lookups never borrow another schema's same-named constraint. The wildcard is retained for callers
+ * that only have a name (and for older fake dictionaries).
+ */
+export function constraintTable(constraint: string | undefined, owner?: string): string | undefined {
+  if (constraint === undefined) return undefined
+  if (owner === undefined) return constraintTables.get(constraintKey(constraint))
+  return constraintTables.get(constraintKey(constraint, owner)) ?? constraintTables.get(constraintKey(constraint))
 }
 
 /**
@@ -173,20 +181,22 @@ export function oracleErrorDetails(num: number | undefined, message: string, off
         const extended = UNIQUE_23.exec(message)
         const plain = extended === null ? NAMED_CONSTRAINT.exec(message) : extended
         const constraint = plain === null ? undefined : identifierOf(plain, extended === null ? 3 : 3)
+        const owner = plain === null ? undefined : identifierOf(plain, 1)
         put('constraint', constraint)
         if (extended !== null) {
           put('table', identifierOf(extended, 7))
           const columns = extended[9]!.split(',').map((column) => column.trim().toUpperCase()).filter((column) => column !== '')
           if (columns.length === 1) put('column', columns[0])
         }
-        put('table', constraintTable(constraint))
+        put('table', constraintTable(constraint, owner))
         break
       }
       case 2290: case 2291: case 2292: case 2266: case 2267: case 2300: case 2436: case 2293: case 2294: {
         const match = NAMED_CONSTRAINT.exec(message)
         const constraint = match === null ? undefined : identifierOf(match, 3)
+        const owner = match === null ? undefined : identifierOf(match, 1)
         put('constraint', constraint)
-        put('table', constraintTable(constraint))
+        put('table', constraintTable(constraint, owner))
         break
       }
       case 1400: {
@@ -240,8 +250,11 @@ export function classifyOracleError(error: unknown): DriverError {
     const details = oracleErrorDetails(num, message, shape.offset)
     return { kind, message, retryable, ...(driverCode === undefined ? {} : { driverCode }), ...(details === undefined ? {} : { details }) }
   }
-  if (num !== undefined) return make(kindForOracleNumber(num))
+  // node-oracledb rewrites several fatal ORA numbers (00028, 00600, 01092, …) to NJS-500 while
+  // retaining the old `errorNum`. The client code describes the connection's actual state and must
+  // win over that historical number; otherwise a dead session is classified as statement-level data.
   if (client !== undefined) return make(kindForClientCode(client, message))
+  if (num !== undefined) return make(kindForOracleNumber(num))
   if (/not connected|connection.*(?:closed|lost|reset|terminated)|end-of-file on communication channel/i.test(message)) return make('disconnect')
   if (/timeout|timed out/i.test(message)) return make('timeout', true)
   return make('unknown', false)

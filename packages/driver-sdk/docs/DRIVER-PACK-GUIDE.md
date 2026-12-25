@@ -180,7 +180,7 @@ TLS 语义统一按 libpq：`disabled` 明文；`prefer` 请求 TLS、握手失�
 
 ### 3.4 `SqlAuthoringProfile`：方言词法事实
 
-`version: 2` 是 apiVersion 3 的 profile 形状。核心用这些事实切分语句、判断类别与风险；Client 用同一份事实画「当前语句」、生成 SQL 骨架。不需要写任何解析代码，只要把事实填对。
+`version: 2` 是 apiVersion 3 的 profile 形状。静态 profile 是编辑器默认与能力声明；核心用它切分语句、判断类别与风险，Client 用同一份事实画「当前语句」、生成 SQL 骨架。与当前会话有关的转义/引号规则（如 MySQL `sql_mode`、PostgreSQL `standard_conforming_strings`）必须由驱动从服务器读取，再用 `withSqlLexicalOverrides(profile, { stringEscape?, extraStringQuotes?, lineCommentWhitespaceMarkers? })` 派生**有效 profile** 后交给 split/分类/门禁；不能拿静态 profile 当会话安全结论。
 
 | 字段 | 必填 | 取值 | 影响 |
 |---|---|---|---|
@@ -190,11 +190,12 @@ TLS 语义统一按 libpq：`disabled` 明文；`prefer` 请求 TLS、握手失�
 | `stringQuote` | ✅ | `'` | |
 | `extraStringQuotes` | ✅ | 额外的字符串引号（MySQL `["\"]`），无则 `[]` | |
 | `stringEscape` | ✅ | `standard`（`''`）或 `backslash`（`\'`） | 切分与高亮是否把反斜杠当转义 |
-| `escapeStringPrefixes` | ✅ | 反斜杠转义字符串的前缀（PostgreSQL `["E"]`），无则 `[]` | `E'a\'; DELETE'` 体内的 `;` 不切 |
+| `escapeStringPrefixes` | ✅ | 反斜杠转义字符串的前缀（PostgreSQL `["E"]`），无则 `[]` | 前缀按 ASCII 大小写不敏感并检查词边界；`E'…'`/`e'…'` 体内的 `;` 不切 |
 | `lineComments` | ✅ | 如 `['--']`、`['--', '#']` | 行注释起始符 |
 | `lineCommentRequiresWhitespace` | ✅ | MySQL `true`：`--` 后必须是空白，`5--3` 才是减法 | |
+| `lineCommentWhitespaceMarkers` | | 例：MySQL 用 `['--']` 覆盖上面的总开关 | marker 级空白要求：`--` 后的 `5--3`/`--;` 不是注释，而 `#` 后无需空白即可吞到行尾。列出的 marker 必须出现在 `lineComments` |
 | `blockComments` | ✅ | `[{ start: '/*', end: '*/', nested }]` | `nested` 按产品 |
-| `executableComments` | ✅ | MySQL `['/*!']`：服务器会执行其内容的注释；无则 `[]` | 标记剥掉，内容进入语句骨架（分类能看到 `FOR UPDATE`） |
+| `executableComments` | ✅ | MySQL `['/*!']`：服务器会执行其内容的注释；无则 `[]` | 剥掉标记/可选版本号后，body 进入主 token、首关键字、结构/风险 skeleton；独立 `/*! DDL */` 是语句，内部真正分号切出的片段会自动补回可执行注释边界 |
 | `supportsDollarQuote` | ✅ | `true` = PostgreSQL `$$…$$` / `$tag$…$tag$` | |
 | `batchTerminator` | ✅ | 独占一行的终止符（Oracle `/`、SQL Server `GO`，可带重复次数 `GO 5`），无则 `''` | 结束前一条语句，自身不属于任何语句 |
 | `supportsQQuote` | | Oracle `q'[…]'`：体内可含引号与分号 | |
@@ -342,6 +343,7 @@ return {
 | `continuable` | 只有自动提交 run 的**最后一条**语句且 `result.continue` 可用时为 `true`；此时若有更多行，应把游标留在 `continuation` facet 上 |
 | `timeoutMs?` | 本条语句的界限（JDBC `setQueryTimeout` 语义）；缺省用会话的 `statementMs`。驱动若能在服务器侧设同样的界限就设，到期归 `timeout` |
 | `maxCellBytes?` | 单个 LOB 的字节上限。Host 从结果预算 `maxMb` 推导：预算的 1/8，夹在 64 KiB–16 MiB 之间；没设预算就不传。超过的 `text / bytes` 标 `truncated: true`，LOB 可给 `opaque { reason: 'lob-truncated', fullLength }`。缺省 = 不截断 |
+| `maxBytes?` | 单页结果的规范行字节预算。驱动逐行解码 / 编码，下一行会越界就留给续取；首行不可分割，即使单行超预算也必须返回并由 Host 标截断 |
 | `signal` | 取消 / 超时信号；必须真正打断数据库调用并在结束后让 promise 落定 |
 
 返回的 `StatementOutcome`：
@@ -448,12 +450,12 @@ return {
 { fetch(request: ContinueRequest): Promise<RowsChunk>, next?(): Promise<ResultSet | undefined>, close(): Promise<void> }
 ```
 
-- `ContinueRequest { maxRows, fetchSize, maxCellBytes?, signal }`；`RowsChunk { rows, hasMore, warnings? }`——`hasMore: true` 必须带行（合约套件与 Host 都拒绝空批次 + `hasMore`）。
+- `ContinueRequest { maxRows, fetchSize, maxCellBytes?, maxBytes?, timeoutMs?, signal }`；`RowsChunk { rows, hasMore, warnings }`——`warnings` **必填**（无消息写 `[]`），`hasMore: true` 必须带行（合约套件与 Host 都拒绝空批次 + `hasMore`）。`timeoutMs` 只能收紧该语句已有截止时间，不能把已过期的请求重新计时。
 - **游标归属**：只有 `execute({ continuable: true })` 且 `hasMore: true` 时才把游标留在 facet 上；非 continuable 的截断结果报 `hasMore: true` 但不留游标（核心标 `statement-limit`）。没有活动游标时 `fetch` 抛 `unsupported`（如 `DC_NO_ACTIVE_CURSOR`），不要假装空结果。
 - **cursor** 模式：服务器端真游标（pg-cursor 命名 portal、oracledb `resultSet`、runner 里暂停的迭代器），一批批取；首次多取 1 行作 `hasMore` 的前瞻。一个会话同时只持有一个游标；新 `execute` / 事务语句先关旧的。`close` 幂等，取完自动清空。
 - **offset** 模式：必须提供 `dialect.paginateRead(sql, limit, offset)`（合约套件检查）；每次 `fetch` 重跑 `LIMIT n+1 OFFSET k`，多出的 1 行判断 `hasMore`；会话里记 `{ sql, columns, offset }`；重跑结果的列变了要报 `protocol`。没有 `ORDER BY` 时顺序不保证——界面按 `limits.mode = offset` 提示。
 - **`next()`**（声明 `nextResultSet: true` 才实现）：结束当前结果集、前进到下一个还有剩余行的结果集并给出它的下一页；没有则 `undefined`。首批已随 `results[]` 发出，所以 `next()` 给的是该集合第二批起；当前集合的剩余行被放弃。
-- `fetch` / `next` / `close` 都要尊重 `signal`；`fetch` 能取到末尾；分页期间到达的诊断归正在读的那一页（`RowsChunk.warnings`）。
+- `next?(signal?: AbortSignal)` / `close(signal?: AbortSignal)` 的 signal 是可选的向后兼容入口；新实现必须接收并在等待/关闭期间响应它，`fetch` 照旧必传。调用方应把 lease/caller/deadline 合并后的信号传入（Host 接入需同步改 `session-operations` 与 `result-sources` 的调用点）。`fetch` 能取到末尾；分页期间到达的诊断归正在读的那一页（`RowsChunk.warnings`）。
 
 ### 8.2 `transaction`（`transaction.managed`）
 
@@ -463,7 +465,7 @@ return {
 ```
 
 - 事务由 Host 持有（绑定到 SQL 标签或 AI 写入），在一条钉住的会话上按顺序调用；语句仍通过 `execute` 执行。
-- **`status()` 每条语句之后都反映服务器实况**：`{ open, aborted, isolation? }`。`open: false` = 被隐式提交结束了（MySQL / Oracle 的 DDL）——Host 据此以 `implicit-commit` 结束事务；`aborted: true` = 只接受 ROLLBACK（PG `in_failed_sql_transaction`），界面标红并在 commit 前提示。能用协议状态就用（PG ReadyForQuery `I / T / E`、MySQL `SERVER_STATUS_IN_TRANS`），否则驱动用 `transactionEffect(sql, rules)` + `implicitCommitFromProfile(profile)` 跟踪：手写的 `BEGIN / COMMIT / SET autocommit = 1` 同样要反映。
+- **`status()` 每条语句之后都反映服务器实况**：返回值是判别联合 `{ state: 'none' } | { state: 'open', aborted, isolation?, readOnly? } | { state: 'ended', disposition, reason? }`，`disposition` 为 `committed | implicit-commit | rolled-back | error-rollback | unknown`。只有两类提交结束态可让 Host 记成功；回滚类进入回滚终态；`unknown` 立即销毁会话并把事务标 `lost`。能用协议状态就用（PG ReadyForQuery `I / T / E`、MySQL `SERVER_STATUS_IN_TRANS`、SQLite `isTransaction` + runner outcome、Oracle `transactionInProgress`），否则驱动只能用 `transactionEffect` 辅助跟踪并在无法证明时报 `unknown`，绝不能从两个布尔值猜提交。
 - **`commit()` 返回服务器标签**：aborted 事务的 COMMIT 服务器回 `ROLLBACK` 标签——这不是错误，如实返回 `{ commandTag: 'ROLLBACK' }`（Host 不做目录失效、按回滚记账）；标签既不是 `COMMIT` 也不是 `ROLLBACK`、或驱动无法确认结果 → 抛 `disconnect`。
 - Host 在 `begin` 后用 `status()` 确认真的进入事务、在 `commit / rollback` 后确认真结束了；任何一个不符都按驱动错误处理。取消、超时、断连之后状态不明的事务会被标 `lost` 而不是继续宣称可提交。
 - `begin` 选项：`isolation` 必须在 `limits.isolations` 内、`readOnly` 需要 `limits.readOnlyBegin`（Host 已先拦；驱动再拦一次抛 `unsupported` + `featureId`，不发 SQL）；`immediate` = SQLite `BEGIN IMMEDIATE`，其它产品忽略。
@@ -523,7 +525,7 @@ buildBatch?(requests: readonly EditBuildRequest[]): Promise<EditPlan>   // 多�
 ```
 
 - `build` 用 `buildSimpleEdit(request, hooks)`，hooks 就是会话方言的 `quoteIdentifier / qualify / placeholder / literal`，可选 `keyComparison`（如 MySQL 的 `CAST(? AS JSON)`）、`comparable`（乐观比对里哪些列能 `=`：Oracle 排除 LOB）、`summarize`。
-- `buildBatch` 用 `buildBatchInsert(requests, hooks)`：所有请求必须是同一张表的 insert、写同一组列；占位符数 = 列数 × 行数（合约套件 `checkBuildBatch` 用三倍样本核对）。
+- `buildBatch` 用 `buildBatchInsert(requests, hooks)`：所有请求必须是同一张表的 insert、写同一组列且至少一列；占位符数 = 列数 × 行数。`checkBuildBatch`/`checkBatchPlan` 用三倍样本同时核对 SQL 占位符出现次数、`$1…$N`/`:1…:N` 编号顺序、params 数量与行主序/表列序。
 - SDK 的构造器保证了安全规则：key 必须恰好是 `rowIdentity` 的列、写入列必须存在且可写、NULL key 渲染成 `IS NULL`、`expected` 里的 `opaque` 不进比对。
 - **`literal()` 返回 `string | undefined`**：渲染不了的值（`opaque`、截断的 LOB、产品拼不出的 IEEE 特殊值）返回 `undefined`，预览回退占位符、导出器跳过该列或写 NULL 并计数——不要抛错。
 - 返回的 `statements[].sql + params` 由 Host 在**同一个事务**里逐条通过 `execute` 执行；`preview / summary` 给用户看。配套要求：DML 的 `affectedRows` 报**匹配行**（MySQL 设 `CLIENT_FOUND_ROWS`），否则命中乐观 WHERE 但写入相同值的 UPDATE 会被 Host 当成 `database/edit-conflict` 回滚。
@@ -534,8 +536,8 @@ buildBatch?(requests: readonly EditBuildRequest[]): Promise<EditPlan>   // 多�
 |---|---|
 | `wire` | 全部类型的 zod schema（`cellValueSchema` `resultSetSchema` `statementOutcomeSchema` `probeResultSchema` `objectDescriptionSchema` …）、`scan(schema, value)`、`FEATURE_LIMITS_SCHEMAS` `REQUIRED_FEATURE_IDS` `STATEMENT_CATEGORIES` `OBJECT_KINDS`、`driverId()` / `productId()` 等 id 构造、`productBadgeIcon()`、`localized()`、`columnsOf()` |
 | `runtime` | 错误：`DriverFault` `isDriverError` `isDriverErrorKind` `asDriverError` `retryableByKind` `classifyBySqlState` `hasServerCode` `unsupportedFeature` `cancelledFault` `timeoutFault`；promise：`raceAbort` `settleWithin` `closeWithGrace`；SQL 文本：`quoteIdentifier` `skipLeadingTrivia` `skipCommentAt` `leadingKeyword` `leadingStatement` `sameStatement` `transactionEffect` `implicitCommitFromProfile`；计划：`planNormalizer` `numberish`；能力：`declaredFeatureState` `deriveFeatureStates`；行身份：`deriveRowIdentity` `uniqueKeyCandidates` `isCompleteNotNullIndex` `groupRows`；编辑：`buildSimpleEdit` `buildBatchInsert`；版本：`parseVersion` `compareVersions`；值：`cellToPlainJson` `bytesFromBase64Cell` `numberCell` `isTruncatedCell` `temporalInstant` `parseJsonCell`；sidecar：`SidecarClient` `SidecarReplyError` `serveSidecar`；`validateManifest` `FeatureRegistry` |
-| `cells` | 浏览器安全、驱动也可用：`NULL_CELL` `bytesCell` `bytesToBase64` `base64ToBytes` `displayValue` `parseEditText` `parseJsonCell` `compareCells` `cellToPlainJson` `encodedBytes` `rowBytes` |
-| `sql` | 产品中立的扫描器与切分器，由 profile 驱动：`splitSqlBoundaries(sql, profile)` `tokenizeSql` `scanComment` `scanQuoted` `scanDollar` `scanQQuote` `scanLexicalRun` `scanExecutableComment` `blockOpenersOf`；`SqlBoundaryError`（读不了的文本抛它，核心转 `database/bad-request`，绝不按 `;` 猜切） |
+| `cells` | 浏览器安全、驱动也可用：`NULL_CELL` `bytesCell` `bytesToBase64` `base64ToBytes` `displayValue` `parseEditText` `parseJsonCell` `compareCells` `compareDecimals` `isDecimalText` `cellToPlainJson` `encodedBytes` `rowBytes` `literalOrUndefined`（递归拒绝 opaque/truncated/非有限 number，并把 renderer 的 undefined/异常归一为 undefined） |
+| `sql` | 产品中立的扫描器与切分器：`splitSqlBoundaries` `tokenizeSql` `expandExecutableComments` `scanComment` `scanQuoted` `scanDollar` `scanQQuote` `scanLexicalRun` `scanExecutableComment` `blockOpenersOf` `withSqlLexicalOverrides`；`SqlBoundaryError`（读不了的文本抛它，核心转 `database/bad-request`，绝不按 `;` 猜切） |
 | `contract` | §10：`runContractSuite` `checkOutcome` `checkResultSet` `checkRowsChunk` `checkTransactionStatus` `checkProbeResult` `checkPlanOutcome` `checkObjectDescription` `checkDriverError` `checkErrorSamples` `checkLexicalSamples` `checkStatementInvariants` `checkBuildBatch` `ContractViolationError` `FEATURE_PATHS` |
 
 sidecar（`runtime` 子路径的 `sidecar.ts`）：驱动与「拥有数据库库的辅助进程」（SQLite 的 `node:sqlite` runner、JDBC 桥 JVM）之间的唯一通道。JSON lines：请求一行 `{ id, ...payload }`，回复一行 `{ id, ok: true, ...body }` 或 `{ id, ok: false, error }`。`SidecarClient({ spawn, maxFrameBytes?, idleMs?, label?, shutdownRequest? })`：`start()` 拨号失败 → `disconnect`；`request(payload, { timeoutMs?, signal? })` 超时 → `timeout`（进程留着，驱动决定杀不杀）、信号 → `cancelled`；帧超过 `maxFrameBytes`（默认 64 MiB）或非 JSON → `protocol` 并断开；进程意外退出 → 所有挂起请求 `disconnect`；`kill(error)` 立即杀、`close(graceMs)` 先发 `shutdownRequest` 再杀。TypeScript 写的 sidecar 用 `serveSidecar(input, output, handle, { onShutdown })`。线上只有 JSON：int64 以十进制文本、bytes 以 base64。
@@ -553,15 +555,22 @@ import { errorSamples, lexicalSamples } from './<name>-samples.ts'
 const report = await runContractSuite(contribution, {
   connect: async (product) => makeSessionWithFakeClient(product.id),   // 返回一条已连接的 DriverSession
   knownFeatureIds: new Set(FEATURE_IDS),                                // 13 个 id（仓库内测试各自列一份；缺省 = manifest 声明的并集）
-  samples: {                                                            // 没给样本的能力只检查「存在」
+  // strict: true 为发布门禁：声明 supported 的能力没有对应样本直接失败；过渡期缺省 false 仅兼容旧 harness。
+  strict: true,
+  samples: {
     execute: { sql: 'SELECT 1' }, namespace: ['app'],
     describe: { namespace: ['app'], name: 't' }, ddl: { namespace: ['app'], name: 't' },
     routineSource: { namespace: ['app'], name: 'f', kind: 'function' }, search: { text: 't' }, explain: 'SELECT * FROM t',
     longRead: 'SELECT * FROM t ORDER BY id',                            // 行数 > 2：续取以 2 行一页取到耗尽
-    failingStatement: 'INSERT INTO t VALUES (1)',                       // 服务端拒绝的语句：观察 status().aborted / open
+    failingStatement: 'INSERT INTO t VALUES (1)',                       // 服务端拒绝的语句
+    failingStatementAborts: false,                                      // PG 为 true（aborted，COMMIT 回 ROLLBACK）；其余 false（仍 open，COMMIT）
+    cancel: { sql: 'SELECT <blocking function>', waitUntilRunning: async () => { await waitUntilServerShowsIt() } }, // 真在途后 cancel，必须拒绝为 cancelled
+    analyze: 'SELECT * FROM t',                                         // 真 EXPLAIN ANALYZE
+    warning: { sql: '<a statement that emits a notice/warning>' },       // 任一结果必须带非空 Diagnostic
+    kill: { sql: 'SELECT <blocking function>', targetId: async (_owner, peer) => serverSessionIdOf(peer) }, // 每种 limits.modes 用新 peer
     multiResult: { sql: 'CALL p(?, ?)', params: [...], paramModes: ['in', 'out'], resultSets: 2, outParams: ['p1'] },
     edit: { table: { namespace: ['app'], name: 't' }, columns: [...], rowIdentity: { columns: ['id'], kind: 'primary-key' },
-           operation: { kind: 'update', key: { id: { kind: 'int64', value: '7' } }, values: { name: { kind: 'text', value: 'x' } } } },
+           operation: { kind: 'insert', values: { name: { kind: 'text', value: 'x' } } } }, // limits.batchInsert=true 时必须 insert 形状
   },
   errorSamples, lexicalSamples,
 })
@@ -569,15 +578,16 @@ const report = await runContractSuite(contribution, {
 
 套件做什么：
 
-1. `validateManifest`（apiVersion 3、必需能力、limits 结构、正则合法）+ `load` 是函数。
+1. `validateManifest`（apiVersion 3、必需能力、严格 limits 结构、namespace 对应 `database/service` 字段、未知字段、正则与 marker 合法）+ `load` 是函数。
 2. `errorSamples`（`checkErrorSamples`）：对每条样本跑 `classifyError`，kind / 钉住的 `retryable` / `sqlState` / `details` 必须一致；**带服务端码却归 `unknown` 即失败**。样本用 `Object.assign(new Error(msg), { code, errcode, sqlState, … })` 伪造；仓库约定每包一张表、≥ 25 条（sqlite ≥ 12）。
 3. `lexicalSamples`（`checkLexicalSamples`）：对每个产品跑 `splitSqlBoundaries`，条数与文本必须完全一致；每包一张表、≥ 30 条难点样本（注释 / 字符串里的 `;`、块体、`$$`、`q'…'`、批终止符、只有注释、尾部无 `;`…）。
 4. 每个产品：`session.dialect.quoteIdentifier` 存在；probe 形状合法、不报未声明 id、不漏报已声明 id；`result.continue` 三方一致（声明可用 ⇒ 有 `continuation` facet；probe limits `nextResultSet: true` ⇒ 有 `next()`；probe limits `mode: 'offset'` ⇒ `dialect.paginateRead`）；`transaction.managed` 声明 ⇒ facet 有 `status()`。
-5. 逐能力（§4「合约套件」列）：声明可用 ⇒ 对应 facet 成员存在且 probe 不为 `unknown`；声明不可用 ⇒ probe 回 `unavailable`，若有成员则调用必须抛 `unsupported + featureId`；真跑的路径校验返回值（续取取到 `hasMore: false` 且每批非空；事务 begin → status 开 → 失败语句后仍 open 或 aborted → commit 标签 ∈ `COMMIT | ROLLBACK` → status 关）。
-6. `multiResult` 样本：`results[]` + `next()` 的结果集总数 = `resultSets`，`outParams` 的键集合 = 给定名字。`edit` 样本 + `buildBatch`：占位符数 = 列数 × 3。
-7. 全部问题汇总成一个 `ContractViolationError` 抛出；通过时返回每个产品的 `ProductContract`（`features[].exercised / probeState / facet`）。
+5. 逐能力（§4「合约套件」列）：声明可用 ⇒ 对应 facet 成员存在且 probe 不为 `unknown`；声明不可用 ⇒ probe 回 `unavailable`，若有成员则调用必须抛 `unsupported + featureId`。真跑的路径校验返回值：续取每个中间/最终 chunk 都合法并取到 `hasMore:false`；`describe` 结构；`EXPLAIN ANALYZE`；事务 begin → `status.state === 'open'` → 失败语句后按样本断言仍 open/aborted 或有明确结束 disposition、commit 精确返回对应标签且随后 status 为匹配的 ended disposition；`limits.savepoints:true` 必须能 savepoint→rollbackTo 并保持 `state: 'open'`；错误/词法样本与 warning/cancel/kill 样本也进入 `exercised`。
+6. `strict:true` 时缺样本直接是违规：`warning`、`cancel`、`describe`（catalog.browse supported）、`analyze`（planner.analyze supported）、`edit`、`longRead`（result.continue supported）、`multiResult`（nextResultSet true）、`kill`（session.kill supported）、`failingStatement`（transaction.managed supported）及其 `failingStatementAborts`，以及非空 `errorSamples`/`lexicalSamples`。无 warning 通道的产品必须显式写 `warning:false`（warnings 数组仍填 `[]`）。`cancel` 启动在途 execute 后调用 `session.cancel('user')`，必须拒绝为 `cancelled`；`kill` 对每种声明 mode 新建 peer，kill 后 peer 必须被中断（cancel→cancelled；terminate→disconnect/cancelled）。没有这些样本的旧 harness 可暂时不加 `strict`，但不得据此声称 §1.12 全量合规。
+7. `multiResult` 样本：`results[]` + `next(signal)` 的结果集总数 = `resultSets`，`outParams` 的键集合 = 给定名字。`edit` + `buildBatch`：`checkBatchPlan` 核对占位符出现次数、编号顺序、params 数量及行主序/表列序；缺 `buildBatch` 或计划非法直接报问题。
+8. 全部问题汇总成一个 `ContractViolationError` 抛出；通过时返回每个产品的 `ProductContract`（`features[].exercised / probeState / facet`）。
 
-`checkOutcome` `checkResultSet` `checkRowsChunk` `checkStatementInvariants`（`bytes.length` 与 base64 一致）是导出的单项校验器，驱动自己的测试里对真库返回值直接调用。
+`checkOutcome` 自动做完整递归不变量（含嵌套 array 与 `outParams` 的 `bytes.length`↔base64 解码长度）；`checkResultSet`/`checkRowsChunk`/`schema` 同样拒绝错包。`checkRowsChunk` 要求 `warnings` 必填；`sqlPlaceholderTokens`/`checkBatchPlan`/`checkBuildBatch` 供驱动自己的单测复用。
 
 其它建议：
 
@@ -616,6 +626,7 @@ dsh plugin --profile desktop add /absolute/path/to/stage/dsh-data-center-driver-
 - 测试时 `runContractSuite` 的 `knownFeatureIds` 要显式传 13 个 id（缺省只含你 manifest 声明的）。
 - `apiVersion` 必须与已安装核心一致（当前 3），`engines.dsh` 写清最低版本。
 - 再强调一次：DriverPack 是进程内可信代码，和 Host 同权限。
+- 通过设置页的「驱动包」从本地目录加载 `node-pack` 时，`package.json` 必须声明纯 JSON manifest：`dshDataCenter.manifest` 可以是内联对象或包内相对路径（也可用 `dshDataCenter.manifestFile`），入口由 `exports["."]` / `main` / `dshDataCenter.entry` 指向并导出 `contribution`，且 `contribution.manifest` 必须与静态 JSON 完全一致。Host 先只读 `inspectExternalDriver({ path })` 校验 manifest 并签发 60 秒一次性 ticket（绑定规范化路径与内容 SHA-256），确认后才 `loadExternalDriver({ path, ticket })` 复制到按摘要命名的快照并 import；检查后文件改动、ticket 重用或缺少静态 manifest 都会在 import 前被拒绝。
 
 ## 12. 接入检查清单
 
@@ -623,7 +634,7 @@ dsh plugin --profile desktop add /absolute/path/to/stage/dsh-data-center-driver-
 - [ ] `cordis.patch.yml` 含 `dc-driver-<name>` 行；`locale/zh.json` `en.json` 有 `meta`；`icon.svg`
 - [ ] `src/index.ts` 只做注册；`src/manifest.ts` 纯数据；`load()` 动态 import 运行时
 - [ ] manifest：`apiVersion: 3`；id 格式；`namespaces[0].key` 对应字段且该字段 `role` 为 `database / service`；`fields` / `secretSlots` 无重复 key；enum 有 options
-- [ ] `authoring.version: 2`：`extraStringQuotes` `escapeStringPrefixes` `lineCommentRequiresWhitespace` `executableComments` `blockOpeners` `lockingReadPatterns` `writingReadPatterns` `implicitCommitKeywords` 全部给出（空数组也要写）；`batchTerminator` 无则 `''`；`literals` 含 `timestampLiteral / timestamptzLiteral / intervalLiteral / jsonLiteral`
+- [ ] `authoring.version: 2`：`extraStringQuotes` `escapeStringPrefixes` `lineCommentRequiresWhitespace` `executableComments` `blockOpeners` `lockingReadPatterns` `writingReadPatterns` `implicitCommitKeywords` 全部给出（空数组也要写）；`batchTerminator` 无则 `''`；`literals` 含 `timestampLiteral / timestamptzLiteral / intervalLiteral / jsonLiteral`；注释空白按 marker 差异化的产品（MySQL）给 `lineCommentWhitespaceMarkers: ['--']`；会话可变转义经 `withSqlLexicalOverrides` 派生有效 profile
 - [ ] `statementCategories`：可能写的语句归对（PRAGMA、`SELECT … INTO`、`COPY` 不是 `read`）；锁读归 `read-lock` 或给 `lockingReadPatterns`；至少一条；`keywords` 大写
 - [ ] `features`：`query.execute` / `query.cancel` / `transaction.managed` 可用；`result.continue` 带 `limits.mode`；`transaction.managed` 带 `limits`（否则隔离 / 保存点 / 只读全视为不支持）；没实现的不写
 - [ ] `connect`：尊重 `signal` 与 `connectMs`，迟到连接自己关，秘密不进日志；TLS 语义按 libpq（`require` 不校验证书）
@@ -635,6 +646,7 @@ dsh plugin --profile desktop add /absolute/path/to/stage/dsh-data-center-driver-
 - [ ] `ColumnMetadata`：`precision / scale / length / unsigned` 按服务器声明；表列给 `defaultValue / comment`；结果列能追溯的给 `source`
 - [ ] 各 facet：游标能取到末尾；`next()` 只在 `nextResultSet` 时提供；`status()` 回服务器实况、aborted 事务 commit 回 `ROLLBACK` 标签；`objects({ kinds })` 过滤；`rowIdentity` 用 `deriveRowIdentity`；`RoutineInfo.signature`；计划树用 `planNormalizer`；`self: true`、`waitEvent / blockedBy`、`kill({ mode })`；编辑用 `buildSimpleEdit` / `buildBatchInsert`，`literal()` 对不可渲染值返回 `undefined`
 - [ ] 样本表：`test/drivers/<name>-samples.ts` 一张错误样本表（≥ 25）+ 一张词法样本表（≥ 30）；`runContractSuite` 通过；真库用例按环境变量门控
+- [ ] 合约发布门禁：`runContractSuite(..., { strict: true, samples: { warning, cancel, describe, analyze, edit(insert), longRead, multiResult, kill, failingStatement, failingStatementAborts }, errorSamples, lexicalSamples })`；缺样本就是失败
 - [ ] `npm run verify` 全绿（含 R1 / R3 架构检查）；`stage` → `dsh plugin add` → 重启后手测连接 / 查询 / 取消 / 续取 / 对象浏览
 
 ## 13. 常见坑
@@ -645,7 +657,7 @@ dsh plugin --profile desktop add /absolute/path/to/stage/dsh-data-center-driver-
 4. **Oracle thin 的 `callTimeout` 要等 PL/SQL 块返回**：普通 SQL 立刻被打断（ORA-01013 → `cancelled`），`DBMS_SESSION.SLEEP` 这类 PL/SQL 块要等块返回才看到中断；`callTimeout` 到期是 `NJS-123` → `timeout`（可重试）。对**空闲**连接 `break()` 会让下一条语句报 ORA-01013——只在有语句在途时才 break，break 后语句却正常结束的话先发 `SELECT 1 FROM dual` 吸收残留。
 5. **`json` 单元格 `JSON.parse` 再序列化**：`12345678901234567890` 经过 JS number 会被舍入，原文保真只有 `raw`。PostgreSQL 要把所有类型设成文本解析器，MySQL 用 `jsonStrings: true`，Oracle 接受服务器重新序列化后的文本但驱动自己不要再 parse。
 6. **LOB 截断切了多字节字符**：`maxCellBytes` 按 UTF-8 字节计，截断点落在字符中间会产生非法 UTF-8；按字符边界回退，整格不超限就不截。Oracle 的 CLOB 按 UCS-2 码元、SQLite runner 在协议层按字节停。
-7. **`literal()` 对不可渲染值抛错**：契约是 `string | undefined`；抛 `TypeError` 到了 Host 会变成内部错误。`opaque`、截断值、`array`、MySQL 没有的 NaN 都返回 `undefined`。
+7. **`literal()` 对不可渲染值抛错**：契约是 `string | undefined`；抛 `TypeError` 到了 Host 会变成内部错误。用 `literalOrUndefined(cell, renderer, column)` 收口：`opaque`、截断值（含嵌套 array 内）、非有限 number、renderer 抛错都返回 `undefined`；MySQL 没有的 NaN 不拼非法字面量。
 8. **产品名出现在核心代码里（R1）**：`mysql` `pg` `sqlite` `oracledb` `oceanbase` `sql server` 这些词在 `packages/data-center/src/host | shared | client` 里出现即架构检查失败（唯一例外：Client 的 `editor-dialects.ts` 按 id 注册 CodeMirror 方言）。产品词汇只能在自己的 DriverPack 里。
 9. **驱动 import 了核心或 Host 包（R3）**：只允许 `node:*`、包内相对路径（不含 `../../`）和 SDK 的 `wire / cells / runtime / contract / sql` 五个子路径；import `dsh-data-center`、另一个 `driver-*`、`@deepseek-ai/dsh-{storage,tools,typert,client,credentials,storage-domain}` 都直接失败，`package.json` 的 dependencies 同样检查。
 10. **`load()` 里建连接 / 模块顶层 import 数据库库**：包一被 dsh 加载就会执行，拖慢启动还可能报错。永远动态 import。
@@ -653,7 +665,7 @@ dsh plugin --profile desktop add /absolute/path/to/stage/dsh-data-center-driver-
 12. **把可能写的语句归 `read`**：`PRAGMA`、`SELECT … INTO`、`COPY`、带副作用函数的 `SELECT`、`FOR UPDATE` 会被 AI 的 `db_read` 和「执行计划」当只读放行。归 `maintain` / `read-lock` / `unknown`，或给 `lockingReadPatterns` / `writingReadPatterns`。
 13. **profile 漏了 v3 新增的必填数组**：`extraStringQuotes` `escapeStringPrefixes` `executableComments` `lockingReadPatterns` `writingReadPatterns` `implicitCommitKeywords` `blockOpeners` 都没有 `?`——没有就给 `[]`；`batchTerminator` 给 `''`。少了就是 zod 形状错误，注册失败。
 14. **`transaction.managed` 不写 limits**：`validateManifest` 放行（不写 = 无限制），但 Host 把 `isolations` 读成空、`savepoints` / `readOnlyBegin` 读成 false——隔离级别和只读 begin 的按钮全部消失。要支持就得写全三项。
-15. **`status()` 不反映服务器实况**：Host 每条语句后都调它；MySQL / Oracle 的 DDL 隐式提交、`SET autocommit = 1`、手写的 `BEGIN` 都要让 `open` 变化，否则视图宣称的事务和服务器不一致，commit 时才报错。
+15. **`status()` 不反映服务器实况**：Host 每条语句后都调它；MySQL / Oracle 的 DDL 隐式提交、`SET autocommit = 1`、手写的 `BEGIN / COMMIT / ROLLBACK`、失败后的死锁回滚都必须反映成准确的 `open` 或 `ended.disposition`。无法证明时只能报 `unknown`，不能沿用旧状态。
 16. **probe 漏报 / 多报**：漏报声明能力、多报未声明 id、声明可用却回 `unknown`，合约套件都会报。
 17. **忽略 `signal`**：核心的硬守卫到期会销毁会话并报超时；取消宽限内没落定也一样。驱动必须把信号接到数据库库的取消接口上。
 18. **取消后继续复用会话**：取消无法确认时（比如 `KILL` 没回执、killer 连接拨不上）要作废会话（后续抛 `disconnect`），否则下一条语句可能跑在上一条还没清干净的连接上。

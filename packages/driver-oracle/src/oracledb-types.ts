@@ -21,7 +21,8 @@ export interface OraLob {
   readonly length?: number
   /** `offset` is 1-based; `amount` in code points (CLOB / NCLOB) or bytes (BLOB); omitted = everything. */
   getData(offset?: number, amount?: number): Promise<string | Buffer>
-  close(): void
+  /** node-oracledb 6.10 returns a Promise; older/fake locators may close synchronously. */
+  close(): void | Promise<void>
 }
 
 export function isOraLob(value: unknown): value is OraLob {

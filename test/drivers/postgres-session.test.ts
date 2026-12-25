@@ -103,14 +103,19 @@ function fakeCursorFactory(client: FakeClient, log: string[] = []): PostgresCurs
 
 function makeSession(
   client: PostgresClientLike,
-  options: { pid?: number; access?: 'read-only' | 'read-write'; createCancelClient?: () => PostgresClientLike; createCursor?: PostgresCursorFactory; statementTimeoutMs?: number; closeTimeoutMs?: number } = {},
+  options: {
+    pid?: number; access?: 'read-only' | 'read-write'; createCancelClient?: () => PostgresClientLike; createLookupClient?: () => PostgresClientLike
+    createCursor?: PostgresCursorFactory; statementTimeoutMs?: number; closeTimeoutMs?: number; standardConformingStrings?: boolean
+  } = {},
 ): PostgresSession {
   return new PostgresSession({
     client, pid: options.pid ?? 42, access: options.access ?? 'read-write', defaultNamespace: ['public'],
     createCancelClient: options.createCancelClient ?? (() => { throw new Error('no cancel client expected') }),
+    ...(options.createLookupClient === undefined ? {} : { createLookupClient: options.createLookupClient }),
     createCursor: options.createCursor ?? (client instanceof FakeClient ? fakeCursorFactory(client) : undefined),
     ...(options.statementTimeoutMs === undefined ? {} : { statementTimeoutMs: options.statementTimeoutMs }),
     ...(options.closeTimeoutMs === undefined ? {} : { closeTimeoutMs: options.closeTimeoutMs }),
+    ...(options.standardConformingStrings === undefined ? {} : { standardConformingStrings: options.standardConformingStrings }),
   })
 }
 
@@ -163,8 +168,9 @@ test('postgres session execute: a plain SELECT runs once in a server-side portal
   assert.equal(more.hasMore, false)
   assert.deepEqual(more.rows[0], [{ kind: 'number', value: 3 }, { kind: 'int64', value: '9007199254740995' }])
   assert.deepEqual(more.warnings, [])
-  const exhausted = await session.continuation.fetch({ maxRows: 2, fetchSize: 2, signal: SIGNAL })
-  assert.deepEqual(exhausted, { rows: [], hasMore: false, warnings: [] })
+  await assert.rejects(() => session.continuation.fetch({ maxRows: 2, fetchSize: 2, signal: SIGNAL }),
+    (error: unknown) => (error as DriverError).kind === 'unsupported' && (error as DriverError).driverCode === 'DC_NO_ACTIVE_CURSOR',
+    'an exhausted cursor is not an empty result: the SDK guide requires unsupported')
   assert.equal(client.queries.length, 1)
   // The session exposes its dialect; PostgreSQL continues by cursor, never by re-querying with LIMIT/OFFSET.
   assert.equal(session.dialect.quoteIdentifier('a"b'), '"a""b"')
@@ -202,7 +208,7 @@ test('postgres session execute: WITH … SELECT and DML … RETURNING ride the s
   assert.equal(returning.rows.length, 1)
   assert.equal(returning.hasMore, true, 'hasMore is a data fact; the write itself completed on the server before the first row')
   assert.equal(returning.commandTag, 'INSERT')
-  assert.equal(returningSession.facets.transaction && (await returningSession.facets.transaction.status()).open, false)
+  assert.notEqual(returningSession.facets.transaction && (await returningSession.facets.transaction.status()).state, 'open')
   await returningSession.close()
   assert.equal(cursorPlan('INSERT INTO t VALUES (1), (2), (3) RETURNING id'), 'write')
 })
@@ -228,8 +234,31 @@ test('postgres session cursor: each fetch honours its own maxRows, look-ahead su
   assert.equal(rest.hasMore, false)
   assert.equal(client.queries.length, 1, 'all batches came from one execution of the portal')
   assert.deepEqual(log, ['read:4', 'read:1', 'read:4', 'close'])
-  assert.deepEqual(await session.continuation.fetch({ maxRows: 4, fetchSize: 4, signal: SIGNAL }), { rows: [], hasMore: false, warnings: [] }, 'an exhausted cursor fetches nothing')
+  await assert.rejects(() => session.continuation.fetch({ maxRows: 4, fetchSize: 4, signal: SIGNAL }),
+    (error: unknown) => (error as DriverError).driverCode === 'DC_NO_ACTIVE_CURSOR')
   await session.continuation.close()
+  await session.close()
+})
+
+test('postgres portal pages enforce maxBytes for the first page and every continuation', async () => {
+  const fields = [{ name: 'n', dataTypeID: 23 }]
+  const client = new FakeClient(() => result([[1], [2], [3], [4], [5]], fields, { command: 'SELECT' }))
+  const session = makeSession(client)
+  const first = await session.execute(executeRequest('SELECT n FROM t', { maxRows: 5, fetchSize: 5, maxBytes: 50 }))
+  const primary = first.results[0]!
+  assert.equal(primary.kind, 'rows')
+  if (primary.kind !== 'rows') return
+  assert.equal(primary.rows.length, 1)
+  assert.equal(primary.hasMore, true)
+  const values = [primary.rows[0]![0]]
+  let more: boolean = primary.hasMore
+  while (more) {
+    const page = await session.facets.continuation!.fetch({ maxRows: 5, fetchSize: 5, maxBytes: 50, signal: SIGNAL })
+    assert.ok(page.rows.length <= 1)
+    values.push(...page.rows.map((row) => row[0]))
+    more = page.hasMore
+  }
+  assert.equal(values.length, 5)
   await session.close()
 })
 
@@ -263,7 +292,8 @@ test('postgres session cursor: an exhausted or non-continuable read closes its p
   assert.equal(cut.rows.length, 2)
   assert.equal(cut.hasMore, true, 'hasMore is a data fact: the look-ahead row says the server has more even though the portal was not kept')
   assert.deepEqual(log, ['read:3', 'close'], 'a non-continuable read releases the portal immediately')
-  assert.deepEqual(await session.continuation.fetch({ maxRows: 2, fetchSize: 2, signal: SIGNAL }), { rows: [], hasMore: false, warnings: [] }, 'nothing is left to continue')
+  await assert.rejects(() => session.continuation.fetch({ maxRows: 2, fetchSize: 2, signal: SIGNAL }),
+    (error: unknown) => (error as DriverError).driverCode === 'DC_NO_ACTIVE_CURSOR', 'nothing is left to continue')
 
   log.length = 0
   await session.execute(executeRequest('SELECT id FROM t', { maxRows: 1 }))
@@ -311,7 +341,7 @@ test('postgres session: closing a portal is bounded by its own short deadline an
   assert.equal(closeCalls, closeCallsBefore + 1, 'the portal close was attempted once under the deadline')
   assert.equal(client.destroyed.length, 1, 'the socket is dropped when the close deadline passes')
   await assert.rejects(() => session.execute(executeRequest('SELECT 1')), (error: unknown) =>
-    (error as DriverError).kind === 'protocol' && (error as DriverError).driverCode === 'DC_SESSION_INVALIDATED')
+    (error as DriverError).kind === 'disconnect' && (error as DriverError).driverCode === 'DC_SESSION_INVALIDATED')
   await session.close()
   // A closed session forgets its cursor: continuation.close() is a no-op that never talks to the server.
   const closedClient = new FakeClient(() => result([[1], [2], [3]], [{ name: 'id', dataTypeID: 23 }]))
@@ -341,6 +371,7 @@ test('postgres session: server notices become the statement\'s warnings; notices
       client.emit('notice', { severity: 'NOTICE', code: '00000', message: 'in do' })
       return result([], [], { rowCount: null, command: 'DO' })
     }
+    if (config.text === 'SHOW standard_conforming_strings') return result([['on']], [{ name: 'standard_conforming_strings', dataTypeID: 25 }], { command: 'SHOW' })
     return result([[1]], [{ name: 'x', dataTypeID: 23 }])
   })
   const session = makeSession(client)
@@ -376,7 +407,9 @@ test('postgres session: server notices become the statement\'s warnings; notices
   paged.emit('notice', { severity: 'WARNING', code: '01000', message: 'while paging' })
   const chunk = await pagedSession.continuation.fetch({ maxRows: 2, fetchSize: 2, signal: SIGNAL })
   assert.deepEqual(chunk.warnings, [{ level: 'warning', message: 'while paging', code: '01000', sqlState: '01000' }])
-  assert.deepEqual((await pagedSession.continuation.fetch({ maxRows: 2, fetchSize: 2, signal: SIGNAL })).warnings, [])
+  assert.equal(chunk.hasMore, false)
+  await assert.rejects(() => pagedSession.continuation.fetch({ maxRows: 2, fetchSize: 2, signal: SIGNAL }),
+    (error: unknown) => (error as DriverError).driverCode === 'DC_NO_ACTIVE_CURSOR')
   await pagedSession.close()
   await session.close()
 })
@@ -611,34 +644,34 @@ test('postgres transactions: ReadyForQuery is authoritative; COMMIT of an aborte
   }) as FakeClient & { getTransactionStatus?: () => string }
   client.getTransactionStatus = () => status
   const session = makeSession(client)
-  assert.deepEqual(await session.transaction.status(), { open: false, aborted: false })
+  assert.deepEqual(await session.transaction.status(), { state: 'none' })
   await session.transaction.begin(SIGNAL)
-  assert.deepEqual(await session.transaction.status(), { open: true, aborted: false })
+  assert.deepEqual(await session.transaction.status(), { state: 'open', aborted: false })
   assert.equal(client.queries.at(-1)!.text, 'BEGIN')
   await assert.rejects(() => session.execute(executeRequest('SELECT bad FROM t', { params: [{ kind: 'int64', value: '1' }] })),
     (error: unknown) => (error as DriverError).kind === 'syntax' && (error as DriverError).sqlState === '42601' && (error as DriverError).details?.position === 1,
     'a server error leaves the session already classified')
   assert.equal(status, 'E')
-  assert.deepEqual(await session.transaction.status(), { open: true, aborted: true }, 'ReadyForQuery E means only ROLLBACK is accepted')
+  assert.deepEqual(await session.transaction.status(), { state: 'open', aborted: true }, 'ReadyForQuery E means only ROLLBACK is accepted')
   // Committing an aborted transaction is not an error on the server: it answers with the ROLLBACK tag.
   assert.deepEqual(await session.transaction.commit(SIGNAL), { commandTag: 'ROLLBACK' })
-  assert.deepEqual(await session.transaction.status(), { open: false, aborted: false })
+  assert.deepEqual(await session.transaction.status(), { state: 'ended', disposition: 'rolled-back' })
   await session.transaction.rollback(SIGNAL)
-  assert.deepEqual(await session.transaction.status(), { open: false, aborted: false })
+  assert.deepEqual(await session.transaction.status(), { state: 'ended', disposition: 'rolled-back' })
   await session.transaction.begin(SIGNAL)
   assert.deepEqual(await session.transaction.commit(SIGNAL), { commandTag: 'COMMIT' })
-  assert.deepEqual(await session.transaction.status(), { open: false, aborted: false })
+  assert.deepEqual(await session.transaction.status(), { state: 'ended', disposition: 'committed' })
   assert.equal(client.queries.at(-1)!.text, 'COMMIT')
 
   // begin() maps the requested isolation level and read-only mode onto PostgreSQL's transaction modes; status() echoes the level.
   await session.transaction.begin(SIGNAL, { isolation: 'serializable' })
   assert.equal(client.queries.at(-1)!.text, 'BEGIN ISOLATION LEVEL SERIALIZABLE')
-  assert.deepEqual(await session.transaction.status(), { open: true, aborted: false, isolation: 'serializable' })
+  assert.deepEqual(await session.transaction.status(), { state: 'open', aborted: false, isolation: 'serializable' })
   await session.transaction.begin(SIGNAL, { isolation: 'repeatable-read', readOnly: true })
   assert.equal(client.queries.at(-1)!.text, 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
   await session.transaction.begin(SIGNAL, { readOnly: true })
   assert.equal(client.queries.at(-1)!.text, 'BEGIN READ ONLY')
-  assert.deepEqual(await session.transaction.status(), { open: true, aborted: false }, 'without an isolation option the level is not reported')
+  assert.deepEqual(await session.transaction.status(), { state: 'open', aborted: false }, 'without an isolation option the level is not reported')
   const before = client.queries.length
   await assert.rejects(() => session.transaction.begin(SIGNAL, { isolation: 'read-uncommitted' }), (error: unknown) =>
     (error as DriverError).kind === 'unsupported' && (error as DriverError).featureId === 'transaction.managed' && (error as DriverError).driverCode === 'DC_ISOLATION_UNSUPPORTED')
@@ -650,10 +683,12 @@ test('postgres transactions: ReadyForQuery is authoritative; COMMIT of an aborte
   await session.transaction.savepoint!('sp1', SIGNAL)
   assert.equal(client.queries.at(-1)!.text, 'SAVEPOINT "sp1"')
   await assert.rejects(() => session.execute(executeRequest('SELECT bad FROM t')), (error: unknown) => (error as DriverError).kind === 'syntax')
-  assert.equal((await session.transaction.status()).aborted, true)
+  const abortedStatus = await session.transaction.status()
+  assert.equal(abortedStatus.state, 'open')
+  assert.equal(abortedStatus.state === 'open' ? abortedStatus.aborted : false, true)
   await session.transaction.rollbackTo!('sp1', SIGNAL)
   assert.equal(client.queries.at(-1)!.text, 'ROLLBACK TO SAVEPOINT "sp1"')
-  assert.deepEqual(await session.transaction.status(), { open: true, aborted: false })
+  assert.deepEqual(await session.transaction.status(), { state: 'open', aborted: false })
   assert.deepEqual(await session.transaction.commit(SIGNAL), { commandTag: 'COMMIT' })
   for (const bad of ['', '1sp', 'sp name', 'sp;drop', 'x'.repeat(65)]) {
     const queriesBefore = client.queries.length
@@ -686,22 +721,22 @@ test('postgres transactions: fallback flag tracks BEGIN/COMMIT/ROLLBACK and erro
   })
   const session = makeSession(client)
   await session.execute(executeRequest('BEGIN'))
-  assert.deepEqual(await session.transaction.status(), { open: true, aborted: false }, 'without protocol state nothing is known to be aborted')
+  assert.deepEqual(await session.transaction.status(), { state: 'open', aborted: false }, 'without protocol state nothing is known to be aborted')
   await assert.rejects(() => session.execute(executeRequest('SELECT bad FROM t', { params: [{ kind: 'int64', value: '1' }] })))
-  assert.equal((await session.transaction.status()).open, true)
+  assert.equal((await session.transaction.status()).state, 'open')
   await session.execute(executeRequest('ROLLBACK TO SAVEPOINT s'))
-  assert.equal((await session.transaction.status()).open, true)
+  assert.equal((await session.transaction.status()).state, 'open')
   await session.execute(executeRequest('ROLLBACK'))
-  assert.equal((await session.transaction.status()).open, false)
+  assert.deepEqual(await session.transaction.status(), { state: 'ended', disposition: 'rolled-back' })
   await session.execute(executeRequest('START TRANSACTION'))
-  assert.equal((await session.transaction.status()).open, true)
+  assert.equal((await session.transaction.status()).state, 'open')
   await session.execute(executeRequest('COMMIT'))
-  assert.equal((await session.transaction.status()).open, false)
+  assert.deepEqual(await session.transaction.status(), { state: 'ended', disposition: 'committed' })
   // The facet's own begin/commit/rollback drive the same flag.
   await session.transaction.begin(SIGNAL, { isolation: 'serializable' })
-  assert.deepEqual(await session.transaction.status(), { open: true, aborted: false, isolation: 'serializable' })
+  assert.deepEqual(await session.transaction.status(), { state: 'open', aborted: false, isolation: 'serializable' })
   await session.transaction.commit(SIGNAL)
-  assert.deepEqual(await session.transaction.status(), { open: false, aborted: false })
+  assert.deepEqual(await session.transaction.status(), { state: 'ended', disposition: 'committed' })
   await session.close()
 })
 
@@ -748,7 +783,7 @@ test('postgres cancel: second client matches the running statement by the md5 of
   await bad.cancel('user')
   assert.equal(badPrimary.queries.length, 0)
   // Not ours: nothing cancelled, the session stays usable (the pending statement keeps running on the fake).
-  assert.equal((await bad.transaction.status()).open, false)
+  assert.notEqual((await bad.transaction.status()).state, 'open')
   void badPending.catch(() => undefined)
   await bad.close()
 
@@ -810,7 +845,7 @@ test('postgres cancel: a statement that finished before the killer connected is 
   await cancelling
   assert.deepEqual(killer.cancels, [])
   // The session was not invalidated by the skipped cancel and still answers.
-  assert.equal((await session.transaction.status()).open, false)
+  assert.notEqual((await session.transaction.status()).state, 'open')
   void second.catch(() => undefined)
   await session.close()
 
@@ -820,7 +855,8 @@ test('postgres cancel: a statement that finished before the killer connected is 
   const refused = makeSession(refusedRunning, { createCancelClient: () => refusedKiller })
   const refusedPending = refused.execute(executeRequest('SELECT pg_sleep(1)'))
   await new Promise<void>((resolve) => setImmediate(resolve))
-  await refused.cancel('user')
+  await assert.rejects(() => refused.cancel('user'), (error: unknown) =>
+    (error as DriverError).kind === 'disconnect' && (error as DriverError).driverCode === 'DC_CANCEL_UNCONFIRMED')
   assert.deepEqual(refusedKiller.cancels, [{ pid: 42 }])
   await assert.rejects(() => refused.execute(executeRequest('SELECT 1')), (error: unknown) => (error as DriverError).driverCode === 'DC_SESSION_INVALIDATED')
   void refusedPending.catch(() => undefined)
@@ -890,7 +926,9 @@ test('postgres runtime connect: pg.Client config, PID query, read-only server se
   })
   assert.equal(clients[0]!.connectCalls, 1)
   assert.deepEqual(clients[0]!.queries.map((query) => query.text), [
-    'SELECT pg_backend_pid()', 'SET statement_timeout = 1000', 'SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY', 'SET search_path TO "public"',
+    'SELECT pg_backend_pid()', 'SET statement_timeout = 1000', 'SET standard_conforming_strings = on',
+    "SET DateStyle = 'ISO, MDY'", "SET IntervalStyle = 'postgres'",
+    'SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY', 'SET search_path TO "public"',
   ])
   assert.equal(clients[0]!.queries[0]!.rowMode, 'array')
   assert.equal(clients[0]!.queries[0]!.queryMode, 'extended')
@@ -907,7 +945,10 @@ test('postgres runtime connect: pg.Client config, PID query, read-only server se
   })
   const rw = await rwRuntime.connect(connectRequest({ access: 'read-write', namespace: [], options: { host: 'h', port: 6543, user: 'u', database: 'd', ssl: 'disabled' } }))
   assert.equal(configs.at(-1)!.ssl, false)
-  assert.deepEqual(rwClients[0]!.queries.map((query) => query.text), ['SELECT pg_backend_pid()', 'SET statement_timeout = 1000'])
+  assert.deepEqual(rwClients[0]!.queries.map((query) => query.text), [
+    'SELECT pg_backend_pid()', 'SET statement_timeout = 1000', 'SET standard_conforming_strings = on',
+    "SET DateStyle = 'ISO, MDY'", "SET IntervalStyle = 'postgres'",
+  ])
   await rw.close()
 
   // The target's schema becomes the session search_path, so unqualified names resolve where the tab says.
@@ -916,12 +957,18 @@ test('postgres runtime connect: pg.Client config, PID query, read-only server se
     createClient: () => { const client = new FakeClient((query) => query.text === 'SELECT pg_backend_pid()' ? result([[79]]) : emptyResult()); nsClients.push(client); return client },
   })
   const ns = await nsRuntime.connect(connectRequest({ access: 'read-write', namespace: ['app "quoted"'] }))
-  assert.deepEqual(nsClients[0]!.queries.map((query) => query.text), ['SELECT pg_backend_pid()', 'SET statement_timeout = 1000', 'SET search_path TO "app ""quoted"""'])
+  assert.deepEqual(nsClients[0]!.queries.map((query) => query.text), [
+    'SELECT pg_backend_pid()', 'SET statement_timeout = 1000', 'SET standard_conforming_strings = on',
+    "SET DateStyle = 'ISO, MDY'", "SET IntervalStyle = 'postgres'", 'SET search_path TO "app ""quoted"""',
+  ])
   await ns.close()
   const plainClients: FakeClient[] = []
   const plainRuntime = createPostgresProductRuntime({ createClient: () => { const client = new FakeClient((query) => query.text === 'SELECT pg_backend_pid()' ? result([[80]]) : emptyResult()); plainClients.push(client); return client } })
   const plain = await plainRuntime.connect(connectRequest({ access: 'read-write', namespace: [] }))
-  assert.deepEqual(plainClients[0]!.queries.map((query) => query.text), ['SELECT pg_backend_pid()', 'SET statement_timeout = 1000'], 'no namespace: the server default search_path applies')
+  assert.deepEqual(plainClients[0]!.queries.map((query) => query.text), [
+    'SELECT pg_backend_pid()', 'SET statement_timeout = 1000', 'SET standard_conforming_strings = on',
+    "SET DateStyle = 'ISO, MDY'", "SET IntervalStyle = 'postgres'",
+  ], 'no namespace: the server default search_path applies')
   await plain.close()
 
   // TLS modes: libpq's meaning. prefer and require encrypt without verifying; verify-full verifies chain and host name.
@@ -1031,12 +1078,17 @@ test('postgres runtime: the server-side statement timeout follows timeouts.state
   })
   const bounded = await runtime.connect(connectRequest({ access: 'read-write', namespace: [], timeouts: { connectMs: 1000, statementMs: 60_000 } }))
   try {
-    assert.deepEqual(clients[0]!.queries.map((query) => query.text), ['SELECT pg_backend_pid()', 'SET statement_timeout = 60000'])
+    assert.deepEqual(clients[0]!.queries.map((query) => query.text), [
+      'SELECT pg_backend_pid()', 'SET statement_timeout = 60000', 'SET standard_conforming_strings = on',
+      "SET DateStyle = 'ISO, MDY'", "SET IntervalStyle = 'postgres'",
+    ])
     assert.equal((await bounded.probe(SIGNAL)).facts.statementTimeout, 'server')
   } finally { await bounded.close() }
   const unbounded = await runtime.connect(connectRequest({ access: 'read-write', namespace: [], timeouts: { connectMs: 1000, statementMs: 0 } }))
   try {
-    assert.deepEqual(clients[1]!.queries.map((query) => query.text), ['SELECT pg_backend_pid()'], '0 disables the bound: the Host timer is the only one')
+    assert.deepEqual(clients[1]!.queries.map((query) => query.text), [
+      'SELECT pg_backend_pid()', 'SET standard_conforming_strings = on', "SET DateStyle = 'ISO, MDY'", "SET IntervalStyle = 'postgres'",
+    ], '0 disables the bound: the Host timer is the only one')
     assert.equal((await unbounded.probe(SIGNAL)).facts.statementTimeout, 'host')
   } finally { await unbounded.close() }
 
@@ -1074,6 +1126,8 @@ test('postgres runtime: option validation, defaults, connect timeout and pre-abo
   assert.deepEqual(valid, [])
   assert.deepEqual(parsePostgresOptions({ user: 'u', database: 'd' }).values, { host: 'localhost', port: 5432, user: 'u', database: 'd', ssl: 'prefer' })
   assert.equal(parsePostgresOptions({ user: 'u', database: 'd', ssl: 'require' }).values?.ssl, 'require')
+  assert.equal(parsePostgresOptions({ user: 'u', database: 'd', schema: ' app ' }).values?.schema, 'app')
+  assert.deepEqual(parsePostgresOptions({ user: 'u', database: 'd', schema: 5 }).issues.map((issue) => issue.path), ['schema'])
 
   const never = new FakeClient()
   never.connectGate = new Promise<void>(() => undefined)
@@ -1100,23 +1154,109 @@ test('postgres runtime: option validation, defaults, connect timeout and pre-abo
 test('driver contract suite: manifest, probe and facets agree for the postgres product, with both sample tables', async () => {
   const probeRow = ['17.2', '170002', 'PostgreSQL 17.2 on x86_64', 'on', 'off', 'off', 'appdb', 'public', 'f']
   const plan = [{ Plan: { 'Node Type': 'Seq Scan', 'Total Cost': 42.5, 'Plan Rows': 10, 'Actual Rows': 4, 'Actual Total Time': 0.25 }, 'Execution Time': 0.5 }]
-  const client = new FakeClient((query) => {
-    if (query.text.startsWith('SELECT current_setting')) return result([probeRow])
-    if (query.text.startsWith('EXPLAIN')) return result([[JSON.stringify(plan)]], [{ name: 'QUERY PLAN', dataTypeID: 114 }])
-    if (query.text.includes('pg_stat_activity') || query.text.includes('pg_namespace') || query.text.includes('SELECT hits.name') || query.text.includes('pg_proc') || query.text.includes('pg_type') || query.text.includes('pg_attribute')) return result([])
-    if (query.text.includes('pg_class c JOIN pg_namespace')) return result([[16384, 'r', 'people table', 'public', 'people']])
-    return emptyResult()
-  })
-  const session = makeSession(client)
+  const BLOCK_SQL = 'SELECT pg_sleep(30)'
+  const world = {
+    nextPid: 42,
+    running: new Map<number, { readonly sql: string; readonly reject: (error: unknown) => void }>(),
+    sessionIds: new WeakMap<object, number>(),
+    clients: [] as FakeClient[],
+  }
+  const cancelActive = (target: number, mode: 'cancel' | 'terminate'): boolean => {
+    const active = world.running.get(target)
+    if (active === undefined) return false
+    world.running.delete(target)
+    active.reject(Object.assign(new Error(mode === 'cancel' ? 'canceling statement due to user request' : 'terminating connection due to administrator command'),
+      { code: mode === 'cancel' ? '57014' : '57P01' }))
+    return true
+  }
+  const makeContractSession = (pid: number): PostgresSession => {
+    let tx: 'I' | 'T' | 'E' = 'I'
+    let client!: FakeClient
+    client = new FakeClient((query) => {
+      const text = query.text
+      if (text === 'BEGIN' || text.startsWith('BEGIN ')) { tx = 'T'; return result([], [], { command: 'BEGIN', rowCount: 0 }) }
+      if (text === 'COMMIT') {
+        const aborted = tx === 'E'
+        tx = 'I'
+        return result([], [], { command: aborted ? 'ROLLBACK' : 'COMMIT', rowCount: 0 })
+      }
+      if (text === 'ROLLBACK') { tx = 'I'; return result([], [], { command: 'ROLLBACK', rowCount: 0 }) }
+      if (text.startsWith('SAVEPOINT') || text.startsWith('ROLLBACK TO SAVEPOINT')) return emptyResult()
+      if (text === 'SELECT 1 / 0') {
+        if (tx === 'T') tx = 'E'
+        throw Object.assign(new Error('division by zero'), { code: '22012' })
+      }
+      if (text === BLOCK_SQL) return new Promise<PostgresQueryResult>((_, reject) => { world.running.set(pid, { sql: text, reject }) })
+      if (text === 'SELECT notice AS message') {
+        client.emit('notice', { severity: 'NOTICE', code: '00000', message: 'contract notice' })
+        return result([['ok']], [{ name: 'message', dataTypeID: 25 }])
+      }
+      if (text === 'SELECT pg_cancel_backend($1)' || text === 'SELECT pg_terminate_backend($1)') {
+        return result([[cancelActive(Number(query.values?.[0]), text.includes('pg_terminate_backend') ? 'terminate' : 'cancel')]])
+      }
+      if (text.includes('ORDER BY id')) return result([[1], [2], [3], [4], [5]], [{ name: 'id', dataTypeID: 23 }])
+      if (text.startsWith('SELECT current_setting')) return result([probeRow])
+      if (text.startsWith('EXPLAIN')) return result([[JSON.stringify(plan)]], [{ name: 'QUERY PLAN', dataTypeID: 114 }])
+      if (text.startsWith('SELECT c.oid, c.relkind, COALESCE')) return result([[16384, 'r', 'people table', 'public', 'people']])
+      if (text.includes('pg_stat_activity') || text.includes('pg_namespace') || text.includes('SELECT hits.name') || text.includes('pg_proc') || text.includes('pg_type') || text.includes('pg_attribute')) return result([])
+      if (text.includes('pg_class c JOIN pg_namespace')) return result([[16384, 'r', 'people table', 'public', 'people']])
+      return emptyResult()
+    })
+    Object.assign(client, { getTransactionStatus: () => tx })
+    world.clients.push(client)
+    const session = makeSession(client, {
+      pid,
+      createCancelClient: () => new FakeClient((query) => {
+        if (query.text.includes('pg_stat_activity')) {
+          const active = world.running.get(Number(query.values?.[0]))
+          return result(active === undefined ? [] : [[active.sql, null, active.sql.length, 1024]])
+        }
+        if (query.text === 'SELECT pg_cancel_backend($1)') return result([[cancelActive(Number(query.values?.[0]), 'cancel')]])
+        throw new Error(`unexpected PostgreSQL cancel statement: ${query.text}`)
+      }),
+    })
+    world.sessionIds.set(session, pid)
+    return session
+  }
+  const firstPid = world.nextPid
+  world.nextPid += 1
+  const session = makeContractSession(firstPid)
   const edit: EditBuildRequest = {
     table: { namespace: ['public'], name: 'people' },
     columns: [{ name: 'id', ordinal: 1, nativeType: 'int4', logicalType: 'integer', nullable: false, editable: true, generated: false, identity: false }],
     rowIdentity: { columns: ['id'], kind: 'primary-key' },
-    operation: { kind: 'update', key: { id: { kind: 'int64', value: '7' } }, values: { id: { kind: 'int64', value: '8' } } },
+    operation: { kind: 'insert', values: { id: { kind: 'int64', value: '7' } } },
   }
+  const waitForRunning = async (session: PostgresSession): Promise<void> => {
+    const id = world.sessionIds.get(session)
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if (id !== undefined && world.running.has(id)) return
+      await new Promise<void>((resolve) => setImmediate(resolve))
+    }
+    throw new Error('the blocking PostgreSQL contract statement never started')
+  }
+  let mainConnected = false
   const report = await runContractSuite(contribution, {
-    connect: async (product: ProductManifest) => { assert.equal(product.id, 'postgres'); return session },
-    samples: { execute: { sql: 'SELECT 1' }, namespace: ['public'], explain: 'SELECT * FROM t', edit },
+    strict: true,
+    connect: async (product: ProductManifest) => {
+      assert.equal(product.id, 'postgres')
+      if (!mainConnected) { mainConnected = true; return session }
+      const pid = world.nextPid
+      world.nextPid += 1
+      return makeContractSession(pid)
+    },
+    samples: {
+      execute: { sql: 'SELECT 1' }, namespace: ['public'], explain: 'SELECT * FROM t', analyze: 'SELECT * FROM t', edit,
+      describe: { namespace: ['public'], name: 'people' },
+      longRead: 'SELECT id FROM people ORDER BY id',
+      warning: { sql: 'SELECT notice AS message' },
+      cancel: { sql: BLOCK_SQL, waitUntilRunning: async (owner) => waitForRunning(owner as PostgresSession) },
+      kill: {
+        sql: BLOCK_SQL, targetId: (_owner, peer) => world.sessionIds.get(peer)!,
+        waitUntilRunning: async (_owner, peer) => waitForRunning(peer as PostgresSession),
+      },
+      failingStatement: 'SELECT 1 / 0', failingStatementAborts: true,
+    },
     errorSamples,
     lexicalSamples,
   })
@@ -1127,8 +1267,238 @@ test('driver contract suite: manifest, probe and facets agree for the postgres p
     assert.equal(feature.facet, 'present', feature.id)
     assert.equal(feature.probeState, 'supported', feature.id)
   }
-  for (const id of ['query.execute', 'transaction.managed', 'catalog.browse', 'catalog.routines', 'catalog.search', 'planner.estimated', 'session.list', 'data.edit']) {
+  for (const id of ['query.execute', 'query.cancel', 'result.continue', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.routines', 'catalog.search', 'planner.estimated', 'planner.analyze', 'session.list', 'session.kill', 'data.edit']) {
     assert.equal(report[0]!.features.find((feature) => feature.id === id)?.exercised, true, `${id} should be exercised`)
   }
-  assert.deepEqual(client.queries.filter((query) => query.text.startsWith('EXPLAIN')).map((query) => query.text), ['EXPLAIN (FORMAT JSON) SELECT * FROM t'])
+  assert.deepEqual(world.clients[0]!.queries.filter((query) => query.text.startsWith('EXPLAIN')).map((query) => query.text), [
+    'EXPLAIN (FORMAT JSON) SELECT * FROM t', 'EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM t',
+  ])
+})
+
+test('postgres session: maxCellBytes cuts text/bytes on the first page and on every fetch (UTF-8 boundaries; fetch override/inherit)', async () => {
+  const fields = [{ name: 't', dataTypeID: 25 }, { name: 'b', dataTypeID: 17 }]
+  const client = new FakeClient(() => result([
+    ['ééé', '\\x0102030405'],
+    ['abcd', '\\xff'],
+    ['abcd', '\\x010203'],
+  ], fields))
+  const session = makeSession(client)
+  const page = (await session.execute(executeRequest('SELECT t, b FROM t', { maxRows: 1, maxCellBytes: 3 }))).results[0] as Extract<ResultSet, { kind: 'rows' }>
+  assert.deepEqual(page.rows[0], [
+    { kind: 'text', value: 'é', truncated: true },
+    { kind: 'bytes', base64: 'AQID', length: 3, truncated: true },
+  ])
+  assert.equal(page.hasMore, true)
+  // A fetch can lower the limit; bytes length always matches the base64 payload.
+  const second = await session.continuation.fetch({ maxRows: 1, fetchSize: 1, maxCellBytes: 2, signal: SIGNAL })
+  assert.deepEqual(second.rows[0], [
+    { kind: 'text', value: 'ab', truncated: true },
+    { kind: 'bytes', base64: '/w==', length: 1 },
+  ])
+  // Without its own limit the fetch inherits the execute limit (3).
+  const third = await session.continuation.fetch({ maxRows: 1, fetchSize: 1, signal: SIGNAL })
+  assert.deepEqual(third.rows[0], [
+    { kind: 'text', value: 'abc', truncated: true },
+    { kind: 'bytes', base64: 'AQID', length: 3 },
+  ])
+  assert.equal(third.hasMore, false)
+  await session.close()
+})
+
+test('postgres session: an ordinary (non-portal) row result honours maxRows with an in-memory continuation', async () => {
+  const fields = [{ name: 'QUERY PLAN', dataTypeID: 25 }]
+  const client = new FakeClient(() => result([['a'], ['b'], ['c'], ['d'], ['e']], fields, { command: 'EXPLAIN', rowCount: 5 }))
+  const session = makeSession(client)
+  const first = (await session.execute(executeRequest('EXPLAIN SELECT 1', { maxRows: 2 }))).results[0] as Extract<ResultSet, { kind: 'rows' }>
+  assert.deepEqual(first.rows, [[{ kind: 'text', value: 'a' }], [{ kind: 'text', value: 'b' }]])
+  assert.equal(first.hasMore, true)
+  const chunk1 = await session.continuation.fetch({ maxRows: 2, fetchSize: 2, signal: SIGNAL })
+  assert.deepEqual(chunk1.rows, [[{ kind: 'text', value: 'c' }], [{ kind: 'text', value: 'd' }]])
+  assert.equal(chunk1.hasMore, true)
+  const chunk2 = await session.continuation.fetch({ maxRows: 2, fetchSize: 2, signal: SIGNAL })
+  assert.deepEqual(chunk2.rows, [[{ kind: 'text', value: 'e' }]])
+  assert.equal(chunk2.hasMore, false)
+  await assert.rejects(() => session.continuation.fetch({ maxRows: 2, fetchSize: 2, signal: SIGNAL }),
+    (error: unknown) => (error as DriverError).driverCode === 'DC_NO_ACTIVE_CURSOR')
+
+  const cut = (await session.execute(executeRequest('EXPLAIN SELECT 1', { maxRows: 2, continuable: false }))).results[0] as Extract<ResultSet, { kind: 'rows' }>
+  assert.equal(cut.rows.length, 2)
+  assert.equal(cut.hasMore, true, 'a non-continuable ordinary result still reports the data fact')
+  await assert.rejects(() => session.continuation.fetch({ maxRows: 2, fetchSize: 2, signal: SIGNAL }),
+    (error: unknown) => (error as DriverError).driverCode === 'DC_NO_ACTIVE_CURSOR', 'no portal was kept')
+  await session.close()
+})
+
+test('postgres session: an unprovable live lexical mode invalidates the session instead of retaining a stale GUC', async () => {
+  const client = new FakeClient((config) => {
+    if (config.text === 'SHOW standard_conforming_strings') return emptyResult()
+    return emptyResult()
+  })
+  const session = makeSession(client)
+  await assert.rejects(
+    () => session.execute(executeRequest('SET standard_conforming_strings = off')),
+    (error: unknown) => (error as DriverError).kind === 'protocol' && (error as DriverError).driverCode === 'DC_LEXICAL_CONTEXT_UNKNOWN',
+  )
+  await assert.rejects(
+    () => session.execute(executeRequest('SELECT 1')),
+    (error: unknown) => (error as DriverError).kind === 'disconnect' && (error as DriverError).driverCode === 'DC_SESSION_INVALIDATED',
+    'the safety gate must not reuse a connection whose live lexical rules are unknown',
+  )
+  await session.close()
+})
+
+test('postgres session: a suspended portal resolves user types and sources on the auxiliary lookup connection', async () => {
+  const lookups: PostgresQueryConfig[] = []
+  const lookupClient = new FakeClient((config) => {
+    lookups.push(config)
+    if (config.text.includes('FROM pg_type t')) return result([[16390, 'mood', 'e', 0, 0, 'app']])
+    if (config.text.includes('FROM pg_attribute a')) return result([[16384, 1, 'app', 'people', 'mood']])
+    throw new Error(`unexpected metadata query: ${config.text}`)
+  })
+  const fields = [
+    { name: 'id', dataTypeID: 23, tableID: 0, columnID: 0 },
+    { name: 'mood', dataTypeID: 16390, tableID: 16384, columnID: 1 },
+  ]
+  const client = new FakeClient((config) => {
+    if (config.text === 'SELECT id, mood FROM t') return result([[1, 'ok'], [2, 'sad'], [3, 'ok']], fields)
+    throw new Error(`unexpected main query: ${config.text}`)
+  })
+  const session = makeSession(client, { createLookupClient: () => lookupClient })
+  const page = (await session.execute(executeRequest('SELECT id, mood FROM t', { maxRows: 1 }))).results[0] as Extract<ResultSet, { kind: 'rows' }>
+  assert.equal(page.hasMore, true)
+  assert.deepEqual(page.columns.map((column) => [column.nativeType, column.logicalType]), [['int4', 'integer'], ['mood', 'text']])
+  assert.deepEqual(page.columns[1]!.source, { namespace: 'app', table: 'people', column: 'mood' })
+  assert.deepEqual(page.rows[0], [{ kind: 'number', value: 1 }, { kind: 'text', value: 'ok' }])
+  assert.equal(client.queries.length, 1, 'the main connection only ran the user statement')
+  assert.equal(lookupClient.connectCalls, 1)
+  const chunk = await session.continuation.fetch({ maxRows: 4, fetchSize: 4, signal: SIGNAL })
+  assert.deepEqual(chunk.rows, [
+    [{ kind: 'number', value: 2 }, { kind: 'text', value: 'sad' }],
+    [{ kind: 'number', value: 3 }, { kind: 'text', value: 'ok' }],
+  ])
+  assert.equal(chunk.hasMore, false)
+  await session.close()
+  assert.equal(lookupClient.endCalls, 1, 'the lookup connection is closed with the session')
+})
+
+test('postgres session: transaction control keeps notices buffered before it but drops only its own', async () => {
+  const client = new FakeClient((config) => {
+    if (config.text === 'BEGIN') {
+      client.emit('notice', { severity: 'WARNING', code: '25001', message: 'there is already a transaction in progress' })
+      return result([], [], { command: 'BEGIN' })
+    }
+    if (config.text === 'COMMIT') {
+      client.emit('notice', { severity: 'WARNING', code: '25P01', message: 'there is no transaction in progress' })
+      return result([], [], { command: 'COMMIT' })
+    }
+    if (config.text === 'ROLLBACK') return result([], [], { command: 'ROLLBACK' })
+    return result([[1]], [{ name: 'x', dataTypeID: 23 }])
+  })
+  const session = makeSession(client)
+  client.emit('notice', { severity: 'NOTICE', code: '00000', message: 'arrived while idle before begin' })
+  await session.transaction.begin(SIGNAL)
+  const page = (await session.execute(executeRequest('SELECT 1'))).results[0] as Extract<ResultSet, { kind: 'rows' }>
+  assert.deepEqual(page.warnings, [{ level: 'notice', message: 'arrived while idle before begin', code: '00000', sqlState: '00000' }])
+
+  client.emit('notice', { severity: 'NOTICE', code: '00000', message: 'pending before commit' })
+  await session.transaction.commit(SIGNAL)
+  const afterCommit = (await session.execute(executeRequest('SELECT 1'))).results[0] as Extract<ResultSet, { kind: 'rows' }>
+  assert.deepEqual(afterCommit.warnings, [{ level: 'notice', message: 'pending before commit', code: '00000', sqlState: '00000' }],
+    'COMMIT own warning is dropped, the notice that arrived before it is kept for the next user statement')
+  await session.close()
+})
+
+test('postgres transactions: SQL COMMIT/BEGIN clears the locally reported isolation instead of carrying it to the next transaction', async () => {
+  let status: 'I' | 'T' | 'E' = 'I'
+  const client = new FakeClient((config) => {
+    if (config.text.startsWith('BEGIN')) { status = 'T'; return result([], [], { command: 'BEGIN' }) }
+    if (config.text === 'COMMIT') { status = 'I'; return result([], [], { command: 'COMMIT' }) }
+    if (config.text === 'ROLLBACK') { status = 'I'; return result([], [], { command: 'ROLLBACK' }) }
+    return result([[1]], [{ name: 'x', dataTypeID: 23 }])
+  }) as FakeClient & { getTransactionStatus?: () => string }
+  client.getTransactionStatus = () => status
+  const session = makeSession(client)
+  await session.transaction.begin(SIGNAL, { isolation: 'serializable' })
+  const isolationStatus = await session.transaction.status()
+  assert.equal(isolationStatus.state, 'open')
+  assert.equal(isolationStatus.state === 'open' ? isolationStatus.isolation : undefined, 'serializable')
+  await session.execute(executeRequest('COMMIT'))
+  assert.deepEqual(await session.transaction.status(), { state: 'ended', disposition: 'committed' })
+  await session.execute(executeRequest('BEGIN'))
+  assert.deepEqual(await session.transaction.status(), { state: 'open', aborted: false }, 'the new default transaction must not inherit serializable')
+  await session.execute(executeRequest('ROLLBACK'))
+  await session.close()
+})
+
+test('postgres session: a synchronous cursor-creation failure restores the lifted statement_timeout', async () => {
+  const client = new FakeClient(() => emptyResult())
+  const session = makeSession(client, {
+    statementTimeoutMs: 1000,
+    createCursor: () => { throw new Error('cannot open a cursor') },
+  })
+  await assert.rejects(() => session.execute(executeRequest('SELECT 1')), (error: unknown) => (error as DriverError).kind === 'unknown')
+  assert.deepEqual(client.queries.map((query) => query.text), ['SET statement_timeout = 0', 'SET statement_timeout = 1000'])
+  await session.close()
+})
+
+test('postgres cancel: a complete shorter statement that is only a prefix of the target is not cancelled', () => {
+  assert.equal(cancelTargetMatches(['SELECT 1', statementMd5('SELECT 1'), '8', '1024'], 'SELECT 1 AND true'), false)
+  assert.equal(cancelTargetMatches(['SELECT pg_sleep(1)', statementMd5('SELECT pg_sleep(1)'), '17', '1024'], 'SELECT pg_sleep(1), 2'), false)
+  // The same prefix is accepted only when the server listing reports the track_activity_query_size byte cut.
+  assert.equal(cancelTargetMatches(['SELECT pg_sleep(1)', '0'.repeat(32), '1024', '1024'], 'SELECT pg_sleep(1), 2'), true)
+  assert.equal(cancelTargetMatches(['SELECT 1', statementMd5('SELECT 1'), '8', '1024'], 'SELECT 1'), true)
+  // statementMd5 mirrors the server's regexp_replace(query, '\s+', ' ', 'g') (no trim); whitespace equality has its own branch.
+  assert.notEqual(statementMd5(' SELECT 1 '), statementMd5('SELECT 1'))
+})
+
+test('postgres runtime: after a prefer plaintext fallback the kill connection also uses plaintext', async () => {
+  const target = 'SELECT pg_sleep(10)'
+  const created: { readonly ssl: unknown; readonly applicationName: string; readonly client: FakeClient }[] = []
+  const runtime = createPostgresProductRuntime({
+    createClient: (config) => {
+      const client = new FakeClient((query) => {
+        if (query.text === 'SELECT pg_backend_pid()') return result([[55]])
+        if (query.text === target) return new Promise<PostgresQueryResult>(() => undefined)
+        if (query.text.includes('pg_stat_activity')) {
+          return result([[target, statementMd5(target), String(Buffer.byteLength(target, 'utf8')), '1024']])
+        }
+        if (query.text.includes('pg_cancel_backend')) return result([['t']])
+        return emptyResult()
+      })
+      if (config.ssl !== false) client.connectError = new Error('The server does not support SSL connections')
+      created.push({ ssl: config.ssl, applicationName: config.application_name, client })
+      return client
+    },
+  })
+  const session = await runtime.connect(connectRequest({ access: 'read-write', namespace: [] }))
+  const pending = session.execute(executeRequest(target))
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  await session.cancel('user')
+  const kill = created.find((entry) => entry.applicationName === 'dsh-data-center-cancel')
+  assert.ok(kill !== undefined, 'a kill connection was dialled')
+  assert.equal(kill!.ssl, false, 'it must not retry TLS against the plaintext-only server the main connection fell back to')
+  assert.equal(created.filter((entry) => entry.applicationName === 'dsh-data-center').length, 2, 'TLS attempt + plaintext retry')
+  void pending.catch(() => undefined)
+  await session.close()
+})
+
+test('postgres session: a failed pg_attribute lookup is retried instead of caching an empty source forever', async () => {
+  const fields = [{ name: 'name', dataTypeID: 25, tableID: 16384, columnID: 1 }]
+  let attempts = 0
+  const client = new FakeClient((query) => {
+    if (query.text === 'SELECT name FROM t') return result([['ann']], fields)
+    if (query.text.includes('FROM pg_attribute a')) {
+      attempts += 1
+      if (attempts === 1) throw Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' })
+      return result([[16384, 1, 'app', 'people', 'name']])
+    }
+    return emptyResult()
+  })
+  const session = makeSession(client)
+  const first = (await session.execute(executeRequest('SELECT name FROM t'))).results[0] as Extract<ResultSet, { kind: 'rows' }>
+  assert.equal(first.columns[0]!.source, undefined)
+  const second = (await session.execute(executeRequest('SELECT name FROM t'))).results[0] as Extract<ResultSet, { kind: 'rows' }>
+  assert.deepEqual(second.columns[0]!.source, { namespace: 'app', table: 'people', column: 'name' })
+  assert.equal(attempts, 2, 'the failed lookup was not remembered as a successful "no columns" answer')
+  await session.close()
 })

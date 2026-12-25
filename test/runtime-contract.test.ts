@@ -259,7 +259,7 @@ test('audit: runs, tasks and credential changes reach the append-only log; every
     for (const raw of readFileSync(auditPath, 'utf8').trim().split('\n')) assert.equal(raw.includes('password'), false, 'no audit line carries a secret value')
 
     const audited = new Set<string>((ROUTES as readonly RouteSpec[]).filter((route) => route.audit !== undefined).map((route) => route.key))
-    const mustAudit: readonly ApiKey[] = ['saveConnection', 'deleteConnection', 'testConnection', 'importConnections', 'exportConnections', 'loadExternalDriver', 'unloadExternalDriver', 'killServerSession', 'savepointTransaction', 'rollbackToSavepoint', 'commitTransaction', 'rollbackTransaction', 'explain', 'applyEdit', 'updateAiPolicy', 'updateRuntimeLimits', 'bindSession', 'removeSessionBinding', 'startExport', 'cancelTask', 'deleteArtifact', 'downloadArtifact']
+    const mustAudit: readonly ApiKey[] = ['saveConnection', 'deleteConnection', 'testConnection', 'importConnections', 'exportConnections', 'inspectExternalDriver', 'loadExternalDriver', 'unloadExternalDriver', 'killServerSession', 'savepointTransaction', 'rollbackToSavepoint', 'commitTransaction', 'rollbackTransaction', 'explain', 'applyEdit', 'updateAiPolicy', 'updateRuntimeLimits', 'bindSession', 'removeSessionBinding', 'startExport', 'cancelTask', 'deleteArtifact', 'downloadArtifact']
     for (const key of mustAudit) {
       assert.equal(audited.has(key), true, `${key} must declare an audit action`)
     }

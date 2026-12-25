@@ -195,5 +195,28 @@ export function validateConnectionInput(input: ConnectionDraft, profile: MysqlPr
   if (password !== undefined && typeof password !== 'string') {
     issues.push({ path: 'password', message: 'Password must be a string when provided.' })
   }
+  // TLS material is read on connect; catch the common configuration mistakes at validate time
+  // with a field issue instead of letting a saved connection fail later as a protocol error.
+  if (tls !== 'disabled') {
+    const cert = typeof options.sslCert === 'string' ? options.sslCert.trim() : ''
+    const key = typeof options.sslKey === 'string' ? options.sslKey.trim() : ''
+    if (cert !== '' && key === '') issues.push({ path: 'sslKey', message: 'sslKey is required when sslCert is provided.' })
+    if (key !== '' && cert === '') issues.push({ path: 'sslCert', message: 'sslCert is required when sslKey is provided.' })
+    for (const field of ['sslCa', 'sslCert', 'sslKey'] as const) {
+      const path = typeof options[field] === 'string' ? options[field].trim() : ''
+      if (path === '') continue
+      let text: string
+      try { text = readFileSync(path, 'utf8') } catch (error) {
+        issues.push({ path: field, message: `Cannot read the TLS file "${path}": ${error instanceof Error ? error.message : String(error)}` })
+        continue
+      }
+      if (text.trim() === '') {
+        issues.push({ path: field, message: `The TLS file "${path}" is empty.` })
+        continue
+      }
+      const expected = field === 'sslKey' ? /-----BEGIN [A-Z ]*PRIVATE KEY-----/ : /-----BEGIN (?:TRUSTED )?CERTIFICATE-----/
+      if (!expected.test(text)) issues.push({ path: field, message: `The TLS file "${path}" does not look like PEM ${field === 'sslKey' ? 'private key' : 'certificate'} material.` })
+    }
+  }
   return issues
 }

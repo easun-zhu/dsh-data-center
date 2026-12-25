@@ -5,7 +5,7 @@
  * read after connecting (`createDialectRuntime`); `dialectRuntime` is the default (backslash) form.
  */
 import type { CellValue, ColumnMetadata, EditBuildRequest, EditPlan, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
-import { buildSimpleEdit, quoteIdentifier as quoteWith, type DialectRuntime, type EditDialectHooks } from '@dsh-data-center/driver-sdk/runtime'
+import { buildBatchInsert, buildSimpleEdit, quoteIdentifier as quoteWith, type DialectRuntime, type EditDialectHooks } from '@dsh-data-center/driver-sdk/runtime'
 import { bytesFromBase64Cell, cellToPlainJson } from '@dsh-data-center/driver-sdk/cells'
 import { paginateRead, stringEscapesFromSqlMode, type StringEscapes } from './sql.ts'
 
@@ -102,6 +102,12 @@ const defaultEditHooks: EditDialectHooks = editHooksFor('backslash')
 export function buildEditWith(escapes: StringEscapes): (request: EditBuildRequest) => EditPlan {
   const hooks = escapes === 'backslash' ? defaultEditHooks : editHooksFor(escapes)
   return (request: EditBuildRequest): EditPlan => buildSimpleEdit(request, hooks)
+}
+
+/** A batch of single-row inserts of the same shape as one parameterised multi-row VALUES statement. */
+export function buildBatchEditWith(escapes: StringEscapes): (requests: readonly EditBuildRequest[]) => EditPlan {
+  const hooks = escapes === 'backslash' ? defaultEditHooks : editHooksFor(escapes)
+  return (requests: readonly EditBuildRequest[]): EditPlan => buildBatchInsert(requests, hooks)
 }
 
 export const buildEdit = (request: EditBuildRequest): EditPlan => buildSimpleEdit(request, defaultEditHooks)

@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { assertReadOnlyAllowed, classifySql, lexicalSkeleton, policyDecision, splitSql } from '../packages/data-center/src/host/application/query-rules.ts'
+import { assertReadOnlyAllowed, classifySql, lexicalSkeleton, policyDecision, splitSql, sqlAuthoringForCapabilities } from '../packages/data-center/src/host/application/query-rules.ts'
+import { mysqlAuthoring } from '../packages/driver-mysql/src/manifest.ts'
+import { manifest as postgresManifest } from '../packages/driver-postgres/src/manifest.ts'
 
 // Build the profile without reaching into private manifest storage: read it from the contribution.
 const authoring = (await (async () => { const { createFakeDriver } = await import('./helpers/fake-driver.ts'); return createFakeDriver().contribution.manifest.products[0]!.authoring })())
@@ -383,4 +385,32 @@ test('MySQL routine headers and REPEAT expressions are split correctly; Oracle n
   assert.equal(nq[1]!.sql, 'SELECT 2 FROM dual')
   assert.equal(splitSql("SELECT NQ'[a;b]' FROM dual; SELECT 2 FROM dual", oracle).length, 2)
   assert.equal(classifySql(oracle, "SELECT nq'[FOR UPDATE]' AS x FROM dual").risk, 'read')
+})
+
+test('review regressions: host gates use effective sql_mode and executable-comment semantics', () => {
+  const facts = (stringEscapes: 'backslash' | 'standard' | 'unknown') => ({ readOnlyEnforcement: 'policy-only' as const, stringEscapes })
+  const standard = sqlAuthoringForCapabilities(mysqlAuthoring, facts('standard'))
+  const backslash = sqlAuthoringForCapabilities(mysqlAuthoring, facts('backslash'))
+  // Under NO_BACKSLASH_ESCAPES the quote after `a\` closes the literal, and the server runs INTO OUTFILE.
+  const writing = "SELECT 'a\\' INTO OUTFILE '/tmp/x' -- '"
+  assert.equal(classifySql(standard, writing).risk, 'write')
+  assert.equal(classifySql(backslash, writing).risk, 'read', 'under backslash escapes the marker stays inside the literal')
+  assert.throws(() => sqlAuthoringForCapabilities(mysqlAuthoring, facts('unknown')), /escaping mode could not be determined/)
+
+  const commentDml = 'WITH x AS (SELECT 1) /*!80000 UPDATE t SET a=1 */'
+  assert.equal(classifySql(mysqlAuthoring, commentDml).category, 'update')
+  assert.equal(classifySql(mysqlAuthoring, commentDml).risk, 'write')
+  assert.equal(classifySql(mysqlAuthoring, '/*!50000 DROP TABLE victim */').risk, 'danger')
+  assert.equal(classifySql(mysqlAuthoring, '/*! FOR UPDATE */ SELECT 1').risk, 'write')
+
+  const pg = postgresManifest.products[0]!.authoring
+  for (const sql of [
+    'SELECT * FROM t FOR UPDATE', 'SELECT * FROM t FOR NO KEY UPDATE',
+    'SELECT * FROM t FOR SHARE', 'SELECT * FROM t FOR KEY SHARE',
+  ]) assert.equal(classifySql(pg, sql).risk, 'write', sql)
+  const escapeString = splitSql("SELECT e'a\\'; DROP TABLE victim; --'; SELECT 2", pg)
+  assert.equal(escapeString.length, 2)
+  assert.match(escapeString[0]!.sql, /DROP TABLE victim/)
+  assert.equal(escapeString[0]!.risk, 'read', 'the DROP text is inside the lower-case E string, not a second statement')
+  assert.equal(escapeString[1]!.sql, 'SELECT 2')
 })

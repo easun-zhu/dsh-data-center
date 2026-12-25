@@ -117,11 +117,11 @@ test('RuntimeConfigService.update refuses an invalid patch before touching the p
 test('the export settings are validated by kind and length, travel through the same patch, and show under settings (not limits)', async () => {
   const profile = fakeProfile()
   const before = profile.service.view()
-  assert.deepEqual(before.settings, { 'exports.csvFormulaGuard': true, 'exports.csvNullText': '' }, 'the deployment defaults: guard on, empty NULL text')
+  assert.deepEqual(before.settings, { values: { 'exports.csvFormulaGuard': true, 'exports.csvNullText': '' }, source: 'config' }, 'the deployment defaults: guard on, empty NULL text')
   assert.equal(before.limits['exports.csvFormulaGuard'], undefined, 'a switch is not a numeric limit and never reaches the numeric table')
   assert.equal(before.ranges['exports.csvFormulaGuard'], undefined)
   const after = await profile.service.update({ 'exports.csvFormulaGuard': false, 'exports.csvNullText': 'NULL', 'query.statementTimeoutMs': 90_000 })
-  assert.deepEqual(after.settings, { 'exports.csvFormulaGuard': false, 'exports.csvNullText': 'NULL' })
+  assert.deepEqual(after.settings.values, { 'exports.csvFormulaGuard': false, 'exports.csvNullText': 'NULL' })
   assert.equal(after.limits['query.statementTimeoutMs'], 90_000, 'numeric limits and settings share one patch')
   const exports = (profile.row.runtime as Record<string, Record<string, unknown>>).exports
   assert.deepEqual(exports, { csvFormulaGuard: false, csvNullText: 'NULL' }, 'the profile stores the plain nested values')
@@ -131,9 +131,9 @@ test('the export settings are validated by kind and length, travel through the s
   await assert.rejects(() => profile.service.update({ 'exports.csvNullText': 1 as never }), /Runtime setting "exports.csvNullText" must be a string, got 1/)
   await assert.rejects(() => profile.service.update({ 'exports.csvNullText': 'x'.repeat(33) }), /must be at most 32 characters, got 33/)
   assert.throws(() => patchRuntimeLimits(DEFAULT_RUNTIME_CONFIG, { 'query.statementTimeoutMs': true as never }), /must be an integer, got true/)
-  assert.equal(profile.service.view().settings?.['exports.csvNullText'], 'NULL', 'a refused patch leaves the effective settings unchanged')
+  assert.equal(profile.service.view().settings.values['exports.csvNullText'], 'NULL', 'a refused patch leaves the effective settings unchanged')
 
   const reset = await profile.service.update({ 'exports.csvFormulaGuard': true, 'exports.csvNullText': '', 'query.statementTimeoutMs': 60_000 })
   assert.equal('runtime' in profile.row, false, 'every limit and setting at its default drops the runtime override')
-  assert.deepEqual(reset.settings, { 'exports.csvFormulaGuard': true, 'exports.csvNullText': '' })
+  assert.deepEqual(reset.settings.values, { 'exports.csvFormulaGuard': true, 'exports.csvNullText': '' })
 })

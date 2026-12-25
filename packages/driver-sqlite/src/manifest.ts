@@ -95,8 +95,9 @@ export const authoring: SqlAuthoringProfile = Object.freeze({
   batchTerminator: '',
   // `CREATE TRIGGER … BEGIN … END` bodies carry `;` between their statements.
   routineObjectKeywords: ['TRIGGER'],
-  // Trigger bodies nest `BEGIN … END`; `CASE … END` closes its own level inside them.
-  blockOpeners: ['BEGIN', 'CASE', 'LOOP', 'IF', 'REPEAT'],
+  // SQLite has no PL/SQL-style IF/LOOP/REPEAT blocks. Only a trigger body and a CASE expression
+  // nest; treating plain identifiers with those names as block openers swallowed following SQL.
+  blockOpeners: ['BEGIN', 'CASE'],
   statementCategories,
   // SQLite has no locking read, no read statement that writes, and no statement that implicitly
   // commits: DDL is transactional.
@@ -122,15 +123,16 @@ export const featureDeclarations: Readonly<Record<string, DeclaredFeature>> = Ob
   'query.cancel': Object.freeze({ available: true, limits: Object.freeze({ mode: 'destroy-session' }) }),
   'result.continue': Object.freeze({ available: true, limits: Object.freeze({ mode: 'cursor' }) }),
   // SQLite is serializable by nature (one writer at a time, file locking): that is the only level
-  // `begin({ isolation })` accepts. The runner issues `BEGIN` / `BEGIN IMMEDIATE`; there is no
-  // savepoint facet and SQLite has no read-only transaction.
+  // `begin({ isolation })` accepts. The runner issues `BEGIN` / `BEGIN IMMEDIATE`; SQLite's native
+  // SAVEPOINT / ROLLBACK TO / RELEASE are exposed by the transaction facet. There is no read-only
+  // transaction option.
   'transaction.managed': Object.freeze({
-    available: true, limits: Object.freeze({ isolations: ['serializable'], savepoints: false, readOnlyBegin: false }),
+    available: true, limits: Object.freeze({ isolations: ['serializable'], savepoints: true, readOnlyBegin: false }),
   }),
   'catalog.browse': Object.freeze({ available: true }),
   'catalog.ddl': Object.freeze({ available: true }),
   'catalog.search': Object.freeze({ available: true }),
-  'data.edit': Object.freeze({ available: true }),
+  'data.edit': Object.freeze({ available: true, limits: Object.freeze({ batchInsert: true, rowidAliases: ['rowid', '_rowid_', 'oid'] }) }),
 })
 
 export const productManifest: ProductManifest = {
@@ -141,7 +143,9 @@ export const productManifest: ProductManifest = {
     zh: '嵌入式关系数据库；每个连接打开一个 SQLite 数据库文件，或一个仅当前会话可见的内存数据库。',
     en: 'Embedded relational database: each connection opens one SQLite file or a session-local in-memory database.',
   },
-  namespaces: [{ key: 'database', label: { zh: '数据库', en: 'Database' } }],
+  // SQLite has no connection field selecting a namespace: the file is the connection and the
+  // available databases (`main`, `temp`, ATTACH aliases) come from `pragma_database_list`.
+  namespaces: [],
   fields: [
     {
       key: 'path',

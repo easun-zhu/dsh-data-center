@@ -3,6 +3,7 @@ import type {
   IsolationLevel, PlannerFacet, ProbeResult, ResultSet, RowsChunk, SessionAdminFacet, StatementOutcome, TransactionBeginOptions,
   TransactionFacet, TransactionStatus,
 } from '@dsh-data-center/driver-sdk/runtime'
+import { rowBytes } from '@dsh-data-center/driver-sdk/cells'
 import { deriveFeatureStates, leadingKeyword, leadingStatement, transactionEffect } from '@dsh-data-center/driver-sdk/runtime'
 import type { CellValue, ColumnMetadata, Diagnostic, FeatureState } from '@dsh-data-center/driver-sdk/wire'
 import type { OraConnection, OraLob, OraMetaData, OraResultSet } from './oracledb-types.ts'
@@ -75,7 +76,10 @@ export function firstSqlKeyword(sql: string): string | undefined {
 const TRANSACTION_RULES = {
   keyword: firstSqlKeyword,
   statement: (sql: string): string => leadingStatement(sql, ORACLE_TRIVIA, { skipParentheses: true }),
-  implicitCommit: (keyword: string): boolean => IMPLICIT_COMMIT.has(keyword),
+  // ALTER SESSION is session control, not DDL: Oracle explicitly documents that it does not
+  // implicitly commit the current transaction. Other ALTER forms (TABLE, USER, …) are DDL.
+  implicitCommit: (keyword: string, statement: string): boolean => IMPLICIT_COMMIT.has(keyword)
+    && !(keyword === 'ALTER' && /^ALTER\s+SESSION\b/i.test(statement)),
   extra: (keyword: string) => (keyword === 'BEGIN' ? 'unchanged' as const : undefined),
 }
 
@@ -98,6 +102,7 @@ function nonNegativeInt(value: number): number {
 export class OracleSession implements DriverSession {
   /** Session-bound dialect; Oracle's literal escaping is static, so every session shares one runtime. */
   readonly dialect: DialectRuntime = oracleDialect
+  readonly authoring = oracleAuthoring
   readonly continuation: ContinuationFacet
   readonly transaction: TransactionFacet
   readonly catalog: CatalogFacet
@@ -117,13 +122,13 @@ export class OracleSession implements DriverSession {
   #breaks = 0
   #managed = false
   #txActive = false
+  #endedDisposition: Extract<TransactionStatus, { state: 'ended' }>['disposition'] | undefined
   #isolation: IsolationLevel | undefined
   #cancelPromise: Promise<void> | undefined
   #closePromise: Promise<void> | undefined
   #resultSet: OraResultSet | undefined
   #cursorColumns: readonly ColumnMetadata[] = []
-  #pendingRawRow: unknown[] | undefined
-  #pendingTruncated: readonly boolean[] = []
+  #pendingRows: Array<{ readonly raw: unknown[]; readonly truncated: readonly boolean[] }> = []
   #cursorMaxCellBytes: number | undefined
   /** The native failure of the last aborted wait, so `#tracked` can tell a consumed break (ORA-01013) from a stray one. */
   #nativeFailure: unknown
@@ -151,10 +156,20 @@ export class OracleSession implements DriverSession {
       rollback: (signal) => this.#endTransaction('rollback', signal),
       savepoint: (name, signal) => this.#savepoint('SAVEPOINT', name, signal),
       rollbackTo: (name, signal) => this.#savepoint('ROLLBACK TO SAVEPOINT', name, signal),
-      // Oracle never enters an aborted state: a failed statement leaves the transaction usable.
-      status: async (): Promise<TransactionStatus> => ({
-        open: this.#txActive, aborted: false, ...(this.#txActive && this.#isolation !== undefined ? { isolation: this.#isolation } : {}),
-      }),
+      // Oracle has no transaction-aborted block state. A failed statement normally leaves the
+      // transaction usable; DDL or a fatal failure can end it, and the sync paths record a proved
+      // disposition instead of collapsing every closed transaction into an implicit commit.
+      status: async (): Promise<TransactionStatus> => {
+        if (this.#txActive) {
+          return {
+            state: 'open', aborted: false,
+            ...(this.#isolation === undefined ? {} : { isolation: this.#isolation }),
+            ...(this.#env.readOnly ? { readOnly: true } : {}),
+          }
+        }
+        if (this.#endedDisposition !== undefined) return { state: 'ended', disposition: this.#endedDisposition }
+        return { state: 'none' }
+      },
     }
     this.facets = {
       continuation: this.continuation, transaction: this.transaction, catalog: this.catalog,
@@ -207,7 +222,7 @@ export class OracleSession implements DriverSession {
     } catch (error) {
       if (signal?.aborted) {
         this.#nativeFailure = error
-        this.#syncAfterError()
+        this.#syncAfterError(error)
         throw cancelledFault()
       }
       throw error
@@ -223,21 +238,32 @@ export class OracleSession implements DriverSession {
    * `break()` makes Oracle fail the *next* statement with ORA-01013).
    */
   async #tracked<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) throw cancelledFault()
     this.#inFlight += 1
     this.#cancelPromise = undefined
     const breaksBefore = this.#breaks
     this.#nativeFailure = undefined
     try {
       const value = await this.#awaitWork(work(), signal)
+      // A break() call is asynchronous. The statement can finish normally before that call
+      // resolves; wait for it so the late break is visible to #absorbIfStray (otherwise it would
+      // remain queued on the connection and abort the next, unrelated statement).
+      await this.#waitForCancelCall()
       await this.#absorbIfStray(breaksBefore, undefined)
       return value
     } catch (error) {
+      await this.#waitForCancelCall()
       await this.#absorbIfStray(breaksBefore, error)
       throw error
     } finally {
       this.#inFlight -= 1
       this.#cancelPromise = undefined
     }
+  }
+
+  async #waitForCancelCall(): Promise<void> {
+    const pending = this.#cancelPromise
+    if (pending !== undefined) await pending.catch(() => undefined)
   }
 
   /**
@@ -264,28 +290,70 @@ export class OracleSession implements DriverSession {
   /* Transaction mirror                                                         */
   /* -------------------------------------------------------------------------- */
 
-  #transactionEnded(): void {
+  #transactionEnded(disposition?: Extract<TransactionStatus, { state: 'ended' }>['disposition']): void {
     this.#txActive = false
     this.#isolation = undefined
+    if (disposition !== undefined) this.#endedDisposition = disposition
   }
 
   #syncAfterStatement(sql: string): void {
     const effect = transactionEffect(sql, TRANSACTION_RULES)
-    if (effect === 'end') { this.#transactionEnded(); return }
     const keyword = firstSqlKeyword(sql)
     const statement = leadingStatement(sql, ORACLE_TRIVIA, { skipParentheses: true })
     if (SET_TRANSACTION.test(statement)) this.#isolation = isolationOfSetTransaction(statement)
-    if (effect === 'begin' || DML.has(keyword ?? '') || SET_TRANSACTION.test(statement) || keyword === 'SAVEPOINT') this.#txActive = true
-    // The server flag is the truth (it also sees a DDL's implicit commit and a transaction the
-    // server rolled back after a deadlock); without one the local rules above stand.
+    // The server flag is the truth. It sees DDL's implicit commit, ALTER SESSION (which does NOT
+    // commit), explicit COMMIT/ROLLBACK, and transactions the server rolled back after a deadlock.
     const serverFlag = this.#conn.transactionInProgress
-    if (typeof serverFlag === 'boolean') this.#txActive = serverFlag
+    const wasActive = this.#txActive
+    if (typeof serverFlag === 'boolean') {
+      this.#txActive = serverFlag
+      if (serverFlag) {
+        this.#endedDisposition = undefined
+      } else if (wasActive || this.#managed) {
+        this.#isolation = undefined
+        const lower = (keyword ?? '').toUpperCase()
+        const disposition: Extract<TransactionStatus, { state: 'ended' }>['disposition'] =
+          lower === 'COMMIT' ? 'committed'
+            : lower === 'ROLLBACK' ? 'rolled-back'
+              : effect === 'end' ? 'implicit-commit'
+                : 'unknown'
+        this.#transactionEnded(disposition)
+        this.#managed = false
+      }
+      return
+    }
+    // Legacy/fake connections without the flag: lexical rules are only a fallback.
+    if (effect === 'end') {
+      const lower = (keyword ?? '').toUpperCase()
+      this.#transactionEnded(lower === 'COMMIT' ? 'committed' : lower === 'ROLLBACK' ? 'rolled-back' : 'implicit-commit')
+      this.#managed = false
+      return
+    }
+    if (effect === 'begin' || DML.has(keyword ?? '') || SET_TRANSACTION.test(statement) || keyword === 'SAVEPOINT') {
+      this.#txActive = true
+      this.#endedDisposition = undefined
+    }
   }
 
-  #syncAfterError(): void {
+  #syncAfterError(error?: unknown): void {
+    const wasActive = this.#txActive
     const serverFlag = this.#conn.transactionInProgress
     if (typeof serverFlag === 'boolean') this.#txActive = serverFlag
-    if (!this.#txActive) this.#isolation = undefined
+    if (this.#txActive) {
+      this.#endedDisposition = undefined
+    } else if (wasActive || this.#managed) {
+      this.#isolation = undefined
+      const classified = error === undefined ? undefined : classifyOracleError(error)
+      const number = error === undefined ? undefined : oraNumber(error)
+      // A deadlock is an explicit whole-transaction rollback. Disconnect/protocol failure cannot
+      // distinguish commit from rollback and must make the Host lose the transaction.
+      this.#endedDisposition = number === 60
+        ? 'error-rollback'
+        : classified?.kind === 'disconnect' || classified?.kind === 'protocol' || error === undefined
+          ? 'unknown'
+          : 'error-rollback'
+      if (this.#managed) this.#managed = false
+    }
   }
 
   /* -------------------------------------------------------------------------- */
@@ -309,7 +377,7 @@ export class OracleSession implements DriverSession {
       return await this.#rawQuery(sql, binds, signal, maxRows)
     } catch (error) {
       this.#markBrokenIfFatal(error)
-      this.#syncAfterError()
+      this.#syncAfterError(error)
       throw error
     }
   }
@@ -319,32 +387,44 @@ export class OracleSession implements DriverSession {
    * the codec sees plain strings / buffers. Returns the rows with the locators replaced and, per
    * cell, whether it was cut.
    */
-  async #materializeLobs(rows: readonly unknown[][], maxCellBytes: number | undefined): Promise<{ rows: unknown[][]; truncated: boolean[][] }> {
+  async #materializeLobs(rows: readonly unknown[][], maxCellBytes: number | undefined, signal?: AbortSignal): Promise<{ rows: unknown[][]; truncated: boolean[][] }> {
     let any = false
     for (const row of rows) for (const cell of row) if (isOraLob(cell)) { any = true; break }
     if (!any) return { rows: rows.map((row) => [...row]), truncated: rows.map(() => []) }
-    const out: unknown[][] = []
-    const truncated: boolean[][] = []
-    for (const row of rows) {
-      const cells: unknown[] = []
-      const flags: boolean[] = []
-      for (const cell of row) {
-        if (!isOraLob(cell)) { cells.push(cell); flags.push(false); continue }
-        const read = await this.#readLob(cell, maxCellBytes)
-        cells.push(read.value)
-        flags.push(read.truncated)
+    try {
+      const out: unknown[][] = []
+      const truncated: boolean[][] = []
+      for (const row of rows) {
+        const cells: unknown[] = []
+        const flags: boolean[] = []
+        for (const cell of row) {
+          if (signal?.aborted) throw cancelledFault()
+          if (!isOraLob(cell)) { cells.push(cell); flags.push(false); continue }
+          const read = await this.#readLob(cell, maxCellBytes)
+          cells.push(read.value)
+          flags.push(read.truncated)
+        }
+        out.push(cells)
+        truncated.push(flags)
       }
-      out.push(cells)
-      truncated.push(flags)
+      return { rows: out, truncated }
+    } catch (error) {
+      // The current locator is closed by #readLob's finally; close every later locator of the page
+      // as well (close is idempotent) before propagating the original read/abort failure.
+      await this.#closeLobs(rows)
+      throw error
     }
-    return { rows: out, truncated }
   }
 
   async #readLob(lob: OraLob, limit: number | undefined): Promise<{ value: string | Buffer; truncated: boolean }> {
     const length = typeof lob.length === 'number' ? lob.length : undefined
     const over = limit !== undefined && length !== undefined && length > limit
-    const data = over ? await lob.getData(1, limit!) : await lob.getData()
-    try { lob.close() } catch { /* the locator is released with the statement anyway */ }
+    let data: string | Buffer
+    try {
+      data = over ? await lob.getData(1, limit!) : await lob.getData()
+    } finally {
+      await this.#closeLocator(lob)
+    }
     if (typeof data === 'string') {
       if (limit !== undefined && Buffer.byteLength(data, 'utf8') > limit) return { value: cutText(data, limit).value, truncated: true }
       return { value: data, truncated: over }
@@ -353,21 +433,73 @@ export class OracleSession implements DriverSession {
     return { value: data, truncated: over }
   }
 
+  async #closeLocator(lob: OraLob): Promise<void> {
+    try { await lob.close() } catch { /* locator release is best effort; statement/connection close is the backstop */ }
+  }
+
+  async #closeLobs(rows: readonly unknown[][]): Promise<void> {
+    for (const row of rows) for (const cell of row) if (isOraLob(cell)) await this.#closeLocator(cell)
+  }
+
   #decodeRow(raw: readonly unknown[], columns: readonly ColumnMetadata[], limits: DecodeLimits, truncated: readonly boolean[]): CellValue[] {
     if (!Array.isArray(raw)) return columns.map(() => ({ kind: 'opaque', typeName: 'ROW', display: String(raw) }) as CellValue)
     return columns.map((column, index) => oracleValueCodec.decode(raw[index], { nativeType: column.nativeType, logicalType: column.logicalType },
       truncated[index] === true ? { ...limits, truncated: true } : limits))
   }
 
+  /** Decode a page within row/byte budgets; an indivisible first row is always returned. */
+  #decodePage(
+    rawRows: readonly (readonly unknown[])[], truncatedRows: readonly (readonly boolean[])[], columns: readonly ColumnMetadata[],
+    limits: DecodeLimits, maxRows: number, maxBytes: number | undefined,
+  ): { readonly rows: CellValue[][]; readonly consumed: number } {
+    const rows: CellValue[][] = []
+    const budget = maxBytes !== undefined && Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : undefined
+    let used = 0
+    for (const [index, raw] of rawRows.entries()) {
+      if (rows.length >= maxRows) break
+      const row = this.#decodeRow(raw, columns, limits, truncatedRows[index] ?? [])
+      const size = rowBytes(row)
+      if (budget !== undefined && rows.length > 0 && used + size > budget) break
+      rows.push(row)
+      used += size
+    }
+    return { rows, consumed: rows.length }
+  }
+
   /** After a CREATE / ALTER of a PL/SQL unit: compiler errors fail the statement, warnings ride along. */
-  async #compileDiagnostics(sql: string): Promise<readonly Diagnostic[]> {
+  async #compileDiagnostics(sql: string, signal?: AbortSignal): Promise<readonly Diagnostic[]> {
     const target = compileTargetOf(sql)
     if (target === undefined) return []
-    const rows = await this.#rawQuery(compileErrorsSql(target.types.length), [target.owner ?? this.#env.defaultSchema, target.name, ...target.types], undefined, 0)
+    const rows = await this.#rawQuery(compileErrorsSql(target.types.length), [target.owner ?? this.#env.defaultSchema, target.name, ...target.types], signal, 0)
     return compileDiagnostics(rows, target.owner === undefined ? { ...target, owner: this.#env.defaultSchema } : target).warnings
   }
 
+  /**
+   * Executes one request with its own bound, falling back to the connection's configured
+   * `statementMs`. node-oracledb applies `callTimeout` to every round trip; the outer Host/run
+   * deadline remains the total-statement bound.
+   */
   async execute(request: ExecuteRequest): Promise<StatementOutcome> {
+    this.#assertIdle('execute a statement')
+    if (request.signal.aborted) throw cancelledFault()
+    return await this.#withCallTimeout(request.timeoutMs, () => this.#executeRequest(request))
+  }
+
+  async #withCallTimeout<T>(timeoutMs: number | undefined, work: () => Promise<T>): Promise<T> {
+    const requested = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.max(1, Math.trunc(timeoutMs)) : undefined
+    if (requested === undefined) return await work()
+    const previous = this.#conn.callTimeout
+    if (previous === requested) return await work()
+    try { this.#conn.callTimeout = requested } catch { return await work() }
+    try {
+      return await work()
+    } finally {
+      try { this.#conn.callTimeout = previous } catch { /* the connection was closed/broken by the request */ }
+    }
+  }
+
+  async #executeRequest(request: ExecuteRequest): Promise<StatementOutcome> {
     this.#assertIdle('execute a statement')
     if (request.signal.aborted) throw cancelledFault()
     const sql = request.sql
@@ -394,7 +526,7 @@ export class OracleSession implements DriverSession {
       fetchTypeHandler: lobFetchHandler(maxCellBytes),
     }), request.signal).catch((error: unknown) => {
       this.#markBrokenIfFatal(error)
-      this.#syncAfterError()
+      this.#syncAfterError(error)
       throw error
     })
     this.#syncAfterStatement(sql)
@@ -405,41 +537,56 @@ export class OracleSession implements DriverSession {
     const warning = result.warning === undefined ? [] : [{ level: 'warning' as const, code: result.warning.code, message: result.warning.message ?? result.warning.code }]
     if (columns.length === 0) {
       if (result.resultSet !== undefined) await result.resultSet.close().catch(() => undefined)
-      return { results: [statusOutcome(sql, result.rowsAffected, [...warning, ...await this.#compileDiagnostics(sql)])] }
+      return { results: [statusOutcome(sql, result.rowsAffected, [...warning, ...await this.#compileDiagnostics(sql, request.signal)])] }
     }
-    const compileWarnings = rowStatement ? [] : await this.#compileDiagnostics(sql)
+    const compileWarnings = rowStatement ? [] : await this.#compileDiagnostics(sql, request.signal)
     if (useCursor && result.resultSet !== undefined) {
       const resultSet = result.resultSet
       let materialized: { rows: unknown[][]; truncated: boolean[][] }
       try {
-        const rawRows = await this.#tracked(() => resultSet.getRows(maxRows + 1), request.signal) as unknown[][]
-        materialized = await this.#materializeLobs(rawRows, maxCellBytes)
+        materialized = await this.#tracked(async () => {
+          const rawRows = await resultSet.getRows(maxRows + 1) as unknown[][]
+          return await this.#materializeLobs(rawRows, maxCellBytes, request.signal)
+        }, request.signal)
       } catch (error) {
         await resultSet.close().catch(() => undefined)
         this.#markBrokenIfFatal(error)
+        this.#syncAfterError(error)
         throw error
       }
-      const decode = (row: unknown[], flags: readonly boolean[]): CellValue[] => this.#decodeRow(row, columns, limits, flags)
-      if (materialized.rows.length <= maxRows) {
+      const decoded = this.#decodePage(materialized.rows, materialized.truncated, columns, limits, maxRows, request.maxBytes)
+      const hasMore = materialized.rows.length > decoded.consumed
+      if (!hasMore) {
         this.#resultSet = resultSet
         try { await this.#closeCursor() } catch (error) { this.#markBrokenIfFatal(error); throw error }
-        return { results: [rowsOutcome(sql, columns, materialized.rows.map((row, index) => decode(row, materialized.truncated[index]!)), false, [...warning, ...compileWarnings])] }
+        return { results: [rowsOutcome(sql, columns, decoded.rows, false, [...warning, ...compileWarnings])] }
       }
-      const rows = materialized.rows.slice(0, maxRows).map((row, index) => decode(row, materialized.truncated[index]!))
       this.#resultSet = resultSet
       this.#cursorColumns = columns
       this.#cursorMaxCellBytes = maxCellBytes
-      this.#pendingRawRow = materialized.rows[maxRows]!
-      this.#pendingTruncated = materialized.truncated[maxRows]!
-      return { results: [rowsOutcome(sql, columns, rows, true, [...warning, ...compileWarnings])] }
+      this.#pendingRows = materialized.rows.slice(decoded.consumed).map((raw, index) => ({
+        raw, truncated: materialized.truncated[decoded.consumed + index] ?? [],
+      }))
+      return { results: [rowsOutcome(sql, columns, decoded.rows, true, [...warning, ...compileWarnings])] }
     }
     if (result.resultSet !== undefined) await result.resultSet.close().catch(() => undefined)
-    const materialized = await this.#materializeLobs(Array.isArray(result.rows) ? result.rows as unknown[][] : [], maxCellBytes)
+    const rawRows = Array.isArray(result.rows) ? result.rows as unknown[][] : []
+    let materialized: { rows: unknown[][]; truncated: boolean[][] }
+    try {
+      materialized = await this.#tracked(() => this.#materializeLobs(rawRows, maxCellBytes, request.signal), request.signal)
+    } catch (error) {
+      // If the request was already aborted, #tracked did not enter the work callback; close all
+      // locators that arrived in the execute result before propagating cancellation.
+      await this.#closeLobs(rawRows)
+      this.#markBrokenIfFatal(error)
+      this.#syncAfterError(error)
+      throw error
+    }
     // `hasMore` is a data fact: the page was cut at maxRows and the server still has rows. Only a
     // continuable read leaves a cursor with the continuation facet that could act on that fact.
-    const hasMore = materialized.rows.length > maxRows
-    const rows = (hasMore ? materialized.rows.slice(0, maxRows) : materialized.rows).map((row, index) => this.#decodeRow(row, columns, limits, materialized.truncated[index]!))
-    return { results: [rowsOutcome(sql, columns, rows, hasMore, [...warning, ...compileWarnings])] }
+    const decoded = this.#decodePage(materialized.rows, materialized.truncated, columns, limits, maxRows, request.maxBytes)
+    const hasMore = materialized.rows.length > decoded.consumed
+    return { results: [rowsOutcome(sql, columns, decoded.rows, hasMore, [...warning, ...compileWarnings])] }
   }
 
   async #fetchMore(request: ContinueRequest): Promise<RowsChunk> {
@@ -447,46 +594,74 @@ export class OracleSession implements DriverSession {
     if (request.signal.aborted) throw cancelledFault()
     const resultSet = this.#resultSet
     const columns = this.#cursorColumns
-    if (resultSet === undefined || this.#pendingRawRow === undefined) {
+    if (resultSet === undefined || this.#pendingRows.length === 0) {
       throw fault('protocol', 'DC-CURSOR-CLOSED', 'The interactive result cursor is closed; run the query again to fetch more rows.')
     }
     const count = nonNegativeInt(request.maxRows)
     if (count < 1) throw fault('protocol', 'DC-FETCH-COUNT', 'maxRows must be a positive integer.')
     const maxCellBytes = Number.isFinite(request.maxCellBytes) && (request.maxCellBytes ?? 0) > 0 ? Math.floor(request.maxCellBytes!) : this.#cursorMaxCellBytes
+    const maxBytes = Number.isFinite(request.maxBytes) && (request.maxBytes ?? 0) > 0 ? Math.floor(request.maxBytes!) : undefined
     const limits: DecodeLimits = maxCellBytes === undefined ? {} : { maxCellBytes }
-    let materialized: { rows: unknown[][]; truncated: boolean[][] }
-    try {
-      const batch = await this.#tracked(() => resultSet.getRows(count), request.signal) as unknown[][]
-      // The pending row was materialized (its locators read) when it arrived; only the batch is new.
-      materialized = await this.#materializeLobs(batch, maxCellBytes)
-    } catch (error) {
-      this.#markBrokenIfFatal(error)
-      throw error
+    const rows: CellValue[][] = []
+    let usedBytes = 0
+    let exhausted = false
+    const read = async (amount: number): Promise<void> => {
+      let materialized: { rows: unknown[][]; truncated: boolean[][] }
+      try {
+        materialized = await this.#tracked(async () => {
+          const batch = await resultSet.getRows(amount) as unknown[][]
+          return await this.#materializeLobs(batch, maxCellBytes, request.signal)
+        }, request.signal)
+      } catch (error) {
+        this.#markBrokenIfFatal(error)
+        this.#syncAfterError(error)
+        throw error
+      }
+      if (materialized.rows.length === 0) exhausted = true
+      for (const [index, raw] of materialized.rows.entries()) {
+        this.#pendingRows.push({ raw, truncated: materialized.truncated[index] ?? [] })
+      }
     }
-    const all = [this.#pendingRawRow, ...materialized.rows]
-    const flags = [this.#pendingTruncated, ...materialized.truncated]
-    const hasMore = all.length > count
-    const decode = (index: number): CellValue[] => this.#decodeRow(all[index]!, columns, limits, flags[index]!)
-    if (hasMore) {
-      this.#pendingRawRow = all[count]
-      this.#pendingTruncated = flags[count]!
-      return { rows: all.slice(0, count).map((_row, index) => decode(index)), hasMore: true }
+
+    while (rows.length < count) {
+      while (rows.length < count && this.#pendingRows.length > 0) {
+        const pending = this.#pendingRows[0]!
+        const row = this.#decodeRow(pending.raw, columns, limits, pending.truncated)
+        const size = rowBytes(row)
+        if (rows.length > 0 && maxBytes !== undefined && usedBytes + size > maxBytes) break
+        this.#pendingRows.shift()
+        rows.push(row)
+        usedBytes += size
+      }
+      if (rows.length >= count) break
+      const next = this.#pendingRows[0]
+      if (next !== undefined) {
+        const size = rowBytes(this.#decodeRow(next.raw, columns, limits, next.truncated))
+        if (rows.length > 0 && maxBytes !== undefined && usedBytes + size > maxBytes) break
+      }
+      if (exhausted) break
+      const capacity = count - rows.length
+      await read(capacity + 1)
+      if (exhausted && this.#pendingRows.length === 0) break
     }
-    this.#pendingRawRow = undefined
-    this.#pendingTruncated = []
-    this.#resultSet = undefined
-    this.#cursorColumns = []
-    this.#cursorMaxCellBytes = undefined
-    try { await resultSet.close() } catch (error) { this.#markBrokenIfFatal(error); throw error }
-    return { rows: all.map((_row, index) => decode(index)), hasMore: false }
+
+    // A full page with no buffered look-ahead still has to prove whether the server has more rows.
+    if (rows.length >= count && !exhausted && this.#pendingRows.length === 0) await read(1)
+    const hasMore = this.#pendingRows.length > 0
+    if (!hasMore) {
+      this.#resultSet = undefined
+      this.#cursorColumns = []
+      this.#cursorMaxCellBytes = undefined
+      try { await resultSet.close() } catch (error) { this.#markBrokenIfFatal(error); throw error }
+    }
+    return { rows, hasMore, warnings: [] }
   }
 
   async #closeCursor(): Promise<void> {
     const resultSet = this.#resultSet
     this.#resultSet = undefined
     this.#cursorColumns = []
-    this.#pendingRawRow = undefined
-    this.#pendingTruncated = []
+    this.#pendingRows = []
     this.#cursorMaxCellBytes = undefined
     if (resultSet !== undefined) await resultSet.close()
   }
@@ -523,7 +698,7 @@ export class OracleSession implements DriverSession {
       await this.#tracked(work, signal)
     } catch (error) {
       this.#markBrokenIfFatal(error)
-      this.#syncAfterError()
+      this.#syncAfterError(error)
       throw error
     }
   }
@@ -557,11 +732,16 @@ export class OracleSession implements DriverSession {
         // The server does not accept SET TRANSACTION; autoCommit is already off, the first DML starts it.
         await this.#internalQuery('SELECT 1 FROM DUAL', [], signal)
       }
+      // begin owns the managed lease until the server actually ends its transaction. The
+      // product fallback intentionally marks an armed-but-not-yet-started transaction.
+      this.#managed = true
       this.#txActive = true
+      this.#endedDisposition = undefined
       this.#isolation = readOnly ? 'serializable' : isolation
     } catch (error) {
       this.#managed = false
       this.#transactionEnded()
+      this.#endedDisposition = undefined
       throw error
     }
   }
@@ -570,7 +750,7 @@ export class OracleSession implements DriverSession {
     if (signal.aborted) throw cancelledFault()
     await this.#control(() => (action === 'commit' ? this.#conn.commit() : this.#conn.rollback()), signal)
     this.#managed = false
-    this.#transactionEnded()
+    this.#transactionEnded(action === 'commit' ? 'committed' : 'rolled-back')
   }
 
   async #savepoint(action: 'SAVEPOINT' | 'ROLLBACK TO SAVEPOINT', name: string, signal: AbortSignal): Promise<void> {
@@ -723,7 +903,7 @@ export class OracleSession implements DriverSession {
       const resultSet = this.#resultSet
       this.#resultSet = undefined
       this.#cursorColumns = []
-      this.#pendingRawRow = undefined
+      this.#pendingRows = []
       if (resultSet !== undefined) { try { await resultSet.close() } catch { /* connection close below is the backstop */ } }
       if (this.#inFlight > 0) { try { await this.#conn.break() } catch { /* best effort before closing */ } }
       await this.#conn.close()

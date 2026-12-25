@@ -261,8 +261,9 @@ mysqlTest('error classification against the server: constraint, not-found, data,
     await expect('ROLLBACK TO SAVEPOINT never_was', 'not-found', 'ER_SP_DOES_NOT_EXIST')
     await expect('KILL QUERY 999999', 'not-found', 'ER_NO_SUCH_THREAD')
     assert.deepEqual(rowsOf(await exec(session, 'SELECT 1/0 AS d')).rows[0]!.map(plain), [null], 'a plain division by zero yields NULL in this sql_mode')
-    // The statement-level failures never ended the transaction or the session.
-    assert.deepEqual(await session.facets.transaction!.status(), { open: false, aborted: false })
+    // The statement-level failures never damaged the session. The last successful session statement
+    // ended any earlier transaction block, and the driver reports that explicit disposition.
+    assert.deepEqual(await session.facets.transaction!.status(), { state: 'ended', disposition: 'implicit-commit' })
     assert.deepEqual(rowsOf(await exec(session, 'SELECT 1 AS n')).rows[0]!.map(plain), ['1'])
 
     // Lock wait timeout (1205): another session holds the row; the waiting session gives up after a second.
@@ -297,7 +298,7 @@ mysqlTest('error classification against the server: constraint, not-found, data,
     await exec(session, 'SET SESSION max_execution_time = 300')
     await expect(HEAVY, 'timeout', 'ER_QUERY_TIMEOUT')
     await exec(session, 'SET SESSION max_execution_time = 0')
-    assert.deepEqual(await session.facets.transaction!.status(), { open: false, aborted: false })
+    assert.deepEqual(await session.facets.transaction!.status(), { state: 'ended', disposition: 'implicit-commit' })
     assert.deepEqual(rowsOf(await exec(session, 'SELECT 1 AS n')).rows[0]!.map(plain), ['1'], 'a timed-out statement leaves the session usable')
     // KILL QUERY through the admin facet (1317) and the blockers listing are exercised by the session administration test.
   } finally {
@@ -406,36 +407,36 @@ mysqlTest('transactions: protocol status after every statement, isolation facts,
   try {
     const tx = session.facets.transaction!
     const signal = new AbortController().signal
-    assert.deepEqual(await tx.status(), { open: false, aborted: false })
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'implicit-commit' }, 'the setup DDL ended its autocommit transaction before the managed one began')
 
     // Isolation levels reach the server: the level is the transaction's own, @@transaction_isolation is not touched.
     for (const level of ['read-committed', 'repeatable-read', 'serializable'] as const) {
       await tx.begin(signal, { isolation: level })
-      assert.deepEqual(await tx.status(), { open: true, aborted: false, isolation: level })
+      assert.deepEqual(await tx.status(), { state: 'open', aborted: false, isolation: level })
       assert.equal(text(rowsOf(await exec(session, 'SELECT @@transaction_isolation')).rows[0]![0]), 'REPEATABLE-READ', 'the session default is untouched by a next-transaction level')
       await tx.rollback(signal)
-      assert.deepEqual(await tx.status(), { open: false, aborted: false })
+      assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'rolled-back' })
     }
     await assert.rejects(() => tx.begin(signal, { isolation: 'snapshot' as never }), (error: unknown) => (error as DriverError).kind === 'unsupported')
     await tx.begin(signal, { readOnly: true })
     const readOnly = await failure(exec(session, "INSERT INTO dc_s4.audit (note) VALUES ('nope')"))
     assert.equal(readOnly.kind, 'permission')
     assert.equal(readOnly.driverCode, 'ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION')
-    assert.deepEqual(await tx.status(), { open: true, aborted: false, isolation: 'repeatable-read' }, 'MySQL never aborts a transaction on a failed statement; the level is the session default')
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false, isolation: 'repeatable-read' }, 'MySQL never aborts a transaction on a failed statement; the level is the session default')
     await tx.rollback(signal)
 
     // A plain begin reports the session default (read once after connecting) and hand-written statements drive the same facts.
     await tx.begin(signal)
-    assert.deepEqual(await tx.status(), { open: true, aborted: false, isolation: 'repeatable-read' })
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false, isolation: 'repeatable-read' })
     await tx.commit(signal)
     await exec(session, 'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE')
     await exec(session, 'START TRANSACTION')
-    assert.deepEqual(await tx.status(), { open: true, aborted: false, isolation: 'serializable' })
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false, isolation: 'serializable' })
     await exec(session, 'ROLLBACK')
-    assert.deepEqual(await tx.status(), { open: false, aborted: false })
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'rolled-back' })
     await exec(session, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
     await tx.begin(signal)
-    assert.deepEqual(await tx.status(), { open: true, aborted: false, isolation: 'read-committed' })
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false, isolation: 'read-committed' })
     await tx.rollback(signal)
     await exec(session, "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
 
@@ -444,9 +445,9 @@ mysqlTest('transactions: protocol status after every statement, isolation facts,
     await tx.savepoint!('sp1', signal)
     await exec(session, "INSERT INTO dc_s4.audit (note) VALUES ('after savepoint')")
     await assert.rejects(exec(session, "INSERT INTO dc_s4.audit (id, note) VALUES (1, 'dup'), (1, 'dup2')"), (error: unknown) => (error as { code?: string }).code === 'ER_DUP_ENTRY')
-    assert.equal((await tx.status()).open, true)
+    assert.equal((await tx.status()).state, 'open')
     await tx.rollbackTo!('sp1', signal)
-    assert.deepEqual(await tx.status(), { open: true, aborted: false, isolation: 'repeatable-read' }, 'ROLLBACK TO keeps the transaction and its level')
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false, isolation: 'repeatable-read' }, 'ROLLBACK TO keeps the transaction and its level')
     assert.equal(plain(rowsOf(await exec(session, "SELECT COUNT(*) AS c FROM dc_s4.audit WHERE note = 'after savepoint'")).rows[0]![0]), '0')
     await assert.rejects(() => tx.savepoint!('bad name', signal), (error: unknown) => (error as DriverError).driverCode === 'DC_SAVEPOINT_NAME')
     await tx.rollbackTo!('never_was', signal).then(() => assert.fail('a missing savepoint must fail'), (error: unknown) => assert.equal((error as { code?: string }).code, 'ER_SP_DOES_NOT_EXIST'))
@@ -455,17 +456,17 @@ mysqlTest('transactions: protocol status after every statement, isolation facts,
     // DDL inside a transaction commits it implicitly: status() sees the server's flag clear.
     await tx.begin(signal)
     await exec(session, "INSERT INTO dc_s4.audit (note) VALUES ('committed by ddl')")
-    assert.equal((await tx.status()).open, true)
+    assert.equal((await tx.status()).state, 'open')
     await exec(session, 'CREATE TABLE dc_s4.ddl_in_tx (id INT)')
-    assert.deepEqual(await tx.status(), { open: false, aborted: false }, 'the implicit commit is the server\'s word, not a local guess')
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'implicit-commit' }, 'the implicit commit is the server\'s word, not a local guess')
     assert.equal(plain(rowsOf(await exec(session, "SELECT COUNT(*) AS c FROM dc_s4.audit WHERE note = 'committed by ddl'")).rows[0]![0]), '1', 'the insert before the DDL was committed')
     await exec(session, 'DROP TABLE dc_s4.ddl_in_tx')
     // CREATE TEMPORARY TABLE is the exception and leaves the transaction open.
     await tx.begin(signal)
     await exec(session, 'CREATE TEMPORARY TABLE dc_s4.tmp_in_tx (id INT)')
-    assert.equal((await tx.status()).open, true)
+    assert.equal((await tx.status()).state, 'open')
     await tx.rollback(signal)
-    assert.deepEqual(await tx.status(), { open: false, aborted: false })
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'rolled-back' })
   } finally { await session.close().catch(() => undefined) }
 })
 
@@ -688,4 +689,102 @@ mysqlTest('TLS: require negotiates TLS without verification, verify-full refuses
   }, (error: unknown) => rt.classifyError(error))
   if ('facts' in plain) assert.equal(plain.facts.tls, 'disabled')
   else assert.equal(plain.kind, 'auth', `without TLS, caching_sha2_password may demand the RSA public key: ${plain.message}`)
+})
+
+mysqlTest('regressions: TEXT/maxCellBytes/unsigned DECIMAL, parameterised paging, trailing comments, sql_mode multi-assignment, parameterised EXPLAIN, search kinds, trigger DDL', async () => {
+  const session = await setup()
+  const signal = new AbortController().signal
+  try {
+    await exec(session, 'CREATE TEMPORARY TABLE dc_s4.review_text (t TEXT, m MEDIUMTEXT, u DECIMAL(10,2) UNSIGNED)')
+    await exec(session, "INSERT INTO dc_s4.review_text VALUES (REPEAT('h\u00e9', 10), REPEAT('x', 1000), 1.25)")
+    const values = rowsOf(await exec(session, 'SELECT t, m, u FROM dc_s4.review_text', { maxCellBytes: 5 }))
+    assert.deepEqual(values.columns.map((column) => [column.name, column.logicalType]), [['t', 'text'], ['m', 'text'], ['u', 'decimal']])
+    assert.equal(values.columns[2]?.precision, 10, 'UNSIGNED DECIMAL(10,2) precision')
+    assert.deepEqual(values.rows[0]?.[0], { kind: 'text', value: 'héh' , truncated: true })
+    assert.deepEqual(values.rows[0]?.[1], { kind: 'text', value: 'xxxxx', truncated: true })
+    assert.deepEqual(values.rows[0]?.[2], { kind: 'decimal', value: '1.25' })
+
+    // Parameterised reads must be capped and continue by offset, re-binding the same values.
+    const first = await session.execute({
+      sql: 'SELECT id FROM dc_s4.parent WHERE id > ? ORDER BY id', params: [{ kind: 'int64', value: '0' }],
+      maxRows: 2, fetchSize: 2, offset: 0, continuable: true, signal,
+    })
+    assert.equal(first.results[0]?.kind, 'rows')
+    if (first.results[0]?.kind !== 'rows') return
+    assert.equal(first.results[0].rows.length, 2)
+    assert.equal(first.results[0].hasMore, true)
+    const nextPage = await session.facets.continuation!.fetch({ maxRows: 2, fetchSize: 2, signal })
+    assert.equal(nextPage.rows.length, 1)
+    assert.equal(nextPage.hasMore, false)
+    assert.deepEqual(nextPage.warnings, [])
+
+    for (const sql of [
+      'SELECT id FROM dc_s4.parent ORDER BY id; -- trailing note',
+      'SELECT id FROM dc_s4.parent ORDER BY id #note',
+    ]) {
+      const capped = rowsOf(await exec(session, sql, { maxRows: 1, continuable: true }))
+      assert.equal(capped.rows.length, 1, sql)
+      assert.equal(capped.hasMore, true, sql)
+      await session.facets.continuation!.close()
+    }
+
+    await exec(session, "SET SESSION time_zone = '+00:00', sql_mode = 'NO_BACKSLASH_ESCAPES'")
+    assert.equal(session.dialect.literal({ kind: 'text', value: 'a\\b' }), "'a\\b'", 'multi-assignment sql_mode is tracked')
+    await exec(session, "SET SESSION sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'")
+    assert.equal(session.dialect.literal({ kind: 'text', value: 'a\\b' }), "'a\\\\b'")
+
+    const plan = await session.facets.planner!.explain('SELECT id FROM dc_s4.parent WHERE id = ?', {
+      analyze: false, params: [{ kind: 'int64', value: '1' }], signal,
+    })
+    assert.equal(plan.format, 'json')
+    assert.ok((plan.tree?.nodes.length ?? 0) > 0)
+
+    const hits = await session.facets.catalog!.search!('a', [SCHEMA], 1, { kinds: ['function'] }, signal)
+    assert.deepEqual(hits.map((hit) => [hit.name, hit.kind]), [['dc_add', 'function']], 'kinds are filtered before LIMIT')
+
+    const trigger = await session.facets.catalog!.describe({ namespace: [SCHEMA], name: 'parent_audit', kind: 'trigger' }, signal)
+    assert.equal(trigger.kind, 'trigger')
+    assert.deepEqual(trigger.triggers, [{ name: 'parent_audit', timing: 'AFTER', event: 'INSERT' }])
+    const ddl = await session.facets.catalog!.ddl!({ namespace: [SCHEMA], name: 'parent_audit', kind: 'trigger' }, signal)
+    assert.match(ddl, /CREATE .*TRIGGER `parent_audit` AFTER INSERT ON `parent`/)
+  } finally { await session.close().catch(() => undefined) }
+})
+
+mysqlTest('regressions: deadlock rollback is visible to status(); a parameterised CALL can be cancelled', async () => {
+  const session = await setup()
+  const other = await connect()
+  const signal = new AbortController().signal
+  try {
+    await session.facets.transaction!.begin(signal)
+    await other.facets.transaction!.begin(signal)
+    await exec(session, 'SELECT * FROM dc_s4.parent WHERE id = 1 FOR UPDATE')
+    await exec(other, 'SELECT * FROM dc_s4.parent WHERE id = 2 FOR UPDATE')
+    const settle = (work: Promise<unknown>): Promise<unknown> => work.then(() => undefined, (error: unknown) => error)
+    const first = settle(exec(session, 'SELECT * FROM dc_s4.parent WHERE id = 2 FOR UPDATE'))
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    const second = settle(exec(other, 'SELECT * FROM dc_s4.parent WHERE id = 1 FOR UPDATE'))
+    const outcomes = await Promise.all([first, second])
+    const victim = (outcomes[0] as { code?: string } | undefined)?.code === 'ER_LOCK_DEADLOCK' ? session : other
+    assert.ok(outcomes.some((error) => (error as { code?: string } | undefined)?.code === 'ER_LOCK_DEADLOCK'), 'one session is the deadlock victim')
+    assert.deepEqual(await victim.facets.transaction!.status(), { state: 'ended', disposition: 'error-rollback' }, 'InnoDB rolled the victim transaction back')
+    await session.facets.transaction!.rollback(signal).catch(() => undefined)
+    await other.facets.transaction!.rollback(signal).catch(() => undefined)
+
+    await exec(session, 'DROP PROCEDURE IF EXISTS dc_s4.dc_review_sleep')
+    await exec(session, 'CREATE PROCEDURE dc_s4.dc_review_sleep(IN sec INT) BEGIN SELECT SLEEP(sec) AS slept; END')
+    const started = Date.now()
+    const pending = exec(session, 'CALL dc_s4.dc_review_sleep(?)', { params: [{ kind: 'int64', value: '2' }] })
+    pending.catch(() => undefined)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    await session.cancel('user')
+    await pending.catch(() => undefined)
+    assert.equal((session as unknown as { lastCancelOutcome?: string }).lastCancelOutcome, 'killed')
+    assert.ok(Date.now() - started < 1800, 'cancel stops the sleeping CALL instead of waiting for its full duration')
+    assert.deepEqual(rowsOf(await exec(session, 'SELECT 1 AS n')).rows[0]?.map(plain), ['1'])
+  } finally {
+    await exec(session, 'DROP PROCEDURE IF EXISTS dc_s4.dc_review_sleep').catch(() => undefined)
+    await session.facets.transaction!.rollback(signal).catch(() => undefined)
+    await other.close().catch(() => undefined)
+    await session.close().catch(() => undefined)
+  }
 })

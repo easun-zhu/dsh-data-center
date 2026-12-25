@@ -5,12 +5,12 @@
  * savepoints with "roll back to"; without one it shows how the next BEGIN will be opened (isolation
  * level, read-only). Committing an aborted block is confirmed first: the server will roll back.
  */
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { FEATURE_SLICES } from '../../shared/features.ts'
 import type { IsolationLevel } from '../../shared/types.ts'
 import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
-import { isolationLabel, selectActiveForTab, transactionLimitsOf } from '../store/transactionStore.ts'
+import { filterBeginOptions, isolationLabel, selectActiveForTab, transactionLimitsOf } from '../store/transactionStore.ts'
 import { useWorkbench } from './bridge.ts'
 import { useTargetSnapshot } from './catalog-hooks.ts'
 import { cx } from './ui.tsx'
@@ -28,6 +28,14 @@ export function TransactionBar({ tabId }: { readonly tabId: string }): ReactNode
   const limits = transactionLimitsOf(snapshot?.capabilities.features[FEATURE_SLICES.transaction.managed])
   const [adding, setAdding] = useState(false)
   const [name, setName] = useState('')
+  useEffect(() => {
+    if (snapshot === undefined || beginOptions === undefined) return
+    const filtered = filterBeginOptions(beginOptions, limits)
+    if (filtered?.isolation === beginOptions.isolation && filtered?.readOnly === beginOptions.readOnly) return
+    // The tab was rebound (or the target's capabilities changed): drop options the new product
+    // does not accept instead of sending a stale BEGIN or hiding them without clearing them.
+    transactions.setBeginOptions(tabId, { isolation: filtered?.isolation, readOnly: filtered?.readOnly })
+  }, [snapshot, limits, beginOptions, tabId, transactions])
   if (!manual && transaction === undefined) return null
   const busy = transaction?.busy === true
   const open = transaction !== undefined

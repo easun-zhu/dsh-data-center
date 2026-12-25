@@ -115,6 +115,28 @@ test('table-edit commands cancel a load run when the view aborts', async () => {
   assert.equal(releaseCalls, 1, 'the result lease is always released')
 })
 
+test('table-edit row loads select described columns explicitly so an Oracle ROWID identity is present', async () => {
+  let startedSql = ''
+  const commands = createTableEditCommands({
+    api: {
+      startRun: async (request: { sql: string }) => { startedSql = request.sql; return { runId: 'run-1', state: 'running' } },
+      cancelRun: async () => ({ accepted: true, state: 'cancelling' }),
+      watchRun: async function* () { yield { type: 'run/terminal', state: 'completed', resultIds: ['res-1'] } },
+      runStatus: async () => { throw new Error('not needed') },
+      resultPage: async () => ({ rows: [[{ kind: 'text', value: '1' }, { kind: 'text', value: 'a' }, { kind: 'text', value: 'AAAR...' }]] }),
+      releaseRunResults: async () => undefined,
+      previewEditBatch: async () => { throw new Error('not needed') },
+      applyEdit: async () => { throw new Error('not needed') },
+    } as never,
+  })
+  const rows = await commands.loadRows({
+    target: { connectionId: 'c-1' }, object: { namespace: ['main'], name: 'items' }, authoring: { identifierQuote: '"' } as SqlAuthoringProfile,
+    maxRows: 200, maxMb: 16, columns: ['ID', 'NAME', 'ROWID'],
+  }, new AbortController().signal)
+  assert.equal(startedSql, 'SELECT "ID", "NAME", ROWID FROM "main"."items";')
+  assert.equal(rows[0]?.length, 3)
+})
+
 test('catalog/binding/history commands map remote results for views', async () => {
   const catalogRequests: unknown[] = []
   const catalog = createCatalogCommands({

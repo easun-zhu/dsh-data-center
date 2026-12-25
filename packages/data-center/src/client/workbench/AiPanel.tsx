@@ -7,7 +7,8 @@ import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { targetFromConnection } from './helpers.ts'
 import { useNamespaces } from './catalog-hooks.ts'
-import { EnvTag, errorText, Splitter, SPLITTER_STEP } from './ui.tsx'
+import { EnvTag, Splitter, SPLITTER_STEP } from './ui.tsx'
+import { ErrorCard } from './ErrorCard.tsx'
 
 export interface SessionReferenceLike {
   readonly sessionId: string
@@ -167,7 +168,7 @@ function Conversation({ bridge, services, connectionId, connectionName }: { read
         </select>
       </div>
       {comparisons.length > 0 && <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, padding: '4px 10px', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1)', flex: 'none', alignItems: 'center' }} data-dc-ai-comparisons={comparisons.length}><span className="dc-muted">{t('只读对比')}</span>{comparisons.map((binding) => <span key={binding.connectionId} className="dc-pill dc-mono">{connectionList.find((item) => item.id === binding.connectionId)?.name ?? binding.connectionId}<button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 2px' }} onClick={() => removeComparison(binding.connectionId)} aria-label={t('移除对比连接')}>×</button></span>)}</div>}
-      {failure !== undefined && <div role="alert" className="dc-error" style={{ padding: 12, whiteSpace: 'pre-wrap' }} data-dc-ai-error="">{t('AI 对话暂不可用：{message}', { message: errorText(failure) })}</div>}
+      {failure !== undefined && <div role="alert" style={{ padding: 12 }} data-dc-ai-error=""><div className="dc-muted">{t('AI 对话暂不可用：{message}', { message: '' })}</div><ErrorCard error={failure} compact /></div>}
       {failure === undefined && connecting && <div className="dc-muted" style={{ padding: 12 }}>{t('正在准备绑定到当前连接的 AI 对话…')}</div>}
       {failure === undefined && reference !== null && (
         <SessionProvider session={reference}>

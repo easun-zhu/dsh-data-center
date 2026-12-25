@@ -1,7 +1,8 @@
 /** EXPLAIN (FORMAT JSON) parsing: top-level summary plus a driver-neutral operator tree. */
-import { numberish, planNormalizer, type PlannerFacet } from '@dsh-data-center/driver-sdk/runtime'
+import { numberish, planNormalizer, raceAbort, type PlannerFacet } from '@dsh-data-center/driver-sdk/runtime'
 import type { JsonValue, PlanOutcome, PlanSummary, PlanTree } from '@dsh-data-center/driver-sdk/wire'
 import type { QueryRunner } from './client.ts'
+import { encodeCell } from './codec.ts'
 import { makeDriverError } from './errors.ts'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -78,8 +79,30 @@ export function createPlannerFacet(run: QueryRunner): PlannerFacet {
   return {
     explain: async (sql, options): Promise<PlanOutcome> => {
       if (options.signal.aborted) throw makeDriverError('cancelled', 'The statement was cancelled.', { driverCode: 'DC_CANCELLED', retryable: false })
-      const prefix = options.analyze ? 'EXPLAIN (ANALYZE, FORMAT JSON) ' : 'EXPLAIN (FORMAT JSON) '
-      const result = await run.query(`${prefix}${sql}`, [], options.signal)
+      const modifiers: string[] = []
+      if (options.analyze) modifiers.push('ANALYZE')
+      if (options.verbose === true) modifiers.push('VERBOSE')
+      // PostgreSQL only accepts BUFFERS together with ANALYZE.
+      if (options.buffers === true && options.analyze) modifiers.push('BUFFERS')
+      if (options.costs === false) modifiers.push('COSTS FALSE')
+      modifiers.push('FORMAT JSON')
+      const prefix = `EXPLAIN (${modifiers.join(', ')}) `
+      // Parameters go through the same codec as execute, so a parameterised statement can be
+      // EXPLAINed with binds. The controller lets a client deadline abort the underlying query
+      // (the session then cancels it) instead of leaving it running.
+      const values = options.params === undefined ? [] : options.params.map((cell) => encodeCell(cell))
+      const controller = new AbortController()
+      const timeoutMs = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+        ? Math.floor(options.timeoutMs) : undefined
+      const result = await raceAbort(run.query(`${prefix}${sql}`, values, controller.signal), options.signal, {
+        abortedError: () => makeDriverError('cancelled', 'The statement was cancelled.', { driverCode: 'DC_CANCELLED', retryable: false }),
+        onAbort: () => controller.abort(),
+        ...(timeoutMs === undefined ? {} : {
+          timeoutMs,
+          timeoutError: () => makeDriverError('timeout', `EXPLAIN exceeded ${timeoutMs} ms.`, { driverCode: 'DC_EXPLAIN_TIMEOUT', retryable: true }),
+          onTimeout: () => controller.abort(),
+        }),
+      })
       const cells = result.rows.map((row) => row[0]).filter((cell) => cell !== null && cell !== undefined)
       if (cells.length === 0) throw makeDriverError('protocol', 'EXPLAIN returned no plan rows.', { driverCode: 'DC_EXPLAIN_EMPTY', retryable: false })
       const parsedCells: unknown[] = []

@@ -39,9 +39,9 @@ export interface RuntimeConfig {
   }
   /** Defaults of CSV-family exports; a Client may still offer per-export overrides. */
   readonly exports: {
-    /** Prefix text cells that a spreadsheet would evaluate as a formula (`=`, `+`, `-`, `@`, tab, CR) with `'`. */
+    /** Prefix cells that a spreadsheet would evaluate as a formula (`= + - @`, leading whitespace/control characters) with `'`. */
     readonly csvFormulaGuard: boolean
-    /** Text written for a NULL cell in CSV / Markdown exports; empty keeps the current empty cell. */
+    /** Text written for a NULL cell in CSV / Markdown exports; non-empty markers distinguish literals with a reversible backslash escape. */
     readonly csvNullText: string
   }
 }
@@ -178,7 +178,11 @@ export function runtimeLimitsView(config: RuntimeConfig = DEFAULT_RUNTIME_CONFIG
       settings[key] = value as boolean | string
     }
   }
-  return Object.freeze({ limits, ranges, settings, source: 'config' as const })
+  return Object.freeze({
+    limits, ranges,
+    settings: Object.freeze({ values: settings, source: 'config' as const }),
+    source: 'config' as const,
+  })
 }
 
 const RANGE_LOOKUP: Readonly<Record<string, ConfigRange>> = CONFIG_RANGES

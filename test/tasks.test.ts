@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { CellValue, ColumnMetadata, LogicalType } from '@dsh-data-center/driver-sdk/wire'
 import { DEFAULT_RUNTIME_CONFIG } from '../packages/data-center/src/host/config.ts'
-import { createExportWriter } from '../packages/data-center/src/host/runtime/export-writer.ts'
+import { createExportWriter, exportColumnNames } from '../packages/data-center/src/host/runtime/export-writer.ts'
 import type { TaskArtifact } from '../packages/data-center/src/shared/types.ts'
 import { createTestKernel } from './helpers/kernel.ts'
 
@@ -190,12 +190,12 @@ test('JSON / JSONL exports embed JSON cells as the server text (big integers sta
   const row = [SHAPED_ROW]
   const jsonl = createExportWriter('jsonl', QUOTING_DIALECT)
   assert.equal(jsonl.head(SHAPED_COLUMNS) + jsonl.row(row[0]!, SHAPED_COLUMNS, 0) + jsonl.tail(1),
-    '{"id":"1","id_2":"2","id_2_2":"3","doc":{"big":12345678901234567890,"small":1.50,"list":[1,2]},"note":"=SUM(A1:A9)","flag":null}\n')
+    '{"id":"1","id_3":"2","id_2":"3","doc":{"big":12345678901234567890,"small":1.50,"list":[1,2]},"note":"=SUM(A1:A9)","flag":null}\n')
   assert.equal(String((JSON.parse(jsonl.row(row[0]!, SHAPED_COLUMNS, 0)) as { doc: { big: number } }).doc.big), '12345678901234567000',
     'a JSON.parse of the same text rounds the integer: only the verbatim text keeps it exact')
   const json = createExportWriter('json', QUOTING_DIALECT)
   assert.equal(json.head(SHAPED_COLUMNS) + json.row(row[0]!, SHAPED_COLUMNS, 0) + json.tail(1),
-    '[\n  {\n    "id": "1",\n    "id_2": "2",\n    "id_2_2": "3",\n    "doc": {"big":12345678901234567890,"small":1.50,"list":[1,2]},\n    "note": "=SUM(A1:A9)",\n    "flag": null\n  }\n]\n')
+    '[\n  {\n    "id": "1",\n    "id_3": "2",\n    "id_2": "3",\n    "doc": {"big":12345678901234567890,"small":1.50,"list":[1,2]},\n    "note": "=SUM(A1:A9)",\n    "flag": null\n  }\n]\n')
   // JSON text that is not a JSON value is kept as a string, never emitted as a bare fragment.
   const broken: CellValue[] = [{ kind: 'json', raw: '{not json' }]
   const brokenColumns: ColumnMetadata[] = [SHAPED_COLUMNS[3]!]
@@ -216,19 +216,79 @@ test('CSV export guards formula-like text with a leading apostrophe, leaves plai
     "-5,-1.5,-2.5,'=1+1,'@cmd,'\t=1,\"'\r=1\",-5,+5,'-1+1,'-abc,'+SUM(A1),NULL,true,2024-01-01,-Infinity\r\n")
   assert.equal(createExportWriter('csv', QUOTING_DIALECT, { csvFormulaGuard: false }).row(row, columns, 0),
     '-5,-1.5,-2.5,=1+1,@cmd,\t=1,"\r=1",-5,+5,-1+1,-abc,+SUM(A1),,true,2024-01-01,-Infinity\r\n', 'the switch off writes text verbatim and the default NULL text keeps an empty cell')
-  // The header of a repeated column name is made unique too; a cell holding the delimiter is quoted.
-  assert.equal(createExportWriter('csv', QUOTING_DIALECT).head(SHAPED_COLUMNS), '\uFEFFid,id_2,id_2_2,doc,note,flag\r\n')
+  // Repeated names take the smallest unused suffix without renaming a later original `id_2`.
+  assert.equal(createExportWriter('csv', QUOTING_DIALECT).head(SHAPED_COLUMNS), '\uFEFFid,id_3,id_2,doc,note,flag\r\n')
+  assert.deepEqual(exportColumnNames([...SHAPED_COLUMNS, { ...SHAPED_COLUMNS[0]!, name: 'id_2' }].slice(0, 3)),
+    ['id', 'id_3', 'id_2'], 'all original names are reserved before suffixes are allocated')
+  assert.deepEqual(exportColumnNames(['id', 'id_2', 'id'].map((name, ordinal) => ({ ...SHAPED_COLUMNS[0]!, name, ordinal }))),
+    ['id', 'id_2', 'id_3'], 'a later duplicate skips originals and names already allocated')
   assert.equal(createExportWriter('csv', QUOTING_DIALECT).row([{ kind: 'text', value: 'a,b"c' }], [SHAPED_COLUMNS[4]!], 0), '"a,b""c"\r\n')
+})
+
+test('CSV formula guard covers headers, leading whitespace/newlines, and the configured NULL marker', () => {
+  const column = (name: string): ColumnMetadata => ({ ...SHAPED_COLUMNS[4]!, name })
+  const csv = createExportWriter('csv', QUOTING_DIALECT, { csvFormulaGuard: true, csvNullText: 'NULL' })
+  assert.equal(csv.head([column(' =HYPERLINK("http://example.invalid")'), column('plain')]),
+    '\uFEFF"\' =HYPERLINK(""http://example.invalid"")",plain\r\n',
+    'a formula-looking header is neutralised even with ignored leading whitespace')
+  const columns = ['a', 'b', 'c', 'd'].map(column)
+  assert.equal(csv.row([
+    { kind: 'text', value: '   =1+1' }, { kind: 'text', value: '\n=1' },
+    { kind: 'text', value: '\tplain' }, { kind: 'text', value: ' +SUM(A1)' },
+  ], columns, 0), '\'   =1+1,"\'\n=1",\'\tplain,\' +SUM(A1)\r\n')
+  assert.equal(csv.row([{ kind: 'text', value: '- 5' }, { kind: 'text', value: '  -5' }, { kind: 'null' }, { kind: 'text', value: 'ok' }], columns, 0),
+    '\'- 5,  -5,NULL,ok\r\n', 'a whitespace-text value is guarded, a whitespace-padded plain number is not a formula')
+
+  const marker = createExportWriter('csv', QUOTING_DIALECT, { csvFormulaGuard: true, csvNullText: '=NULL' })
+  assert.equal(marker.head(columns), '\uFEFFa,b,c,d\r\n')
+  assert.equal(marker.row([
+    { kind: 'null' }, { kind: 'text', value: '=NULL' },
+    { kind: 'text', value: "'=NULL" }, { kind: 'text', value: '\\=NULL' },
+  ], columns, 0), "'=NULL,\\=NULL,\\'=NULL,\\\\=NULL\r\n",
+  'guarded NULL marker and literal lookalikes stay distinct')
+})
+
+test('a non-empty CSV NULL marker is reversible for literal text; CSV quoting still applies when the guard is off', () => {
+  const column = (name: string): ColumnMetadata => ({ ...SHAPED_COLUMNS[4]!, name })
+  const columns = ['a', 'b', 'c', 'd'].map(column)
+  const csv = createExportWriter('csv', QUOTING_DIALECT, { csvFormulaGuard: true, csvNullText: 'NULL' })
+  const raw = csv.row([
+    { kind: 'null' }, { kind: 'text', value: 'NULL' }, { kind: 'text', value: '\\NULL' }, { kind: 'text', value: 'a,b"c' },
+  ], columns, 0)
+  assert.equal(raw, 'NULL,\\NULL,\\\\NULL,"a,b""c"\r\n')
+  const parsed = raw.slice(0, -2).match(/(?:^|,)(?:"(?:[^"]|"")*"|[^,]*)/g)!.map((part) => part.replace(/^,/, ''))
+  const unquote = (cell: string): string => cell.startsWith('"') ? cell.slice(1, -1).replaceAll('""', '"') : cell
+  assert.deepEqual(parsed.map(unquote).map((cell) => cell === 'NULL' ? null : cell.startsWith('\\') ? cell.slice(1) : cell),
+    [null, 'NULL', '\\NULL', 'a,b"c'], 'one leading backslash reverses the literal escape after CSV parsing')
+  const unguarded = createExportWriter('csv', QUOTING_DIALECT, { csvFormulaGuard: false, csvNullText: 'NULL' })
+  assert.equal(unguarded.row([{ kind: 'text', value: '=1+1' }, { kind: 'null' }, { kind: 'text', value: 'NULL' }, { kind: 'text', value: 'a,b' }], columns, 0),
+    '=1+1,NULL,\\NULL,"a,b"\r\n', 'turning the formula guard off retains CSV quoting and NULL disambiguation')
 })
 
 test('Markdown and INSERT exports share the unique names and the NULL text; INSERT keeps the dialect literal', () => {
   const markdown = createExportWriter('markdown', QUOTING_DIALECT, { csvNullText: '∅' })
-  assert.equal(markdown.head(SHAPED_COLUMNS), '| id | id_2 | id_2_2 | doc | note | flag |\n| --- | --- | --- | --- | --- | --- |\n')
+  assert.equal(markdown.head(SHAPED_COLUMNS), '| id | id_3 | id_2 | doc | note | flag |\n| --- | --- | --- | --- | --- | --- |\n')
   assert.equal(markdown.row([SHAPED_ROW[0]!, { kind: 'null' }, SHAPED_ROW[2]!, SHAPED_ROW[3]!, SHAPED_ROW[4]!, { kind: 'null' }], SHAPED_COLUMNS, 0),
     '| 1 | ∅ | 3 | {"big":12345678901234567890,"small":1.50,"list":[1,2]} | =SUM(A1:A9) | ∅ |\n')
   const insert = createExportWriter('insert', QUOTING_DIALECT, { table: 't', rowsPerInsert: 10 })
   assert.equal(insert.head(SHAPED_COLUMNS) + insert.row(SHAPED_ROW, SHAPED_COLUMNS, 0) + insert.tail(1),
-    '-- 10 row(s) per statement\nINSERT INTO "t" ("id", "id_2", "id_2_2", "doc", "note", "flag") VALUES\n(1, 2, 3, \'{"big":12345678901234567890,"small":1.50,"list":[1,2]}\', \'=SUM(A1:A9)\', NULL);\n')
+    '-- 10 row(s) per statement\nINSERT INTO "t" ("id", "id_3", "id_2", "doc", "note", "flag") VALUES\n(1, 2, 3, \'{"big":12345678901234567890,"small":1.50,"list":[1,2]}\', \'=SUM(A1:A9)\', NULL);\n')
+})
+
+test('INSERT treats a throwing literal as unrenderable, counts it, and pads a short row with NULL', () => {
+  const column = (name: string, ordinal: number): ColumnMetadata => ({ name, ordinal, nativeType: 'TEXT', logicalType: 'text', nullable: true, editable: false, generated: false, identity: false })
+  const columns = [column('a', 0), column('b', 1), column('c', 2)]
+  const dialect = {
+    quoteIdentifier: (name: string) => `"${name}"`,
+    literal: (cell: CellValue): string => {
+      if (cell.kind === 'text' && cell.value === 'boom') throw new Error('value has no SQL literal')
+      return QUOTING_DIALECT.literal(cell)
+    },
+  }
+  const insert = createExportWriter('insert', dialect, { table: 't' })
+  const text = insert.head(columns) + insert.row([{ kind: 'text', value: 'boom' }, { kind: 'text', value: 'ok' }], columns, 0) + insert.tail(1)
+  assert.equal(text, '-- 100 row(s) per statement\nINSERT INTO "t" ("a", "b", "c") VALUES\n(NULL, \'ok\', NULL);\n-- a: 1 value(s) had no literal form and were written as NULL\n')
+  assert.deepEqual(insert.notes?.(), ['column "a": 1 value(s) had no literal form and were written as NULL'])
 })
 
 test('INSERT writer reports every column that had values without a literal form through notes(); other formats have none', () => {

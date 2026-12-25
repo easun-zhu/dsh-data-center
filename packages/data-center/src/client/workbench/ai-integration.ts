@@ -17,7 +17,7 @@ export interface AiIntegrationDependencies {
   readonly editor: EditorStore
   readonly connections: ConnectionsStore
   readonly preferences: PreferencesStore
-  readonly ui: Pick<UiStore, 'notify'>
+  readonly ui: Pick<UiStore, 'notify'> & Partial<Pick<UiStore, 'notifyError'>>
   readonly renderSlot?: RenderConversationSlot
   readonly SessionProvider?: SessionProviderLike
   readonly sessionServices?: AiSessionServices
@@ -64,7 +64,10 @@ export function createAiIntegration(deps: AiIntegrationDependencies): AiIntegrat
       ui.notify(note)
       return true
     } catch (cause) {
-      ui.notify(t('发送到 AI 失败：{message}', { message: toUiError(cause).message }), { sticky: true })
+      const error = toUiError(cause)
+      const message = t('发送到 AI 失败：{message}', { message: error.message })
+      if (ui.notifyError !== undefined) ui.notifyError({ ...error, message }, { sticky: true })
+      else ui.notify(message, { sticky: true })
       return false
     }
   }

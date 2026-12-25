@@ -17,6 +17,12 @@ import type { RuntimeEnvironment } from '../runtime/environment.ts'
 import { withRuntimeDeadline } from './runtime-time.ts'
 
 const MAX_PREVIEWS = 1_000
+/**
+ * Conservative placeholder budget for a multi-row INSERT until the driver contract exposes a
+ * per-product limit. 30,000 stays below SQLite's default 32,766 variables and the 65,535 limit of
+ * MySQL/PostgreSQL; one row is always attempted on its own when a table is wider than the budget.
+ */
+export const MAX_BATCH_PARAMS = 30_000
 
 interface StoredPreview {
   readonly previewId: string
@@ -94,9 +100,10 @@ export class EditService {
           statements.push(...built.statements)
           for (let index = 0; index < built.statements.length; index += 1) statementKinds.push(kind)
         }
-        // Inserts that run together and write the same columns become one multi-row statement through
-        // the driver's `buildBatch` (paste / import). A driver without `buildBatch`, a lone insert, or
-        // a different column set builds one statement per row; the operations keep their order.
+        // Inserts that run together and write the same columns become multi-row statements through
+        // the driver's `buildBatch` (paste / import), split to stay inside the conservative placeholder
+        // budget. A driver without `buildBatch`, a lone insert, or a different column set builds one
+        // statement per row; the operations keep their order.
         let cursor = 0
         while (cursor < operations.length) {
           const operation = operations[cursor]!
@@ -113,8 +120,16 @@ export class EditService {
             end += 1
           }
           const run = operations.slice(cursor, end) as readonly Extract<EditOperation, { kind: 'insert' }>[]
+          const batchSize = Math.max(1, Math.floor(MAX_BATCH_PARAMS / Math.max(1, Object.keys(run[0]!.values).length)))
           if (run.length > 1 && edit.buildBatch !== undefined) {
-            appendPlan(await edit.buildBatch(run.map((insert) => ({ table: object, operation: insert, columns, rowIdentity }))), 'insert')
+            for (let start = 0; start < run.length; start += batchSize) {
+              const chunk = run.slice(start, start + batchSize)
+              if (chunk.length > 1) {
+                appendPlan(await edit.buildBatch(chunk.map((insert) => ({ table: object, operation: insert, columns, rowIdentity }))), 'insert')
+              } else {
+                appendPlan(await edit.build({ table: object, operation: chunk[0]!, columns, rowIdentity }), 'insert')
+              }
+            }
           } else {
             for (const insert of run) appendPlan(await edit.build({ table: object, operation: insert, columns, rowIdentity }), 'insert')
           }
@@ -211,6 +226,11 @@ export class EditService {
       }
       const settled = await this.#transactions.commit(tx.id, owner)
       if (settled.state !== 'disposed') throw new DomainError('database/tx-lost', settled.error?.message ?? 'The edit transaction could not be committed.')
+      // A conforming driver answers COMMIT with ROLLBACK when the server rolled the transaction
+      // back (for example a PostgreSQL aborted block). Disposed alone is not proof of a commit.
+      if (settled.outcome !== 'COMMIT') {
+        throw new DomainError('database/edit-conflict', 'The edit was rolled back by the server instead of being committed. Reload the data and apply the change again.', { outcome: settled.outcome ?? null })
+      }
       committed = true
       const affectedRows = terminal.statements.reduce((sum, statement) => sum + (statement.affectedRows ?? 0), 0)
       return { applied: true, affectedRows, replayed: false }

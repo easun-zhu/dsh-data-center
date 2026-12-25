@@ -145,9 +145,19 @@ export function ResultPane(): ReactNode {
     const parsed = parseResultViewId(resultViews, id)
     const item = parsed === undefined ? undefined : items.find((candidate) => candidate.kind === parsed.kind && candidate.key === parsed.key)
     const contribution = parsed === undefined ? undefined : resultViews.get(parsed.kind)
-    if (item !== undefined && contribution?.close !== undefined) contribution.close(item, ctx)
-    else setChoice({ ...current, dismissed: new Set([...current.dismissed, id]) })
-    if (visibleKey === id) setChoice({ ...current, key: visibleTabs.find((tab) => tab.id !== id)?.id })
+    if (item !== undefined && contribution?.close !== undefined) {
+      contribution.close(item, ctx)
+      if (visibleKey === id) setChoice((previous) => ({ ...previous, key: visibleTabs.find((tab) => tab.id !== id)?.id }))
+      return
+    }
+    // Result / status / message tabs only hide locally: the result source may be shared by the
+    // sibling result tabs of the same statement, so closing one must not release it. Whole-run
+    // cleanup (re-run, clear, tab close, TTL) releases the Host buffers.
+    setChoice((previous) => ({
+      ...previous,
+      dismissed: new Set([...previous.dismissed, id]),
+      ...(visibleKey === id || previous.key === id ? { key: visibleTabs.find((tab) => tab.id !== id)?.id } : {}),
+    }))
   }
   const exportTask = (format: ExportTaskRequest['format'], options?: { table?: string; rowsPerInsert?: number }): void => {
     const statement = activeResult === undefined ? undefined : statements.find((candidate) => candidate.index === activeResult.info.statementIndex)
@@ -155,7 +165,7 @@ export function ResultPane(): ReactNode {
   }
   // The export menu's tooltip names the deployment export settings in effect (CSV guard, NULL text),
   // so the user sees what the next CSV will contain without opening the settings page.
-  const exportSettings = prefs?.runtime.settings
+  const exportSettings = prefs?.runtime.settings.values
   const exportTitle = `${exportReason ?? t('由 Host 另起后台任务流式导出完整结果（不受已取回行数限制，可离开页面）；CSV 带 BOM，可直接用 Excel 打开')}${exportSettings === undefined ? '' : t(' · CSV 公式防护：{state} · NULL 标记：{value}', {
     state: exportSettings['exports.csvFormulaGuard'] === false ? t('关') : t('开'),
     value: typeof exportSettings['exports.csvNullText'] === 'string' && exportSettings['exports.csvNullText'] !== '' ? exportSettings['exports.csvNullText'] : t('（空）'),

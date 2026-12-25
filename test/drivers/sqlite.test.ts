@@ -12,12 +12,12 @@ import { sqliteDialect } from '../../packages/driver-sqlite/src/dialect.ts'
 import { declaredTypeBounds, sqliteValueCodec } from '../../packages/driver-sqlite/src/values.ts'
 import { checkErrorSamples, checkLexicalSamples, checkOutcome, runContractSuite } from '@dsh-data-center/driver-sdk/contract'
 import {
-  isDriverError, validateManifest, type ConnectRequest, type DriverSession, type ExecuteRequest, type ProductRuntime,
+  isDriverError, validateManifest, type ConnectRequest, type DriverSession, type ProductRuntime,
   type StatementOutcome,
 } from '@dsh-data-center/driver-sdk/runtime'
 import { driverId, driverManifestSchema, productId, type ResultSet } from '@dsh-data-center/driver-sdk/wire'
 import { splitSqlBoundaries } from '@dsh-data-center/driver-sdk/sql'
-import type { SqliteSession } from '../../packages/driver-sqlite/src/session.ts'
+import type { SqliteExecuteRequest, SqliteSession } from '../../packages/driver-sqlite/src/session.ts'
 import { resolveRunnerScript } from '../../packages/driver-sqlite/src/runner-client.ts'
 import { errorSamples, lexicalSamples, sqliteError } from './sqlite-samples.ts'
 
@@ -62,7 +62,7 @@ async function connect(runtime: ProductRuntime, path: string, overrides: Partial
   return await runtime.connect(connectRequest(path, overrides, options)) as SqliteSession
 }
 
-function exec(sql: string, overrides: Partial<ExecuteRequest> = {}): ExecuteRequest {
+function exec(sql: string, overrides: Partial<SqliteExecuteRequest> = {}): SqliteExecuteRequest {
   return { sql, maxRows: 100, fetchSize: 100, offset: 0, continuable: false, signal: SIGNAL, ...overrides }
 }
 
@@ -84,7 +84,8 @@ test('manifest, contribution, plugin registration and connection validation', as
   assert.equal(productManifest.label && typeof productManifest.label === 'object' && productManifest.label.zh, 'SQLite 数据库')
 
   const product = manifest.products[0]!
-  assert.deepEqual(product.namespaces, [{ key: 'database', label: { zh: '数据库', en: 'Database' } }])
+  // The file path is not a namespace field; main/temp/ATTACH databases are discovered dynamically.
+  assert.deepEqual(product.namespaces, [])
   assert.deepEqual(product.fields.map((field) => field.key), ['path', 'busyTimeoutMs'])
   assert.equal(product.fields[0]!.kind, 'path')
   assert.equal(product.fields[0]!.required, true)
@@ -108,7 +109,7 @@ test('manifest, contribution, plugin registration and connection validation', as
   assert.equal(product.authoring.supportsDollarQuote, false)
   assert.equal(product.authoring.batchTerminator, '')
   assert.deepEqual(product.authoring.routineObjectKeywords, ['TRIGGER'])
-  assert.deepEqual(product.authoring.blockOpeners, ['BEGIN', 'CASE', 'LOOP', 'IF', 'REPEAT'])
+  assert.deepEqual(product.authoring.blockOpeners, ['BEGIN', 'CASE'])
   assert.equal(product.authoring.editorLanguageId, 'sqlite')
   assert.equal(product.authoring.statementCategories['SELECT'], 'read')
   assert.equal(product.authoring.statementCategories['WITH'], 'read')
@@ -130,15 +131,21 @@ test('manifest, contribution, plugin registration and connection validation', as
       .map((range) => range.sql),
     ['CREATE TRIGGER t AFTER INSERT ON x BEGIN UPDATE y SET a = 1; SELECT CASE WHEN 1 THEN 2 END; END', 'SELECT 1'],
   )
+  assert.deepEqual(
+    splitSqlBoundaries('CREATE TRIGGER t AFTER INSERT ON x BEGIN UPDATE x SET loop = loop + 1, repeat = repeat + 1; END; SELECT 1;', product.authoring)
+      .map((range) => range.sql),
+    ['CREATE TRIGGER t AFTER INSERT ON x BEGIN UPDATE x SET loop = loop + 1, repeat = repeat + 1; END', 'SELECT 1'],
+  )
 
   for (const id of ['query.execute', 'query.cancel', 'result.continue', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.search', 'data.edit']) {
     assert.equal(product.features[id]?.available, true, `${id} should be declared available`)
   }
   assert.deepEqual(product.features['query.cancel']?.limits, { mode: 'destroy-session' })
   assert.deepEqual(product.features['result.continue']?.limits, { mode: 'cursor' })
-  // SQLite is serializable by nature: no savepoints, no read-only begin; `immediate` needs no limit entry.
-  assert.deepEqual(product.features['transaction.managed']?.limits, { isolations: ['serializable'], savepoints: false, readOnlyBegin: false })
-  for (const id of ['query.execute', 'catalog.browse', 'catalog.ddl', 'catalog.search', 'data.edit']) {
+  // SQLite is serializable by nature: native savepoints are available, no read-only begin.
+  assert.deepEqual(product.features['transaction.managed']?.limits, { isolations: ['serializable'], savepoints: true, readOnlyBegin: false })
+  assert.deepEqual(product.features['data.edit']?.limits, { batchInsert: true, rowidAliases: ['rowid', '_rowid_', 'oid'] })
+  for (const id of ['query.execute', 'catalog.browse', 'catalog.ddl', 'catalog.search']) {
     assert.equal(product.features[id]?.limits, undefined, `${id} declares no limits`)
   }
   // An embedded file database gets no execution plans in this pack (neither estimated nor actual).
@@ -224,6 +231,10 @@ test('dialect, ValueCodec, declared types and the error sample table', () => {
   assert.equal(sqliteDialect.literal({ kind: 'json', raw: '{"a":"O\'Brien"}' }), "'{\"a\":\"O''Brien\"}'")
   assert.equal(sqliteDialect.literal({ kind: 'opaque', typeName: 'X', display: 'x' }), undefined)
   assert.equal(sqliteDialect.literal({ kind: 'float-special', value: 'NaN' }), undefined)
+  // A wider-than-INTEGER literal must not silently become a REAL value in exports/previews.
+  assert.equal(sqliteDialect.literal({ kind: 'int64', value: '9223372036854775808' }), undefined)
+  assert.equal(sqliteDialect.literal({ kind: 'int64', value: '-9223372036854775809' }), undefined)
+  assert.equal(sqliteDialect.literal({ kind: 'int64', value: '9223372036854775807' }), '9223372036854775807')
 
   // Native values and the runner's JSON wire cells (RawCell) both decode to the canonical cell.
   const integer = { nativeType: 'INTEGER', logicalType: 'integer' as const }
@@ -413,14 +424,34 @@ test('execute streams canonical cells, binds bytes/int64, and reports per-statem
     // A leading comment is trivia: the tag is the first keyword after it.
     assert.equal(rowsOf(await session.execute(exec('/* lead */ -- note\n  SELECT 1 AS one'))).commandTag, 'SELECT')
 
-    // DML with RETURNING is a rows result (the rows replace the status), also behind a WITH.
-    const returning = rowsOf(await session.execute(exec("INSERT INTO items (txt) VALUES ('r1') RETURNING id, txt")))
+    // DML with RETURNING yields its rows plus a companion status carrying the direct row count.
+    const returningOutcome = await session.execute(exec("INSERT INTO items (txt) VALUES ('r1') RETURNING id, txt"))
+    assert.equal(returningOutcome.results.length, 2)
+    const returning = rowsOf(returningOutcome)
     assert.equal(returning.commandTag, 'INSERT')
     assert.deepEqual(returning.columns.map((column) => column.name), ['id', 'txt'])
     assert.deepEqual(returning.rows, [[{ kind: 'int64', value: '3' }, { kind: 'text', value: 'r1' }]])
-    const withReturning = rowsOf(await session.execute(exec("WITH c(v) AS (SELECT 'w1') INSERT INTO items (txt) SELECT v FROM c RETURNING id")))
+    const returningStatus = returningOutcome.results[1]
+    assert.equal(returningStatus?.kind, 'status')
+    if (returningStatus?.kind !== 'status') throw new Error('RETURNING must carry a companion status')
+    assert.deepEqual([returningStatus.commandTag, returningStatus.affectedRows, returningStatus.insertId], ['INSERT', 1, '3'])
+    const withOutcome = await session.execute(exec("WITH c(v) AS (SELECT 'w1') INSERT INTO items (txt) SELECT v FROM c RETURNING id"))
+    const withReturning = rowsOf(withOutcome)
     assert.deepEqual(withReturning.rows, [[{ kind: 'int64', value: '4' }]])
     assert.equal(withReturning.hasMore, false)
+    assert.equal(withReturning.commandTag, 'INSERT')
+    assert.equal(withOutcome.results[1]?.kind, 'status')
+    if (withOutcome.results[1]?.kind !== 'status') throw new Error('WITH … RETURNING must carry a companion status')
+    assert.deepEqual([withOutcome.results[1].commandTag, withOutcome.results[1].affectedRows, withOutcome.results[1].insertId], ['INSERT', 1, '4'])
+    // `replace` is a legal unquoted CTE name: it must not be mistaken for REPLACE DML.
+    const cteNamedReplace = await session.execute(exec('WITH replace AS (SELECT 7 AS n) SELECT n FROM replace'))
+    assert.equal(rowsOf(cteNamedReplace).commandTag, 'SELECT')
+    assert.equal(cteNamedReplace.results.length, 1)
+    assert.deepEqual(rowsOf(cteNamedReplace).rows, [[{ kind: 'int64', value: '7' }]])
+    const withUpdate = statusOf(await session.execute(exec("WITH c(v) AS (SELECT 'r1') UPDATE items SET txt = v FROM c WHERE txt = 'r1'")))
+    assert.deepEqual([withUpdate.commandTag, withUpdate.affectedRows], ['UPDATE', 1])
+    const withDelete = statusOf(await session.execute(exec("WITH c(v) AS (SELECT 'never') DELETE FROM items WHERE txt = (SELECT v FROM c)")))
+    assert.deepEqual([withDelete.commandTag, withDelete.affectedRows], ['DELETE', 0])
     // A PRAGMA that returns rows is a read; EXPLAIN too.
     assert.deepEqual(rowsOf(await session.execute(exec('PRAGMA table_info(items)'))).columns.map((column) => column.name), ['cid', 'name', 'type', 'notnull', 'dflt_value', 'pk'])
     assert.ok(rowsOf(await session.execute(exec('EXPLAIN QUERY PLAN SELECT * FROM items'))).rows.length >= 1)
@@ -448,9 +479,33 @@ test('multi-statement texts are refused whole, empty texts are data errors, trig
     const ddlDml = await failureOf(session.execute(exec('CREATE TABLE half (x); INSERT INTO half VALUES (1);')))
     assert.equal(ddlDml.driverCode, 'DC_MULTI_STATEMENT')
     assert.deepEqual(rowsOf(await session.execute(exec("SELECT count(*) AS n FROM sqlite_master WHERE name = 'half'"))).rows[0]![0], { kind: 'int64', value: '0' })
-    // A comment-only segment between two `;` is still a second segment; a trailing comment is not.
-    assert.equal((await failureOf(session.execute(exec('/* ; */ ; SELECT 1;')))).driverCode, 'DC_MULTI_STATEMENT')
+    // A lexical error after a valid first statement must not fall back to "let SQLite report it":
+    // SQLite would compile the prefix and silently ignore the malformed tail.
+    for (const sql of ["INSERT INTO m VALUES (1); SELECT 'unterminated", 'INSERT INTO m VALUES (1); /* unclosed']) {
+      const malformedTail = await failureOf(session.execute(exec(sql)))
+      assert.equal(malformedTail.kind, 'syntax', JSON.stringify(sql))
+      assert.equal(malformedTail.driverCode, 'SQLITE_ERROR', JSON.stringify(sql))
+    }
+    assert.deepEqual(rowsOf(await session.execute(exec('SELECT count(*) AS n FROM m'))).rows[0]![0], { kind: 'int64', value: '0' })
+    // `loop` / `repeat` are valid SQLite identifiers, not PL/SQL block openers. Their trigger body
+    // remains one statement, and trailing SQL is still refused instead of being swallowed.
+    await session.execute(exec('CREATE TABLE lexnames (loop INTEGER, repeat INTEGER)'))
+    const loopTrigger = 'CREATE TRIGGER trg_lex AFTER INSERT ON lexnames BEGIN UPDATE lexnames SET loop=loop+1, repeat=repeat+1 WHERE rowid=new.rowid; END'
+    const splitLoop = await failureOf(session.execute(exec(`${loopTrigger}; INSERT INTO lexnames VALUES (5, 6);`)))
+    assert.equal(splitLoop.driverCode, 'DC_MULTI_STATEMENT')
+    assert.deepEqual(rowsOf(await session.execute(exec('SELECT count(*) AS n FROM lexnames'))).rows[0]![0], { kind: 'int64', value: '0' })
+    statusOf(await session.execute(exec(loopTrigger)))
+    statusOf(await session.execute(exec('INSERT INTO lexnames VALUES (5, 6)')))
+    assert.deepEqual(rowsOf(await session.execute(exec('SELECT loop, repeat FROM lexnames'))).rows,
+      [[{ kind: 'int64', value: '6' }, { kind: 'int64', value: '7' }]])
+    // Empty comment-only separators before a single real statement are harmless; once the one
+    // executable statement starts, any SQLite tail beyond it is refused by the native sourceSQL check.
+    assert.deepEqual(rowsOf(await session.execute(exec('/* ; */ ; SELECT 1 AS one'))).rows[0], [{ kind: 'int64', value: '1' }])
     assert.deepEqual(rowsOf(await session.execute(exec('SELECT 1 AS a; -- trailing comment\n/* and a block */'))).rows[0]![0], { kind: 'int64', value: '1' })
+    // SQLite also accepts bracket and backtick identifiers. A semicolon inside those identifiers is
+    // data, not a boundary; the runner must not mis-split them with a double-quote-only lexer.
+    assert.equal(rowsOf(await session.execute(exec('SELECT 1 AS [a;b]'))).columns[0]?.name, 'a;b')
+    assert.equal(rowsOf(await session.execute(exec('SELECT 2 AS `a;b`'))).columns[0]?.name, 'a;b')
     // Empty texts: no statement to run.
     for (const sql of ['', '   ', '-- nothing', '/* ; */']) {
       const empty = await failureOf(session.execute(exec(sql)))
@@ -462,12 +517,13 @@ test('multi-statement texts are refused whole, empty texts are data errors, trig
     const trigger = statusOf(await session.execute(exec('CREATE TRIGGER trg AFTER INSERT ON m BEGIN UPDATE log SET n = n + 1; INSERT INTO m VALUES (new.x * 10); END;')))
     assert.equal(trigger.commandTag, 'CREATE')
     assert.equal(trigger.affectedRows, 0)
-    statusOf(await session.execute(exec('INSERT INTO m VALUES (1)')))
+    const triggeredInsert = statusOf(await session.execute(exec('INSERT INTO m VALUES (1)')))
+    assert.equal(triggeredInsert.affectedRows, 1, 'trigger writes must not inflate the direct row count')
     assert.deepEqual(rowsOf(await session.execute(exec('SELECT x FROM m ORDER BY x'))).rows, [[{ kind: 'int64', value: '1' }], [{ kind: 'int64', value: '10' }]])
     assert.deepEqual(rowsOf(await session.execute(exec('SELECT n FROM log'))).rows, [[{ kind: 'int64', value: '1' }]])
     // The whole trigger text is the stored DDL.
     assert.match(await session.catalog.ddl({ namespace: ['main'], name: 'trg' }, SIGNAL), /^CREATE TRIGGER trg AFTER INSERT ON m BEGIN .+ END;?$/)
-    // An unterminated literal is left to SQLite, which reports the syntax error itself.
+    // An unterminated literal is rejected at the boundary before SQLite can prepare a prefix.
     const unterminated = await failureOf(session.execute(exec("SELECT 'abc")))
     assert.equal(unterminated.kind, 'syntax')
     assert.equal(unterminated.driverCode, 'SQLITE_ERROR')
@@ -518,11 +574,11 @@ test('execute limits, exact hasMore peek, cursor continuation and close idempote
     // `offset` skips rows on the server side before the first batch.
     const offsetPage = rowsOf(await session.execute(exec('SELECT id FROM series ORDER BY id', { maxRows: 2, fetchSize: 2, offset: 2 })))
     assert.deepEqual(offsetPage.rows.map((row) => valueOf(row[0])), ['3', '4'])
-    // A new execute invalidates the previous unpinned cursor; a non-continuable read cut at maxRows
-    // still reports the data fact (rows left on the server) but owns no cursor, so there is nothing to fetch.
+    // hasMore means "continuation.fetch can take more now": a non-continuable read cut at maxRows
+    // owns no cursor, so it reports false rather than advertising an impossible continuation.
     const notContinuable = rowsOf(await session.execute(exec('SELECT id FROM series ORDER BY id', { maxRows: 3, fetchSize: 3, continuable: false })))
     assert.equal(notContinuable.rows.length, 3)
-    assert.equal(notContinuable.hasMore, true)
+    assert.equal(notContinuable.hasMore, false)
     await assert.rejects(session.continuation.fetch({ maxRows: 1, fetchSize: 1, signal: SIGNAL }), (error: unknown) => runtime.classifyError(error).kind === 'unsupported')
     const stillUsable = rowsOf(await session.execute(exec('SELECT count(*) AS n FROM series')))
     assert.deepEqual(stillUsable.rows[0]![0], { kind: 'int64', value: '7' })
@@ -556,13 +612,13 @@ test('maxCellBytes truncates text and blobs on the wire; the row-byte budget sto
     // The byte budget: each row's JSON wire form is 26 bytes here (`["row-01-xxxxxxxxxxxxxx"]`);
     // 60 bytes admit two rows, the third stays pending for the continuation, and a first row
     // that alone exceeds the budget is still delivered (so the caller sees one row and hasMore).
-    const budgeted = rowsOf(await session.execute(exec('SELECT v FROM texts WHERE id > 3 ORDER BY id', { maxRows: 10, fetchSize: 10, continuable: true, maxBytes: 60 } as Partial<ExecuteRequest>)))
+    const budgeted = rowsOf(await session.execute(exec('SELECT v FROM texts WHERE id > 3 ORDER BY id', { maxRows: 10, fetchSize: 10, continuable: true, maxBytes: 60 })))
     assert.equal(budgeted.rows.length, 2)
     assert.equal(budgeted.hasMore, true)
     // Every continuation carries the same budget, so the set drains two rows per call.
     const drained: unknown[] = [...budgeted.rows.map((row) => valueOf(row[0]))]
     let rounds = 0
-    for (let chunk = await session.continuation.fetch({ maxRows: 10, fetchSize: 10, signal: SIGNAL, maxBytes: 60 } as Parameters<typeof session.continuation.fetch>[0]); ; chunk = await session.continuation.fetch({ maxRows: 10, fetchSize: 10, signal: SIGNAL, maxBytes: 60 } as Parameters<typeof session.continuation.fetch>[0])) {
+    for (let chunk = await session.continuation.fetch({ maxRows: 10, fetchSize: 10, signal: SIGNAL, maxBytes: 60 }); ; chunk = await session.continuation.fetch({ maxRows: 10, fetchSize: 10, signal: SIGNAL, maxBytes: 60 })) {
       rounds += 1
       assert.ok(chunk.rows.length <= 2, 'a chunk never crosses the byte budget')
       drained.push(...chunk.rows.map((row) => valueOf(row[0])))
@@ -571,10 +627,97 @@ test('maxCellBytes truncates text and blobs on the wire; the row-byte budget sto
     }
     assert.equal(rounds, 4)
     assert.deepEqual(drained, Array.from({ length: 10 }, (_, index) => `row-${String(index + 1).padStart(2, '0')}-${'x'.repeat(14)}`))
-    const oversized = rowsOf(await session.execute(exec('SELECT v FROM texts WHERE id > 3 ORDER BY id', { maxRows: 10, fetchSize: 10, continuable: true, maxBytes: 1 } as Partial<ExecuteRequest>)))
+    const oversized = rowsOf(await session.execute(exec('SELECT v FROM texts WHERE id > 3 ORDER BY id', { maxRows: 10, fetchSize: 10, continuable: true, maxBytes: 1 })))
     assert.equal(oversized.rows.length, 1)
     assert.equal(oversized.hasMore, true)
     await session.continuation.close()
+  } finally {
+    await session.close()
+  }
+})
+
+test('request timeoutMs is effective and one deadline spans execute plus every continuation fetch', async () => {
+  const runtime = createSqliteRuntime()
+  const heavy = 'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 1000000000) SELECT count(*) FROM c'
+  let session: SqliteSession | undefined
+  try {
+    // Request override wins over the session's (zero) default.
+    session = await connect(runtime, ':memory:', { timeouts: { connectMs: 15000, statementMs: 0 } })
+    const started = Date.now()
+    const timedOut = await failureOf(session.execute(exec(heavy, { maxRows: 1, fetchSize: 1, timeoutMs: 120 })))
+    assert.equal(timedOut.kind, 'timeout')
+    assert.equal(timedOut.driverCode, 'SQLITE_INTERRUPT')
+    assert.equal(timedOut.retryable, true)
+    assert.ok(Date.now() - started < 3000)
+    assert.equal(session.closed, true)
+    await session.close()
+    session = undefined
+
+    // With no request override, the session's statementMs remains the default bound.
+    session = await connect(runtime, ':memory:', { timeouts: { connectMs: 15000, statementMs: 150 } })
+    assert.equal((await failureOf(session.execute(exec(heavy, { maxRows: 1, fetchSize: 1 })))).kind, 'timeout')
+    await session.close()
+    session = undefined
+
+    // The deadline is stored on execute and not restarted by fetch. Let it expire between chunks.
+    session = await connect(runtime, ':memory:', { timeouts: { connectMs: 15000, statementMs: 0 } })
+    await session.execute(exec('CREATE TABLE payload (v BLOB)'))
+    await session.execute(exec('WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 80) INSERT INTO payload SELECT zeroblob(2000) FROM c'))
+    const first = rowsOf(await session.execute(exec('SELECT v FROM payload', {
+      maxRows: 1, fetchSize: 1, continuable: true, timeoutMs: 1500,
+    })))
+    assert.equal(first.rows.length, 1)
+    assert.equal(first.hasMore, true)
+    await delay(1600)
+    const expired = await failureOf(session.continuation.fetch({ maxRows: 10, fetchSize: 10, signal: SIGNAL }))
+    assert.equal(expired.kind, 'timeout')
+    assert.equal(session.closed, true)
+  } finally {
+    await session?.close().catch(() => undefined)
+  }
+})
+
+test('DML … RETURNING reports its direct count (triggers excluded) while its continuation pages normally', async () => {
+  const runtime = createSqliteRuntime()
+  const session = await connect(runtime, ':memory:')
+  try {
+    await session.execute(exec('CREATE TABLE parent (id INTEGER PRIMARY KEY, v TEXT)'))
+    await session.execute(exec('CREATE TABLE audit (n INTEGER)'))
+    await session.execute(exec('CREATE TRIGGER tr_audit AFTER INSERT ON parent BEGIN INSERT INTO audit VALUES (new.id); END'))
+    const outcome = await session.execute(exec("INSERT INTO parent(v) VALUES ('a'), ('b'), ('c') RETURNING id", {
+      maxRows: 1, fetchSize: 1, continuable: true,
+    }))
+    const rows = rowsOf(outcome)
+    assert.equal(rows.commandTag, 'INSERT')
+    assert.deepEqual(rows.rows, [[{ kind: 'int64', value: '1' }]])
+    assert.equal(rows.hasMore, true)
+    assert.equal(outcome.results.length, 2)
+    const count = outcome.results[1]
+    assert.equal(count?.kind, 'status')
+    if (count?.kind !== 'status') throw new Error('RETURNING must have a direct-row-count companion')
+    assert.deepEqual([count.commandTag, count.affectedRows, count.insertId], ['INSERT', 3, '3'])
+    const rest = await session.continuation.fetch({ maxRows: 10, fetchSize: 10, signal: SIGNAL })
+    assert.deepEqual(rest.rows, [
+      [{ kind: 'int64', value: '2' }], [{ kind: 'int64', value: '3' }],
+    ])
+    assert.equal(rest.hasMore, false)
+    assert.deepEqual(rest.warnings, [])
+    assert.deepEqual(rowsOf(await session.execute(exec('SELECT count(*) AS n FROM audit'))).rows[0], [{ kind: 'int64', value: '3' }])
+
+    // Non-continuable RETURNING still finalizes the DML and reports all direct rows changed.
+    const limited = await session.execute(exec("UPDATE parent SET v = v || '!' RETURNING id", {
+      maxRows: 1, fetchSize: 1, continuable: false,
+    }))
+    const limitedRows = rowsOf(limited)
+    assert.equal(limitedRows.rows.length, 1)
+    assert.equal(limitedRows.hasMore, false)
+    assert.equal(limitedRows.commandTag, 'UPDATE')
+    const limitedCount = limited.results[1]
+    assert.equal(limitedCount?.kind, 'status')
+    if (limitedCount?.kind !== 'status') throw new Error('RETURNING must have a direct-row-count companion')
+    assert.deepEqual([limitedCount.commandTag, limitedCount.affectedRows], ['UPDATE', 3])
+    assert.deepEqual(rowsOf(await session.execute(exec('SELECT count(*) AS n FROM parent WHERE v LIKE ?', { params: [{ kind: 'text', value: '%!' }] }))).rows[0],
+      [{ kind: 'int64', value: '3' }])
   } finally {
     await session.close()
   }
@@ -650,6 +793,35 @@ test('cancel kills the running statement, reports cancelled, and makes the sessi
   }
 })
 
+test('WAL commits survive an abrupt runner kill while uncommitted writes disappear on reconnect', async () => {
+  const { dir, path } = tempDatabase(() => { /* valid empty database file */ })
+  const runtime = createSqliteRuntime()
+  let session: SqliteSession | undefined
+  try {
+    session = await connect(runtime, path)
+    const mode = await session.execute(exec('PRAGMA journal_mode=WAL'))
+    assert.deepEqual(rowsOf(mode).rows[0], [{ kind: 'text', value: 'wal' }])
+    await session.execute(exec('CREATE TABLE durable (v TEXT UNIQUE)'))
+    await session.execute(exec("INSERT INTO durable VALUES ('committed')"))
+    await session.transaction.begin(SIGNAL)
+    await session.execute(exec("INSERT INTO durable VALUES ('uncommitted')"))
+    // No COMMIT: kill the runner and open a fresh process over the same WAL database.
+    await session.cancel('user')
+    session = undefined
+    const fresh = await connect(runtime, path)
+    try {
+      assert.deepEqual(rowsOf(await fresh.execute(exec('PRAGMA journal_mode'))).rows[0], [{ kind: 'text', value: 'wal' }])
+      assert.deepEqual(rowsOf(await fresh.execute(exec('SELECT v FROM durable ORDER BY v'))).rows,
+        [[{ kind: 'text', value: 'committed' }]])
+    } finally {
+      await fresh.close()
+    }
+  } finally {
+    await session?.close().catch(() => undefined)
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('managed transactions: status(), serializable only, no read-only begin, BEGIN IMMEDIATE takes the write lock', async () => {
   const { dir, path } = tempDatabase((db) => {
     db.exec('CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL)')
@@ -662,19 +834,19 @@ test('managed transactions: status(), serializable only, no read-only begin, BEG
     session = await connect(runtime, path)
     const tx = session.transaction
     assert.ok(tx)
-    assert.deepEqual(await tx.status(), { open: false, aborted: false })
+    assert.deepEqual(await tx.status(), { state: 'none' })
     await tx.begin(SIGNAL)
-    assert.deepEqual(await tx.status(), { open: true, aborted: false, isolation: 'serializable' })
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false, isolation: 'serializable' })
     await session.execute(exec('UPDATE accounts SET balance = balance - ? WHERE id = ?', { params: [{ kind: 'int64', value: '30' }, { kind: 'int64', value: '1' }] }))
     await session.execute(exec('INSERT INTO accounts (id, balance) VALUES (?, ?)', { params: [{ kind: 'int64', value: '3' }, { kind: 'int64', value: '10' }] }))
     await tx.rollback(SIGNAL)
-    assert.equal((await tx.status()).open, false)
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'rolled-back' })
 
     await tx.begin(SIGNAL)
     await session.execute(exec('UPDATE accounts SET balance = balance + ? WHERE id = ?', { params: [{ kind: 'int64', value: '25' }, { kind: 'int64', value: '2' }] }))
-    assert.equal((await tx.status()).open, true)
+    assert.equal((await tx.status()).state, 'open')
     assert.deepEqual(await tx.commit(SIGNAL), { commandTag: 'COMMIT' })
-    assert.equal((await tx.status()).open, false)
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'committed' })
     await assert.rejects(tx.commit(SIGNAL))
 
     // `isolation: 'serializable'` is the no-op it describes and `readOnly: false` is accepted; any
@@ -687,13 +859,13 @@ test('managed transactions: status(), serializable only, no read-only begin, BEG
     ] as const) {
       await assert.rejects(tx.begin(SIGNAL, options), (error: unknown) =>
         isDriverError(error) && error.kind === 'unsupported' && error.driverCode === driverCode && error.featureId === undefined && error.retryable === false)
-      assert.equal((await tx.status()).open, false)
+      assert.notEqual((await tx.status()).state, 'open')
     }
     for (const options of [{ isolation: 'serializable' as const }, { readOnly: false }, { immediate: true }, { isolation: 'serializable' as const, immediate: true }]) {
       await tx.begin(SIGNAL, options)
-      assert.equal((await tx.status()).open, true)
+      assert.equal((await tx.status()).state, 'open')
       await tx.rollback(SIGNAL)
-      assert.equal((await tx.status()).open, false)
+      assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'rolled-back' })
     }
 
     // BEGIN IMMEDIATE holds the write lock from the start: a second connection with
@@ -704,7 +876,7 @@ test('managed transactions: status(), serializable only, no read-only begin, BEG
     assert.equal(busy.kind, 'transient')
     assert.equal(busy.retryable, true)
     assert.equal(busy.driverCode, 'SQLITE_BUSY')
-    assert.equal((await other.transaction.status()).open, false)
+    assert.notEqual((await other.transaction.status()).state, 'open')
     // A read from the second connection is fine while the first holds the write lock.
     assert.deepEqual(rowsOf(await other.execute(exec('SELECT count(*) AS n FROM accounts'))).rows[0]![0], { kind: 'int64', value: '2' })
     await tx.rollback(SIGNAL)
@@ -721,12 +893,12 @@ test('managed transactions: status(), serializable only, no read-only begin, BEG
 
     // BEGIN / COMMIT are ordinary SQL too, and status() reflects the runner's isTransaction after them.
     await session.execute(exec('BEGIN'))
-    assert.equal((await tx.status()).open, true)
+    assert.equal((await tx.status()).state, 'open')
     await session.execute(exec('INSERT INTO accounts (id, balance) VALUES (9, 9)'))
     await session.execute(exec('ROLLBACK'))
-    assert.equal((await tx.status()).open, false)
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'rolled-back' })
     await session.execute(exec('BEGIN IMMEDIATE'))
-    assert.equal((await tx.status()).open, true)
+    assert.equal((await tx.status()).state, 'open')
     await session.execute(exec('COMMIT'))
     const count = rowsOf(await session.execute(exec('SELECT count(*) FROM accounts')))
     assert.deepEqual(count.rows[0]![0], { kind: 'int64', value: '2' })
@@ -734,7 +906,7 @@ test('managed transactions: status(), serializable only, no read-only begin, BEG
     await tx.begin(SIGNAL)
     const failed = await failureOf(session.execute(exec('INSERT INTO accounts VALUES (1, 1)')))
     assert.equal(failed.kind, 'constraint')
-    assert.deepEqual(await tx.status(), { open: true, aborted: false, isolation: 'serializable' })
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false, isolation: 'serializable' })
     assert.deepEqual(await tx.rollback(SIGNAL), undefined)
 
     // A cancel inside a transaction kills the runner: the session is unusable and the write is not visible.
@@ -752,6 +924,72 @@ test('managed transactions: status(), serializable only, no read-only begin, BEG
     await other?.close().catch(() => undefined)
     await session?.close()
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('ON CONFLICT ROLLBACK and RAISE(ROLLBACK) surface a rollback terminal state, not a false commit', async () => {
+  const runtime = createSqliteRuntime()
+  const session = await connect(runtime, ':memory:')
+  const tx = session.transaction
+  try {
+    await session.execute(exec('CREATE TABLE uniq (v TEXT UNIQUE)'))
+    await session.execute(exec("INSERT INTO uniq VALUES ('a')"))
+    await tx.begin(SIGNAL)
+    await session.execute(exec("INSERT INTO uniq VALUES ('b')"))
+    const conflict = await failureOf(session.execute(exec("INSERT OR ROLLBACK INTO uniq VALUES ('a')")))
+    assert.equal(conflict.kind, 'constraint')
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'error-rollback' })
+    // `b`, inserted earlier in the transaction, was rolled back with it.
+    assert.deepEqual(rowsOf(await session.execute(exec('SELECT v FROM uniq ORDER BY v'))).rows,
+      [[{ kind: 'text', value: 'a' }]])
+
+    // A new transaction clears the terminal rollback flag; an explicit rollback is not an error rollback.
+    await tx.begin(SIGNAL)
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false, isolation: 'serializable' })
+    await tx.rollback(SIGNAL)
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'rolled-back' })
+
+    await session.execute(exec('CREATE TABLE guarded (x INTEGER)'))
+    await session.execute(exec("CREATE TRIGGER no_negative BEFORE INSERT ON guarded WHEN new.x < 0 BEGIN SELECT RAISE(ROLLBACK, 'negative'); END"))
+    await tx.begin(SIGNAL)
+    await session.execute(exec('INSERT INTO guarded VALUES (1)'))
+    const raised = await failureOf(session.execute(exec('INSERT INTO guarded VALUES (-1)')))
+    assert.equal(raised.kind, 'constraint')
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'error-rollback' })
+    assert.deepEqual(rowsOf(await session.execute(exec('SELECT count(*) AS n FROM guarded'))).rows[0], [{ kind: 'int64', value: '0' }])
+  } finally {
+    await session.close()
+  }
+})
+
+test('savepoint, rollbackTo and release use SQLite savepoints and preserve the open transaction on failure', async () => {
+  const runtime = createSqliteRuntime()
+  const session = await connect(runtime, ':memory:')
+  const tx = session.transaction
+  try {
+    await session.execute(exec('CREATE TABLE notes (body TEXT)'))
+    await tx.savepoint('outer', SIGNAL)
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false, isolation: 'serializable' })
+    await session.execute(exec("INSERT INTO notes VALUES ('one')"))
+    await tx.savepoint('inner', SIGNAL)
+    await session.execute(exec("INSERT INTO notes VALUES ('two')"))
+    await tx.rollbackTo('outer', SIGNAL)
+    assert.deepEqual(rowsOf(await session.execute(exec('SELECT body FROM notes'))).rows, [])
+    assert.equal((await tx.status()).state, 'open', 'ROLLBACK TO keeps the transaction and the named savepoint alive')
+
+    const badName = await tx.savepoint('bad name', SIGNAL).then(() => undefined, (error: unknown) => runtime.classifyError(error))
+    assert.equal(badName?.kind, 'unsupported')
+    assert.equal(badName?.driverCode, 'DC_SAVEPOINT_NAME')
+    const missing = await tx.rollbackTo('missing', SIGNAL).then(() => undefined, (error: unknown) => runtime.classifyError(error))
+    assert.equal(missing?.kind, 'data')
+    assert.equal((await tx.status()).state, 'open', 'a failed ROLLBACK TO leaves SQLite’s transaction open')
+
+    await session.execute(exec("INSERT INTO notes VALUES ('three')"))
+    await tx.release('outer', SIGNAL)
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'committed' })
+    assert.deepEqual(rowsOf(await session.execute(exec('SELECT body FROM notes'))).rows, [[{ kind: 'text', value: 'three' }]])
+  } finally {
+    await session.close()
   }
 })
 
@@ -870,6 +1108,28 @@ test('data.edit builds parameterised insert/update/delete, safe previews and row
     const noteRows = rowsOf(await session.execute(exec('SELECT body FROM notes ORDER BY rowid')))
     assert.deepEqual(noteRows.rows.map((row) => valueOf(row[0])), ['first', 'changed'])
 
+    // Multi-row insert: one parameterised statement, columns in table order, cols × rows binds.
+    const batch = await session.edit.buildBatch!([
+      { table: { namespace: ['main'], name: 'people' }, columns: people.columns, rowIdentity: people.rowIdentity,
+        operation: { kind: 'insert', values: { name: { kind: 'text', value: 'Grace' }, score: { kind: 'number', value: 9.25 } } } },
+      { table: { namespace: ['main'], name: 'people' }, columns: people.columns, rowIdentity: people.rowIdentity,
+        operation: { kind: 'insert', values: { score: { kind: 'number', value: 8.5 }, name: { kind: 'text', value: 'Linus' } } } },
+    ])
+    assert.equal(batch.statements.length, 1)
+    const batchStatement = batch.statements[0]!
+    assert.equal(batchStatement.sql, 'INSERT INTO "main"."people" ("name", "score") VALUES (?, ?), (?, ?)')
+    assert.deepEqual(batchStatement.params, [
+      { kind: 'text', value: 'Grace' }, { kind: 'number', value: 9.25 },
+      { kind: 'text', value: 'Linus' }, { kind: 'number', value: 8.5 },
+    ])
+    assert.equal((batchStatement.sql.match(/\?/g) ?? []).length, batchStatement.params.length)
+    const appliedBatch = statusOf(await session.execute(exec(batchStatement.sql, { params: batchStatement.params })))
+    assert.equal(appliedBatch.affectedRows, 2)
+    assert.deepEqual(rowsOf(await session.execute(exec("SELECT name, score FROM people WHERE name IN ('Grace', 'Linus') ORDER BY name"))).rows, [
+      [{ kind: 'text', value: 'Grace' }, { kind: 'number', value: 9.25 }],
+      [{ kind: 'text', value: 'Linus' }, { kind: 'number', value: 8.5 }],
+    ])
+
     await assert.rejects(session.edit.build({
       table: { namespace: ['main'], name: 'notes' }, columns: notes.columns, rowIdentity: { kind: 'none', columns: [] },
       operation: { kind: 'delete', key: { rowid: { kind: 'int64', value: '1' } } },
@@ -957,8 +1217,10 @@ test('driver contract suite: manifest, probe and facets agree, with the error an
   try {
     const report = await runContractSuite(contribution, {
       connect: async () => { const session = await connect(runtime, path); sessions.push(session); return session },
+      strict: true,
       samples: {
         execute: { sql: 'SELECT id, name FROM people' },
+        warning: false,
         namespace: ['main'],
         describe: { namespace: ['main'], name: 'people' },
         ddl: { namespace: ['main'], name: 'people' },
@@ -967,11 +1229,19 @@ test('driver contract suite: manifest, probe and facets agree, with the error an
         longRead: 'SELECT id, name FROM people ORDER BY id',
         // A statement the engine rejects; a SQLite transaction stays open after it.
         failingStatement: "INSERT INTO people VALUES (1, 'dup')",
+        failingStatementAborts: false,
+        cancel: {
+          sql: 'WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 100000000) SELECT sum(x) AS total FROM cnt',
+          waitUntilRunning: async () => { await new Promise<void>((resolve) => setTimeout(resolve, 100)) },
+        },
         edit: {
           table: { namespace: ['main'], name: 'people' },
-          columns: [{ name: 'id', ordinal: 1, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: true, generated: false, identity: false }],
+          columns: [
+            { name: 'id', ordinal: 1, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: true, generated: false, identity: false },
+            { name: 'name', ordinal: 2, nativeType: 'TEXT', logicalType: 'text', nullable: false, editable: true, generated: false, identity: false },
+          ],
           rowIdentity: { columns: ['id'], kind: 'primary-key' },
-          operation: { kind: 'update', key: { id: { kind: 'int64', value: '1' } }, values: { id: { kind: 'int64', value: '2' } } },
+          operation: { kind: 'insert', values: { name: { kind: 'text', value: 'New' } } },
         },
       },
       errorSamples,
@@ -985,7 +1255,7 @@ test('driver contract suite: manifest, probe and facets agree, with the error an
       assert.equal(feature.facet, 'present', feature.id)
       assert.equal(feature.probeState, 'supported', feature.id)
     }
-    for (const id of ['query.execute', 'result.continue', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.search', 'data.edit']) {
+    for (const id of ['query.execute', 'query.cancel', 'result.continue', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.search', 'data.edit']) {
       assert.equal(report[0]!.features.find((feature) => feature.id === id)?.exercised, true, `${id} should be exercised`)
     }
     // Declared-absent facets stay absent; the suite never invents them.

@@ -9,6 +9,9 @@ import { driverId, productId } from '@dsh-data-center/driver-sdk/wire'
 import type { ConnectRequest, DriverContribution, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import type { CellValue, DriverError, ExecuteRequest, ObjectDescription, ResultSet, StatementOutcome } from '@dsh-data-center/driver-sdk/wire'
 import { classifyOracleError } from '../../packages/driver-oracle/src/errors.ts'
+import { oracleDialect } from '../../packages/driver-oracle/src/dialect.ts'
+import { oracleManifest } from '../../packages/driver-oracle/src/manifest.ts'
+import { splitSqlBoundaries } from '@dsh-data-center/driver-sdk/sql'
 
 const URL_ENV = 'DC_ORACLE_URL'
 const ORACLE_URL = process.env[URL_ENV]
@@ -249,43 +252,43 @@ s5Test('transactions: isolation and read-only begin reach the server, savepoints
   try {
     const tx = session.facets.transaction!
     const signal = SIGNAL()
-    assert.deepEqual(await tx.status(), { open: false, aborted: false })
+    assert.deepEqual(await tx.status(), { state: 'none' })
     await tx.begin(signal)
-    assert.deepEqual(await tx.status(), { open: true, aborted: false })
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false })
     // Savepoints: a ROLLBACK TO undoes the statements after it and keeps the transaction open.
     await tx.savepoint!('sp1', signal)
     await exec(session, 'INSERT INTO s5_acct VALUES (2, 2)')
     await tx.savepoint!('sp2', signal)
     await exec(session, 'INSERT INTO s5_acct VALUES (3, 3)')
     await tx.rollbackTo!('sp2', signal)
-    assert.deepEqual(await tx.status(), { open: true, aborted: false })
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false })
     assert.equal(cellText(rowsOf(await exec(session, 'SELECT COUNT(*) AS c FROM s5_acct')).rows[0]![0]), '2', 'row 3 is gone, row 2 (before sp2) stays')
     // A statement-level failure leaves the transaction open (Oracle never enters an aborted state).
     const division = await failure(exec(session, 'SELECT 1/0 FROM dual'))
     assert.equal(division.kind, 'data')
     assert.equal(division.driverCode, 'ORA-01476')
-    assert.deepEqual(await tx.status(), { open: true, aborted: false })
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false })
     assert.deepEqual(await tx.commit(signal), { commandTag: 'COMMIT' })
-    assert.deepEqual(await tx.status(), { open: false, aborted: false })
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'committed' })
     assert.equal(cellText(rowsOf(await exec(session, 'SELECT COUNT(*) AS c FROM s5_acct')).rows[0]![0]), '2')
     await exec(session, 'DELETE FROM s5_acct WHERE id = 2')
 
     // Isolation levels: the server's own view of the transaction agrees with status().
     for (const level of ['read-committed', 'serializable'] as const) {
       await tx.begin(signal, { isolation: level })
-      assert.deepEqual(await tx.status(), { open: true, aborted: false, isolation: level })
+      assert.deepEqual(await tx.status(), { state: 'open', aborted: false, isolation: level })
       const server = rowsOf(await exec(session, "SELECT v.value AS lvl FROM v$ses_optimizer_env v JOIN v$session s ON s.sid = v.sid WHERE s.audsid = SYS_CONTEXT('USERENV','SESSIONID') AND v.name = 'transaction_isolation_level'"))
       assert.equal(cellText(server.rows[0]![0]).toLowerCase(), level === 'serializable' ? 'serializable' : 'read_commited', "the server's own spelling (ORA's `read_commited`)")
-      assert.deepEqual(await tx.status(), { open: true, aborted: false, isolation: level })
+      assert.deepEqual(await tx.status(), { state: 'open', aborted: false, isolation: level })
       await tx.rollback(signal)
     }
     // READ ONLY begin: the server refuses the write as a permission failure; the transaction stays open.
     await tx.begin(signal, { readOnly: true })
-    assert.deepEqual(await tx.status(), { open: true, aborted: false, isolation: 'serializable' })
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false, isolation: 'serializable' })
     const readOnly = await failure(exec(session, "INSERT INTO s5_acct VALUES (9, 9)"))
     assert.equal(readOnly.kind, 'permission')
     assert.equal(readOnly.driverCode, 'ORA-01456')
-    assert.deepEqual(await tx.status(), { open: true, aborted: false, isolation: 'serializable' }, 'the read-only transaction is still open after the refused write')
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false, isolation: 'serializable' }, 'the read-only transaction is still open after the refused write')
     await tx.rollback(signal)
     for (const isolation of ['read-uncommitted', 'repeatable-read', 'snapshot'] as const) {
       await assert.rejects(() => tx.begin(signal, { isolation }), (error: unknown) => (error as DriverError).kind === 'unsupported' && (error as DriverError).driverCode === 'DC-ISOLATION-UNSUPPORTED')
@@ -295,14 +298,20 @@ s5Test('transactions: isolation and read-only begin reach the server, savepoints
     // DDL inside a managed transaction commits implicitly: the server flag reports the transaction closed.
     await tx.begin(signal)
     await exec(session, 'INSERT INTO s5_acct VALUES (4, 4)')
+    // ALTER SESSION is session control, not DDL: the real server flag stays open and committed work survives.
+    await exec(session, 'ALTER SESSION SET NLS_SORT = BINARY')
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false }, 'ALTER SESSION did not end the transaction')
     await exec(session, 'CREATE TABLE s5_ddl_tx (id NUMBER)')
-    assert.deepEqual(await tx.status(), { open: false, aborted: false }, 'CREATE committed the transaction')
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'implicit-commit' }, 'CREATE committed the transaction')
     assert.equal(cellText(rowsOf(await exec(session, 'SELECT COUNT(*) AS c FROM s5_acct WHERE id = 4')).rows[0]![0]), '1', 'the INSERT before the DDL was committed with it')
     await exec(session, 'DROP TABLE s5_ddl_tx')
     await exec(session, 'DELETE FROM s5_acct WHERE id = 4')
-    // The managed mode stays armed after the implicit commit: the DELETE opened a new transaction, which must end first.
-    assert.deepEqual(await tx.status(), { open: true, aborted: false })
-    await assert.rejects(() => tx.begin(signal), (error: unknown) => (error as DriverError).driverCode === 'DC-TX-ACTIVE')
+    // After the server ended the managed transaction, the same lease runs remaining statements in
+    // autocommit (Host's implicit-commit contract); a new managed transaction can begin at once.
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'implicit-commit' })
+    assert.equal(cellText(rowsOf(await exec(session, 'SELECT COUNT(*) AS c FROM s5_acct WHERE id = 4')).rows[0]![0]), '0', 'the DELETE ran in autocommit')
+    await tx.begin(signal)
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false })
     await tx.rollback(signal)
     // A ROLLBACK TO an unknown savepoint fails (ORA-01086) and leaves the DML transaction open: status() reports the server flag.
     await tx.begin(signal)
@@ -310,14 +319,14 @@ s5Test('transactions: isolation and read-only begin reach the server, savepoints
     const unknown = await failure(tx.rollbackTo!('never_was', signal))
     assert.equal(unknown.kind, 'data')
     assert.equal(unknown.driverCode, 'ORA-01086')
-    assert.deepEqual(await tx.status(), { open: true, aborted: false })
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false })
     await tx.rollback(signal)
-    assert.deepEqual(await tx.status(), { open: false, aborted: false })
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'rolled-back' })
     assert.equal(cellText(rowsOf(await exec(session, 'SELECT COUNT(*) AS c FROM s5_acct WHERE id = 5')).rows[0]![0]), '0')
     // Outside a managed transaction autocommit is on: a hand-written SET TRANSACTION is committed at once
     // (the server flag reports the transaction closed) — the mirror follows the server, not the statement text.
     await exec(session, 'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE')
-    assert.deepEqual(await tx.status(), { open: false, aborted: false })
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'rolled-back' })
     // A COMMIT with nothing open is answered with the COMMIT tag.
     assert.deepEqual(await tx.commit(signal), { commandTag: 'COMMIT' })
   } finally { await session.close().catch(() => undefined) }
@@ -365,6 +374,8 @@ s5Test('error classification matrix: constraint details, syntax positions, missi
   const { runtime } = await oracleRuntime()
   const session = await connect()
   try {
+    const schema = (await session.facets.catalog!.namespaces(SIGNAL())).find((entry) => entry.isDefault === true)!.path[0]!
+    await session.facets.catalog!.describe({ namespace: [schema], name: 'S5_ERR' }, SIGNAL())
     const expect = async (sql: string, kind: DriverError['kind'], driverCode: string, check?: (error: DriverError) => void): Promise<DriverError> => {
       const error = await failure(exec(session, sql).catch((raw: unknown) => { throw runtime.classifyError(raw) }))
       assert.equal(error.kind, kind, `${sql} → ${error.kind} (${error.driverCode}): ${error.message}`)
@@ -378,7 +389,10 @@ s5Test('error classification matrix: constraint details, syntax positions, missi
     assert.equal(unique.details?.table, 'S5_ERR', '23ai names the table in the message')
     assert.equal(unique.details?.column, 'ID')
     await expect("INSERT INTO s5_err (id, name) VALUES (2, NULL)", 'constraint', 'ORA-01400', (error) => { assert.equal(error.details?.table, 'S5_ERR'); assert.equal(error.details?.column, 'NAME') })
-    await expect("INSERT INTO s5_err VALUES (2, 'b', -1, NULL)", 'constraint', 'ORA-02290', (error) => assert.match(error.details?.constraint ?? '', /^SYS_C\d+$/))
+    await expect("INSERT INTO s5_err VALUES (2, 'b', -1, NULL)", 'constraint', 'ORA-02290', (error) => {
+      assert.match(error.details?.constraint ?? '', /^SYS_C\d+$/)
+      assert.equal(error.details?.table, 'S5_ERR', 'the owner-qualified constraint cache still resolves the described table')
+    })
     await expect("INSERT INTO s5_err VALUES (2, 'b', 1, 999)", 'constraint', 'ORA-02291', (error) => assert.match(error.details?.constraint ?? '', /^SYS_C\d+$/))
     await expect("INSERT INTO s5_err VALUES (2, 'abcdefghijklmnop', 1, NULL)", 'constraint', 'ORA-12899', (error) => { assert.equal(error.details?.table, 'S5_ERR'); assert.equal(error.details?.column, 'NAME') })
     await expect('SELEC 1 FROM dual', 'syntax', 'ORA-00900', (error) => assert.equal(error.details?.position, 1))
@@ -396,7 +410,7 @@ s5Test('error classification matrix: constraint details, syntax positions, missi
     const bindMismatch = await failure(exec(session, 'SELECT :1 AS a, :2 AS b FROM dual', { params: [{ kind: 'text', value: 'one' }] }))
     assert.equal(bindMismatch.kind, 'data')
     assert.equal(bindMismatch.driverCode, 'NJS-098')
-    assert.deepEqual(await session.facets.transaction!.status(), { open: false, aborted: false }, 'the session is intact after every statement-level failure')
+    assert.deepEqual(await session.facets.transaction!.status(), { state: 'none' }, 'the session is intact after every statement-level failure')
 
     // cancel: the statement is broken and settles as cancelled; the session stays usable.
     const controller = new AbortController()
@@ -445,7 +459,11 @@ s5Test('error classification matrix: constraint details, syntax positions, missi
       const second = await Promise.race([Promise.all([waiter, holder]), new Promise<null>((resolve) => setTimeout(() => resolve(null), 10_000))])
       assert.ok(second !== null, 'the remaining waiter proceeds once the deadlocked transaction ends')
       assert.ok(second.every((entry) => entry.error === undefined || entry.error.driverCode === 'ORA-00060'), second.map((entry) => entry.error?.driverCode).join(' | '))
-      assert.equal((await session.facets.transaction!.status()).aborted, false, 'a deadlock never leaves an aborted transaction')
+      const deadlockStatus = await session.facets.transaction!.status()
+      assert.ok(deadlockStatus.state === 'open'
+        ? deadlockStatus.aborted === false
+        : deadlockStatus.state === 'ended' && (deadlockStatus.disposition === 'error-rollback' || deadlockStatus.disposition === 'rolled-back'),
+      'a deadlock either stays usable or reports an explicit rollback disposition')
       await session.facets.transaction!.rollback(SIGNAL()).catch(() => undefined)
       await other.facets.transaction!.rollback(SIGNAL()).catch(() => undefined)
       await exec(session, 'DELETE FROM s5_acct WHERE id = 2')
@@ -531,6 +549,10 @@ s5Test('catalog: objects with sequence / trigger / synonym / type details, mater
     assert.equal(byName.get('S5_VIEW')?.kind, 'view')
     assert.equal(byName.get('S5_MV')?.kind, 'materialized-view', 'listed once although ALL_OBJECTS carries a TABLE row for it too')
     assert.equal(objects.filter((object) => object.name === 'S5_MV').length, 1)
+    const describedMv = await catalog.describe({ namespace: [schema], name: 'S5_MV' }, signal)
+    assert.equal(describedMv.kind, 'materialized-view', 'the specific ALL_OBJECTS row wins over the synthetic TABLE row')
+    assert.deepEqual(describedMv.ref, { namespace: [schema], name: 'S5_MV', kind: 'materialized-view' })
+    assert.match(await catalog.ddl!({ namespace: [schema], name: 'S5_MV' }, signal), /CREATE MATERIALIZED VIEW\s+"?[^"]*"?\.?"?S5_MV"?/)
     assert.equal(byName.get('S5_SEQ')?.kind, 'sequence')
     assert.equal((byName.get('S5_SEQ')?.details as { incrementBy?: string })?.incrementBy, '2')
     assert.equal(byName.get('S5_TRG')?.kind, 'trigger')
@@ -604,7 +626,7 @@ s5Test('catalog: objects with sequence / trigger / synonym / type details, mater
     assert.deepEqual(routines.filter((routine) => routine.name === 'S5_PROC').map((routine) => [routine.kind, routine.signature]), [['procedure', '(number)']])
     const hits = await catalog.search!('s5_syn', [schema], 20, {}, signal)
     assert.deepEqual(hits.map((hit) => hit.kind), ['synonym', 'synonym'])
-    assert.deepEqual((await catalog.search!('S5', [schema], 500, { kinds: ['sequence'] }, signal)).map((hit) => hit.name), ['S5_SEQ'])
+    assert.deepEqual((await catalog.search!('S5', [schema], 1, { kinds: ['sequence'] }, signal)).map((hit) => hit.name), ['S5_SEQ'], 'the kind filter runs before ROWNUM: other matching object kinds cannot starve the sequence')
   } finally { await session.close().catch(() => undefined) }
 })
 
@@ -694,7 +716,7 @@ s5Test('setNamespace switches CURRENT_SCHEMA on the live session; a lower-case s
     await session.facets.transaction!.begin(SIGNAL())
     await exec(session, 'INSERT INTO s5_acct VALUES (7, 7)')
     await session.reset!(SIGNAL())
-    assert.deepEqual(await session.facets.transaction!.status(), { open: false, aborted: false })
+    assert.deepEqual(await session.facets.transaction!.status(), { state: 'ended', disposition: 'rolled-back' })
     assert.equal(cellText(rowsOf(await exec(session, 'SELECT COUNT(*) AS c FROM s5_acct WHERE id = 7')).rows[0]![0]), '0', 'reset rolled the open transaction back')
     assert.equal(cellText(rowsOf(await exec(session, 'SELECT 1 AS ok FROM dual')).rows[0]![0]), '1')
   } finally { await session.close().catch(() => undefined) }
@@ -717,6 +739,115 @@ s5Test('continuation: five rows in three batches through one cursor, then the sa
     assert.deepEqual(collected, ['1', '2', '3', '4', '5'])
     assert.equal(cellText(rowsOf(await exec(session, 'SELECT 2 AS n FROM dual')).rows[0]![0]), '2')
   } finally { await session.close().catch(() => undefined) }
+})
+
+s5Test('regressions: Host-split procedures, functions, packages and triggers with named END labels are valid', async () => {
+  const session = await connect()
+  try {
+    const sources = [
+      'CREATE OR REPLACE PROCEDURE s5_named_proc IS BEGIN NULL; END s5_named_proc;',
+      'CREATE OR REPLACE FUNCTION s5_named_func RETURN NUMBER IS BEGIN RETURN 42; END s5_named_func;',
+      'CREATE OR REPLACE PACKAGE s5_named_pkg AS FUNCTION f RETURN NUMBER; END s5_named_pkg;',
+      'CREATE OR REPLACE PACKAGE BODY s5_named_pkg AS FUNCTION f RETURN NUMBER IS BEGIN RETURN 7; END f; END s5_named_pkg;',
+      'CREATE OR REPLACE TRIGGER s5_named_trg BEFORE INSERT ON s5_acct FOR EACH ROW BEGIN NULL; END s5_named_trg;',
+    ]
+    for (const source of sources) {
+      const slices = splitSqlBoundaries(source, oracleManifest.products[0]!.authoring)
+      assert.equal(slices.length, 1)
+      assert.equal(slices[0]!.sql.endsWith(';'), false, 'the Host splitter removes the trailing semicolon')
+      await exec(session, slices[0]!.sql)
+    }
+    const status = rowsOf(await exec(session, "SELECT object_type, object_name, status FROM user_objects WHERE object_name LIKE 'S5\\_NAMED\\_%' ESCAPE '\\'"))
+    const states = new Map(status.rows.map((row) => [`${cellText(row[0])}:${cellText(row[1])}`, cellText(row[2])]))
+    assert.equal(states.get('PROCEDURE:S5_NAMED_PROC'), 'VALID')
+    assert.equal(states.get('FUNCTION:S5_NAMED_FUNC'), 'VALID')
+    assert.equal(states.get('PACKAGE:S5_NAMED_PKG'), 'VALID')
+    assert.equal(states.get('PACKAGE BODY:S5_NAMED_PKG'), 'VALID')
+    assert.equal(states.get('TRIGGER:S5_NAMED_TRG'), 'VALID')
+    const called = rowsOf(await exec(session, 'SELECT s5_named_func() AS fn, s5_named_pkg.f() AS pkg FROM dual'))
+    assert.deepEqual(called.rows[0]!.map(cellText), ['42', '7'])
+  } finally {
+    for (const sql of ['DROP TRIGGER s5_named_trg', 'DROP PACKAGE s5_named_pkg', 'DROP FUNCTION s5_named_func', 'DROP PROCEDURE s5_named_proc']) {
+      await exec(session, sql).catch(() => undefined)
+    }
+    await session.close().catch(() => undefined)
+  }
+})
+
+s5Test('regressions: valid NUMBER scales, nanosecond intervals and Oracle IEEE literals round-trip', async () => {
+  const session = await connect()
+  try {
+    await exec(session, 'DROP TABLE s5_reg_types').catch(() => undefined)
+    await exec(session, 'CREATE TABLE s5_reg_types (n45 NUMBER(4,5), nneg NUMBER(10,-2), iv INTERVAL DAY TO SECOND(9), bf BINARY_FLOAT, bd BINARY_DOUBLE, CONSTRAINT s5_reg_comp_chk CHECK (n45 > 0 AND nneg IS NOT NULL))')
+    await exec(session, "INSERT INTO s5_reg_types VALUES (0.00001, 1200, INTERVAL '0 00:00:59.999999999' DAY TO SECOND(9), BINARY_FLOAT_NAN, -BINARY_DOUBLE_INFINITY)")
+    const result = rowsOf(await exec(session, 'SELECT * FROM s5_reg_types'))
+    const column = (name: string) => result.columns.find((entry) => entry.name === name)!
+    assert.deepEqual([column('N45').nativeType, column('N45').precision, column('N45').scale], ['NUMBER(4,5)', 4, 5])
+    assert.deepEqual([column('NNEG').nativeType, column('NNEG').precision, column('NNEG').scale], ['NUMBER(10,-2)', 10, -2])
+    const cell = (name: string) => result.rows[0]![result.columns.findIndex((entry) => entry.name === name)]!
+    const n45 = cell('N45')
+    assert.equal(n45.kind, 'decimal')
+    assert.equal(n45.kind === 'decimal' ? n45.scale : undefined, 5)
+    assert.equal(Number(cellText(n45)), 0.00001)
+    const nneg = cell('NNEG')
+    assert.equal(nneg.kind, 'decimal')
+    assert.equal(nneg.kind === 'decimal' ? nneg.scale : undefined, undefined, 'negative scale is not a valid CellValue decimal scale')
+    assert.equal(Number(cellText(nneg)), 1200)
+    assert.deepEqual(cell('IV'), { kind: 'temporal', subtype: 'interval', value: '00:00:59.999999999' })
+    assert.deepEqual(cell('BF'), { kind: 'float-special', value: 'NaN' })
+    assert.deepEqual(cell('BD'), { kind: 'float-special', value: '-Infinity' })
+    const schema = (await session.facets.catalog!.namespaces(SIGNAL())).find((entry) => entry.isDefault)!.path[0]!
+    const described = await session.facets.catalog!.describe({ namespace: [schema], name: 'S5_REG_TYPES' }, SIGNAL())
+    const composite = described.checkConstraints.find((check) => check.name === 'S5_REG_COMP_CHK')
+    assert.ok(composite, JSON.stringify(described.checkConstraints))
+    assert.match(composite.expression, /n45/i)
+    assert.match(composite.expression, /nneg/i)
+
+    const floatColumn = { name: 'F', ordinal: 0, nativeType: 'BINARY_FLOAT', logicalType: 'number' as const, nullable: true, editable: true, generated: false, identity: false }
+    const literalSql = `SELECT ${oracleDialect.literal({ kind: 'float-special', value: 'NaN' })} AS nd, `
+      + `${oracleDialect.literal({ kind: 'float-special', value: 'Infinity' }, floatColumn)} AS fi, `
+      + `${oracleDialect.literal({ kind: 'float-special', value: '-Infinity' })} AS di FROM dual`
+    const literals = rowsOf(await exec(session, literalSql))
+    assert.deepEqual(literals.rows[0], [
+      { kind: 'float-special', value: 'NaN' },
+      { kind: 'float-special', value: 'Infinity' },
+      { kind: 'float-special', value: '-Infinity' },
+    ])
+  } finally {
+    await exec(session, 'DROP TABLE s5_reg_types').catch(() => undefined)
+    await session.close().catch(() => undefined)
+  }
+})
+
+s5Test('regressions: multi-row edit batch and per-request timeout take effect on real Oracle', async () => {
+  const session = await connect()
+  let timeoutSession: Session | undefined
+  try {
+    const schema = (await session.facets.catalog!.namespaces(SIGNAL())).find((entry) => entry.isDefault === true)!.path[0]!
+    const described = await session.facets.catalog!.describe({ namespace: [schema], name: 'S5_HEAP' }, SIGNAL())
+    const insert = (name: string, n: string) => ({
+      table: { namespace: [schema], name: 'S5_HEAP' }, columns: described.columns, rowIdentity: described.rowIdentity,
+      operation: { kind: 'insert' as const, values: { NAME: { kind: 'text' as const, value: name }, N: { kind: 'decimal' as const, value: n } } },
+    })
+    const batch = await session.facets.edit!.buildBatch!([insert('batch-a', '10'), insert('batch-b', '11')])
+    assert.equal(batch.statements[0]?.sql, `INSERT INTO "${schema}"."S5_HEAP" ("NAME", "N") VALUES (:1, :2), (:3, :4)`)
+    assert.equal(batch.statements[0]?.params?.length, 4)
+    const inserted = statusOf(await exec(session, batch.statements[0]!.sql, { params: batch.statements[0]!.params }))
+    assert.equal(inserted.affectedRows, 2)
+    assert.equal(cellText(rowsOf(await exec(session, "SELECT COUNT(*) AS c FROM s5_heap WHERE name LIKE 'batch-%'")).rows[0]![0]), '2')
+    await exec(session, "DELETE FROM s5_heap WHERE name LIKE 'batch-%'")
+
+    timeoutSession = await connect([], { timeouts: { connectMs: 20_000, statementMs: 5_000 } })
+    const timedOut = await failure(exec(timeoutSession, 'BEGIN DBMS_SESSION.SLEEP(2); END;', { timeoutMs: 300 }))
+    assert.equal(timedOut.kind, 'timeout')
+    assert.equal(timedOut.driverCode, 'NJS-123')
+    assert.equal(timedOut.retryable, true)
+    assert.equal(cellText(rowsOf(await exec(timeoutSession, 'SELECT 1 AS ok FROM dual')).rows[0]![0]), '1', 'the connection default was restored after the per-request timeout')
+  } finally {
+    await exec(session, "DELETE FROM s5_heap WHERE name LIKE 'batch-%'").catch(() => undefined)
+    if (timeoutSession !== undefined) await timeoutSession.close().catch(() => undefined)
+    await session.close().catch(() => undefined)
+  }
 })
 
 s5Test('cleanup drops the S5_ fixtures', async () => {

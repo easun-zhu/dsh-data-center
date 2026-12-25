@@ -155,6 +155,7 @@ class EchoSession implements DriverSession {
   /** 只有托管事务一个 facet。 */
   readonly facets: DriverSessionFacets
   readonly dialect = dialect
+  readonly authoring = product.authoring
   #active: AbortController | undefined
   #closed = false
   #open = false
@@ -165,8 +166,10 @@ class EchoSession implements DriverSession {
       // 服务器回了什么标签就报什么：PostgreSQL 对已失败的事务回 ROLLBACK；确认不了就抛 disconnect。
       commit: async () => { this.#open = false; return { commandTag: 'COMMIT' } },
       rollback: async () => { this.#open = false },
-      // 每条语句之后都要反映服务器实况：open=false 表示被隐式提交，aborted=true 表示只剩 ROLLBACK 可用。
-      status: async (): Promise<TransactionStatus> => ({ open: this.#open, aborted: false, isolation: 'read-committed' }),
+      // 每条语句之后都要反映服务器实况：结束态必须明确区分提交、回滚与未知。
+      status: async (): Promise<TransactionStatus> => this.#open
+        ? { state: 'open', aborted: false, isolation: 'read-committed' }
+        : { state: 'none' },
     }
     this.facets = { transaction }
   }

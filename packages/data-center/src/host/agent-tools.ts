@@ -10,7 +10,7 @@ import { DomainError, errorMessage } from './errors.ts'
 import type { RuntimeKernel } from './kernel.ts'
 import type { ConnectionView, OwnerRef, RunSnapshot, SessionBindingRecord, TargetRequest } from '../shared/types.ts'
 import type { ResolvedConnection } from './runtime/lease-table.ts'
-import { policyDecision, splitSql, summarizeSql, type SqlSlice } from './application/query-rules.ts'
+import { policyDecision, splitSql, sqlAuthoringForCapabilities, summarizeSql, type SqlSlice } from './application/query-rules.ts'
 import { presentationMetaFor, type CanonicalExplainResult, type CanonicalRunResult } from './tool-presentation.ts'
 import type { ToolConnectionMeta } from '../shared/tool-presentation.ts'
 import { FEATURE_SLICES } from '../shared/features.ts'
@@ -251,11 +251,11 @@ export class AgentToolSet {
     if (tool === 'db_inspect') {
       // metadata only; no SQL
     } else if (tool === 'db_read') {
-      slices = splitSql(sql, definition.manifest.authoring)
+      slices = splitSql(sql, sqlAuthoringForCapabilities(definition.manifest.authoring, capabilities.facts))
       if (slices.length === 0) throw new DomainError('database/bad-request', 'db_read needs at least one SQL statement.')
       if (slices.some((slice) => slice.risk !== 'read')) throw new PolicyDeny('database/policy-denied', 'db_read only accepts read-only statements; use db_execute for writes or locking reads.')
     } else if (tool === 'db_execute') {
-      slices = splitSql(sql, definition.manifest.authoring)
+      slices = splitSql(sql, sqlAuthoringForCapabilities(definition.manifest.authoring, capabilities.facts))
       if (slices.length === 0) throw new DomainError('database/bad-request', 'db_execute needs at least one SQL statement.')
       if (slices.some((slice) => slice.category === 'transaction')) throw new PolicyDeny('database/policy-denied', 'Raw transaction control is not accepted by db_execute.')
       const policyResult = policyDecision(slices, policy)
@@ -263,7 +263,7 @@ export class AgentToolSet {
       if (definition.scope.access === 'read-only') throw new PolicyDeny('database/permission-denied', 'This bound connection is read-only by construction.')
       if (policyResult.needsConfirmation) { decision = 'ask'; reason = 'Confirm the database write batch.' }
     } else if (tool === 'db_explain') {
-      slices = splitSql(sql, definition.manifest.authoring)
+      slices = splitSql(sql, sqlAuthoringForCapabilities(definition.manifest.authoring, capabilities.facts))
       if (slices.length !== 1) throw new DomainError('database/bad-request', 'db_explain accepts exactly one SQL statement.')
       if (analyze && slices[0]!.risk !== 'read') throw new PolicyDeny('database/policy-denied', 'EXPLAIN ANALYZE is only allowed for a statement classified as read-only.')
       if (analyze && policy.confirmBeforeRun) { decision = 'ask'; reason = 'Confirm EXPLAIN ANALYZE on the bound connection.' }

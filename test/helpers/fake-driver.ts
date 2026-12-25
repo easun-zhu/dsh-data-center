@@ -88,6 +88,7 @@ export function createFakeDriver(productId = 'fake', behavior: FakeBehavior = {}
     products: [{
       id: productId as never, label: { zh: '测试产品', en: 'Fake product' }, namespaces: [{ key: 'database', label: '数据库' }],
       fields: [
+        { key: 'database', label: { zh: '数据库', en: 'Database' }, kind: 'text', role: 'database' },
         { key: 'host', label: 'Host', kind: 'text', role: 'host', default: 'localhost', required: true },
         { key: 'port', label: 'Port', kind: 'integer', default: 1234, min: 1, max: 65535 },
       ],
@@ -162,13 +163,16 @@ export class FakeRuntime implements ProductRuntime {
   classifyError(error: unknown): DriverError {
     if (this.#behavior.classifyThrows === true) throw new Error('classifier is broken')
     if (this.#behavior.classifyMalformed === true) return { kind: 'mystery', message: 42 } as unknown as DriverError
-    const candidate = error as { code?: string; message?: string; name?: string } | undefined
+    const candidate = error as { code?: string; errno?: number; message?: string; name?: string } | undefined
     const message = candidate?.message ?? String(error)
     if (candidate?.name === 'AbortError' || candidate?.code === 'DC_CANCELLED') return { kind: 'cancelled', message, retryable: false }
     if (candidate?.code === '23505') return { kind: 'constraint', message, driverCode: candidate.code, retryable: false, details: { constraint: 'items_pkey', table: 'items', column: 'id' } }
     if (candidate?.code === '233' || candidate?.code === '08006') return { kind: 'disconnect', message, driverCode: candidate.code, retryable: false }
     if (candidate?.code === '42601') return { kind: 'syntax', message, driverCode: candidate.code, retryable: false }
     if (candidate?.code === '42P01') return { kind: 'not-found', message, driverCode: candidate.code, retryable: false }
+    if (candidate?.errno === 1213 || candidate?.code === 'ER_LOCK_DEADLOCK') {
+      return { kind: 'transient', message, driverCode: candidate.code ?? 'ER_LOCK_DEADLOCK', sqlState: '40001', retryable: true }
+    }
     return { kind: 'unknown', message, retryable: false }
   }
 }
@@ -179,6 +183,7 @@ export class FakeSession implements DriverSession {
   readonly behavior: FakeBehavior
   readonly executed: ExecuteRequest[] = []
   readonly dialect = FAKE_DIALECT
+  readonly authoring = AUTHORING
   closed = false
   cancelCalls = 0
   executeCalls = 0
@@ -186,6 +191,8 @@ export class FakeSession implements DriverSession {
   rollbackCalls = 0
   inTransaction = false
   aborted = false
+  transactionDisposition: 'committed' | 'implicit-commit' | 'rolled-back' | 'error-rollback' | 'unknown' | undefined
+  #hadTransaction = false
   #cursor: { readonly total: number; columns: readonly ColumnMetadata[]; offset: number } | undefined
   #chain: ResultSet[] = []
   fetchCalls = 0
@@ -205,12 +212,13 @@ export class FakeSession implements DriverSession {
     this.request = request; this.productId = productId; this.behavior = behavior
     this.killed = killed
     this.transaction = {
-      begin: async () => { this.inTransaction = true; this.aborted = false },
+      begin: async () => { this.inTransaction = true; this.aborted = false; this.transactionDisposition = undefined; this.#hadTransaction = true },
       commit: async () => {
         this.commitCalls += 1
         if (this.behavior.commitHangs === true) return await new Promise<never>(() => undefined)
         const tag = this.aborted ? 'ROLLBACK' : 'COMMIT'
         this.inTransaction = false
+        this.transactionDisposition = tag === 'ROLLBACK' ? 'rolled-back' : 'committed'
         this.aborted = false
         return { commandTag: tag }
       },
@@ -218,9 +226,19 @@ export class FakeSession implements DriverSession {
         this.rollbackCalls += 1
         if (this.behavior.rollbackHangs === true) return await new Promise<void>(() => undefined)
         this.inTransaction = false
+        this.transactionDisposition = 'rolled-back'
         this.aborted = false
       },
-      status: async () => ({ open: this.inTransaction, aborted: this.aborted }),
+      status: async () => {
+        if (this.inTransaction) return { state: 'open' as const, aborted: this.aborted } as const
+        const disposition = this.transactionDisposition
+          ?? (this.aborted ? 'error-rollback' as const : this.#hadTransaction ? 'implicit-commit' as const : undefined)
+        return disposition === undefined
+          ? { state: 'none' as const }
+          : disposition === 'unknown'
+            ? { state: 'ended' as const, disposition, reason: 'fake transaction outcome is unknown' }
+            : { state: 'ended' as const, disposition }
+      },
     }
     this.catalog = {
       namespaces: async () => (this.behavior.invalidCatalog === true ? [{} as never] : [{ path: ['main'], isDefault: true }]),
@@ -241,7 +259,7 @@ export class FakeSession implements DriverSession {
         const rows = Array.from({ length: end - cursor.offset }, (_, index) => [this.value(cursor.offset + index)])
         cursor.offset = end
         if (end >= cursor.total) this.#cursor = undefined
-        return { rows, hasMore: end < cursor.total, ...(this.behavior.chunkWarnings === true ? { warnings: [{ level: 'warning' as const, message: 'fake chunk warning' }] } : {}) }
+        return { rows, hasMore: end < cursor.total, warnings: this.behavior.chunkWarnings === true ? [{ level: 'warning' as const, message: 'fake chunk warning' }] : [] }
       },
       // Later sets of a multi-result statement that `execute` did not reveal come out here.
       next: async () => {

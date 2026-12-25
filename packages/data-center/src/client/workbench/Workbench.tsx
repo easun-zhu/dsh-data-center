@@ -22,6 +22,7 @@ import { ResultPane } from './ResultPane.tsx'
 import { StatusBar } from './StatusBar.tsx'
 import { RefAiPanel, type AiPanelBridge, type RenderConversationSlot, type SessionProviderLike } from './AiPanel.tsx'
 import { ErrorBoundary } from './ErrorBoundary.tsx'
+import { ErrorCard } from './ErrorCard.tsx'
 import { fallbackContextMenu, type OpenContextMenu, type UseContextMenuLike } from './context-menu.ts'
 import { ConfirmDialog } from './ui.tsx'
 import { useConnectionMenu, useWorkbenchRuntime } from './workbench-hooks.ts'
@@ -66,6 +67,7 @@ export function Workbench(props: WorkbenchProps): ReactNode {
   const fatal = useStoreSelector(stores.connections.store, (state) => state.fatal)
   const prefsReady = useStoreSelector(stores.preferences.store, (state) => state.prefs !== undefined && state.policy !== undefined)
   const notice = useStoreSelector(stores.ui.store, (state) => state.notice)
+  const noticeError = useStoreSelector(stores.ui.store, (state) => state.noticeError)
   const confirm = useStoreSelector(stores.ui.store, (state) => state.confirm)
   const configError = useStoreSelector(stores.preferences.store, (state) => state.configError)
   // The slot kit's `useContextMenu` bindings win; the shell bridge's live opener serves the fallback.
@@ -98,7 +100,7 @@ export function Workbench(props: WorkbenchProps): ReactNode {
     return (
       <div className="dc-panel" style={{ padding: 16, flex: 1, gap: 8 }} data-dc-fatal="">
         <strong>{t('数据库工作台无法打开')}</strong>
-        <div className="dc-error">[{fatal?.code ?? 'client/error'}] {fatal?.message ?? t('缺少 bootstrap')}</div>
+        {fatal === undefined ? <div className="dc-error">[client/error] {t('缺少 bootstrap')}</div> : <ErrorCard error={fatal} />}
         <div><button type="button" className="dc-btn" onClick={() => { void stores.connections.bootstrap().then(() => stores.start()) }}>{t('重试')}</button></div>
       </div>
     )
@@ -111,9 +113,11 @@ export function Workbench(props: WorkbenchProps): ReactNode {
           <ConnectionSidebar />
           <div className="dc-panel dc-workarea" data-dc-workarea="" style={{ flex: 1, minWidth: 0 }}>
             <Toolbar />
-            {notice !== '' && (
-              <div className="dc-muted" role="status" style={{ display: 'flex', gap: 6, alignItems: 'center', padding: '3px 10px', flex: 'none', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' }} data-dc-notice="">
-                <span style={{ flex: 1 }}>{notice}</span>
+            {(notice !== '' || noticeError !== undefined) && (
+              <div className="dc-muted" role={noticeError === undefined ? 'status' : 'alert'} style={{ display: 'flex', gap: 6, alignItems: 'center', padding: '3px 10px', flex: 'none', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' }} data-dc-notice="" data-dc-notice-error={noticeError === undefined ? undefined : ''}>
+                {noticeError === undefined
+                  ? <span style={{ flex: 1 }}>{notice}</span>
+                  : <span style={{ flex: 1, minWidth: 0 }}><ErrorCard error={noticeError} compact /></span>}
                 <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => stores.ui.dismissNotice()} aria-label={t('关闭提示')}>×</button>
               </div>
             )}

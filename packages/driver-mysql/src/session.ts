@@ -4,28 +4,29 @@
  */
 import mysql from 'mysql2/promise'
 import type { Connection as MysqlConnection, ConnectionOptions } from 'mysql2/promise'
+import { rowBytes } from '@dsh-data-center/driver-sdk/cells'
 import type {
   CellValue, ColumnMetadata, ContinueRequest, Diagnostic, FeatureState, ForeignKeyInfo, IndexColumn, IndexInfo, IsolationLevel,
-  NamespaceInfo, ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, ProbeResult, ResultSet, RoutineKind,
+  NamespaceInfo, ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, ProbeResult, ResultSet, RoutineKind, SqlAuthoringProfile,
   RowsChunk, RoutineInfo, RoutineSource, RowIdentity, ServerSession, StatementOutcome, TransactionStatus, UniqueKeyCandidate,
 } from '@dsh-data-center/driver-sdk/wire'
 import type {
   CatalogFacet, CatalogObjectsOptions, CatalogRoutinesOptions, ContinuationFacet, DialectRuntime, DriverSessionFacets, EditFacet,
   ExplainOptions, ExecuteRequest, PlannerFacet, SessionAdminFacet, SessionKillOptions, TransactionBeginOptions, TransactionFacet,
 } from '@dsh-data-center/driver-sdk/runtime'
-import { closeWithGrace, compareVersions, deriveFeatureStates, deriveRowIdentity, groupRows, raceAbort, sameStatement } from '@dsh-data-center/driver-sdk/runtime'
-import { catalogColumnBounds, columnsFromFields, decodeRows, isGeneratedExtra, logicalTypeForDataType, outParamColumns, valueCodec, type FieldLike } from './codec.ts'
-import { buildEditWith, dialectForSqlMode, dialectRuntime, quoteIdentifier } from './dialect.ts'
+import { closeWithGrace, compareVersions, deriveFeatureStates, deriveRowIdentity, groupRows, raceAbort, withSqlLexicalOverrides } from '@dsh-data-center/driver-sdk/runtime'
+import { catalogColumnBounds, columnsFromFields, decodeRows, isGeneratedExtra, logicalTypeForDataType, outParamColumns, truncateCell, valueCodec, type FieldLike } from './codec.ts'
+import { buildBatchEditWith, buildEditWith, dialectForSqlMode, dialectRuntime, quoteIdentifier } from './dialect.ts'
 import {
   DriverFault, cancelledFault, classifyMysqlError, errorCode, errorMessage, isConnectionFatal, isDriverError,
-  isIntrospectionUnavailable, isUnsupportedPreparedError, isWrapRefusal,
+  isIntrospectionUnavailable, isUnsupportedPreparedError, isWrapUnsupported,
 } from './errors.ts'
 import type { MysqlConnectConfig } from './config.ts'
-import { declaredFeatures } from './manifest.ts'
+import { declaredFeatures, mysqlAuthoring } from './manifest.ts'
 import type { MysqlProductProfile } from './profiles.ts'
 import {
-  isolationFromSetTransaction, isolationLevelOfMysql, isPaginateCandidate, isTruthyFlag, leadingKeyword, mysqlTransactionEffect,
-  paginateRead, placeholderPositions, setsSqlMode, stringEscapesFromSqlMode, type StringEscapes,
+  isolationFromSetTransaction, isolationLevelOfMysql, isPaginateCandidate, isTruthyFlag, leadingKeyword, mayChangeSqlMode, mysqlTransactionEffect,
+  paginateRead, placeholderPositions, stringEscapesFromSqlMode, type StringEscapes,
 } from './sql.ts'
 import { analyzeOutcome, planOutcomeFromLegacyTable, planOutcomeFromText } from './planner.ts'
 
@@ -40,7 +41,12 @@ interface CursorState {
   readonly columns: readonly ColumnMetadata[]
   /** Number of rows already handed to the caller; the next page starts here. */
   offset: number
+  /** Encoded binds of a parameterised read, replayed on every page. */
+  readonly values?: readonly unknown[]
+  readonly maxCellBytes?: number
 }
+
+interface ActiveEntry { readonly sql: string; readonly call?: boolean }
 
 /**
  * One result set of a multi-result statement whose rows mysql2 already delivered in full: the first page
@@ -52,6 +58,8 @@ interface BufferedSet {
   /** Index of the first row not yet handed out. */
   position: number
   readonly pageSize: number
+  readonly maxCellBytes?: number
+  readonly maxBytes?: number
 }
 
 interface HeaderLike { readonly affectedRows?: unknown; readonly insertId?: unknown; readonly changedRows?: unknown; readonly warningStatus?: unknown; readonly fieldCount?: unknown }
@@ -88,8 +96,56 @@ function intLimit(value: number, minimum: number): number {
   return Math.min(Math.max(minimum, Math.trunc(value)), Number.MAX_SAFE_INTEGER - 1)
 }
 
+/** Decode only the rows this page can carry. The first row is indivisible even when it exceeds the page budget. */
+function boundedDecode(
+  rawRows: readonly unknown[], columns: readonly ColumnMetadata[], maxRows: number, maxCellBytes: number | undefined, maxBytes: number | undefined,
+): { readonly rows: CellValue[][]; readonly consumed: number } {
+  const rows: CellValue[][] = []
+  const budget = maxBytes !== undefined && Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : undefined
+  let used = 0
+  for (const raw of rawRows) {
+    if (rows.length >= maxRows) break
+    const row = decodeRows([raw], columns, maxCellBytes)[0]!
+    const size = rowBytes(row)
+    if (budget !== undefined && rows.length > 0 && used + size > budget) break
+    rows.push(row)
+    used += size
+  }
+  return { rows, consumed: rows.length }
+}
+
+/** Apply a page budget to already decoded buffered rows (CALL results are materialised once by mysql2). */
+function boundedCells(rows: readonly (readonly CellValue[])[], maxRows: number, maxBytes: number | undefined): CellValue[][] {
+  const selected: CellValue[][] = []
+  const budget = maxBytes !== undefined && Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : undefined
+  let used = 0
+  for (const source of rows) {
+    if (selected.length >= maxRows) break
+    const row = [...source]
+    const size = rowBytes(row)
+    if (budget !== undefined && selected.length > 0 && used + size > budget) break
+    selected.push(row)
+    used += size
+  }
+  return selected
+}
+
 function aborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true
+}
+
+/** SQL exactly as mysql2's text protocol will put it on the wire (CALL parameters are interpolated client-side). */
+function formattedQuery(conn: MysqlConnection, sql: string, values: readonly unknown[]): string {
+  const core = (conn as unknown as { connection?: { format?: (text: string, params: readonly unknown[]) => string } }).connection
+  if (typeof core?.format === 'function') return core.format(sql, values)
+  const format = (mysql as unknown as { format?: (text: string, params: readonly unknown[]) => string }).format
+  return typeof format === 'function' ? format(sql, values) : sql
+}
+
+function sameExecutedStatement(serverText: string, target: string): boolean {
+  if (serverText === target) return true
+  const normalize = (text: string): string => text.replace(/\s+/g, ' ').trim()
+  return normalize(serverText) !== '' && normalize(serverText) === normalize(target)
 }
 
 /** The leading keyword of a statement, upper-cased, as the synthesised server command tag. */
@@ -202,6 +258,7 @@ function pickRoutineSource(row: ObjectRow | undefined): string | undefined {
 function objectKindOf(type: string): ObjectKind {
   const upper = type.toUpperCase()
   if (upper.includes('VIEW')) return 'view'
+  if (upper === 'SEQUENCE') return 'sequence'
   if (upper === 'BASE TABLE' || upper === 'TABLE') return 'table'
   return 'other'
 }
@@ -295,9 +352,14 @@ export class MysqlSession {
   #broken = false
   #activeQueries = 0
   #cancelPromise: Promise<void> | undefined
-  #cancelConfirmedAtCount: number | undefined
+  /** The in-flight entry `KILL QUERY` was already confirmed for; a new entry is always a new cancellation. */
+  #cancelConfirmedEntry: ActiveEntry | undefined
+  /** A failed statement may roll back the whole transaction; the next status() must ask the server. */
+  #transactionStateDirty = false
   /** Statements in flight on the connection, oldest first; the head is what the server is executing. */
-  readonly #active: { readonly sql: string }[] = []
+  readonly #active: ActiveEntry[] = []
+  /** Public execute() calls are serialised; their helper statements (SET OUT, SHOW WARNINGS) stay inside one turn. */
+  #executeTail: Promise<void> = Promise.resolve()
   #lastCancelOutcome: CancelOutcome = 'idle'
   #cursor: CursorState | undefined
   /** Later result sets of a multi-result statement that still have unserved rows; the head is the one `fetch()` serves. */
@@ -305,6 +367,9 @@ export class MysqlSession {
   /** The buffered set whose rows were handed out last; `next()` abandons its remainder. */
   #servedSet: BufferedSet | undefined
   #manualInTransaction = false
+  #endedDisposition: Extract<TransactionStatus, { state: 'ended' }>['disposition'] | undefined
+  #pendingEndDisposition: Extract<TransactionStatus, { state: 'ended' }>['disposition'] | undefined
+  #lastTransactionError: unknown
   #inTransactionProbe: 'unknown' | 'server' | 'unavailable' = 'unknown'
   #readOnlyVerified = false
   #statementTimeout: 'server' | 'host' = 'host'
@@ -353,12 +418,18 @@ export class MysqlSession {
       commit: async (signal: AbortSignal): Promise<{ readonly commandTag: 'COMMIT' | 'ROLLBACK' }> => {
         await this.#command('COMMIT', undefined, signal)
         this.#manualInTransaction = false
+        this.#endedDisposition = 'committed'
+        this.#pendingEndDisposition = undefined
+        this.#lastTransactionError = undefined
         this.#txIsolation = undefined
         return { commandTag: 'COMMIT' as const }
       },
       rollback: async (signal: AbortSignal): Promise<void> => {
         await this.#command('ROLLBACK', undefined, signal)
         this.#manualInTransaction = false
+        this.#endedDisposition = 'rolled-back'
+        this.#pendingEndDisposition = undefined
+        this.#lastTransactionError = undefined
         this.#txIsolation = undefined
       },
       status: async (): Promise<TransactionStatus> => this.#transactionStatus(),
@@ -387,6 +458,7 @@ export class MysqlSession {
     }
     this.edit = {
       build: async (request) => buildEditWith(this.#escapes)(request),
+      buildBatch: async (requests) => buildBatchEditWith(this.#escapes)(requests),
     }
     this.facets = {
       continuation: this.continuation, transaction: this.transaction, catalog: this.catalog,
@@ -399,6 +471,14 @@ export class MysqlSession {
 
   /** The string escaping the session's `sql_mode` allows; the default until the mode was read. */
   get #escapes(): StringEscapes { return this.#sqlMode === undefined ? 'backslash' : stringEscapesFromSqlMode(this.#sqlMode) }
+  /** Live lexical facts; Host reclassifies every statement with this after the session is checked out. */
+  get authoring(): SqlAuthoringProfile {
+    const backslash = this.#escapes === 'backslash'
+    return withSqlLexicalOverrides(mysqlAuthoring, {
+      stringEscape: backslash ? 'backslash' : 'standard',
+      extraStringQuotes: this.#sqlMode?.split(',').map((flag) => flag.trim().toUpperCase()).includes('ANSI_QUOTES') === true ? [] : mysqlAuthoring.extraStringQuotes,
+    })
+  }
 
   async initialize(signal: AbortSignal): Promise<void> {
     await this.#loadSqlMode(signal)
@@ -415,16 +495,18 @@ export class MysqlSession {
     if (this.#broken) throw new DriverFault('disconnect', 'The MySQL connection is no longer usable.', { driverCode: 'DC_CONNECTION_BROKEN' })
   }
 
-  #releaseActive(entry: { readonly sql: string }): void {
+  #releaseActive(entry: ActiveEntry): void {
     const index = this.#active.indexOf(entry)
     if (index >= 0) this.#active.splice(index, 1)
     this.#activeQueries = Math.max(0, this.#activeQueries - 1)
-    if (this.#activeQueries === 0) this.#cancelConfirmedAtCount = undefined
+    if (this.#cancelConfirmedEntry === entry) this.#cancelConfirmedEntry = undefined
   }
 
-  #track<T>(sql: string, start: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  #track<T>(sql: string, start: () => Promise<T>, signal?: AbortSignal, snapshot?: string, call = false): Promise<T> {
     this.#activeQueries += 1
-    const entry = { sql }
+    // The entry identity is what cancellation follows; `sql` is the exact text the server will
+    // report in PROCESSLIST.INFO (client-formatted text for CALL, prepared text for execute()).
+    const entry: ActiveEntry = { sql: snapshot ?? sql, ...(call ? { call: true } : {}) }
     this.#active.push(entry)
     let raw: Promise<T>
     try { raw = start() } catch (error) {
@@ -432,9 +514,14 @@ export class MysqlSession {
       return Promise.reject(error)
     }
     const tracked = raw.then(
-      (value) => { this.#releaseActive(entry); return value },
+      (value) => { this.#releaseActive(entry); this.#transactionStateDirty = false; return value },
       (error: unknown) => {
         this.#releaseActive(entry)
+        // mysql2 does not update connection.serverStatus from an ERR packet. A deadlock (or
+        // innodb_rollback_on_timeout) can roll the whole transaction back, so the cached bits are
+        // no longer evidence until a successful statement or an explicit probe refreshes them.
+        this.#transactionStateDirty = true
+        if (this.#manualInTransaction) this.#lastTransactionError = error
         if (!isDriverError(error)) {
           const kind = classifyMysqlError(error).kind
           if (kind === 'disconnect' || kind === 'protocol') this.#broken = true
@@ -444,7 +531,11 @@ export class MysqlSession {
     )
     tracked.catch(() => undefined)
     return raceAbort(tracked, signal, {
-      onAbort: () => { void this.cancel('target-invalidated').catch(() => undefined) },
+      onAbort: () => {
+        this.#transactionStateDirty = true
+        if (this.#manualInTransaction) this.#lastTransactionError = cancelledFault()
+        void this.cancel('target-invalidated').catch(() => undefined)
+      },
       abortedError: () => cancelledFault(),
     })
   }
@@ -481,11 +572,12 @@ export class MysqlSession {
     this.#assertOpen()
     if (signal?.aborted === true) throw cancelledFault()
     const params = values !== undefined && values.length > 0 ? values : undefined
+    const snapshot = params === undefined ? sql : formattedQuery(this.#conn, sql, params)
     return await this.#track(sql, async () => {
       const options: Record<string, unknown> = { sql, rowsAsArray: true }
       if (params !== undefined) options.values = params
       return await (this.#conn.query(options as never) as unknown as Promise<RawResult>)
-    }, signal)
+    }, signal, snapshot, true)
   }
 
   async #rows(sql: string, values?: readonly unknown[], signal?: AbortSignal): Promise<ObjectRow[]> {
@@ -502,7 +594,11 @@ export class MysqlSession {
   /* Session state: sql_mode and transaction facts                              */
   /* -------------------------------------------------------------------------- */
 
-  /** Reads `@@sql_mode` and rebuilds the dialect from it; a refusal that is not fatal keeps the previous mode. */
+  /**
+   * Reads `@@sql_mode` and rebuilds the dialect from it. After a statement that may have changed
+   * lexing, an unreadable value makes the live lexical context unknown: retaining the previous mode
+   * would let the safety gate trust rules the server may no longer use, so the session is broken.
+   */
   async #loadSqlMode(signal?: AbortSignal): Promise<void> {
     try {
       const rows = await this.#rows('SELECT @@sql_mode AS sql_mode', undefined, signal)
@@ -511,6 +607,8 @@ export class MysqlSession {
       this.#dialect = dialectForSqlMode(mode)
     } catch (error) {
       if (aborted(signal) || isConnectionFatal(error)) throw error
+      this.#broken = true
+      throw error
     }
   }
 
@@ -522,7 +620,7 @@ export class MysqlSession {
         this.#sessionIsolation = isolationLevelOfMysql(String(rows[0]?.v ?? ''))
         return
       } catch (error) {
-        if (aborted(signal) || isConnectionFatal(error)) return
+        if (aborted(signal) || isConnectionFatal(error)) throw error
       }
     }
   }
@@ -530,19 +628,50 @@ export class MysqlSession {
   /** Mirrors the transaction effect of a statement the user ran through `execute()` (isolation facts; the open flag comes from the protocol). */
   #afterStatement(sql: string): Promise<void> {
     const effect = mysqlTransactionEffect(sql)
+    const protocolOpen = this.#serverInTransaction()
+    const keyword = leadingKeyword(sql)
+    const effectEnd = keyword === 'COMMIT' ? 'committed' as const
+      : keyword === 'ROLLBACK' ? 'rolled-back' as const : 'implicit-commit' as const
     if (effect === 'begin') {
       this.#manualInTransaction = true
+      this.#endedDisposition = undefined
+      this.#pendingEndDisposition = undefined
+      this.#lastTransactionError = undefined
       this.#txIsolation = this.#nextIsolation ?? this.#sessionIsolation
       this.#nextIsolation = undefined
     } else if (effect === 'end') {
+      // The protocol flag wins when available. `SET autocommit=1` can be written while a transaction
+      // remains open, for example, and must not make the Host dispose a live transaction.
+      if (protocolOpen !== true) {
+        this.#manualInTransaction = false
+        this.#endedDisposition = effectEnd
+        this.#pendingEndDisposition = undefined
+        this.#lastTransactionError = undefined
+        this.#txIsolation = undefined
+        this.#nextIsolation = undefined
+      } else {
+        // mysql2 updates serverStatus on the packet callback. If a wrapper/test exposes the old bit
+        // until the next turn, remember the proved statement effect and consume it only when a later
+        // status read actually observes the closed transaction.
+        this.#pendingEndDisposition = effectEnd
+      }
+    } else if (protocolOpen === true) {
+      this.#endedDisposition = undefined
+      this.#pendingEndDisposition = undefined
+      this.#lastTransactionError = undefined
+    } else if (protocolOpen === false && this.#manualInTransaction) {
+      // A successful statement ended the block without naming COMMIT/ROLLBACK: MySQL DDL and a few
+      // maintenance commands implicitly commit. This is a proved disposition from server state.
       this.#manualInTransaction = false
+      this.#endedDisposition = 'implicit-commit'
+      this.#pendingEndDisposition = undefined
+      this.#lastTransactionError = undefined
       this.#txIsolation = undefined
-      this.#nextIsolation = undefined
     }
     const isolation = isolationFromSetTransaction(sql)
     if (isolation?.scope === 'next') this.#nextIsolation = isolation.level
     else if (isolation !== undefined) this.#sessionIsolation = isolation.level
-    if (setsSqlMode(sql)) return this.#loadSqlMode()
+    if (mayChangeSqlMode(sql)) return this.#loadSqlMode()
     return Promise.resolve()
   }
 
@@ -555,12 +684,32 @@ export class MysqlSession {
 
   async #transactionStatus(): Promise<TransactionStatus> {
     this.#assertOpen()
-    const open = this.#serverInTransaction() ?? await this.#readInTransaction()
-    if (!open) {
-      this.#txIsolation = undefined
-      return { open: false, aborted: false }
+    const wasTracked = this.#manualInTransaction
+    if (this.#transactionStateDirty) {
+      // ERR packets carry no server status flags. A deadlock (or innodb_rollback_on_timeout) may
+      // have rolled the whole transaction back; ask the server for a fresh EOF/OK before answering.
+      await this.#invoke('SELECT 1', undefined, false)
     }
-    return { open: true, aborted: false, ...(this.#txIsolation === undefined ? {} : { isolation: this.#txIsolation }) }
+    let open = this.#serverInTransaction()
+    if (open === undefined) open = await this.#readInTransaction()
+    this.#transactionStateDirty = false
+    if (!open) {
+      if (wasTracked && this.#endedDisposition === undefined) {
+        const errno = Number((this.#lastTransactionError as { errno?: unknown } | undefined)?.errno)
+        this.#manualInTransaction = false
+        this.#endedDisposition = errno === 1213
+          ? 'error-rollback'
+          : this.#pendingEndDisposition ?? (this.#lastTransactionError === undefined ? 'unknown' : 'unknown')
+      }
+      this.#pendingEndDisposition = undefined
+      this.#txIsolation = undefined
+      if (this.#endedDisposition !== undefined) return { state: 'ended', disposition: this.#endedDisposition }
+      return { state: 'none' }
+    }
+    this.#endedDisposition = undefined
+    this.#pendingEndDisposition = undefined
+    this.#lastTransactionError = undefined
+    return { state: 'open', aborted: false, ...(this.#txIsolation === undefined ? {} : { isolation: this.#txIsolation }) }
   }
 
   /**
@@ -580,6 +729,9 @@ export class MysqlSession {
     if (options?.readOnly === true) await this.#command('START TRANSACTION READ ONLY', undefined, signal)
     else await this.#command('BEGIN', undefined, signal)
     this.#manualInTransaction = true
+    this.#endedDisposition = undefined
+    this.#pendingEndDisposition = undefined
+    this.#lastTransactionError = undefined
     this.#txIsolation = isolation ?? this.#nextIsolation ?? this.#sessionIsolation
     this.#nextIsolation = undefined
   }
@@ -666,56 +818,84 @@ export class MysqlSession {
   }
 
   async execute(request: ExecuteRequest): Promise<StatementOutcome> {
+    const previous = this.#executeTail
+    let release!: () => void
+    this.#executeTail = new Promise<void>((resolve) => { release = resolve })
+    await previous
+    try { return await this.#executeNow(request) } finally { release() }
+  }
+
+  async #executeNow(request: ExecuteRequest): Promise<StatementOutcome> {
     this.#assertOpen()
     if (request.signal.aborted) throw cancelledFault()
     this.#clearContinuation()
     const maxRows = intLimit(request.maxRows, 0)
     const offset = intLimit(request.offset, 0)
     const params = request.params !== undefined && request.params.length > 0 ? request.params : undefined
+    const maxCellBytes = request.maxCellBytes
     const modes = request.paramModes
     if (leadingKeyword(request.sql) === 'CALL' || (modes !== undefined && modes.some((mode) => mode !== 'in'))) {
       return await this.#executeCall(request, params, maxRows)
     }
     const values = params?.map((value) => valueCodec.encode(value))
-    const pageable = params === undefined && isPaginateCandidate(request.sql)
+    const pageable = isPaginateCandidate(request.sql)
 
     if (pageable) {
       const max = Math.min(maxRows, Number.MAX_SAFE_INTEGER - 1)
       const pageSql = paginateRead(request.sql, max, offset)
-      let result: RawResult | undefined
+      let result: RawResult
       try {
-        result = await this.#invoke(pageSql, undefined, true, request.signal)
+        result = await this.#invoke(pageSql, values, true, request.signal)
       } catch (error) {
-        if (request.signal.aborted || isDriverError(error) || !isWrapRefusal(error)) throw error
-        // SHOW-like or other syntax the wrapper cannot express: run the original statement uncapped.
-      }
-      if (result !== undefined) {
-        const [raw, fields] = result
-        if (!Array.isArray(raw)) {
-          await this.#afterStatement(request.sql)
-          return { results: [this.#statusOutcome(request.sql, raw, await this.#warnings(numberOf((raw as HeaderLike).warningStatus) ?? 0, request.signal))] }
+        if (request.signal.aborted || isDriverError(error)) throw error
+        if (isWrapUnsupported(error)) {
+          throw new DriverFault('unsupported', 'The statement cannot be bounded with the derived-table page wrapper; it is not run unbounded.', {
+            driverCode: 'DC_PAGE_UNSUPPORTED', featureId: 'result.continue',
+          })
         }
-        const columns = columnsFromFields(fields)
-        const rawRows = raw as unknown[]
-        // The LIMIT+1 probe: a row beyond the page means the server still has rows. `hasMore` reports that
-        // data fact whatever the caller asked for; only a continuable run keeps the offset cursor for `fetch`.
-        const hasMore = rawRows.length > maxRows
-        const pageRows = hasMore ? rawRows.slice(0, maxRows) : rawRows
-        const rows = decodeRows(pageRows, columns)
-        if (hasMore && request.continuable) this.#cursor = { sql: request.sql, columns, offset: offset + rows.length }
-        await this.#afterStatement(request.sql)
-        return { results: [this.#rowsOutcome(request.sql, columns, rows, hasMore, await this.#warnings('always', request.signal))] }
+        // No whole-table fallback: a wrapper-level syntax / lookup error no longer re-runs the
+        // original statement without a limit. The server's own error is classified as usual.
+        throw error
       }
+      const [raw, fields] = result
+      if (!Array.isArray(raw)) {
+        const warnings = await this.#warnings(numberOf((raw as HeaderLike).warningStatus) ?? 0, request.signal)
+        await this.#afterStatement(request.sql)
+        return { results: [this.#statusOutcome(request.sql, raw, warnings)] }
+      }
+      const columns = columnsFromFields(fields)
+      const rawRows = raw as unknown[]
+      // The LIMIT+1 probe: a row beyond the page means the server still has rows. `hasMore` reports that
+      // data fact whatever the caller asked for; only a continuable run keeps the offset cursor for `fetch`.
+      const decoded = boundedDecode(rawRows, columns, maxRows, maxCellBytes, request.maxBytes)
+      const rows = decoded.rows
+      const hasMore = rawRows.length > decoded.consumed
+      if (hasMore && request.continuable) {
+        this.#cursor = {
+          sql: request.sql, columns, offset: offset + decoded.consumed,
+          ...(values === undefined ? {} : { values }),
+          ...(maxCellBytes === undefined ? {} : { maxCellBytes }),
+        }
+      }
+      const warnings = await this.#warnings('always', request.signal)
+      await this.#afterStatement(request.sql)
+      return { results: [this.#rowsOutcome(request.sql, columns, rows, hasMore, warnings)] }
     }
 
     const [raw, fields] = await this.#invoke(request.sql, values, true, request.signal)
-    await this.#afterStatement(request.sql)
     if (!Array.isArray(raw)) {
-      return { results: [this.#statusOutcome(request.sql, raw, await this.#warnings(numberOf((raw as HeaderLike).warningStatus) ?? 0, request.signal))] }
+      const warnings = await this.#warnings(numberOf((raw as HeaderLike).warningStatus) ?? 0, request.signal)
+      await this.#afterStatement(request.sql)
+      return { results: [this.#statusOutcome(request.sql, raw, warnings)] }
     }
     const columns = columnsFromFields(fields)
-    const rows = decodeRows(raw as unknown[], columns)
-    return { results: [this.#rowsOutcome(request.sql, columns, rows, false, await this.#warnings('always', request.signal))] }
+    const rawRows = raw as unknown[]
+    const decoded = boundedDecode(rawRows, columns, maxRows, maxCellBytes, request.maxBytes)
+    const rows = decoded.rows
+    const hasMore = rawRows.length > decoded.consumed
+    const warnings = await this.#warnings('always', request.signal)
+    await this.#afterStatement(request.sql)
+    return { results: [this.#rowsOutcome(request.sql, columns, rows, hasMore, warnings)] }
   }
 
   /**
@@ -769,26 +949,33 @@ export class MysqlSession {
     }
 
     const [raw, fields] = await this.#queryText(sql, bound, signal)
-    await this.#afterStatement(request.sql)
     const sets = this.#splitResultSets(raw, fields)
     let warningGate: 'always' | number = 0
     for (const set of sets) {
       if (!Array.isArray(set.rows)) warningGate = Math.max(warningGate as number, numberOf((set.rows as HeaderLike).warningStatus) ?? 0)
     }
     const warnings = await this.#warnings(warningGate, signal)
+    await this.#afterStatement(request.sql)
     const results: ResultSet[] = []
     const buffers: BufferedSet[] = []
     const pageSize = Math.max(1, maxRows)
     for (const set of sets) {
       if (Array.isArray(set.rows)) {
         const columns = columnsFromFields(set.fields)
-        const rows = decodeRows(set.rows as unknown[], columns)
-        const page = rows.slice(0, pageSize)
-        const hasMore = rows.length > pageSize
-        if (hasMore && request.continuable) buffers.push({ columns, rows, position: page.length, pageSize })
-        results.push(this.#rowsOutcome(request.sql, columns, page, hasMore, warnings))
+        const rows = decodeRows(set.rows as unknown[], columns, request.maxCellBytes)
+        const page = boundedCells(rows, pageSize, request.maxBytes)
+        const hasMore = rows.length > page.length
+        if (hasMore && request.continuable) {
+          buffers.push({
+            columns, rows, position: page.length, pageSize,
+            ...(request.maxCellBytes === undefined ? {} : { maxCellBytes: request.maxCellBytes }),
+            ...(request.maxBytes === undefined ? {} : { maxBytes: request.maxBytes }),
+          })
+        }
+        // Diagnostics belong to the statement once; Host concatenates every result's warnings.
+        results.push(this.#rowsOutcome(request.sql, columns, page, hasMore, results.length === 0 ? warnings : []))
       } else {
-        results.push(this.#statusOutcome(request.sql, set.rows, warnings))
+        results.push(this.#statusOutcome(request.sql, set.rows, results.length === 0 ? warnings : []))
       }
     }
     this.#pendingSets = buffers
@@ -797,7 +984,7 @@ export class MysqlSession {
     if (outs.length > 0) {
       const [rawOut, fieldsOut] = await this.#invoke(`SELECT ${outs.map((out) => `${out.variable} AS ${quoteIdentifier(out.name)}`).join(', ')}`, undefined, true, signal)
       const columns = outParamColumns(fieldsOut)
-      const decoded = decodeRows(Array.isArray(rawOut) ? rawOut as unknown[] : [], columns)
+      const decoded = decodeRows(Array.isArray(rawOut) ? rawOut as unknown[] : [], columns, request.maxCellBytes)
       outParams = {}
       outs.forEach((out, index) => { outParams![out.name] = decoded[0]?.[index] ?? { kind: 'null' } })
     }
@@ -817,14 +1004,15 @@ export class MysqlSession {
     const buffered = this.#pendingSets[0]
     if (buffered !== undefined) {
       if (request.signal.aborted) { this.#clearContinuation(); throw cancelledFault() }
-      return this.#serveBuffered(buffered, intLimit(request.maxRows, 1))
+      return this.#serveBuffered(buffered, intLimit(request.maxRows, 1), request.maxCellBytes, request.maxBytes)
     }
     const cursor = this.#cursor
     if (cursor === undefined) throw new DriverFault('unsupported', 'No paginated read is active on this session; continuation is unavailable.', { driverCode: 'DC_NO_CURSOR' })
     if (request.signal.aborted) { this.#cursor = undefined; throw cancelledFault() }
     const maxRows = intLimit(request.maxRows, 1)
+    const maxCellBytes = request.maxCellBytes ?? cursor.maxCellBytes
     try {
-      const [raw, fields] = await this.#invoke(paginateRead(cursor.sql, maxRows, cursor.offset), undefined, true, request.signal)
+      const [raw, fields] = await this.#invoke(paginateRead(cursor.sql, maxRows, cursor.offset), cursor.values, true, request.signal)
       if (!Array.isArray(raw)) throw new DriverFault('protocol', 'The continued read no longer returns rows.', { driverCode: 'DC_CURSOR_INVALID' })
       const columns = columnsFromFields(fields)
       if (columns.length !== cursor.columns.length || columns.some((column, index) => {
@@ -835,13 +1023,13 @@ export class MysqlSession {
         throw new DriverFault('protocol', 'The columns of the continued read changed; run the query again.', { driverCode: 'DC_CURSOR_COLUMNS_CHANGED' })
       }
       const rawRows = raw as unknown[]
-      const hasMore = rawRows.length > maxRows
-      const pageRows = hasMore ? rawRows.slice(0, maxRows) : rawRows
-      const rows = decodeRows(pageRows, cursor.columns)
-      cursor.offset += rows.length
+      const decoded = boundedDecode(rawRows, cursor.columns, maxRows, maxCellBytes, request.maxBytes)
+      const rows = decoded.rows
+      const hasMore = rawRows.length > decoded.consumed
+      cursor.offset += decoded.consumed
       if (!hasMore) this.#cursor = undefined
       const warnings = await this.#warnings('always', request.signal)
-      return { rows, hasMore, ...(warnings.length === 0 ? {} : { warnings }) }
+      return { rows, hasMore, warnings }
     } catch (error) {
       this.#cursor = undefined
       if (request.signal.aborted) throw cancelledFault()
@@ -850,13 +1038,16 @@ export class MysqlSession {
   }
 
   /** One page of a buffered result set; an exhausted set leaves the queue. */
-  #serveBuffered(set: BufferedSet, size: number): RowsChunk {
-    const rows = set.rows.slice(set.position, set.position + size)
-    set.position += rows.length
+  #serveBuffered(set: BufferedSet, size: number, maxCellBytes?: number, maxBytes?: number): RowsChunk {
+    const limit = maxCellBytes ?? set.maxCellBytes
+    const candidates = set.rows.slice(set.position, set.position + size)
+      .map((row) => limit === undefined ? [...row] : row.map((cell) => truncateCell(cell, limit)))
+    const page = boundedCells(candidates, size, maxBytes ?? set.maxBytes)
+    set.position += page.length
     const hasMore = set.position < set.rows.length
     this.#servedSet = set
     if (!hasMore) this.#retireSet(set)
-    return { rows, hasMore }
+    return { rows: page, hasMore, warnings: [] }
   }
 
   #retireSet(set: BufferedSet): void {
@@ -883,11 +1074,12 @@ export class MysqlSession {
     void reason
     if (this.#closed || this.#broken) return
     if (this.#activeQueries === 0) { this.#lastCancelOutcome = 'idle'; return }
-    if (this.#cancelConfirmedAtCount === this.#activeQueries) return
+    const entry = this.#active[0]
+    if (entry === undefined) { this.#lastCancelOutcome = 'idle'; return }
+    if (this.#cancelConfirmedEntry === entry) return
     if (this.#cancelPromise !== undefined) { await this.#cancelPromise; return }
-    const activeAtStart = this.#activeQueries
-    // Snapshot of what this cancel is about: the statement the server is executing right now.
-    const attempt = this.#killQuery(activeAtStart, this.#active[0]?.sql)
+    // The entry object, not a counter or a 100-character prefix, is the cancellation identity.
+    const attempt = this.#killQuery(entry)
     this.#cancelPromise = attempt
     try { await attempt } finally { if (this.#cancelPromise === attempt) this.#cancelPromise = undefined }
   }
@@ -901,31 +1093,43 @@ export class MysqlSession {
    * already finished and nothing is killed. A resident pre-warmed killer connection would close the window
    * further but is a larger change (pool lifecycle), so this check is the honest minimum.
    */
-  async #killQuery(activeAtStart: number, target: string | undefined): Promise<void> {
+  async #killQuery(entry: ActiveEntry): Promise<void> {
     const threadId = this.#threadId
     if (!Number.isSafeInteger(threadId) || threadId <= 0) {
       this.#lastCancelOutcome = 'failed'
       this.#invalidateAfterCancelFailure()
-      return
+      throw new DriverFault('disconnect', 'The MySQL query could not be cancelled: the connection has no usable thread id.', { driverCode: 'DC_CANCEL_FAILED' })
     }
     let killer: MysqlConnection | undefined
+    let failure: unknown
     try {
       killer = await this.#connectSecondary(undefined)
       const [processRows] = await killer.query('SELECT INFO AS info FROM information_schema.PROCESSLIST WHERE ID = ?', [threadId]) as unknown as [ObjectRow[], unknown]
       const running = textField(processRows[0]?.info)
-      if (running === undefined || target === undefined || !sameStatement(running, target)) {
+      // Entry identity plus the exact executed SQL (client-formatted text for CALL): if the entry
+      // finished and another statement started in the meantime, active[0] is no longer this entry.
+      // While a CALL runs, PROCESSLIST.INFO reports the statement inside the procedure (for example
+      // `SELECT SLEEP(...)`), not the outer CALL. A text-protocol CALL entry is safe to kill once
+      // it is still the active entry: public execute() is serialised, so no next statement can
+      // have started through this session. All other protocols still require exact executed SQL.
+      const ours = this.#active[0] === entry && (entry.call === true || (running !== undefined && sameExecutedStatement(running, entry.sql)))
+      if (!ours) {
         this.#lastCancelOutcome = 'already-finished'
         return
       }
       await killer.query(`KILL QUERY ${threadId}`)
       this.#lastCancelOutcome = 'killed'
-      if (this.#activeQueries >= activeAtStart) this.#cancelConfirmedAtCount = this.#activeQueries
-    } catch {
-      this.#lastCancelOutcome = 'failed'
-      this.#invalidateAfterCancelFailure()
+      this.#cancelConfirmedEntry = entry
+    } catch (error) {
+      failure = error
     } finally {
       const secondary = killer
       if (secondary !== undefined) await closeWithGrace(() => secondary.end(), () => secondary.destroy(), 250)
+    }
+    if (failure !== undefined) {
+      this.#lastCancelOutcome = 'failed'
+      this.#invalidateAfterCancelFailure()
+      throw new DriverFault('disconnect', `The MySQL query could not be cancelled: ${failure instanceof Error ? failure.message : String(failure)}`, { driverCode: 'DC_CANCEL_FAILED' })
     }
   }
 
@@ -965,8 +1169,9 @@ export class MysqlSession {
       const ok = rows.length > 0 && Number(rows[0]!.ro) === 1
       this.#readOnlyVerified = ok
       return ok
-    } catch {
+    } catch (error) {
       this.#readOnlyVerified = false
+      if (aborted(signal) || isConnectionFatal(error)) throw error
       return false
     }
   }
@@ -1117,6 +1322,7 @@ export class MysqlSession {
     const kinds = options.kinds
     const wanted = (kind: ObjectKind): boolean => kinds === undefined || kinds.includes(kind)
     const objects: ObjectInfo[] = []
+    const sequenceNamesFromTables: string[] = []
     if (wanted('table') || wanted('view') || wanted('other')) {
       const rows = await this.#rows(
         'SELECT TABLE_NAME AS name, TABLE_TYPE AS type, TABLE_ROWS AS rowsEstimate, TABLE_COMMENT AS comment '
@@ -1126,6 +1332,12 @@ export class MysqlSession {
       for (const row of rows) {
         const comment = row.comment === null || row.comment === undefined ? '' : String(row.comment)
         const estimate = row.rowsEstimate === null || row.rowsEstimate === undefined ? undefined : Number(row.rowsEstimate)
+        // MariaDB lists sequences in TABLES with TABLE_TYPE='SEQUENCE'. They belong to the
+        // sequence branch below; emitting them here as `other` would duplicate the object.
+        if (String(row.type ?? '').toUpperCase() === 'SEQUENCE') {
+          sequenceNamesFromTables.push(String(row.name))
+          continue
+        }
         const kind = objectKindOf(String(row.type ?? ''))
         if (!wanted(kind)) continue
         objects.push({
@@ -1150,17 +1362,39 @@ export class MysqlSession {
       }
     }
     if (wanted('sequence')) {
-      // MariaDB 10.3+ only; MySQL and OceanBase answer "no such table", which is an empty list here.
-      const rows = await this.#optionalRows(
-        'SELECT SEQUENCE_NAME AS name, START_VALUE AS `start`, INCREMENT AS `increment`, MINIMUM_VALUE AS minValue, MAXIMUM_VALUE AS maxValue, CYCLE AS `cycle` '
-        + 'FROM information_schema.SEQUENCES WHERE SEQUENCE_SCHEMA = ? ORDER BY SEQUENCE_NAME',
-        [database], signal,
-      )
+      // MariaDB only; MySQL and OceanBase answer "no such table", which is an empty list here.
+      // Current MariaDB spells the column CYCLE_OPTION; older builds may only have CYCLE.
+      const sequenceSql = (cycleColumn: string): string =>
+        `SELECT SEQUENCE_NAME AS name, START_VALUE AS \`start\`, INCREMENT AS \`increment\`, MINIMUM_VALUE AS minValue, MAXIMUM_VALUE AS maxValue, ${cycleColumn} AS \`cycle\` `
+        + 'FROM information_schema.SEQUENCES WHERE SEQUENCE_SCHEMA = ? ORDER BY SEQUENCE_NAME'
+      let rows: ObjectRow[] = []
+      try {
+        rows = await this.#rows(sequenceSql('CYCLE_OPTION'), [database], signal)
+      } catch (error) {
+        if (signal.aborted || isConnectionFatal(error)) throw error
+        if (errorCode(error) === 'ER_BAD_FIELD_ERROR') {
+          try { rows = await this.#rows(sequenceSql('CYCLE'), [database], signal) }
+          catch (nested) {
+            if (!isIntrospectionUnavailable(nested)) throw nested
+            rows = []
+          }
+        } else if (isIntrospectionUnavailable(error)) rows = []
+        else throw error
+      }
       for (const row of rows) {
         objects.push({
           name: String(row.name), kind: 'sequence', schema: database,
-          details: { start: numberOf(row.start) ?? 1, increment: numberOf(row.increment) ?? 1, ...(numberOf(row.minValue) === undefined ? {} : { minValue: numberOf(row.minValue) }), ...(numberOf(row.maxValue) === undefined ? {} : { maxValue: numberOf(row.maxValue) }), cycle: /^1|true|yes$/i.test(String(row.cycle ?? '')) },
+          details: {
+            start: numberOf(row.start) ?? 1, increment: numberOf(row.increment) ?? 1,
+            ...(numberOf(row.minValue) === undefined ? {} : { minValue: numberOf(row.minValue) }),
+            ...(numberOf(row.maxValue) === undefined ? {} : { maxValue: numberOf(row.maxValue) }),
+            cycle: /^(?:1|true|yes)$/i.test(String(row.cycle ?? '')),
+          },
         })
+      }
+      const described = new Set(rows.map((row) => String(row.name)))
+      for (const name of sequenceNamesFromTables) {
+        if (!described.has(name)) objects.push({ name, kind: 'sequence', schema: database })
       }
     }
     return objects
@@ -1170,6 +1404,30 @@ export class MysqlSession {
     this.#assertOpen()
     const database = this.#databaseFor(ref.namespace)
     const name = ref.name
+    if (ref.kind === 'trigger') {
+      const rows = await this.#rows(
+        'SELECT TRIGGER_NAME AS name, ACTION_TIMING AS timing, EVENT_MANIPULATION AS event '
+        + 'FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ? AND TRIGGER_NAME = ?',
+        [database, name], signal,
+      )
+      const row = rows[0]
+      if (row === undefined) {
+        throw new DriverFault('not-found', `Trigger "${name}" was not found in database "${database}", or the account cannot see it.`, { driverCode: 'DC_OBJECT_NOT_FOUND' })
+      }
+      return {
+        ref: { namespace: [database], name, kind: 'trigger' }, kind: 'trigger',
+        columns: [], indexes: [], foreignKeys: [], rowIdentity: { columns: [], kind: 'none' },
+        checkConstraints: [], triggers: [{ name, timing: textField(row.timing) ?? '', event: textField(row.event) ?? '' }],
+      }
+    }
+    if (ref.kind === 'sequence') {
+      await this.#assertSequenceExists(database, name, signal)
+      return {
+        ref: { namespace: [database], name, kind: 'sequence' }, kind: 'sequence',
+        columns: [], indexes: [], foreignKeys: [], rowIdentity: { columns: [], kind: 'none' },
+        checkConstraints: [], triggers: [],
+      }
+    }
     const headRows = await this.#rows(
       'SELECT TABLE_TYPE AS type, TABLE_COMMENT AS comment FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?',
       [database, name], signal,
@@ -1276,6 +1534,11 @@ export class MysqlSession {
 
   async #ddl(ref: ObjectRef, signal: AbortSignal): Promise<string> {
     const database = this.#databaseFor(ref.namespace)
+    if (ref.kind === 'trigger') return await this.#triggerDdl(database, ref.name, signal)
+    if (ref.kind === 'sequence') {
+      await this.#assertSequenceExists(database, ref.name, signal)
+      return await this.#showCreate('SEQUENCE', database, ref.name, signal)
+    }
     const typeRows = await this.#rows(
       'SELECT TABLE_TYPE AS type FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?', [database, ref.name], signal,
     )
@@ -1289,6 +1552,64 @@ export class MysqlSession {
     const ddl = pickCreateSql(rows[0])
     if (ddl === undefined) throw new DriverFault('unsupported', `The server returned no DDL for "${ref.name}".`, { driverCode: 'DC_DDL_UNAVAILABLE' })
     return ddl
+  }
+
+  async #assertSequenceExists(database: string, name: string, signal: AbortSignal): Promise<void> {
+    const sequenceRows = await this.#optionalRows(
+      'SELECT SEQUENCE_NAME AS name FROM information_schema.SEQUENCES WHERE SEQUENCE_SCHEMA = ? AND SEQUENCE_NAME = ?',
+      [database, name], signal,
+    )
+    if (sequenceRows.length > 0) return
+    // MariaDB always also lists a sequence in TABLES with TABLE_TYPE = 'SEQUENCE'. Use that when
+    // the SEQUENCES view is unavailable or named it differently.
+    const tableRows = await this.#optionalRows(
+      "SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND TABLE_TYPE = 'SEQUENCE'",
+      [database, name], signal,
+    )
+    if (tableRows.length === 0) {
+      throw new DriverFault('not-found', `Sequence "${name}" was not found in database "${database}", or the account cannot see it.`, { driverCode: 'DC_OBJECT_NOT_FOUND' })
+    }
+  }
+
+  async #showCreate(kind: 'SEQUENCE', database: string, name: string, signal: AbortSignal): Promise<string> {
+    const rows = await this.#rows(
+      `SHOW CREATE ${kind} ${quoteIdentifier(database)}.${quoteIdentifier(name)}`, undefined, signal,
+    )
+    const ddl = pickCreateSql(rows[0])
+    if (ddl === undefined) throw new DriverFault('unsupported', `The server returned no DDL for "${name}".`, { driverCode: 'DC_DDL_UNAVAILABLE' })
+    return ddl
+  }
+
+  async #triggerDdl(database: string, name: string, signal: AbortSignal): Promise<string> {
+    const rows = await this.#rows(
+      'SELECT TRIGGER_NAME AS name, ACTION_TIMING AS timing, EVENT_MANIPULATION AS event, EVENT_OBJECT_TABLE AS tableName, ACTION_STATEMENT AS statement '
+      + 'FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ? AND TRIGGER_NAME = ?',
+      [database, name], signal,
+    )
+    const row = rows[0]
+    if (row === undefined) {
+      throw new DriverFault('not-found', `Trigger "${name}" was not found in database "${database}", or the account cannot see it.`, { driverCode: 'DC_OBJECT_NOT_FOUND' })
+    }
+    try {
+      const showRows = await this.#rows(
+        `SHOW CREATE TRIGGER ${quoteIdentifier(database)}.${quoteIdentifier(name)}`, undefined, signal,
+      )
+      const ddl = pickRoutineSource(showRows[0])
+      if (ddl !== undefined) return ddl
+    } catch (error) {
+      if (signal.aborted || isConnectionFatal(error)) throw error
+      const code = errorCode(error)
+      if (code !== 'ER_PARSE_ERROR' && code !== 'ER_SYNTAX_ERROR' && code !== 'ER_NOT_SUPPORTED_YET' && code !== 'ER_WRONG_USAGE') throw error
+    }
+    // Older servers without SHOW CREATE TRIGGER: rebuild the executable statement from I_S.
+    const timing = textField(row.timing)
+    const event = textField(row.event)
+    const table = textField(row.tableName)
+    const statement = textField(row.statement)
+    if (timing === undefined || event === undefined || table === undefined || statement === undefined) {
+      throw new DriverFault('unsupported', `The server returned no DDL for trigger "${name}".`, { driverCode: 'DC_DDL_UNAVAILABLE' })
+    }
+    return `CREATE ${timing} ${event} ON ${quoteIdentifier(database)}.${quoteIdentifier(table)} FOR EACH ROW ${statement}`
   }
 
   /** Routines with their argument signature (`(int, varchar(10))`) when `information_schema.PARAMETERS` is readable. */
@@ -1380,33 +1701,43 @@ export class MysqlSession {
     const kinds = options.kinds
     const pattern = likePattern(text)
     const database = namespace !== undefined && namespace.length > 0 ? this.#databaseFor(namespace) : undefined
+    const wants = (kind: ObjectKind): boolean => kinds === undefined || kinds.includes(kind)
+    const tableWanted = wants('table') || wants('view')
+    const procedureWanted = wants('procedure')
+    const functionWanted = wants('function')
+    const triggersWanted = wants('trigger')
+    if (!tableWanted && !procedureWanted && !functionWanted && !triggersWanted) return []
     const predicate = (column: string): { sql: string; values: unknown[] } => database === undefined
       ? { sql: `${column} NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')`, values: [] }
       : { sql: `${column} = ?`, values: [database] }
     const tableFilter = predicate('TABLE_SCHEMA')
     const routineFilter = predicate('ROUTINE_SCHEMA')
     const triggerFilter = predicate('TRIGGER_SCHEMA')
+    const tableKindFilter = wants('table') && !wants('view') ? " AND TABLE_TYPE <> 'VIEW'"
+      : wants('view') && !wants('table') ? " AND TABLE_TYPE = 'VIEW'" : ''
     const tableSql = `SELECT TABLE_SCHEMA AS schemaName, TABLE_NAME AS name, IF(TABLE_TYPE = 'VIEW', 'view', 'table') AS kind `
-      + `FROM information_schema.TABLES WHERE ${tableFilter.sql} AND TABLE_NAME LIKE ? ESCAPE '!'`
+      + `FROM information_schema.TABLES WHERE ${tableFilter.sql} AND TABLE_NAME LIKE ? ESCAPE '!'${tableKindFilter}`
     const tableValues = [...tableFilter.values, pattern]
+    const routineTypes = [procedureWanted ? 'PROCEDURE' : '', functionWanted ? 'FUNCTION' : ''].filter((type) => type !== '')
+    const routineKindFilter = routineTypes.length === 1 ? ` AND ROUTINE_TYPE = '${routineTypes[0]}'` : ''
     const routineSql = `SELECT ROUTINE_SCHEMA AS schemaName, ROUTINE_NAME AS name, IF(ROUTINE_TYPE = 'PROCEDURE', 'procedure', 'function') AS kind `
-      + `FROM information_schema.ROUTINES WHERE ${routineFilter.sql} AND ROUTINE_NAME LIKE ? ESCAPE '!'`
+      + `FROM information_schema.ROUTINES WHERE ${routineFilter.sql} AND ROUTINE_NAME LIKE ? ESCAPE '!'${routineKindFilter}`
     const routineValues = [...routineFilter.values, pattern]
     const triggerSql = `SELECT TRIGGER_SCHEMA AS schemaName, TRIGGER_NAME AS name, 'trigger' AS kind `
       + `FROM information_schema.TRIGGERS WHERE ${triggerFilter.sql} AND TRIGGER_NAME LIKE ? ESCAPE '!'`
     const triggerValues = [...triggerFilter.values, pattern]
     const run = async (parts: ('routines' | 'triggers')[]): Promise<ObjectRow[]> => {
-      const selects = [tableSql]
-      const values = [...tableValues]
+      const selects: string[] = []
+      const values: unknown[] = []
+      if (tableWanted) { selects.push(tableSql); values.push(...tableValues) }
       if (parts.includes('routines')) { selects.push(routineSql); values.push(...routineValues) }
       if (parts.includes('triggers')) { selects.push(triggerSql); values.push(...triggerValues) }
+      if (selects.length === 0) return []
       const sql = `${selects.join(' UNION ALL ')} ORDER BY name, schemaName LIMIT ?`
       return await this.#rows(sql, [...values, max], signal)
     }
     // Routines and triggers are only worth asking for when the filter admits them.
-    const routinesWanted = kinds === undefined || kinds.includes('procedure') || kinds.includes('function')
-    const triggersWanted = kinds === undefined || kinds.includes('trigger')
-    const includeRoutines = routinesWanted && this.#routinesAvailable !== false
+    const includeRoutines = (procedureWanted || functionWanted) && this.#routinesAvailable !== false
     const parts: ('routines' | 'triggers')[] = []
     if (includeRoutines) parts.push('routines')
     if (triggersWanted) parts.push('triggers')
@@ -1426,8 +1757,8 @@ export class MysqlSession {
   }
 
   /** Object rows of a plan statement (one object per line of output). */
-  async #planRows(sql: string, signal: AbortSignal): Promise<{ readonly columns: string[]; readonly rows: ObjectRow[] }> {
-    const [result] = await this.#invoke(sql, undefined, false, signal)
+  async #planRows(sql: string, signal: AbortSignal, values?: readonly unknown[]): Promise<{ readonly columns: string[]; readonly rows: ObjectRow[] }> {
+    const [result] = await this.#invoke(sql, values, false, signal)
     if (!Array.isArray(result)) return { columns: [], rows: [] }
     const rows = result as ObjectRow[]
     const columns = rows.length === 0 ? [] : Object.keys(rows[0]!)
@@ -1435,8 +1766,8 @@ export class MysqlSession {
   }
 
   /** The first value of every output row joined by newlines: the one-column shape of `EXPLAIN FORMAT=JSON` and `EXPLAIN ANALYZE`. */
-  async #planText(sql: string, signal: AbortSignal): Promise<string> {
-    const { rows } = await this.#planRows(sql, signal)
+  async #planText(sql: string, signal: AbortSignal, values?: readonly unknown[]): Promise<string> {
+    const { rows } = await this.#planRows(sql, signal, values)
     const lines: string[] = []
     for (const row of rows) {
       const first = Object.values(row).find((value) => value !== null && value !== undefined)
@@ -1447,25 +1778,45 @@ export class MysqlSession {
   }
 
   /**
-   * `EXPLAIN [FORMAT=JSON]` for the estimated plan and `EXPLAIN ANALYZE` for the measured one. MySQL has no
-   * EXPLAIN with binds and no planner flags, so `params`, `verbose`, `buffers`, `costs` and `timeoutMs` are
-   * not honoured here; the statement is explained as written. A server without `FORMAT=JSON` answers with the
+   * `EXPLAIN [FORMAT=JSON]` for the estimated plan and `EXPLAIN ANALYZE` for the measured one. MySQL explains
+   * the placeholder SQL itself, so bound values are sent through the prepared-statement protocol; planner
+   * tuning flags still have no MySQL spelling. A server without `FORMAT=JSON` answers with the
    * traditional table, which is rendered column-aligned and read into a tree of access types.
    */
   async #explain(sql: string, options: ExplainOptions): Promise<PlanOutcome> {
     this.#assertOpen()
-    void options.params
-    void options.verbose
-    void options.buffers
-    void options.costs
-    void options.timeoutMs
-    const signal = options.signal
-    if (options.analyze) return analyzeOutcome(await this.#planText(`EXPLAIN ANALYZE ${sql}`, signal))
+    if (options.verbose === true || options.buffers === true || options.costs === false) {
+      throw new DriverFault('unsupported', 'MySQL EXPLAIN does not support verbose, buffers or disabling costs; omit those options.', {
+        driverCode: 'DC_EXPLAIN_OPTION_UNSUPPORTED', featureId: options.analyze ? 'planner.analyze' : 'planner.estimated', retryable: false,
+      })
+    }
+    const timeoutMs = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.max(1, Math.trunc(options.timeoutMs)) : undefined
+    const timeout = new AbortController()
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => timeout.abort(), timeoutMs)
+    const signal = timeoutMs === undefined ? options.signal : AbortSignal.any([options.signal, timeout.signal])
     try {
-      return planOutcomeFromText(await this.#planText(`EXPLAIN FORMAT=JSON ${sql}`, signal))
+      return await this.#explainWithSignal(sql, options, signal)
+    } catch (error) {
+      if (timeout.signal.aborted && !options.signal.aborted) {
+        throw new DriverFault('timeout', `EXPLAIN exceeded ${timeoutMs} ms.`, {
+          driverCode: 'DC_EXPLAIN_TIMEOUT', featureId: options.analyze ? 'planner.analyze' : 'planner.estimated', retryable: true,
+        })
+      }
+      throw error
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+
+  async #explainWithSignal(sql: string, options: ExplainOptions, signal: AbortSignal): Promise<PlanOutcome> {
+    const values = options.params === undefined || options.params.length === 0 ? undefined : options.params.map((value) => valueCodec.encode(value))
+    if (options.analyze) return analyzeOutcome(await this.#planText(`EXPLAIN ANALYZE ${sql}`, signal, values))
+    try {
+      return planOutcomeFromText(await this.#planText(`EXPLAIN FORMAT=JSON ${sql}`, signal, values))
     } catch (error) {
       if (signal.aborted || isConnectionFatal(error) || !isExplainFormatUnsupported(error)) throw error
-      const table = await this.#planRows(`EXPLAIN ${sql}`, signal)
+      const table = await this.#planRows(`EXPLAIN ${sql}`, signal, values)
       return planOutcomeFromLegacyTable(table.rows, table.columns)
     }
   }

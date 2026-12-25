@@ -1,6 +1,6 @@
 /**
- * Four v2 storage domains (control / workspace at version 2, history at 1, tasks at 2). Record
- * versions follow their domain: control 2, workspace 2, history 1, task records 2.
+ * Four current storage domains (control / workspace / history / tasks at version 2). Record
+ * versions follow their domain: control 2, workspace 2, history 2, task records 2.
  *
  * There is intentionally no reader for the old `dsh_data_center` domain. Record schemas for
  * connections validate only the product-neutral envelope, so a missing driver never prevents the
@@ -33,7 +33,10 @@ export const workspaceSpec = defineDomain({
 } as unknown as DomainSpec)
 
 export const historySpec = defineDomain({
-  name: 'dsh_data_center_history', version: 1, layout: 'per-record',
+  // Version 2 owns the structured-error HistoryRecord shape. History is disposable presentation
+  // data: an old or malformed development record is ignored (and backed up by the backend) instead
+  // of making the entire Host fail to open.
+  name: 'dsh_data_center_history', version: 2, layout: 'per-record', invalidRecords: 'backup-and-skip',
   tables: { entries: table<HistoryRecord>(historyRecordSchema) },
 } as unknown as DomainSpec)
 

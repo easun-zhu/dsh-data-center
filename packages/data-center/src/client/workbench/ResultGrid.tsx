@@ -7,7 +7,7 @@ import type { UiError } from '../api.ts'
 import { t } from '../i18n.ts'
 import { selectActiveSqlTab } from '../store/editorStore.ts'
 import { useStoreSelector } from '../store/react.ts'
-import { copyText, cx, errorText, Modal, ui } from './ui.tsx'
+import { copyText, cx, Modal, ui } from './ui.tsx'
 import { useWorkbench } from './bridge.ts'
 import { manifestFor } from './helpers.ts'
 import { computePinLayout, gridViewCache, ROW_NUMBER_WIDTH, type FilterRule, type SortKey } from './grid-views.ts'
@@ -15,6 +15,7 @@ import { bindGridMenu, gridCellTarget, gridColumnTarget, gridRowTarget } from '.
 import { copyTextOf, toInsert } from './copy-format.ts'
 import { ValueViewer } from './ValueViewer.tsx'
 import { cellDisplay, columnTitle, truncatedNotice } from './cell-display.ts'
+import { ErrorCard } from './ErrorCard.tsx'
 
 type FilterOperator = 'contains' | 'notContains' | 'equals' | 'notEquals' | 'startsWith' | 'endsWith' | 'isEmpty' | 'notEmpty' | 'eq' | 'ne' | 'lt' | 'le' | 'gt' | 'ge'
 type GridSortKey = SortKey
@@ -349,7 +350,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
         {result.sourceClosed && <span className="dc-warn" data-dc-grid-source-closed="">{t('结果源已关闭')}</span>}
         {fetching && <span className="dc-muted">{t('正在获取下一批…')}</span>}
       </div>
-      {error !== undefined && <div className="dc-error" role="alert" style={{ padding: '4px 10px', flex: 'none' }} data-dc-grid-error="">{errorText(error)}</div>}
+      {error !== undefined && <ErrorCard error={error} testId="data-dc-grid-error" />}
       {editing !== undefined && (
         <div className="dc-grid-panel" data-dc-grid-filter-editor="" onKeyDown={(event) => { if (event.key === 'Escape') setEditing(undefined) }}>
           <select className="dc-input" value={editing.column} aria-label={t('筛选列')} onChange={(event) => { const column = result.columns.find((candidate) => candidate.name === event.target.value); setEditing({ ...editing, column: event.target.value, op: numeric(column) ? 'eq' : 'contains' }) }}>{result.columns.map((column) => <option key={column.name} value={column.name}>{column.name}</option>)}</select>

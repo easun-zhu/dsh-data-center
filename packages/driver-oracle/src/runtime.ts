@@ -122,8 +122,18 @@ async function setupConnection(conn: OraConnection, profile: OracleProfile, time
   // A product whose NLS form is not validated must not fail the connect on it (the decoder handles defaults).
   for (const statement of profile.nlsSetup) {
     const setup = sessionStatement(conn, statement, timeoutMs, signal)
-    if (profile.nlsSetupTolerant) await setup.catch((error: unknown) => { if (signal.aborted) throw error })
-    else await setup
+    if (profile.nlsSetupTolerant) {
+      await setup.catch((error: unknown) => {
+        if (signal.aborted) throw error
+        // A compatibility product may lack one of the NLS syntax forms. Only a statement-level
+        // refusal is tolerable. Deadlines/cancellation, dead connections, auth and permission
+        // failures must abort the handshake; swallowing a raceAbort timeout would leave its execute
+        // running while the next setup/probe statement starts on the same connection.
+        const kind = classifyOracleError(error).kind
+        if (kind === 'syntax' || kind === 'unsupported' || kind === 'data' || kind === 'not-found') return
+        throw error
+      })
+    } else await setup
   }
   return probeCurrentSchema(conn, timeoutMs, signal)
 }

@@ -9,6 +9,7 @@ const RUNTIME: RuntimeLimitsView = {
     'query.statementTimeoutMs': { min: 100, max: 3_600_000, defaultValue: 60_000 },
     'query.runTimeoutMs': { min: 1_000, max: 3_600_000, defaultValue: 300_000 },
   },
+  settings: { values: {}, source: 'config' },
   source: 'config',
 }
 

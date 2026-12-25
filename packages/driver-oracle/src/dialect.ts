@@ -1,5 +1,5 @@
 import type { CellValue, ColumnMetadata, DialectRuntime, EditBuildRequest, EditFacet, EditPlan, ObjectRef } from '@dsh-data-center/driver-sdk/runtime'
-import { buildSimpleEdit, quoteIdentifier as quoteWith, type EditDialectHooks } from '@dsh-data-center/driver-sdk/runtime'
+import { buildBatchInsert, buildSimpleEdit, quoteIdentifier as quoteWith, type EditDialectHooks } from '@dsh-data-center/driver-sdk/runtime'
 import { bytesFromBase64Cell } from '@dsh-data-center/driver-sdk/cells'
 import { fault } from './errors.ts'
 import { oracleIntervalLiteral } from './values.ts'
@@ -34,12 +34,20 @@ export function oracleIntervalSqlLiteral(text: string): string | undefined {
   return /^[-+]?\d+-\d+$/.test(value) ? `INTERVAL '${value}' YEAR TO MONTH` : `INTERVAL '${value}' DAY TO SECOND`
 }
 
-export function literal(value: CellValue): string | undefined {
+/** Native Oracle floating-point constants: SQL has no bare NaN / Infinity numeric literal. */
+function floatSpecialLiteral(value: Extract<CellValue, { kind: 'float-special' }>['value'], column?: ColumnMetadata): string {
+  const single = column !== undefined && /\bBINARY_FLOAT\b/i.test(column.nativeType) && !/\bBINARY_DOUBLE\b/i.test(column.nativeType)
+  const type = single ? 'BINARY_FLOAT' : 'BINARY_DOUBLE'
+  if (value === 'NaN') return `${type}_NAN`
+  return value === 'Infinity' ? `${type}_INFINITY` : `-${type}_INFINITY`
+}
+
+export function literal(value: CellValue, column?: ColumnMetadata): string | undefined {
   switch (value.kind) {
     case 'null': return 'NULL'
     case 'bool': return value.value ? '1' : '0'
     case 'number': return Number.isFinite(value.value) ? String(value.value) : faultNumber()
-    case 'float-special': return value.value
+    case 'float-special': return floatSpecialLiteral(value.value, column)
     case 'int64': return /^-?\d+$/.test(value.value) ? value.value : faultLiteral()
     case 'decimal': return DECIMAL.test(value.value) ? value.value : faultLiteral()
     case 'text': return value.truncated === true ? undefined : `'${value.value.replaceAll("'", "''")}'`
@@ -63,9 +71,8 @@ export const oracleDialect: DialectRuntime = {
   quoteIdentifier,
   qualify,
   placeholder(index: number): string {
-    const position = Math.trunc(index) + 1
-    if (!Number.isFinite(position) || position < 1) throw fault('protocol', 'DC-BIND-INDEX', 'A bind placeholder index must be a non-negative integer.')
-    return `:${position}`
+    if (!Number.isInteger(index) || index < 1) throw fault('protocol', 'DC-BIND-INDEX', 'A bind placeholder index must be a positive integer.')
+    return `:${index}`
   },
   literal,
 }
@@ -89,8 +96,8 @@ export function oracleComparable(column: Pick<ColumnMetadata, 'nativeType' | 'lo
 
 const editHooks: EditDialectHooks = {
   quoteIdentifier, qualify,
-  placeholder: (position) => oracleDialect.placeholder(position - 1),
-  literal: (cell) => literal(cell),
+  placeholder: (position) => oracleDialect.placeholder(position),
+  literal: (cell, column) => literal(cell, column),
   comparable: oracleComparable,
   summarize: {
     insert: (target, columns) => `INSERT ${columns.length} value${columns.length === 1 ? '' : 's'} into ${target.qualified}`,
@@ -102,5 +109,8 @@ const editHooks: EditDialectHooks = {
 export const oracleEditFacet: EditFacet = {
   async build(request: EditBuildRequest): Promise<EditPlan> {
     return buildSimpleEdit(request, editHooks)
+  },
+  async buildBatch(requests: readonly EditBuildRequest[]): Promise<EditPlan> {
+    return buildBatchInsert(requests, editHooks)
   },
 }

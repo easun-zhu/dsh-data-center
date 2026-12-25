@@ -24,9 +24,13 @@ export interface ApiFunctions {
   bootstrap(): Promise<T.BootstrapView>
   listDrivers(): Promise<T.DriverCatalogView>
   /**
-    * Imports a `node-pack` DriverPack from an absolute directory (`package.json` entry exporting
-    * `contribution`), validates its manifest and registers it. The pack's module-level code runs
-    * on import; the Client is responsible for the owner's trust decision before calling this.
+    * Read-only preflight of an external `node-pack`: validates its pure JSON manifest and returns a
+    * short-lived one-time ticket bound to the canonical path and content digest. No pack code runs.
+    */
+  inspectExternalDriver(req: T.InspectExternalDriverRequest): Promise<T.ExternalDriverCandidateView>
+  /**
+    * Imports the inspected pack after the owner's trust decision. The ticket must match the canonical
+    * path and unchanged digest; its module-level code runs on import and it is validated/registered.
     */
   loadExternalDriver(req: T.LoadExternalDriverRequest): Promise<T.DriverCatalogView>
   /** Unregisters a pack loaded through `loadExternalDriver`, evicting its sessions first. */
@@ -147,6 +151,7 @@ const afterSeqSchema = () => z.number().int().nonnegative()
 export const ROUTES = [
   { key: 'bootstrap', method: 'bootstrap', params: [], result: s.bootstrapViewSchema },
   { key: 'listDrivers', method: 'listDrivers', params: [], result: s.driverCatalogViewSchema },
+  { key: 'inspectExternalDriver', method: 'inspectExternalDriver', audit: 'driver.inspect', params: [{ name: 'req', schema: s.inspectExternalDriverRequestSchema }], result: s.externalDriverCandidateViewSchema },
   { key: 'loadExternalDriver', method: 'loadExternalDriver', audit: 'driver.load', params: [{ name: 'req', schema: s.loadExternalDriverRequestSchema }], result: s.driverCatalogViewSchema },
   { key: 'unloadExternalDriver', method: 'unloadExternalDriver', audit: 'driver.unload', params: [{ name: 'req', schema: s.unloadExternalDriverRequestSchema }], result: s.driverCatalogViewSchema },
   { key: 'listConnections', method: 'listConnections', params: [], result: z.array(s.connectionViewSchema) },

@@ -1,7 +1,8 @@
 /** Pure formatting helpers restored for the richer read-only value viewer. */
 import type { CellValue } from '@dsh-data-center/driver-sdk/wire'
-import { base64ToBytes, clipboardValue, displayValue, parseJsonCell } from '@dsh-data-center/driver-sdk/cells'
+import { base64ToBytes, clipboardValue, displayValue } from '@dsh-data-center/driver-sdk/cells'
 import { jsonValueOf } from './copy-format.ts'
+import { isLosslessNumber, parseLosslessJson } from './lossless-json.ts'
 
 export type ValueMode = 'text' | 'json' | 'hex' | 'image'
 export interface ValuePreview {
@@ -24,7 +25,9 @@ export function sniffImageMime(bytes: Uint8Array): string | undefined {
 }
 function jsonCandidate(cell: CellValue): { ok: boolean; value?: unknown } {
   // A JSON cell is parsed here and only here (the viewer); copy and export keep the server text.
-  if (cell.kind === 'json') { const parsed = parseJsonCell(cell); return parsed.ok ? { ok: true, value: parsed.value } : { ok: false } }
+  // Numbers stay as lexical tokens: parsing `{"id":9007199254740993}` into JS numbers would
+  // silently round them in the tree, which is exactly what the server's `raw` cell avoids.
+  if (cell.kind === 'json') { const parsed = parseLosslessJson(cell.raw); return parsed.ok ? { ok: true, value: parsed.value } : { ok: false } }
   if (cell.kind === 'array') return { ok: true, value: cell.value.map(jsonValueOf) }
   if (cell.kind === 'null' || cell.kind === 'bytes') return { ok: false }
   const raw = clipboardValue(cell)
@@ -42,6 +45,11 @@ export function previewValue(cell: CellValue): ValuePreview {
 }
 export function initialMode(preview: ValuePreview): ValueMode {
   if (preview.imageMime !== undefined) return 'image'
+  if (preview.kind === 'json') {
+    if (!preview.jsonAvailable) return 'text'
+    const head = preview.text.trimStart()
+    return head.startsWith('{') || head.startsWith('[') ? 'json' : 'text'
+  }
   if (preview.jsonAvailable && typeof preview.jsonValue === 'object' && preview.jsonValue !== null) return 'json'
   if (preview.kind === 'bytes') return 'hex'
   return 'text'
@@ -82,6 +90,7 @@ export function buildJsonTree(value: unknown, limit = 500, maxDepth = 12): JsonT
   let count = 0; let truncated = false
   const build = (current: unknown, path: string, label: string, depth: number): JsonNode => {
     count += 1
+    if (isLosslessNumber(current)) return { path, label, type: 'number', value: current.text, children: [] }
     if (current !== null && typeof current === 'object') {
       const entries = Array.isArray(current) ? current.map((item, index) => [String(index), item] as const) : Object.entries(current as Record<string, unknown>)
       if (depth >= maxDepth || count >= limit) { truncated = truncated || entries.length > 0; return { path, label, type: Array.isArray(current) ? 'array' : 'object', value: entries.length === 0 ? (Array.isArray(current) ? '[]' : '{}') : '…', children: [] } }

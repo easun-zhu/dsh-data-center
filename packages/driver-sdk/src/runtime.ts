@@ -14,7 +14,7 @@ import type {
   DriverError, DriverId, DriverManifest, EditBuildRequest, EditPlan, EffectiveCapabilities, ExecuteRequest,
   JsonObject, JsonValue, NamespaceInfo, ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, ProbeResult, ProductId,
   ProductManifest, RoutineInfo, RoutineKind, RoutineSource, ResultSet, RowsChunk, ServerSession, SessionKillOptions, StatementOutcome,
-  TransactionBeginOptions, TransactionStatus,
+  SqlAuthoringProfile, TransactionBeginOptions, TransactionStatus,
 } from './wire.ts'
 import { driverManifestSchema, FEATURE_LIMITS_SCHEMAS, REQUIRED_FEATURE_IDS, scan } from './wire.ts'
 export type {
@@ -22,7 +22,7 @@ export type {
   EditBuildRequest, EditPlan, EffectiveCapabilities, ExecuteRequest, JsonObject, JsonValue, ObjectDescription, ObjectInfo, ObjectRef,
   ObjectKind, PlanOutcome, ProbeResult, ProductManifest, RoutineInfo, RoutineKind, RoutineSource, RowIdentity, RowsChunk, ServerSession,
   SessionKillMode, SessionKillOptions, SessionKillLimits, StatementOutcome, BuiltStatement, Diagnostic, DiagnosticLevel, IsolationLevel,
-  TransactionBeginOptions, TransactionLimits, TransactionStatus, ResultSet, ParamMode, CheckConstraintInfo, PartitionInfo, TriggerSummary,
+  SqlAuthoringProfile, TransactionBeginOptions, TransactionLimits, TransactionStatus, ResultSet, ParamMode, CheckConstraintInfo, PartitionInfo, TriggerSummary,
   IndexColumn, IndexKind, OpaqueReason, FloatSpecial, TimestampLiteral, BlockCommentSyntax,
 } from './wire.ts'
 export { columnsOf } from './wire.ts'
@@ -36,8 +36,11 @@ export { settleWithin, raceAbort, closeWithGrace } from './async.ts'
 export type { RaceAbortOptions, Settled } from './async.ts'
 export {
   quoteIdentifier, skipLeadingTrivia, skipCommentAt, leadingKeyword, leadingStatement, sameStatement, transactionEffect, implicitCommitFromProfile,
+  lineCommentRequiresWhitespace, lineCommentBoundaryAt,
 } from './sql.ts'
 export type { SqlTriviaSyntax, LeadingTokenOptions, TransactionRules, TransactionEffect } from './sql.ts'
+export { withSqlLexicalOverrides, expandExecutableComments, SqlBoundaryError, splitSqlBoundaries, tokenizeSql } from './sql-boundaries.ts'
+export type { SqlLexicalOverrides, SqlStatementRange, SqlToken } from './sql-boundaries.ts'
 export { numberish, planNormalizer } from './plan.ts'
 export type { PlanAccumulator } from './plan.ts'
 export { declaredFeatureState, deriveFeatureStates } from './features.ts'
@@ -47,7 +50,8 @@ export type { RowIdentityOptions, DerivedRowIdentity } from './identity.ts'
 export { buildSimpleEdit, buildBatchInsert } from './edit.ts'
 export type { EditDialectHooks, EditSummaries, EditTarget } from './edit.ts'
 export { parseVersion, compareVersions } from './versions.ts'
-export { cellToPlainJson, bytesFromBase64Cell, numberCell, isTruncatedCell, temporalInstant, parseJsonCell } from './cells.ts'
+export { cellToPlainJson, bytesFromBase64Cell, numberCell, isTruncatedCell, temporalInstant, parseJsonCell, literalOrUndefined, hasUnrenderableLiteralValue } from './cells.ts'
+export type { LiteralRenderer } from './cells.ts'
 export { SidecarClient, SidecarReplyError, serveSidecar } from './sidecar.ts'
 export type { SidecarOptions, SidecarSpawn, SidecarRequestOptions } from './sidecar.ts'
 
@@ -110,9 +114,9 @@ export interface ContinuationFacet {
    * anonymous block with several SELECTs); `undefined` when nothing is left. Only products declaring
    * `result.continue` limits `{ nextResultSet: true }` implement it.
    */
-  next?(): Promise<ResultSet | undefined>
+  next?(signal?: AbortSignal): Promise<ResultSet | undefined>
   /** Closes every cursor of the statement. Idempotent; closing an exhausted cursor is fine. */
-  close(): Promise<void>
+  close(signal?: AbortSignal): Promise<void>
 }
 
 export interface TransactionFacet {
@@ -202,6 +206,11 @@ export interface DriverSession {
   readonly facets: DriverSessionFacets
   /** Session-bound dialect: literal escaping may depend on session state (`sql_mode`, `search_path`). */
   readonly dialect: DialectRuntime
+  /**
+   * Effective lexical facts of this live session when they can differ from the static manifest
+   * (for example MySQL `sql_mode`). Host safety gates must use this, not only `manifest.authoring`.
+   */
+  readonly authoring: SqlAuthoringProfile
   /** Liveness check without a statement round trip where the protocol allows; otherwise a trivial query. */
   ping?(signal: AbortSignal): Promise<void>
   /** Rolls back, closes cursors and clears temporary state; the session stays usable. */
@@ -238,7 +247,7 @@ export interface ValidateManifestOptions {
 function scanLimits(featureId: string, limits: unknown): string | undefined {
   if (limits === undefined) return undefined
   const schema = FEATURE_LIMITS_SCHEMAS[featureId]
-  if (schema === undefined) return undefined
+  if (schema === undefined) return `Feature "${featureId}" has no limits schema and must not declare limits.`
   const scanned = scan(schema, limits)
   return scanned.ok ? undefined : scanned.error
 }
@@ -285,8 +294,16 @@ export function validateManifest(manifest: DriverManifest, knownFeatureIds: Read
       if (secretKeys.has(level.key)) issues.push({ path: `${prefix}.namespaces.${level.key}`, message: 'A namespace level key cannot also be a secret slot.' })
       // A field that shares the level's key is where the level's default comes from; its role must say so.
       const matching = product.fields.find((candidate) => candidate.key === level.key)
-      if (matching !== undefined && matching.role !== 'database' && matching.role !== 'service') {
-        issues.push({ path: `${prefix}.namespaces.${level.key}`, message: `Field "${level.key}" shares the namespace level key and must carry the database or service role.` })
+      if (matching === undefined) issues.push({ path: `${prefix}.namespaces.${level.key}`, message: `Namespace level "${level.key}" has no corresponding field.` })
+      else if (matching.role !== 'database' && matching.role !== 'service') issues.push({ path: `${prefix}.namespaces.${level.key}`, message: `Field "${level.key}" shares the namespace level key and must carry the database or service role.` })
+    }
+    const whitespaceMarkers = product.authoring.lineCommentWhitespaceMarkers
+    if (whitespaceMarkers !== undefined) {
+      const seen = new Set<string>()
+      for (const marker of whitespaceMarkers) {
+        if (!product.authoring.lineComments.includes(marker)) issues.push({ path: `${prefix}.authoring.lineCommentWhitespaceMarkers`, message: `Whitespace-sensitive marker ${JSON.stringify(marker)} is not declared in lineComments.` })
+        if (seen.has(marker)) issues.push({ path: `${prefix}.authoring.lineCommentWhitespaceMarkers`, message: `Duplicate whitespace-sensitive marker ${JSON.stringify(marker)}.` })
+        seen.add(marker)
       }
     }
     for (const id of required) {

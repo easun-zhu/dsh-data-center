@@ -101,9 +101,11 @@ export interface FetchRequestFrame {
 export interface CursorCloseRequestFrame { readonly kind: 'cursorClose'; readonly cursorId: number }
 export interface TransactionRequestFrame {
   readonly kind: 'transaction'
-  readonly action: 'begin' | 'commit' | 'rollback'
+  readonly action: 'begin' | 'commit' | 'rollback' | 'savepoint' | 'rollbackTo' | 'release'
   /** `BEGIN IMMEDIATE` takes the write lock at once; plain `BEGIN` defers it. */
   readonly immediate?: boolean
+  /** Savepoint name for `savepoint` / `rollbackTo` / `release`; validated and quoted by the runner. */
+  readonly name?: string
 }
 export interface InTransactionRequestFrame { readonly kind: 'inTransaction' }
 export interface CloseRequestFrame { readonly kind: 'close' }
@@ -125,7 +127,7 @@ export interface RunnerExecuteReply {
   readonly hasMore: boolean
   readonly continuation: boolean
   readonly cursorId?: number
-  /** Only for a statement without result columns (a DML / DDL status). */
+  /** Direct changes (triggers excluded), both for status results and for DML … RETURNING rows. */
   readonly affectedRows?: number
   readonly insertId?: string
 }
@@ -138,8 +140,17 @@ export interface RunnerQueryReply {
   readonly kind: 'query'; readonly columns: readonly RunnerColumn[]; readonly rows: readonly (readonly RawCell[])[]
 }
 export interface RunnerCursorCloseReply { readonly kind: 'cursorClose' }
-export interface RunnerTransactionReply { readonly kind: 'transaction'; readonly inTransaction: boolean }
-export interface RunnerInTransactionReply { readonly kind: 'inTransaction'; readonly inTransaction: boolean }
+export type RunnerTransactionOutcome = 'commit' | 'rollback' | 'error-rollback'
+export interface RunnerTransactionReply {
+  readonly kind: 'transaction'; readonly inTransaction: boolean
+  readonly outcome?: RunnerTransactionOutcome
+}
+export interface RunnerInTransactionReply {
+  readonly kind: 'inTransaction'; readonly inTransaction: boolean
+  /** True together with `inTransaction:false` after a statement rolled back the whole transaction. */
+  readonly aborted?: boolean
+  readonly outcome?: RunnerTransactionOutcome
+}
 export interface RunnerCloseReply { readonly kind: 'close' }
 
 export type RunnerOkReply =

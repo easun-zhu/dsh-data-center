@@ -7,9 +7,11 @@
  * become the statement's `warnings`.
  */
 import type { Diagnostic } from '@dsh-data-center/driver-sdk/wire'
+import { tokenizeSql } from '@dsh-data-center/driver-sdk/sql'
 import type { OracleRow } from './catalog.ts'
 import { rowValue } from './catalog.ts'
 import { fault } from './errors.ts'
+import { oracleAuthoring } from './manifest.ts'
 
 export type CompileType = 'PROCEDURE' | 'FUNCTION' | 'PACKAGE' | 'PACKAGE BODY' | 'TRIGGER' | 'TYPE' | 'TYPE BODY' | 'VIEW' | 'LIBRARY'
 
@@ -100,7 +102,12 @@ export function compileTargetOf(sql: string): CompileTarget | undefined {
   const third = tokens[index + 2]
   let owner: string | undefined
   let name: string
-  if (second?.text === '.' && third !== undefined && third.text !== '.') { owner = first.text.toUpperCase(); name = third.quoted ? third.text : third.text.toUpperCase() }
+  if (second?.text === '.' && third !== undefined && third.text !== '.') {
+    // Only an unquoted owner is upper-cased by Oracle. Quoted schemas retain their exact spelling
+    // (ALL_ERRORS.OWNER is case-sensitive for them); upper-casing "Mixed" missed its diagnostics.
+    owner = first.quoted ? first.text : first.text.toUpperCase()
+    name = third.quoted ? third.text : third.text.toUpperCase()
+  }
   else name = first.quoted ? first.text : first.text.toUpperCase()
   const types: CompileType[] = [type]
   if (verb === 'ALTER') {
@@ -128,9 +135,19 @@ export function compileTargetOf(sql: string): CompileTarget | undefined {
 export function wireSqlOf(sql: string, cellLimit: boolean): string {
   let text = sql
   const target = compileTargetOf(sql)
-  if (target !== undefined && /^\s*CREATE\b/i.test(sql)) {
-    const tail = sql.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/--[^\n]*$/gm, ' ').trimEnd()
-    if (/\bEND$/i.test(tail)) text = `${sql}\n;`
+  const plsqlTypes = new Set<CompileType>(['PROCEDURE', 'FUNCTION', 'PACKAGE', 'PACKAGE BODY', 'TRIGGER', 'TYPE', 'TYPE BODY'])
+  if (target !== undefined && target.types.some((type) => plsqlTypes.has(type))) {
+    try {
+      const tokens = tokenizeSql(oracleAuthoring, sql)
+      const last = tokens[tokens.length - 1]
+      const previous = tokens[tokens.length - 2]
+      // tokenizeSql already skips comments, strings and quoted identifiers. A bare final END, or a
+      // plain END <label> (the quoted-label form leaves only END as its last token), is the block
+      // terminator; an existing final semicolon is a `semi` token and is left alone.
+      const endsBlock = tokens[0]?.kind === 'word' && tokens[0].upper === 'CREATE' && last?.kind === 'word'
+        && (last.upper === 'END' || (previous?.kind === 'word' && previous.upper === 'END'))
+      if (endsBlock) text = `${sql}\n;`
+    } catch { /* invalid lexical input is reported by the server; never append a guessed terminator */ }
   }
   return cellLimit ? `${text}\n/* dc:cell-limit */` : text
 }

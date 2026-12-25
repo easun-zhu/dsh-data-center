@@ -47,8 +47,12 @@ export interface TransactionRuntimePort {
   watch(afterSeq: number, signal: AbortSignal, requester?: OwnerRef): AsyncIterable<TransactionEvent>
   commit(id: TransactionId, requester?: OwnerRef): Promise<TransactionView>
   rollback(id: TransactionId, requester?: OwnerRef): Promise<TransactionView>
-  /** SAVEPOINT inside the open transaction (limits `savepoints`); `database/feature-unavailable` otherwise. */
-  savepoint(id: TransactionId, name: string, requester?: OwnerRef): Promise<TransactionView>
+  /**
+   * SAVEPOINT inside the open transaction (limits `savepoints`); `database/feature-unavailable`
+   * otherwise. `definition`, when given, is the target the caller resolved and gated its
+   * capabilities on: the manager refuses it unless it is the transaction's own generation.
+   */
+  savepoint(id: TransactionId, name: string, requester?: OwnerRef, definition?: ResolvedConnection): Promise<TransactionView>
   /** ROLLBACK TO a savepoint; the savepoints after it are dropped and an aborted block may clear. */
-  rollbackTo(id: TransactionId, name: string, requester?: OwnerRef): Promise<TransactionView>
+  rollbackTo(id: TransactionId, name: string, requester?: OwnerRef, definition?: ResolvedConnection): Promise<TransactionView>
 }

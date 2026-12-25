@@ -250,9 +250,11 @@ export function classifyError(error: unknown): DriverError {
   if (name === 'AbortError' || code === 'ABORT_ERR' || code === 'DC_CANCELLED' || code === 'DC_SESSION_CANCELLED') {
     return result(code === 'DC_TIMEOUT' ? 'timeout' : 'cancelled', message, false, 'SQLITE_INTERRUPT')
   }
-  if (code === 'DC_NO_ACTIVE_CURSOR' || code === 'DC_CURSOR_CLOSED' || code === 'DC_EDIT_NO_ROW_IDENTITY' || code === 'DC_NO_RESULT_SET') {
+  if (code === 'DC_NO_ACTIVE_CURSOR' || code === 'DC_CURSOR_CLOSED' || code === 'DC_EDIT_NO_ROW_IDENTITY' || code === 'DC_NO_RESULT_SET'
+    || code === 'DC_SAVEPOINT_NAME') {
     return result('unsupported', message, false, code)
   }
+  if (code === 'DC_SQL_BOUNDARY') return result('syntax', message, false, 'SQLITE_ERROR')
   if (code === 'DC_MULTI_STATEMENT' || code === 'DC_OPAQUE_PARAMETER' || code === 'DC_TX_READ_ONLY' || code === 'DC_TX_ISOLATION') {
     return result('unsupported', message, false, code)
   }

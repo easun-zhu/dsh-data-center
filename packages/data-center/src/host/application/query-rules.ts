@@ -5,10 +5,10 @@
  * which statements end a transaction — comes from the product's SqlAuthoringProfile. Permission
  * decisions stay here; product vocabulary never appears.
  */
-import type { SqlAuthoringProfile, StatementCategory } from '@dsh-data-center/driver-sdk/wire'
+import type { EffectiveCapabilities, SqlAuthoringProfile, StatementCategory } from '@dsh-data-center/driver-sdk/wire'
 import type { AiPolicySettings, RiskLevel } from '../../shared/types.ts'
 import { SqlBoundaryError, scanComment, scanExecutableComment, scanQQuote, scanLexicalRun, splitSqlBoundaries } from '@dsh-data-center/driver-sdk/sql'
-import { implicitCommitFromProfile, leadingKeyword, leadingStatement, transactionEffect } from '@dsh-data-center/driver-sdk/runtime'
+import { expandExecutableComments, implicitCommitFromProfile, leadingKeyword, leadingStatement, transactionEffect, withSqlLexicalOverrides } from '@dsh-data-center/driver-sdk/runtime'
 import { DomainError } from '../errors.ts'
 
 export interface SqlSlice {
@@ -30,6 +30,19 @@ export interface SqlSlice {
  * not compile before a driver registers; a bad one that still gets here is skipped, never thrown.
  */
 const patternCache = new Map<string, RegExp | undefined>()
+
+/**
+ * The profile a safety gate may use for a target. A backslash-escaped product whose live probe
+ * could not determine the session escaping is not guessed: the caller must refuse rather than
+ * accept SQL under the wrong lexical rules. Other products use their static profile until a driver
+ * exposes a richer live authoring value (which ExecutionSupervisor rechecks under the lease).
+ */
+export function sqlAuthoringForCapabilities(profile: SqlAuthoringProfile, facts: EffectiveCapabilities['facts'] | undefined): SqlAuthoringProfile {
+  if (profile.stringEscape !== 'backslash') return profile
+  if (facts?.stringEscapes === 'standard') return withSqlLexicalOverrides(profile, { stringEscape: 'standard' })
+  if (facts?.stringEscapes === 'backslash') return profile
+  throw new DomainError('database/bad-request', 'The session SQL escaping mode could not be determined; reconnect and retry before sending session-dependent SQL.')
+}
 function compiledPattern(pattern: string): RegExp | undefined {
   let compiled = patternCache.get(pattern)
   if (compiled === undefined && !patternCache.has(pattern)) {
@@ -48,22 +61,22 @@ function matchesAnyPattern(patterns: readonly string[], skeleton: string): boole
   return false
 }
 
-function skipLeading(profile: SqlAuthoringProfile, text: string, from: number): number {
-  let i = from
-  while (i < text.length) {
-    const ch = text[i]!
+function firstKeyword(profile: SqlAuthoringProfile, sql: string): string | undefined {
+  // A leading executable comment may be the statement itself (`/*! DROP ... */`) or only a
+  // modifier/hint before it (`/*! FOR UPDATE */ SELECT ...`). Prefer the SDK's executable-aware
+  // keyword when it names a statement category; otherwise skip the framing and find the following
+  // real statement keyword, leaving an inline FOR UPDATE to the risk skeleton.
+  const executableAware = leadingKeyword(sql, profile, { skipParentheses: true })
+  if (executableAware !== undefined && profile.statementCategories[executableAware] !== undefined) return executableAware
+  let i = 0
+  while (i < sql.length) {
+    const ch = sql[i]!
     if (/\s/.test(ch) || ch === '(') { i += 1; continue }
-    const scan = scanComment(profile, text, i)
-    if (scan !== undefined) { i = scan.end; continue }
+    const comment = scanComment(profile, sql, i)
+    if (comment !== undefined) { i = comment.end; continue }
     break
   }
-  return i
-}
-
-function firstKeyword(profile: SqlAuthoringProfile, sql: string): string | undefined {
-  const start = skipLeading(profile, sql, 0)
-  const match = /^[A-Za-z_][A-Za-z0-9_$]*/.exec(sql.slice(start))
-  return match?.[0].toUpperCase()
+  return /^[A-Za-z_][A-Za-z0-9_$]*/.exec(sql.slice(i))?.[0].toUpperCase() ?? executableAware
 }
 
 /**
@@ -151,21 +164,23 @@ function isSkeletonWordChar(ch: string): boolean {
  * quoted identifier or a literal can neither be mistaken for a keyword nor hide a CTE's name/body.
  */
 function structureTokens(profile: SqlAuthoringProfile, sql: string): SkeletonToken[] {
+  // Keep offsets identical but expose executable-comment bodies as the code the server runs.
+  const lexicalSql = expandExecutableComments(profile, sql)
   const tokens: SkeletonToken[] = []
   let depth = 0
   let i = 0
-  while (i < sql.length) {
-    const scan = scanLexicalRun(profile, sql, i)
+  while (i < lexicalSql.length) {
+    const scan = scanLexicalRun(profile, lexicalSql, i)
     if (scan !== undefined) {
       tokens.push({ kind: 'word', upper: '\u0000', depth })
       i = Math.max(scan.end, i + 1)
       continue
     }
-    const ch = sql[i]!
+    const ch = lexicalSql[i]!
     if (isSkeletonWordStart(ch)) {
       let j = i + 1
-      while (j < sql.length && isSkeletonWordChar(sql[j]!)) j += 1
-      tokens.push({ kind: 'word', upper: sql.slice(i, j).toUpperCase(), depth })
+      while (j < lexicalSql.length && isSkeletonWordChar(lexicalSql[j]!)) j += 1
+      tokens.push({ kind: 'word', upper: lexicalSql.slice(i, j).toUpperCase(), depth })
       i = j
       continue
     }

@@ -9,7 +9,7 @@
  */
 import type { z } from 'zod'
 import type {
-  CellValue, DriverError, DriverErrorKind, EditBuildRequest, FeatureState, JsonValue, ObjectRef, ParamMode, ProductManifest, ResultSet,
+  CellValue, DriverError, DriverErrorKind, EditBuildRequest, EditPlan, FeatureState, JsonValue, ObjectRef, ParamMode, ProductManifest, ResultSet,
   SqlAuthoringProfile, StatementOutcome,
 } from './wire.ts'
 import {
@@ -179,6 +179,30 @@ export interface ContractSamples {
   readonly multiResult?: { readonly sql: string; readonly params?: readonly CellValue[]; readonly paramModes?: readonly ParamMode[]; readonly resultSets: number; readonly outParams?: readonly string[] }
   /** A statement the server rejects with a data-level error (used to observe `status().aborted`). */
   readonly failingStatement?: string
+  /** Whether `failingStatement` leaves the transaction aborted (PostgreSQL). Required by strict mode with a failing statement. */
+  readonly failingStatementAborts?: boolean
+  /** A statement that blocks until cancelled, plus an optional harness wait until the server is executing it. */
+  readonly cancel?: {
+    readonly sql: string
+    readonly params?: readonly CellValue[]
+    readonly waitUntilRunning?: (session: DriverSession, signal: AbortSignal) => void | Promise<void>
+  }
+  /** A blocking statement used on a second session to verify each declared `session.kill` mode. */
+  readonly kill?: {
+    readonly sql: string
+    readonly params?: readonly CellValue[]
+    readonly waitUntilRunning?: (owner: DriverSession, peer: DriverSession, signal: AbortSignal) => void | Promise<void>
+    /** Optional harness-known server session id of the peer; otherwise the contract matches the non-self statement in list(). */
+    readonly targetId?: (owner: DriverSession, peer: DriverSession) => string | number | Promise<string | number>
+  }
+  /** SQL for the real ANALYZE planner path. Required by strict mode when `planner.analyze` is supported. */
+  readonly analyze?: string
+  /**
+   * A statement that produces at least one warning/notice; strict mode requires it to prove
+   * warnings reach the wire. A product with no warning channel must explicitly declare `false`
+   * (the arrays are still required to be `[]`) rather than omitting the sample silently.
+   */
+  readonly warning?: { readonly sql: string; readonly params?: readonly CellValue[] } | false
 }
 
 export interface ContractHarness {
@@ -199,6 +223,12 @@ export interface ContractHarness {
   readonly errorSamples?: readonly ErrorSample[]
   /** The product's lexical sample table; checked when given (see `checkLexicalSamples`). */
   readonly lexicalSamples?: readonly LexicalSample[]
+  /**
+   * Release-mode contract. Missing samples for a declared supported feature are violations instead
+   * of presence-only checks, and transaction outcome expectations must be pinned. Kept opt-in while
+   * existing driver harnesses are migrated; new harnesses should always set it.
+   */
+  readonly strict?: boolean
 }
 
 export interface FeatureContract {
@@ -311,26 +341,42 @@ export const FEATURE_PATHS: Readonly<Record<string, FeaturePath>> = Object.freez
       await transaction.begin(signal)
       try {
         const open = await transaction.status()
-        if (!open.open) throw new Error('status() reported a closed transaction right after begin()')
+        if (open.state !== 'open') throw new Error(`status() reported "${open.state}" right after begin()`)
         if (open.aborted) throw new Error('status() reported aborted right after begin()')
         if (samples.failingStatement !== undefined) {
-          await session.execute({ sql: samples.failingStatement, maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal }).catch(() => undefined)
+          let failed = false
+          try {
+            await session.execute({ sql: samples.failingStatement, maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal })
+          } catch { failed = true }
+          if (!failed) throw new Error('the failingStatement sample did not fail')
           const after = await transaction.status()
-          // A failed statement either aborts the transaction (PG) or leaves it open (MySQL/Oracle/SQLite); it never closes it.
-          if (!after.open && !after.aborted) throw new Error('status() reported the transaction closed after a failed statement')
+          if (samples.failingStatementAborts !== undefined) {
+            // Pinned by the harness: PostgreSQL enters failed-transaction state; the other products stay open and healthy.
+            if (after.state !== 'open') throw new Error(`status() reported "${after.state}" after a failed statement`)
+            if (after.aborted !== samples.failingStatementAborts) throw new Error(`status().aborted was ${String(after.aborted)} after a failed statement; expected ${String(samples.failingStatementAborts)}`)
+          } else if (after.state === 'none' || (after.state === 'ended' && after.disposition === 'unknown')) {
+            throw new Error(`status() could not explain a failed statement's transaction outcome (${after.state === 'ended' ? after.disposition : after.state})`)
+          }
           const commitTag = await transaction.commit(signal)
           if (commitTag.commandTag !== 'COMMIT' && commitTag.commandTag !== 'ROLLBACK') throw new Error(`commit() returned ${String(commitTag.commandTag)}`)
+          if (samples.failingStatementAborts !== undefined) {
+            const expectedTag = samples.failingStatementAborts ? 'ROLLBACK' : 'COMMIT'
+            if (commitTag.commandTag !== expectedTag) throw new Error(`commit() returned ${commitTag.commandTag} after a ${samples.failingStatementAborts ? 'failed' : 'recoverable'} statement; expected ${expectedTag}`)
+          }
           const closed = await transaction.status()
-          if (closed.open || closed.aborted) throw new Error('status() still reports an open transaction after commit()')
+          if (closed.state !== 'ended') throw new Error(`status() reports "${closed.state}" after commit()`)
+          const expectedDisposition = commitTag.commandTag === 'COMMIT' ? 'committed' : null
+          if (expectedDisposition === 'committed' && closed.disposition !== 'committed') throw new Error(`status() reports ${closed.disposition} after the server answered COMMIT`)
+          if (commitTag.commandTag === 'ROLLBACK' && closed.disposition !== 'rolled-back' && closed.disposition !== 'error-rollback') throw new Error(`status() reports ${closed.disposition} after the server answered ROLLBACK`)
           return closed
         }
         const commitTag = await transaction.commit(signal)
         if (commitTag.commandTag !== 'COMMIT') throw new Error(`commit() of a healthy transaction returned ${String(commitTag.commandTag)}`)
         const closed = await transaction.status()
-        if (closed.open) throw new Error('status() still reports an open transaction after commit()')
+        if (closed.state !== 'ended' || closed.disposition !== 'committed') throw new Error(`status() reports ${closed.state === 'ended' ? closed.disposition : closed.state} after commit()`)
         return closed
       } finally {
-        if ((await transaction.status()).open) await transaction.rollback(signal).catch(() => undefined)
+        if ((await transaction.status()).state === 'open') await transaction.rollback(signal).catch(() => undefined)
       }
     },
   },
@@ -378,8 +424,11 @@ export const FEATURE_PATHS: Readonly<Record<string, FeaturePath>> = Object.freez
     call: async (session, samples, signal) => await session.facets.planner!.explain(samples.explain ?? 'SELECT 1', { analyze: false, signal }),
   },
   'planner.analyze': {
-    surface: { kind: 'facet', facet: 'planner' }, exercise: 'never', validate: checkPlanOutcome,
-    call: async (session, samples, signal) => await session.facets.planner!.explain(samples.explain ?? 'SELECT 1', { analyze: true, signal }),
+    surface: { kind: 'facet', facet: 'planner' }, exercise: 'sample', validate: checkPlanOutcome,
+    call: async (session, samples, signal) => {
+      if (samples.analyze === undefined) throw new SampleRequired()
+      return await session.facets.planner!.explain(samples.analyze, { analyze: true, signal })
+    },
   },
   'session.list': {
     surface: { kind: 'facet', facet: 'sessions' }, exercise: 'always', validate: arrayResult(serverSessionSchema),
@@ -422,6 +471,7 @@ export function checkOutcomeResults(outcome: StatementOutcome, label: string): s
   const problems = checkShape(statementOutcomeSchema, outcome, label)
   if (problems.length > 0) return problems
   outcome.results.forEach((result, index) => problems.push(...checkResultSet(result, `${label}.results[${index}]`)))
+  problems.push(...checkStatementInvariants(outcome, label))
   return problems
 }
 
@@ -431,14 +481,18 @@ export function checkOutcomeResults(outcome: StatementOutcome, label: string): s
  */
 export function checkStatementInvariants(outcome: StatementOutcome, label = 'outcome'): string[] {
   const problems: string[] = []
+  const checkCell = (cell: CellValue, at: string): void => {
+    if (cell.kind === 'bytes' && base64Length(cell.base64) !== cell.length) {
+      problems.push(`${at}: bytes.length ${cell.length} does not match the base64 payload (${base64Length(cell.base64)})`)
+    } else if (cell.kind === 'array') {
+      cell.value.forEach((item, index) => checkCell(item, `${at}.value[${index}]`))
+    }
+  }
   for (const [index, result] of outcome.results.entries()) {
     if (result.kind !== 'rows') continue
-    result.rows.forEach((row, rowIndex) => row.forEach((cell, columnIndex) => {
-      if (cell.kind === 'bytes' && base64Length(cell.base64) !== cell.length) {
-        problems.push(`${label}.results[${index}] row ${rowIndex} cell ${columnIndex}: bytes.length ${cell.length} does not match the base64 payload (${base64Length(cell.base64)})`)
-      }
-    }))
+    result.rows.forEach((row, rowIndex) => row.forEach((cell, columnIndex) => checkCell(cell, `${label}.results[${index}] row ${rowIndex} cell ${columnIndex}`)))
   }
+  for (const [name, cell] of Object.entries(outcome.outParams ?? {})) checkCell(cell, `${label}.outParams.${name}`)
   return problems
 }
 
@@ -447,24 +501,112 @@ function base64Length(base64: string): number {
   return Math.max(0, Math.floor(base64.length * 3 / 4) - padding)
 }
 
-/** `buildBatch` must bind exactly columns × rows parameters; the harness sample provides the insert shape. */
-export async function checkBuildBatch(session: DriverSession, sample: EditBuildRequest, label = 'buildBatch'): Promise<string[]> {
-  const edit = session.facets.edit
-  if (edit?.buildBatch === undefined) return []
-  const plan = await edit.buildBatch([sample, sample, sample])
+/** Placeholder tokens outside quoted text and comments: `?`, `?NNN`, `$N`, `:N`. */
+export function sqlPlaceholderTokens(sql: string): string[] {
+  const tokens: string[] = []
+  let i = 0
+  while (i < sql.length) {
+    const ch = sql[i]!
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i += 1
+      while (i < sql.length) {
+        if (sql[i] === ch) {
+          if (sql[i + 1] === ch) { i += 2; continue }
+          i += 1
+          break
+        }
+        if (sql[i] === '\\' && ch === "'") { i += 2; continue }
+        i += 1
+      }
+      continue
+    }
+    if (ch === '[') {
+      const close = sql.indexOf(']', i + 1)
+      i = close < 0 ? sql.length : close + 1
+      continue
+    }
+    if (ch === '-' && sql[i + 1] === '-') {
+      const end = sql.indexOf('\n', i + 2)
+      i = end < 0 ? sql.length : end + 1
+      continue
+    }
+    if (ch === '/' && sql[i + 1] === '*') {
+      const end = sql.indexOf('*/', i + 2)
+      i = end < 0 ? sql.length : end + 2
+      continue
+    }
+    if (ch === '?') {
+      const match = /^\?(\d+)?/.exec(sql.slice(i))
+      tokens.push(match![0])
+      i += match![0].length
+      continue
+    }
+    if (ch === '$' || (ch === ':' && sql[i - 1] !== ':')) {
+      const match = /^[$:]\d+/.exec(sql.slice(i))
+      if (match !== null) { tokens.push(match[0]); i += match[0].length; continue }
+    }
+    i += 1
+  }
+  return tokens
+}
+
+/** Check a batch plan against its requests: params in row/column order and SQL placeholders in bind order. */
+export function checkBatchPlan(plan: EditPlan, requests: readonly EditBuildRequest[], label = 'buildBatch'): string[] {
   const problems = checkShape(editPlanSchema, plan, label)
   if (problems.length > 0) return problems
-  const statement = plan.statements[0]
-  if (statement === undefined) return [`${label}: produced no statement`]
-  if (statement.params.length !== sampleParams(sample) * 3) problems.push(`${label}: expected ${sampleParams(sample) * 3} bound parameters, got ${statement.params.length}`)
+  if (plan.statements.length !== 1) return [`${label}: expected one multi-row statement, got ${plan.statements.length}`]
+  const first = requests[0]
+  if (first === undefined) return [`${label}: no requests`]
+  const valuesOf = (request: EditBuildRequest): Readonly<Record<string, CellValue>> | undefined => request.operation.kind === 'insert' ? request.operation.values : undefined
+  if (requests.some((request) => valuesOf(request) === undefined)) return [`${label}: every request must be an insert`]
+  const names = first.columns.filter((column) => Object.prototype.hasOwnProperty.call(valuesOf(first), column.name)).map((column) => column.name)
+  for (const [index, request] of requests.entries()) {
+    if (request.columns !== first.columns && (request.columns.length !== first.columns.length || request.columns.some((column, at) => column.name !== first.columns[at]?.name))) {
+      problems.push(`${label}: request ${index} describes different columns`)
+    }
+  }
+  if (names.length === 0) return [...problems, `${label}: no insert columns`]
+  const expected: CellValue[] = []
+  for (const request of requests) for (const name of names) expected.push(valuesOf(request)![name]!)
+  const statement = plan.statements[0]!
+  if (statement.params.length !== expected.length) problems.push(`${label}: expected ${expected.length} bound parameters, got ${statement.params.length}`)
+  if (JSON.stringify(statement.params) !== JSON.stringify(expected)) problems.push(`${label}: parameters are not in row-major/table-column order or do not equal the requested values`)
+  const placeholders = sqlPlaceholderTokens(statement.sql)
+  if (placeholders.length !== expected.length) problems.push(`${label}: SQL has ${placeholders.length} placeholder occurrence(s) but ${expected.length} parameters were requested`)
+  if (placeholders.length !== statement.params.length) problems.push(`${label}: SQL has ${placeholders.length} placeholder occurrence(s) but ${statement.params.length} parameters are bound`)
+  const numbered = placeholders.filter((token) => /^[$:]\d+$/.test(token))
+  if (numbered.length > 0) {
+    if (numbered.length !== placeholders.length) problems.push(`${label}: mixes numbered and unnumbered placeholders`)
+    const ordinals = numbered.map((token) => Number(token.slice(1)))
+    if (ordinals.some((ordinal, index) => ordinal !== index + 1)) problems.push(`${label}: numbered placeholders must run 1..${numbered.length} in bind order, got ${ordinals.join(',')}`)
+  }
   return problems
 }
 
-function sampleParams(request: EditBuildRequest): number {
-  return request.operation.kind === 'insert' ? Object.keys(request.operation.values).length : 0
+/** `buildBatch` must bind exactly columns × rows parameters and placeholders; the harness sample provides the insert shape. */
+export async function checkBuildBatch(session: DriverSession, sample: EditBuildRequest, label = 'buildBatch'): Promise<string[]> {
+  const edit = session.facets.edit
+  if (edit?.buildBatch === undefined) return [`${label}: the session has no edit.buildBatch`]
+  if (sample.operation.kind !== 'insert') return [`${label}: the edit sample must be an insert`]
+  const requests = [sample, sample, sample]
+  return checkBatchPlan(await edit.buildBatch(requests), requests, label)
 }
 
-async function runContractForProduct(product: ProductManifest, harness: ContractHarness, problems: string[]): Promise<ProductContract> {
+async function within<T>(promise: Promise<T>, milliseconds: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), milliseconds)
+  })
+  try { return await Promise.race([promise, timeout]) }
+  finally { if (timer !== undefined) clearTimeout(timer) }
+}
+
+async function runContractForProduct(
+  product: ProductManifest,
+  harness: ContractHarness,
+  problems: string[],
+  classifyError?: (error: unknown) => DriverError,
+): Promise<ProductContract> {
   const prefix = `[${product.id}]`
   const report = (problem: string): void => { problems.push(`${prefix} ${problem}`) }
   const signal = harness.signal ?? new AbortController().signal
@@ -551,12 +693,12 @@ async function runContractForProduct(product: ProductManifest, harness: Contract
         let count = outcome.results.length
         if (next !== undefined) {
           while (count < multi.resultSets) {
-            const more = await next()
+            const more = await next(signal)
             if (more === undefined) break
             for (const problem of checkResultSet(more, `multi-result results[${count}]`)) report(problem)
             count += 1
           }
-          await session.facets.continuation!.close().catch(() => undefined)
+          await session.facets.continuation!.close(signal).catch(() => undefined)
         }
         if (count !== multi.resultSets) report(`multi-result statement produced ${count} result set(s); expected ${multi.resultSets}`)
         if (multi.outParams !== undefined) {
@@ -568,8 +710,164 @@ async function runContractForProduct(product: ProductManifest, harness: Contract
         report(`multi-result statement failed: ${describeFailure(error)}`)
       }
     }
-    if (samples.edit !== undefined && session.facets.edit?.buildBatch !== undefined) {
+    const editLimits = limits('data.edit') as { readonly batchInsert?: unknown } | undefined
+    const wantsBatch = editLimits?.batchInsert === true
+    if (samples.edit !== undefined && samples.edit.operation.kind === 'insert' && (wantsBatch || session.facets.edit?.buildBatch !== undefined)) {
       for (const problem of await checkBuildBatch(session, samples.edit)) report(problem)
+    } else if (harness.strict === true && wantsBatch && declaredIds.has('data.edit') && product.features['data.edit']?.available === true && probe.features['data.edit']?.state === 'supported') {
+      report('the manifest declares data.edit.limits.batchInsert=true but no insert-shaped samples.edit is available')
+    }
+
+    const strict = harness.strict === true
+    const supported = (id: string): boolean => declaredIds.has(id) && product.features[id]?.available === true && probe.features[id]?.state === 'supported'
+    const missingSample = (message: string): void => { if (strict) report(`strict contract: missing sample: ${message}`) }
+    const markExercised = (id: string): void => {
+      const index = features.findIndex((feature) => feature.id === id)
+      if (index >= 0) features[index] = { ...features[index]!, exercised: true }
+    }
+    /** DriverSession methods may throw a native library error; classify it with the product's own table. */
+    const errorKind = (error: unknown): DriverErrorKind | undefined => {
+      if (isDriverError(error)) return error.kind
+      if (classifyError === undefined) return undefined
+      try {
+        const classified = classifyError(error)
+        return isDriverError(classified) ? classified.kind : undefined
+      } catch { return undefined }
+    }
+
+    if (strict) {
+      if (samples.warning === undefined && supported('query.execute')) missingSample('samples.warning (a statement that returns a server warning/notice)')
+      if (samples.cancel === undefined && supported('query.cancel')) missingSample('samples.cancel (a blocking statement + optional waitUntilRunning)')
+      if (samples.describe === undefined && supported('catalog.browse')) missingSample('samples.describe (object whose full description is checked)')
+      if (samples.analyze === undefined && supported('planner.analyze')) missingSample('samples.analyze (SQL for a real EXPLAIN ANALYZE)')
+      if (samples.edit === undefined && supported('data.edit')) missingSample('samples.edit (valid edit request)')
+      if (samples.longRead === undefined && supported('result.continue')) missingSample('samples.longRead (more rows than the first page)')
+      if ((continueLimits as { nextResultSet?: unknown } | undefined)?.nextResultSet === true && supported('result.continue') && samples.multiResult === undefined) missingSample('samples.multiResult (needed to exercise continuation.next())')
+      if (supported('session.kill') && samples.kill === undefined) missingSample('samples.kill (blocking peer statement for every declared kill mode)')
+      if (supported('transaction.managed') && samples.failingStatement === undefined) missingSample('samples.failingStatement (transaction failure path)')
+      if (samples.failingStatement !== undefined && samples.failingStatementAborts === undefined) missingSample('samples.failingStatementAborts (true for PostgreSQL-like abort, false for recoverable failures)')
+      if (wantsBatch && supported('data.edit') && samples.edit?.operation.kind !== 'insert') missingSample('samples.edit must be an insert when data.edit.limits.batchInsert=true')
+    }
+
+    if (samples.describe !== undefined && supported('catalog.browse')) {
+      try {
+        const description = await session.facets.catalog!.describe(samples.describe, signal)
+        for (const problem of checkObjectDescription(description)) report(`catalog.describe: ${problem}`)
+        markExercised('catalog.browse')
+      } catch (error) { report(`catalog.describe failed: ${describeFailure(error)}`) }
+    }
+
+    if (samples.warning !== undefined && samples.warning !== false && supported('query.execute')) {
+      try {
+        const outcome = await session.execute({
+          sql: samples.warning.sql, ...(samples.warning.params === undefined ? {} : { params: samples.warning.params }),
+          maxRows: 10, fetchSize: 10, offset: 0, continuable: false, signal,
+        })
+        const issues = checkOutcomeResults(outcome, 'warning sample outcome')
+        for (const problem of issues) report(problem)
+        if (issues.length === 0 && !outcome.results.some((result) => result.warnings.length > 0)) report('warning sample completed without any Diagnostic on any result; expected at least one warning/notice')
+      } catch (error) { report(`warning sample failed: ${describeFailure(error)}`) }
+    }
+
+    const transactionLimits = limits('transaction.managed') as { readonly savepoints?: unknown } | undefined
+    if (transactionLimits?.savepoints === true && supported('transaction.managed')) {
+      const transaction = session.facets.transaction
+      if (transaction?.savepoint === undefined || transaction.rollbackTo === undefined) {
+        report('transaction.managed limits say savepoints=true but savepoint/rollbackTo is missing')
+      } else {
+        try {
+          await transaction.begin(signal)
+          try {
+            await transaction.savepoint('dc_contract_sp', signal)
+            await transaction.rollbackTo('dc_contract_sp', signal)
+            const status = await transaction.status()
+            for (const problem of checkTransactionStatus(status, 'status after savepoint rollback')) report(problem)
+            if (status.state !== 'open') report(`status() reported "${status.state}" after ROLLBACK TO SAVEPOINT`)
+          } finally {
+            const status = await transaction.status().catch(() => undefined)
+            if (status?.state === 'open') await transaction.rollback(signal).catch(() => undefined)
+          }
+        } catch (error) { report(`savepoint round trip failed: ${describeFailure(error)}`) }
+      }
+    }
+
+    if (samples.cancel !== undefined && supported('query.cancel')) {
+      const sample = samples.cancel
+      const pending = session.execute({
+        sql: sample.sql, ...(sample.params === undefined ? {} : { params: sample.params }),
+        maxRows: 10, fetchSize: 10, offset: 0, continuable: false, signal,
+      })
+      const settled = pending.then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      )
+      try {
+        await sample.waitUntilRunning?.(session, signal)
+        await Promise.resolve()
+        await session.cancel('user')
+        const result = await within(settled, 10_000, 'in-flight execute did not settle within 10s after cancel()')
+        if (result.ok) report('cancel sample completed successfully despite cancel(); the statement was not interrupted')
+        else if (errorKind(result.error) !== 'cancelled') report(`cancel sample failed with ${describeFailure(result.error)}; expected cancelled`)
+        else markExercised('query.cancel')
+      } catch (error) {
+        report(`cancel failed: ${describeFailure(error)}`)
+        void settled
+      }
+    }
+
+    if (samples.kill !== undefined && supported('session.kill')) {
+      const sample = samples.kill
+      const modes = ((limits('session.kill') as { readonly modes?: unknown } | undefined)?.modes ?? []) as readonly string[]
+      if (modes.length === 0) report('session.kill is supported without a probe limits.modes list')
+      let allModesExercised = modes.length > 0
+      for (const rawMode of modes) {
+        if (rawMode !== 'cancel' && rawMode !== 'terminate') { report(`session.kill declared unknown mode ${JSON.stringify(rawMode)}`); allModesExercised = false; continue }
+        const mode = rawMode
+        let peer: DriverSession | undefined
+        try {
+          peer = await harness.connect(product)
+          if (peer === session) { report(`session.kill ${mode}: harness.connect returned the owner session for the peer`); allModesExercised = false; continue }
+          const pending = peer.execute({
+            sql: sample.sql, ...(sample.params === undefined ? {} : { params: sample.params }),
+            maxRows: 10, fetchSize: 10, offset: 0, continuable: false, signal,
+          })
+          const settled = pending.then(
+            (value) => ({ ok: true as const, value }),
+            (error: unknown) => ({ ok: false as const, error }),
+          )
+          try {
+            await sample.waitUntilRunning?.(session, peer, signal)
+            await Promise.resolve()
+            const listed = await session.facets.sessions!.list(signal)
+            let target: string | number | undefined
+            if (sample.targetId !== undefined) target = await sample.targetId(session, peer)
+            else {
+              const normalize = (text: string): string => text.replace(/\s+/g, ' ').trim().toLowerCase()
+              const wanted = normalize(sample.sql).slice(0, 80)
+              const candidates = listed.filter((entry) => entry.self !== true && typeof entry.statement === 'string' && normalize(entry.statement).includes(wanted.slice(0, 40)))
+              target = (candidates.length === 1 ? candidates[0] : candidates.find((entry) => normalize(entry.statement ?? '') === wanted))?.id
+            }
+            if (target === undefined) throw new Error('cannot identify the peer session in sessions.list(); provide samples.kill.targetId')
+            await session.facets.sessions!.kill(target, { mode }, signal)
+            const result = await within(settled, 10_000, `peer execute did not settle within 10s after kill(${mode})`)
+            if (result.ok) { report(`session.kill ${mode}: peer statement completed successfully instead of being interrupted`); allModesExercised = false }
+            else if (mode === 'cancel' ? errorKind(result.error) !== 'cancelled' : (errorKind(result.error) !== 'disconnect' && errorKind(result.error) !== 'cancelled')) {
+              report(`session.kill ${mode}: peer failed with ${describeFailure(result.error)}; expected ${mode === 'cancel' ? 'cancelled' : 'disconnect/cancelled'}`)
+              allModesExercised = false
+            }
+          } catch (error) {
+            report(`session.kill ${mode} failed: ${describeFailure(error)}`)
+            allModesExercised = false
+            void settled
+          }
+        } catch (error) {
+          report(`session.kill ${mode} harness failed: ${describeFailure(error)}`)
+          allModesExercised = false
+        } finally {
+          if (peer !== undefined && peer !== session) await (harness.close ?? ((owned: DriverSession) => owned.close()))(peer).catch(() => undefined)
+        }
+      }
+      if (allModesExercised) markExercised('session.kill')
     }
     return { productId: product.id, serverVersion: String(probe.serverVersion ?? ''), features }
   } finally {
@@ -596,9 +894,17 @@ export async function runContractSuite(contribution: DriverContribution, harness
   const knownFeatureIds = new Set(harness.knownFeatureIds ?? manifest.products.flatMap((product) => Object.keys(product.features)))
   for (const issue of validateManifest(manifest, knownFeatureIds, { requiredFeatureIds: harness.requiredFeatureIds })) problems.push(`manifest ${issue.path}: ${issue.message}`)
   if (typeof contribution.load !== 'function') problems.push('contribution.load is not a function')
-  const runtime = await (async () => { try { return await (typeof contribution.load === 'function' ? contribution.load(manifest.products[0]!.id) : undefined) } catch { return undefined } })()
+  let loadFailure: string | undefined
+  const runtime = await (async () => { try { return await (typeof contribution.load === 'function' ? contribution.load(manifest.products[0]!.id) : undefined) } catch (error) { loadFailure = describeFailure(error); return undefined } })()
+  if (harness.strict === true) {
+    if (runtime === undefined) problems.push(`strict contract: contribution.load(${manifest.products[0]?.id ?? '?'}) failed or returned nothing${loadFailure === undefined ? '' : `: ${loadFailure}`}`)
+    if (harness.errorSamples === undefined || harness.errorSamples.length === 0) problems.push('strict contract: missing sample table harness.errorSamples')
+    if (harness.lexicalSamples === undefined || harness.lexicalSamples.length === 0) problems.push('strict contract: missing sample table harness.lexicalSamples')
+  }
   if (runtime !== undefined && typeof (runtime as ProductRuntime).classifyError === 'function' && harness.errorSamples !== undefined) {
     for (const problem of checkErrorSamples((runtime as ProductRuntime).classifyError, harness.errorSamples)) problems.push(problem)
+  } else if (harness.strict === true) {
+    problems.push('strict contract: the loaded contribution has no classifyError function for error samples')
   }
   if (harness.lexicalSamples !== undefined) {
     for (const product of manifest.products) for (const problem of checkLexicalSamples(product.authoring, harness.lexicalSamples, `[${product.id}] lexical samples`)) problems.push(problem)
@@ -608,7 +914,9 @@ export async function runContractSuite(contribution: DriverContribution, harness
   if (selected.length === 0) throw new ContractViolationError(['no product selected'])
   const results: ProductContract[] = []
   for (const product of selected) {
-    try { results.push(await runContractForProduct(product, harness, problems)) } catch (error) {
+      const classify = runtime !== undefined && typeof (runtime as ProductRuntime).classifyError === 'function'
+        ? (runtime as ProductRuntime).classifyError.bind(runtime) : undefined
+      try { results.push(await runContractForProduct(product, harness, problems, classify)) } catch (error) {
       problems.push(`[${product.id}] harness failed: ${describeFailure(error)}`)
     }
   }

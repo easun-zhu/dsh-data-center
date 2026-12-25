@@ -6,7 +6,7 @@
  * store and are tagged with the owning `runId`, so ghost pages from a previous run are dropped.
  */
 import type { DriverErrorKind } from '@dsh-data-center/driver-sdk/wire'
-import type { ConnectionView, Diagnostic, DriverCatalogView, DriverErrorDetails, EditorTabRecord, ExplainResult, RunEvent, RunState, StatementSummary, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
+import type { ConnectionView, DriverCatalogView, DriverErrorDetails, EditorTabRecord, ExplainResult, ObservedDiagnostic, RunEvent, RunSnapshot, RunState, StatementSummary, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
 import { FEATURE_SLICES, type CoreFeatureId } from '../../shared/features.ts'
 import { toUiError, type UiError } from '../api.ts'
 import type { DatabaseApi } from '../generated-api.ts'
@@ -20,7 +20,7 @@ import type { EditorStore } from './editorStore.ts'
 import type { ResultStore } from './resultStore.ts'
 import { createEmitter, createStateStore, withoutKey, type Emitter, type StateStore } from './store.ts'
 import type { OutputSource } from './outputStore.ts'
-import type { TransactionStore } from './transactionStore.ts'
+import { filterBeginOptions, transactionLimitsOf, type TransactionStore } from './transactionStore.ts'
 import type { UiStore } from './uiStore.ts'
 
 export const STOP_ON_ERROR_STORAGE_KEY = 'dsh.data-center.run.stopOnError'
@@ -76,7 +76,7 @@ export interface RunStoreDependencies {
 export interface RunStore {
   readonly store: StateStore<RunStoreState>
   /** Server messages of every completed statement (`statement/completed`); the composer feeds them to the output log. */
-  readonly onDiagnostics: Emitter<OutputSource & { readonly diagnostics: readonly Diagnostic[] }>
+  readonly onDiagnostics: Emitter<OutputSource & { readonly diagnostics: readonly ObservedDiagnostic[] }>
   execute(tabId: string, scope?: RunScopeMode, sqlOverride?: string): Promise<void>
   cancel(tabId: string): Promise<void>
   /** The actual plan (EXPLAIN ANALYZE): runs the statement, so the Host only accepts reads; the driver must support `planner.analyze`. */
@@ -177,7 +177,16 @@ export function statementsOf(run: RunView | undefined): readonly StatementSummar
 export function createRunStore(deps: RunStoreDependencies): RunStore {
   const state = createStateStore<RunStoreState>({ runs: {}, errors: {}, plans: {}, historyTick: 0, stopOnError: readStopOnErrorPreference(deps.stopOnErrorStorage) })
   const controllers = new Map<string, AbortController>()
-  const onDiagnostics = createEmitter<OutputSource & { readonly diagnostics: readonly Diagnostic[] }>()
+  const onDiagnostics = createEmitter<OutputSource & { readonly diagnostics: readonly ObservedDiagnostic[] }>()
+  /** Snapshot statements (resync / terminal-less return) can carry messages of statements whose
+   * completion events were evicted before this client saw them; outputStore dedupes by statement. */
+  const emitSnapshotDiagnostics = (run: RunSnapshot): void => {
+    const statements = run.terminal?.statements ?? run.statements
+    for (const statement of statements) {
+      if (statement.diagnostics === undefined || statement.diagnostics.length === 0) continue
+      onDiagnostics.emit({ runId: run.runId, statementIndex: statement.index, diagnostics: statement.diagnostics })
+    }
+  }
 
   const setTabError = (tabId: string, error: UiError | undefined): void => {
     state.update((current) => {
@@ -245,6 +254,7 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
             // The snapshot is authoritative after a gap; its minSeq is the fallback when details are absent.
             const latest = await deps.api.runStatus(runId, 0)
             patch(tabId, runId, (run) => ({ ...run, snapshot: latest.run, state: latest.run.state, error: failureUi(latest.run.terminal?.error) ?? run.error }))
+            emitSnapshotDiagnostics(latest.run)
             if (minSeq === undefined && validMinSeq(latest.minSeq)) minSeq = latest.minSeq
             await loadResults(latest.run.resultIds)
           } catch (inner) {
@@ -264,6 +274,7 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
         // The stream ended without a terminal event (detach, expiry): trust the Host's snapshot.
         const status = await deps.api.runStatus(runId, cursor)
         patch(tabId, runId, (run) => ({ ...run, snapshot: status.run, state: status.run.state, error: failureUi(status.run.terminal?.error) ?? run.error }))
+        emitSnapshotDiagnostics(status.run)
         if (status.resyncRequired && validMinSeq(status.minSeq)) {
           const next = status.minSeq - 1
           if (next > cursor && recoveries < MAX_RESYNC_RECOVERIES) {
@@ -309,7 +320,10 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
       const previous = state.get().runs[tabId]
       if (previous !== undefined) deps.results.releaseRun(previous.runId)
       try {
-        const transaction = await deps.transactions.ensureManualTransaction(tabId, target, tab.title, deps.transactions.beginOptionsFor(tabId))
+        const requestedBeginOptions = deps.transactions.beginOptionsFor(tabId)
+        const targetSnapshot = deps.snapshotOf(target)
+        const transaction = await deps.transactions.ensureManualTransaction(tabId, target, tab.title,
+          targetSnapshot === undefined ? requestedBeginOptions : filterBeginOptions(requestedBeginOptions, transactionLimitsOf(targetSnapshot.capabilities.features[FEATURE_SLICES.transaction.managed])))
         const options = deps.runOptions()
         const stopOnError = options.stopOnError ?? state.get().stopOnError
         const started = await deps.api.startRun({

@@ -12,9 +12,9 @@ export const MIN_SERVER_VERSION = '12'
 export const SSL_MODES: readonly SslModeId[] = ['disabled', 'prefer', 'require', 'verify-full']
 export type SslModeId = 'disabled' | 'prefer' | 'require' | 'verify-full'
 
-/** A PEM file field: shown for `verify-full`; with other modes the option is still honoured when set. */
+/** A PEM file field: client certificates are valid in every TLS mode (also `prefer` / `require`). */
 function tlsFileField(key: 'sslCa' | 'sslCert' | 'sslKey', zh: string, en: string, help: { readonly zh: string; readonly en: string }): FieldSpec {
-  return { key, label: { zh, en }, kind: 'path', sensitive: false, visibleWhen: { field: 'ssl', equals: 'verify-full' }, help }
+  return { key, label: { zh, en }, kind: 'path', sensitive: false, help }
 }
 
 const fields: readonly FieldSpec[] = [
@@ -22,6 +22,13 @@ const fields: readonly FieldSpec[] = [
   { key: 'port', label: { zh: '端口', en: 'Port' }, kind: 'integer', role: 'port', default: 5432, min: 1, max: 65535 },
   { key: 'user', label: { zh: '用户', en: 'User' }, kind: 'text', role: 'user', required: true },
   { key: 'database', label: { zh: '数据库', en: 'Database' }, kind: 'text', role: 'database', required: true },
+  {
+    key: 'schema', label: { zh: '默认模式', en: 'Default schema' }, kind: 'text', role: 'database', default: 'public', placeholder: 'public',
+    help: {
+      zh: '连接默认打开的 schema（namespace）；留空使用服务器 search_path 的默认 schema。',
+      en: 'Schema (namespace) the connection opens by default; empty uses the server search_path default.',
+    },
+  },
   {
     key: 'ssl', label: { zh: 'SSL 模式', en: 'SSL mode' }, kind: 'enum', default: 'prefer',
     options: [
@@ -66,7 +73,7 @@ const features: Readonly<Record<string, DeclaredFeature>> = {
   'session.list': { available: true, minServerVersion: MIN_SERVER_VERSION },
   // cancel → pg_cancel_backend (stops the running statement); terminate → pg_terminate_backend.
   'session.kill': { available: true, minServerVersion: MIN_SERVER_VERSION, limits: { modes: ['cancel', 'terminate'] } },
-  'data.edit': { available: true, minServerVersion: MIN_SERVER_VERSION },
+  'data.edit': { available: true, minServerVersion: MIN_SERVER_VERSION, limits: { batchInsert: true } },
 }
 
 const statementCategories: Readonly<Record<string, StatementCategory>> = {
@@ -129,7 +136,8 @@ const authoring: SqlAuthoringProfile = {
   blockOpeners: ['BEGIN', 'CASE', 'LOOP', 'IF'],
   statementCategories,
   keywords,
-  lockingReadPatterns: ['\\bFOR\\s+(?:NO\\s+KEY\\s+)?(?:UPDATE|SHARE)\\b'],
+  // UPDATE / NO KEY UPDATE / SHARE / KEY SHARE all lock rows; `FOR KEY SHARE` was the old hole.
+  lockingReadPatterns: ['\\bFOR\\s+(?:(?:NO\\s+)?KEY\\s+)?(?:UPDATE|SHARE)\\b'],
   // `SELECT … INTO [TEMP] new_table` writes a table from a read statement.
   writingReadPatterns: ['\\bINTO\\s+(?:TEMP(?:ORARY)?\\s+)?[A-Za-z_"\\[]'],
   // Every DDL statement is transactional in PostgreSQL: nothing commits implicitly.

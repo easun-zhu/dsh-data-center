@@ -19,6 +19,7 @@
  * Version 1 profiles keep their behaviour: every optional field below falls back to the version 1 rule.
  */
 import type { SqlAuthoringProfile } from './wire.ts'
+import { lineCommentBoundaryAt, lineCommentRequiresWhitespace } from './sql.ts'
 
 export interface SqlStatementRange {
   readonly sql: string
@@ -32,6 +33,28 @@ export class SqlBoundaryError extends Error {
     super(message)
     this.name = 'SqlBoundaryError'
     this.position = position
+  }
+}
+
+/** Session-sensitive lexical facts (for example derived from `@@sql_mode`) that override a static authoring profile. */
+export interface SqlLexicalOverrides {
+  readonly stringEscape?: SqlAuthoringProfile['stringEscape']
+  readonly extraStringQuotes?: SqlAuthoringProfile['extraStringQuotes']
+  readonly lineCommentWhitespaceMarkers?: readonly string[]
+}
+
+/**
+ * Derive an effective authoring profile from a static one plus live session facts. Pure: callers
+ * replace the profile used for split/classification when the session fact changes (for example
+ * MySQL `NO_BACKSLASH_ESCAPES` changes `stringEscape` to `standard`, and `ANSI_QUOTES` removes `"`
+ * from `extraStringQuotes`). Omitted fields keep the static profile's value.
+ */
+export function withSqlLexicalOverrides(profile: SqlAuthoringProfile, overrides: SqlLexicalOverrides): SqlAuthoringProfile {
+  return {
+    ...profile,
+    ...(overrides.stringEscape === undefined ? {} : { stringEscape: overrides.stringEscape }),
+    ...(overrides.extraStringQuotes === undefined ? {} : { extraStringQuotes: [...overrides.extraStringQuotes] }),
+    ...(overrides.lineCommentWhitespaceMarkers === undefined ? {} : { lineCommentWhitespaceMarkers: [...overrides.lineCommentWhitespaceMarkers] }),
   }
 }
 
@@ -78,7 +101,8 @@ function batchTerminators(profile: SqlAuthoringProfile): readonly BatchTerminato
  * be alone on its line.
  */
 function batchTerminatorLineEnd(sql: string, from: number, terminator: BatchTerminator): number {
-  if (!sql.startsWith(terminator.text, from)) return -1
+  // Batch separators are words/keywords, not case-sensitive literals (`go` is T-SQL `GO`).
+  if (sql.slice(from, from + terminator.text.length).toUpperCase() !== terminator.upper) return -1
   let i = from + terminator.text.length
   const eol = sql.indexOf('\n', i)
   const lineEnd = eol < 0 ? sql.length : eol
@@ -97,12 +121,11 @@ function batchTerminatorLineEnd(sql: string, from: number, terminator: BatchTerm
 export function scanComment(profile: SqlAuthoringProfile, sql: string, from: number): LexicalScan | undefined {
   for (const marker of profile.lineComments) {
     if (!sql.startsWith(marker, from)) continue
-    if (profile.lineCommentRequiresWhitespace === true) {
-      const after = sql[from + marker.length]
-      if (after !== undefined && after !== ' ' && after !== '\t' && after !== '\r' && after !== '\n') continue
-    }
-    const eol = sql.indexOf('\n', from + marker.length)
-    return { end: eol < 0 ? sql.length : eol + 1, closed: true }
+    if (lineCommentRequiresWhitespace(profile, marker) && !lineCommentBoundaryAt(sql, from + marker.length)) continue
+    const end = /[\r\n]/.exec(sql.slice(from + marker.length))
+    if (end === null) return { end: sql.length, closed: true }
+    const at = from + marker.length + end.index
+    return { end: sql[at] === '\r' && sql[at + 1] === '\n' ? at + 2 : at + 1, closed: true }
   }
   const block = profile.blockComments.find((candidate) => sql.startsWith(candidate.start, from))
   if (block !== undefined) {
@@ -144,6 +167,42 @@ export function executableCommentBody(profile: SqlAuthoringProfile, sql: string,
   return sql.slice(scan.body[0], scan.body[1]).replace(/^\d{5,6}/, '').trim()
 }
 
+/**
+ * A same-length SQL view in which executable-comment framing and version digits are blanked, so
+ * the ordinary lexical engine sees the body as code at its original offsets. Ordinary comments,
+ * quoted strings and dollar/q-quoted text are copied verbatim (a `/*!` inside them is not code).
+ * `splitSqlBoundaries` keeps slicing the original SQL, hence returned ranges still carry the
+ * original executable-comment delimiters.
+ */
+export function expandExecutableComments(profile: SqlAuthoringProfile, sql: string): string {
+  if (profile.executableComments.length === 0) return sql
+  let out = ''
+  let i = 0
+  while (i < sql.length) {
+    const executable = scanExecutableComment(profile, sql, i)
+    if (executable !== undefined) {
+      if (!executable.closed) throw new SqlBoundaryError('Unterminated executable comment: the statement boundaries cannot be known.', i)
+      const version = /^\d{5,6}/.exec(sql.slice(executable.body[0], executable.body[1]))
+      const codeFrom = executable.body[0] + (version?.[0].length ?? 0)
+      out += ' '.repeat(codeFrom - i)
+      out += expandExecutableComments(profile, sql.slice(codeFrom, executable.body[1]))
+      out += ' '.repeat(executable.end - executable.body[1])
+      i = executable.end
+      continue
+    }
+    const ordinary = scanLexicalRun(profile, sql, i)
+    if (ordinary !== undefined) {
+      if (!ordinary.closed) throw new SqlBoundaryError('Unterminated comment or literal: the statement boundaries cannot be known.', i)
+      out += sql.slice(i, ordinary.end)
+      i = ordinary.end
+      continue
+    }
+    out += sql[i]!
+    i += 1
+  }
+  return out
+}
+
 function scanBracketIdentifier(sql: string, from: number): LexicalScan {
   let i = from + 1
   while (i < sql.length) {
@@ -178,7 +237,8 @@ export function scanQuoted(profile: SqlAuthoringProfile, sql: string, from: numb
   const ch = sql[from]
   if (ch === undefined) return undefined
   if (ch === '[' && profile.identifierQuote === '[') return scanBracketIdentifier(sql, from)
-  const prefix = profile.escapeStringPrefixes?.find((candidate) => candidate.length > 0 && sql.startsWith(candidate, from))
+  const leading = sql.slice(from, from + Math.max(0, ...(profile.escapeStringPrefixes ?? []).map((candidate) => candidate.length)))
+  const prefix = profile.escapeStringPrefixes?.find((candidate) => candidate.length > 0 && leading.slice(0, candidate.length).toUpperCase() === candidate.toUpperCase())
   if (prefix !== undefined && sql[from + prefix.length] === profile.stringQuote && !isWordChar(sql[from - 1])) {
     return scanQuotedBody(sql, from + prefix.length, profile.stringQuote, true)
   }
@@ -223,6 +283,56 @@ export interface SqlToken {
   readonly depth: number
 }
 
+interface ExecutableSpan {
+  readonly from: number
+  readonly codeFrom: number
+  readonly bodyEnd: number
+  readonly end: number
+  readonly prefix: string
+  readonly suffix: string
+}
+
+/** Top-level executable-comment spans; lexical literals/ordinary comments are skipped. */
+function executableSpans(profile: SqlAuthoringProfile, sql: string): ExecutableSpan[] {
+  if (profile.executableComments.length === 0) return []
+  const spans: ExecutableSpan[] = []
+  let i = 0
+  while (i < sql.length) {
+    const executable = scanExecutableComment(profile, sql, i)
+    if (executable !== undefined) {
+      const version = /^\d{5,6}/.exec(sql.slice(executable.body[0], executable.body[1]))
+      const codeFrom = executable.body[0] + (version?.[0].length ?? 0)
+      spans.push({
+        from: i, codeFrom, bodyEnd: executable.body[1], end: executable.end,
+        prefix: sql.slice(i, codeFrom), suffix: sql.slice(executable.body[1], executable.end),
+      })
+      i = executable.end
+      continue
+    }
+    const ordinary = scanLexicalRun(profile, sql, i)
+    if (ordinary !== undefined) { i = ordinary.end; continue }
+    i += 1
+  }
+  return spans
+}
+
+/**
+ * If slicing at a semicolon cuts through an executable comment body, each fragment must still be
+ * executable on its own: the first fragment gets the closing marker, a later fragment gets the
+ * original opener/version. Otherwise the server would receive half a comment (invalid SQL).
+ */
+function wrapExecutableFragment(sql: string, from: number, to: number, text: string, spans: readonly ExecutableSpan[]): string {
+  let prefix = ''
+  let suffix = ''
+  for (const span of spans) {
+    if (from >= span.codeFrom && from < span.bodyEnd) prefix = span.prefix
+    if (to > span.codeFrom && to < span.bodyEnd) suffix = span.suffix
+  }
+  const before = prefix !== '' && !/\s$/.test(prefix) && !/^\s/.test(text) ? ' ' : ''
+  const after = suffix !== '' && !/\s$/.test(text) && !/^\s/.test(suffix) ? ' ' : ''
+  return `${prefix}${before}${text}${after}${suffix}`
+}
+
 /** `AS` of a package or type body header: the wrapper's `AS … END` is a nesting level of its own. */
 const HEADER_OPENERS = new Set(['AS'])
 // `IF` opens a block only at a statement start; MySQL's `IF(a, b, c)` function is an expression.
@@ -247,6 +357,7 @@ function isWordStart(ch: string): boolean { return (ch >= 'A' && ch <= 'Z') || (
 
 /** Words and top-level-relevant symbols with their parenthesis depth; throws on unterminated runs. */
 export function tokenizeSql(profile: SqlAuthoringProfile, sql: string): SqlToken[] {
+  const lexicalSql = expandExecutableComments(profile, sql)
   const tokens: SqlToken[] = []
   const depth = { current: 0 }
   const terminators = batchTerminators(profile)
@@ -264,13 +375,13 @@ export function tokenizeSql(profile: SqlAuthoringProfile, sql: string): SqlToken
         continue
       }
     }
-    const scan = scanLexicalRun(profile, sql, i)
+    const scan = scanLexicalRun(profile, lexicalSql, i)
     if (scan !== undefined) {
       if (!scan.closed) throw new SqlBoundaryError('Unterminated comment or literal: the statement boundaries cannot be known.', i)
       i = scan.end
       continue
     }
-    const ch = sql[i]!
+    const ch = lexicalSql[i]!
     if (ch === '\uFF1B') {
       throw new SqlBoundaryError('A full-width "；" is not a statement separator; switch the input method to ASCII and retry.', i)
     }
@@ -279,8 +390,8 @@ export function tokenizeSql(profile: SqlAuthoringProfile, sql: string): SqlToken
     if (ch === ')') { depth.current = Math.max(0, depth.current - 1); i += 1; continue }
     if (isWordStart(ch)) {
       let j = i + 1
-      while (j < sql.length && isWordChar(sql[j])) j += 1
-      tokens.push({ kind: 'word', start: i, end: j, upper: sql.slice(i, j).toUpperCase(), depth: depth.current })
+      while (j < lexicalSql.length && isWordChar(lexicalSql[j])) j += 1
+      tokens.push({ kind: 'word', start: i, end: j, upper: lexicalSql.slice(i, j).toUpperCase(), depth: depth.current })
       i = j
       continue
     }
@@ -313,6 +424,7 @@ function trimStatement(raw: string, terminator: string | undefined): { readonly 
 /** Exact source ranges of every statement in `sql`, in order; never includes a trailing `;`. */
 export function splitSqlBoundaries(sql: string, profile: SqlAuthoringProfile): SqlStatementRange[] {
   const tokens = tokenizeSql(profile, sql)
+  const executable = executableSpans(profile, sql)
   const routineWords = new Set((profile.routineObjectKeywords ?? []).map((word) => word.toUpperCase()))
   const openers = blockOpenersOf(profile)
   const endKinds = endKindsOf(profile)
@@ -321,7 +433,11 @@ export function splitSqlBoundaries(sql: string, profile: SqlAuthoringProfile): S
     const trimmed = trimStatement(sql.slice(from, to), profile.batchTerminator === '' ? undefined : profile.batchTerminator)
     if (trimmed === undefined) return
     const start = from + trimmed.start
-    ranges.push({ sql: trimmed.text, start, end: start + trimmed.text.length })
+    const end = start + trimmed.text.length
+    // A semicolon at the end of an executable body leaves only its closing marker before the outer
+    // semicolon. That fragment is framing, not a statement.
+    if (executable.some((span) => start >= span.bodyEnd && end <= span.end)) return
+    ranges.push({ sql: wrapExecutableFragment(sql, start, to, trimmed.text, executable), start, end })
   }
 
   let index = 0
@@ -333,6 +449,14 @@ export function splitSqlBoundaries(sql: string, profile: SqlAuthoringProfile): S
     let routineKinds: string[] = []
     if (first.kind === 'word' && first.depth === 0) {
       if (profile.anonymousBlock === true && (first.upper === 'BEGIN' || first.upper === 'DECLARE')) mode = 'anonymous'
+      else if (profile.anonymousBlock === true && first.upper === 'WITH') {
+        // Oracle 12c+ supports local PL/SQL declarations before the main query:
+        //   WITH FUNCTION f … IS BEGIN … END; PROCEDURE p … IS BEGIN … END; SELECT …
+        // The declaration is PL/SQL (semicolons inside END; are not boundaries), while the main
+        // query after the last declaration is ordinary SQL ending at its own top-level semicolon.
+        const next = tokens.slice(index + 1).find((token) => token.kind === 'word' && token.depth === 0)
+        if (next?.upper === 'FUNCTION' || next?.upper === 'PROCEDURE') mode = 'anonymous'
+      }
       else if (first.upper === 'CREATE') {
         const words: string[] = []
         let sawRoutine = false
@@ -375,10 +499,11 @@ export function splitSqlBoundaries(sql: string, profile: SqlAuthoringProfile): S
         || (!wrapper && hasTopLevelBegin && routineKinds.some((word) => word === 'PROCEDURE' || word === 'FUNCTION' || word === 'TRIGGER'))
       )
       if (plsqlDeclarations) {
-        const anonymous = mode === 'anonymous'
+        const withPlsql = first.upper === 'WITH'
+        const anonymous = mode === 'anonymous' && !withPlsql
         const subprograms: { declared: boolean }[] = []
         let bodyStarted = anonymous && first.upper === 'BEGIN'
-        let declaring = anonymous && first.upper === 'DECLARE'
+        let declaring = (anonymous && first.upper === 'DECLARE') || withPlsql
         let afterEnd = false
         let endedBegin = false
         for (let k = anonymous ? index : index + 1; k < tokens.length; k += 1) {
@@ -399,6 +524,12 @@ export function splitSqlBoundaries(sql: string, profile: SqlAuthoringProfile): S
           if (token.kind !== 'word' || token.depth !== 0) continue
           if (afterEnd) continue // trailing END label/name before its semicolon
           const word = token.upper
+          if (withPlsql && !bodyStarted && stack.length === 0 && subprograms.length === 0
+            && (word === 'SELECT' || word === 'INSERT' || word === 'UPDATE' || word === 'DELETE' || word === 'MERGE')) {
+            bodyStarted = true
+            declaring = false
+            continue
+          }
           if (!bodyStarted && declaring && (word === 'PROCEDURE' || word === 'FUNCTION')) {
             stack.push('SUBPROGRAM')
             subprograms.push({ declared: false })

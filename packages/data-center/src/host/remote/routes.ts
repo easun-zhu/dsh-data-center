@@ -12,6 +12,7 @@ import { RuntimeKernel } from '../kernel.ts'
 import { runtimeLimitsView } from '../config.ts'
 import { RuntimeConfigService, type ConfigEditorPort } from '../application/runtime-config.ts'
 import type { RemoteHandlers } from './generated-controller.ts'
+import { withAuditDetail } from './audit-extra.ts'
 
 export const WORKBENCH_VERSION: string = pkg.version
 
@@ -74,9 +75,19 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
       }
     },
     async listDrivers() { return connectionService.catalogView() },
-    // Trust in a pack's code is the owner's decision, taken in the Client before `loadExternalDriver`.
-    loadExternalDriver(_caller, req) { return connectionService.loadExternalDriver(req.path) },
-    unloadExternalDriver(_caller, req) { return connectionService.unloadExternalDriver(req.driverId) },
+    // Inspection is read-only; loading consumes the one-time ticket after the owner's trust decision.
+    inspectExternalDriver(caller, req) { return connectionService.inspectExternalDriver(req.path, caller) },
+    async loadExternalDriver(caller, req) {
+      const before = new Set(connectionService.catalogView().packs.map((pack) => pack.id))
+      const view = await connectionService.loadExternalDriver(req, caller)
+      const added = view.packs.find((pack) => !before.has(pack.id) && pack.source !== undefined)?.source
+      return added === undefined ? view : withAuditDetail(view, { path: added.path, contentDigest: added.digest })
+    },
+    async unloadExternalDriver(_caller, req) {
+      const source = connectionService.catalogView().packs.find((pack) => pack.id === req.driverId)?.source
+      const view = await connectionService.unloadExternalDriver(req.driverId)
+      return source === undefined ? view : withAuditDetail(view, { path: source.path, contentDigest: source.digest })
+    },
     async listConnections() { return connectionService.list() },
     async listConnectionSessions() { return connectionSessions.list() },
     connectConnection(_caller, connectionId, expectedRevision) { return connectionSessions.connect(connectionId, expectedRevision) },

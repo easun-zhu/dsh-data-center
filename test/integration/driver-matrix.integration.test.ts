@@ -177,15 +177,17 @@ for (const target of TARGETS) {
       if (session.facets.transaction !== undefined) {
         const signal = new AbortController().signal
         await session.facets.transaction.begin(signal)
-        assert.equal((await session.facets.transaction.status()).open, true)
+        assert.equal((await session.facets.transaction.status()).state, 'open')
         await session.execute({ sql: target.kind === 'oracle' ? 'SELECT 1 FROM dual' : 'SELECT 1', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal })
         const committed = await session.facets.transaction.commit(signal)
         assert.ok(committed.commandTag === 'COMMIT' || committed.commandTag === 'ROLLBACK')
-        assert.equal((await session.facets.transaction.status()).open, false)
+        const committedStatus = await session.facets.transaction.status()
+        assert.equal(committedStatus.state, 'ended')
+        assert.equal(committedStatus.state === 'ended' ? committedStatus.disposition : undefined, committed.commandTag === 'COMMIT' ? 'committed' : 'rolled-back')
         await session.facets.transaction.begin(signal)
         await session.execute({ sql: target.kind === 'oracle' ? 'SELECT 1 FROM dual' : 'SELECT 1', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal })
         await session.facets.transaction.rollback(signal)
-        assert.equal((await session.facets.transaction.status()).open, false)
+        assert.deepEqual(await session.facets.transaction.status(), { state: 'ended', disposition: 'rolled-back' })
       }
     } finally {
       await session.close().catch(() => undefined)
@@ -295,41 +297,47 @@ pg17Test('aborted transaction commit answers ROLLBACK; savepoints recover the bl
   try {
     const tx = session.facets.transaction!
     const signal = new AbortController().signal
-    assert.deepEqual(await tx.status(), { open: false, aborted: false })
+    assert.deepEqual(await tx.status(), { state: 'none' })
     await tx.begin(signal)
-    assert.deepEqual(await tx.status(), { open: true, aborted: false })
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false })
     const division = await pgFailure(runtime, pgExec(session, 'SELECT 1/0'))
     assert.equal(division.kind, 'data')
     assert.equal(division.sqlState, '22012')
-    assert.deepEqual(await tx.status(), { open: true, aborted: true }, 'ReadyForQuery E: only ROLLBACK is accepted')
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: true }, 'ReadyForQuery E: only ROLLBACK is accepted')
     const aborted = await pgFailure(runtime, pgExec(session, 'SELECT 1'))
     assert.equal(aborted.kind, 'data')
     assert.equal(aborted.sqlState, '25P02', 'a statement inside the aborted block fails with in_failed_sql_transaction')
     // COMMIT of an aborted block is not an error: the server answers with the ROLLBACK tag.
     assert.deepEqual(await tx.commit(signal), { commandTag: 'ROLLBACK' })
-    assert.deepEqual(await tx.status(), { open: false, aborted: false })
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'rolled-back' })
 
     // Savepoints: a failure after SAVEPOINT is undone by ROLLBACK TO, which also clears the aborted state.
     await tx.begin(signal)
     await tx.savepoint!('sp1', signal)
     await pgExec(session, 'CREATE TABLE dc_s3.tx_sp (id integer)')
     await pgFailure(runtime, pgExec(session, 'SELECT 1/0'))
-    assert.equal((await tx.status()).aborted, true)
+    const abortedStatus = await tx.status()
+    assert.equal(abortedStatus.state, 'open')
+    assert.equal(abortedStatus.state === 'open' ? abortedStatus.aborted : false, true)
     await tx.rollbackTo!('sp1', signal)
-    assert.deepEqual(await tx.status(), { open: true, aborted: false })
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false })
     assert.deepEqual(pgRowsOf(await pgExec(session, "SELECT to_regclass('dc_s3.tx_sp') IS NULL AS gone")).rows[0], [{ kind: 'bool', value: true }], 'the table created after the savepoint is gone')
     assert.deepEqual(await tx.commit(signal), { commandTag: 'COMMIT' })
     await assert.rejects(() => tx.savepoint!('bad name', signal), (error: unknown) => (error as DriverError).driverCode === 'DC_SAVEPOINT_NAME')
     // An unknown savepoint aborts the block like any other statement failure.
     await tx.begin(signal)
     assert.equal((await pgFailure(runtime, tx.rollbackTo!('never_was', signal))).sqlState, '3B001')
-    assert.equal((await tx.status()).aborted, true)
+    const stillAbortedStatus = await tx.status()
+    assert.equal(stillAbortedStatus.state, 'open')
+    assert.equal(stillAbortedStatus.state === 'open' ? stillAbortedStatus.aborted : false, true)
     assert.deepEqual(await tx.commit(signal), { commandTag: 'ROLLBACK' })
 
     // Isolation levels and read-only begin are the server's words.
     for (const [level, expected] of [['read-committed', 'read committed'], ['repeatable-read', 'repeatable read'], ['serializable', 'serializable']] as const) {
       await tx.begin(signal, { isolation: level })
-      assert.equal((await tx.status()).isolation, level)
+      const isolation = await tx.status()
+      assert.equal(isolation.state, 'open')
+      assert.equal(isolation.state === 'open' ? isolation.isolation : undefined, level)
       assert.equal((pgRowsOf(await pgExec(session, 'SHOW transaction_isolation')).rows[0]![0] as { value: string }).value, expected)
       await tx.rollback(signal)
     }
@@ -343,12 +351,19 @@ pg17Test('aborted transaction commit answers ROLLBACK; savepoints recover the bl
 
     // Hand-written transaction statements drive the same truth.
     await pgExec(session, 'BEGIN ISOLATION LEVEL SERIALIZABLE')
-    assert.deepEqual(await tx.status(), { open: true, aborted: false })
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false })
     await pgExec(session, 'ROLLBACK')
-    assert.deepEqual(await tx.status(), { open: false, aborted: false })
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'rolled-back' })
     // COMMIT with no open transaction is a warning on the server, answered with the COMMIT tag, and the warning is not carried to the next statement.
     assert.deepEqual(await tx.commit(signal), { commandTag: 'COMMIT' })
     assert.deepEqual(pgRowsOf(await pgExec(session, 'SELECT 1')).warnings, [])
+    // A transaction ended and started through user SQL must not retain the previous isolation level.
+    await tx.begin(signal, { isolation: 'serializable' })
+    await pgExec(session, 'COMMIT')
+    assert.deepEqual(await tx.status(), { state: 'ended', disposition: 'committed' })
+    await pgExec(session, 'BEGIN')
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false }, 'manual BEGIN has no locally recorded isolation (not stale serializable)')
+    await tx.rollback(signal)
   } finally {
     await session.close().catch(() => undefined)
   }
@@ -438,7 +453,7 @@ pg17Test('time precision, IEEE specials, raw JSON and user types survive the wir
       + "'01:02:03.456789'::time AS t, '1 day 02:03:04'::interval AS i, '2024-02-29'::date AS d"))
     assert.deepEqual(times.rows[0], [
       { kind: 'temporal', subtype: 'timestamp', value: '2024-01-02 03:04:05.123456' },
-      { kind: 'temporal', subtype: 'timestamptz', value: '2024-01-01 19:04:05.123456+00' },
+      { kind: 'temporal', subtype: 'timestamptz', value: '2024-01-01 19:04:05.123456+00:00' },
       { kind: 'temporal', subtype: 'time', value: '01:02:03.456789' },
       { kind: 'temporal', subtype: 'interval', value: '1 day 02:03:04' },
       { kind: 'temporal', subtype: 'date', value: '2024-02-29' },
@@ -516,7 +531,7 @@ pg17Test('error classification matrix: 22P02, 23505, 42P01, 42501, 40001, 57014,
     await expect('SELECT 1/0', 'data', '22012')
     await expect('SELECT 1', 'data', '25P02')
     await session.facets.transaction!.rollback(new AbortController().signal)
-    assert.deepEqual(await session.facets.transaction!.status(), { open: false, aborted: false }, 'the session is intact after every statement-level failure')
+    assert.deepEqual(await session.facets.transaction!.status(), { state: 'ended', disposition: 'rolled-back' }, 'the session is intact after every statement-level failure')
 
     // 42501: a role without privileges on the table (the connection itself is a superuser in the container).
     await pgExec(session, 'SET ROLE dc_s3_limited')
@@ -638,6 +653,10 @@ pg17Test('catalog: triggers, sequences, types, partitions and inherited tables a
     assert.deepEqual(byName.get('events_2024')?.details, { isInherited: true, parent: 'events' })
     assert.deepEqual((await catalog.objects([PG_SCHEMA], { kinds: ['sequence', 'trigger'] }, signal)).map((object) => object.name).sort(), ['people_id_seq', 'people_log'])
     assert.deepEqual(await catalog.objects([PG_SCHEMA], { kinds: ['view'] }, signal), [])
+    const multirange = (await catalog.objects([PG_SCHEMA], { kinds: ['type'] }, signal))
+      .find((object) => (object.details as { type?: string } | undefined)?.type === 'multirange')
+    assert.ok(multirange !== undefined, 'PG14+ multirange types are listed as types')
+    assert.match(await catalog.ddl!({ namespace: [PG_SCHEMA], name: multirange!.name }, signal), /^CREATE TYPE "dc_s3"\."floatrange" AS RANGE \(subtype = double precision/)
 
     const described = await catalog.describe({ namespace: [PG_SCHEMA], name: 'people' }, signal)
     const columns = new Map(described.columns.map((column) => [column.name, column]))
@@ -694,9 +713,20 @@ pg17Test('catalog: triggers, sequences, types, partitions and inherited tables a
     assert.ok(tableDdl.includes('"id" integer GENERATED BY DEFAULT AS IDENTITY NOT NULL'))
     assert.ok(tableDdl.includes('"balance" numeric(10,2) DEFAULT 0 NOT NULL'))
     assert.ok(tableDdl.includes('PRIMARY KEY ("id")'))
+    assert.ok(tableDdl.includes('UNIQUE (name)'), 'non-primary constraints are part of the table DDL')
+    assert.ok(tableDdl.includes('CHECK (balance >= 0::numeric)'))
+    assert.match(tableDdl, /CREATE INDEX people_name_desc ON /)
+    const eventsDdl = await catalog.ddl!({ namespace: [PG_SCHEMA], name: 'events' }, signal)
+    assert.match(eventsDdl, /PARTITION BY RANGE \(created_at\)/)
+    const partitionDdl = await catalog.ddl!({ namespace: [PG_SCHEMA], name: 'events_2024' }, signal)
+    assert.match(partitionDdl, /^CREATE TABLE "dc_s3"\."events_2024" PARTITION OF "dc_s3"\."events" FOR VALUES FROM \('2024-01-01'\) TO \('2025-01-01'\);\n$/)
+    await assert.rejects(() => catalog.ddl!({ namespace: [PG_SCHEMA], name: 'people', kind: 'trigger' }, signal),
+      (error: unknown) => (error as DriverError).kind === 'not-found', 'an explicit kind is not shadowed by the table of the same name')
     await assert.rejects(() => catalog.ddl!({ namespace: [PG_SCHEMA], name: 'ghost' }, signal), (error: unknown) => (error as DriverError).kind === 'not-found')
     const hits = await catalog.search!('people', [PG_SCHEMA], 20, {}, signal)
     assert.deepEqual(hits.map((hit) => hit.kind).sort(), ['sequence', 'table', 'trigger'])
+    assert.deepEqual((await catalog.search!('people', [PG_SCHEMA], 2, { kinds: ['trigger'] }, signal)).map((hit) => hit.name), ['people_log'],
+      'the kind filter runs before LIMIT; the trigger is not cut off by the two preceding matches')
     // A foreign table lists as foreign-table when the server allows creating one.
     await pgExec(session, 'CREATE EXTENSION IF NOT EXISTS postgres_fdw')
     await pgExec(session, "CREATE SERVER dc_s3_srv FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'localhost', port '5433', dbname 'postgres')")
@@ -706,6 +736,68 @@ pg17Test('catalog: triggers, sequences, types, partitions and inherited tables a
     assert.ok(remote !== undefined)
     assert.equal((remote.details as { server?: string }).server, 'dc_s3_srv')
     assert.equal((await catalog.describe({ namespace: [PG_SCHEMA], name: 'remote' }, signal)).kind, 'foreign-table')
+    const remoteDdl = await catalog.ddl!({ namespace: [PG_SCHEMA], name: 'remote' }, signal)
+    assert.match(remoteDdl, /^CREATE FOREIGN TABLE "dc_s3"\."remote" \(/)
+    assert.match(remoteDdl, / SERVER "dc_s3_srv" OPTIONS \("table_name" 'dc_s3\.acct'\)/)
+  } finally {
+    await session.close().catch(() => undefined)
+  }
+})
+
+pg17Test('maxCellBytes truncates UTF-8 text/bytes on the first page and fetch; suspended portals resolve enum types to text', async () => {
+  const { session } = await pg17Setup()
+  try {
+    const signal = new AbortController().signal
+    const cut = pgRowsOf(await pgExec(session, "SELECT repeat('é', 5) AS t, decode('c3a9c3a9', 'hex') AS b", { maxCellBytes: 3 }))
+    assert.deepEqual(cut.rows[0]![0], { kind: 'text', value: 'é', truncated: true }, '10 UTF-8 bytes cut at 3 leaves the first complete code point (2 bytes)')
+    assert.deepEqual(cut.rows[0]![1], {
+      kind: 'bytes', base64: Buffer.from([0xc3, 0xa9, 0xc3]).toString('base64'), length: 3, truncated: true,
+    })
+
+    const paged = pgRowsOf(await pgExec(session, "SELECT repeat('a', 8) AS t FROM generate_series(1, 3) AS g ORDER BY g",
+      { maxRows: 1, maxCellBytes: 3, continuable: true }))
+    assert.deepEqual(paged.rows[0]![0], { kind: 'text', value: 'aaa', truncated: true })
+    assert.equal(paged.hasMore, true)
+    const chunk = await session.facets.continuation!.fetch({ maxRows: 2, fetchSize: 2, maxCellBytes: 2, signal })
+    assert.equal(chunk.rows.length, 2)
+    for (const row of chunk.rows) assert.deepEqual(row[0], { kind: 'text', value: 'aa', truncated: true })
+    assert.equal(chunk.hasMore, false)
+    assert.deepEqual(chunk.warnings, [], 'RowsChunk.warnings is always present')
+
+    const enumPage = pgRowsOf(await pgExec(session, "SELECT g, 'ok'::dc_s3.mood AS m FROM generate_series(1, 3) AS g ORDER BY g",
+      { maxRows: 1, continuable: true }))
+    assert.equal(enumPage.hasMore, true)
+    assert.equal(enumPage.columns[1]!.nativeType, 'mood', 'the suspended portal must not freeze the enum as oid:<n>')
+    assert.equal(enumPage.columns[1]!.logicalType, 'text')
+    assert.deepEqual(enumPage.rows[0]![1], { kind: 'text', value: 'ok' })
+    const enumRest = await session.facets.continuation!.fetch({ maxRows: 5, fetchSize: 5, signal })
+    assert.equal(enumRest.rows.length, 2)
+    for (const row of enumRest.rows) assert.deepEqual(row[1], { kind: 'text', value: 'ok' })
+    assert.equal(enumRest.hasMore, false)
+  } finally {
+    await session.close().catch(() => undefined)
+  }
+})
+
+pg17Test('the session dialect follows standard_conforming_strings and EXPLAIN accepts binds/options', async () => {
+  const { session } = await pg17Setup()
+  try {
+    const signal = new AbortController().signal
+    const value = "a\\b'c"
+    await pgExec(session, 'SET standard_conforming_strings = off')
+    const escaped = session.dialect.literal({ kind: 'text', value })
+    assert.ok(escaped !== undefined && escaped.startsWith("E'"), 'off uses the always-backslash-escaping literal form')
+    assert.deepEqual(pgRowsOf(await pgExec(session, `SELECT ${escaped} AS s`)).rows[0]![0], { kind: 'text', value })
+    await pgExec(session, 'SET standard_conforming_strings = on')
+    assert.equal(session.dialect.literal({ kind: 'text', value }), "'a\\b''c'")
+
+    const planner = session.facets.planner!
+    const bound = await planner.explain('SELECT $1::int AS n', { analyze: false, params: [{ kind: 'number', value: 7 }], signal })
+    assert.equal(bound.format, 'json')
+    assert.ok(bound.text.includes('Result'))
+    const options = await planner.explain('SELECT 1', { analyze: true, verbose: true, buffers: true, costs: false, signal })
+    assert.equal(options.format, 'json')
+    assert.ok(options.summary !== undefined)
   } finally {
     await session.close().catch(() => undefined)
   }

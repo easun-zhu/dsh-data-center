@@ -53,3 +53,18 @@ test('ui overlay: a closed history / tasks tab stays closed until a button selec
   ui.setOverlay(undefined)
   assert.equal(ui.store.get().overlay, undefined)
 })
+
+test('a structured error notice keeps its driver facts next to the text and clears them on dismiss', () => {
+  const ui = createUiStore()
+  ui.notifyError({ code: 'database/driver', message: 'duplicate key', kind: 'constraint', driverCode: '23505', sqlState: '23505', details: { constraint: 'orders_pkey', table: 'orders' } }, { sticky: true })
+  assert.equal(ui.store.get().notice, 'duplicate key')
+  assert.deepEqual(ui.store.get().noticeError, {
+    code: 'database/driver', message: 'duplicate key', kind: 'constraint', driverCode: '23505', sqlState: '23505', details: { constraint: 'orders_pkey', table: 'orders' },
+  })
+  ui.notify('saved')
+  assert.equal(ui.store.get().noticeError, undefined, 'a plain notice clears the previous error facts')
+  ui.notifyError({ code: 'database/timeout', message: 'timed out', kind: 'timeout' }, { sticky: true })
+  ui.dismissNotice()
+  assert.equal(ui.store.get().notice, '')
+  assert.equal(ui.store.get().noticeError, undefined)
+})

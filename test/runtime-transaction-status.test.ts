@@ -385,3 +385,162 @@ test('the transaction RPCs carry isolation, the new view fields and the commit o
     assert.deepEqual(settled.savepoints, [])
   } finally { await env.close() }
 })
+
+test('a status with open=false and aborted=true ends as ROLLBACK, never as an implicit COMMIT', async () => {
+  const env = await createTestKernel()
+  try {
+    const saved = await connection(env)
+    const invalidated = spyCatalogInvalidation(env)
+    const tx = await env.kernel.transactions.begin({ connectionId: saved.id }, owner)
+    const session = env.driver.runtime.opened.at(-1) as FakeSession
+    // SQLite reports an automatic rollback (OR ROLLBACK / RAISE(ROLLBACK)) as open=false, aborted=true.
+    session.aborted = true
+    session.inTransaction = false
+    const terminal = await runIn(env, saved.id, tx.id, 'SELECT ONE; SELECT ONE')
+    assert.equal(terminal.state, 'completed')
+    assert.deepEqual(terminal.statements.map((statement) => statement.status), ['completed', 'completed'])
+    assert.equal(terminal.terminal?.leaseDisposition, 'released')
+    assert.equal(session.executeCalls, 2, 'the rest of the batch runs autocommit on the same lease')
+    assert.equal(env.kernel.transactionsManager.get(tx.id), undefined, 'the transaction is gone')
+    const events = eventsOf(env, tx.id)
+    assert.deepEqual(events.map((event) => event.action), ['begin', 'rollback'])
+    const ended = events[1]!
+    assert.equal(ended.state, 'disposed')
+    assert.equal(ended.outcome, 'ROLLBACK')
+    assert.equal(ended.aborted, true)
+    assert.equal(events.some((event) => event.action === 'implicit-commit'), false)
+    assert.equal(invalidated(), 0, 'a rollback never invalidates the catalog')
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
+    const next = await env.kernel.transactions.begin({ connectionId: saved.id }, owner)
+    assert.equal(next.state, 'active', 'the owner may open a new transaction at once')
+    await env.kernel.transactionsManager.rollback(next.id)
+  } finally { await env.close() }
+})
+
+test('a failed savepoint command refreshes aborted from status(); a sibling target cannot authorize the transaction', async () => {
+  const env = await createTestKernel()
+  try {
+    const saved = await connection(env)
+    const other = await env.kernel.connectionService.save({ name: 'tx-status-other', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const target = { connectionId: saved.id }
+    const limits = { isolations: ['read-committed'], savepoints: true, readOnlyBegin: true }
+    const originalConnect = env.driver.runtime.connect.bind(env.driver.runtime)
+    env.driver.runtime.connect = async (request) => {
+      const session = await originalConnect(request) as FakeSession
+      session.transaction.savepoint = async () => undefined
+      session.transaction.rollbackTo = async () => { session.aborted = false }
+      const originalProbe = session.probe.bind(session)
+      session.probe = async (signal) => {
+        const probe = await originalProbe(signal)
+        return { ...probe, features: { ...probe.features, 'transaction.managed': { state: 'supported' as const, limits } } }
+      }
+      return session
+    }
+    await env.catalog.unregister('fake')
+    const [product] = env.driver.contribution.manifest.products
+    await env.catalog.register({
+      manifest: { ...env.driver.contribution.manifest, products: [{ ...product!, features: { ...product!.features, 'transaction.managed': { available: true, limits } } }] },
+      load: (id: string) => env.driver.contribution.load(id),
+    })
+    const manager = env.kernel.transactionsManager
+    const tx = await env.kernel.transactions.begin(target, owner)
+    const session = env.driver.runtime.opened.at(-1) as FakeSession
+    await manager.savepoint(tx.id, 'sp1')
+    assert.deepEqual(manager.get(tx.id)?.savepoints, ['sp1'])
+
+    // Both targets declare savepoints, but the capability gate was evaluated for the other one:
+    // the runtime refuses a target that is not the transaction's own generation.
+    await assert.rejects(
+      () => env.kernel.transactions.savepoint({ target: { connectionId: other.id }, transactionId: tx.id, name: 'sp2' }, owner),
+      (error: { code?: string }) => error.code === 'database/target-stale',
+    )
+    assert.deepEqual(manager.get(tx.id)?.savepoints, ['sp1'], 'the refused command changed nothing')
+    assert.equal(manager.get(tx.id)?.state, 'active')
+
+    // A failed ROLLBACK TO can leave the server block aborted (PG): the view must re-read status().
+    session.transaction.rollbackTo = async () => {
+      session.aborted = true
+      throw Object.assign(new Error('no such savepoint'), { code: '3B001' })
+    }
+    await assert.rejects(() => manager.rollbackTo(tx.id, 'sp1'), (error: { code?: string }) => error.code === 'database/driver')
+    assert.equal(manager.get(tx.id)?.aborted, true, 'a failed savepoint command must refresh aborted from status()')
+    assert.equal(manager.get(tx.id)?.state, 'active')
+    const events = eventsOf(env, tx.id)
+    assert.equal(events.at(-1)?.action, 'aborted')
+    assert.equal(events.at(-1)?.aborted, true)
+    await manager.rollback(tx.id)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
+  } finally { await env.close() }
+})
+
+test('a deadlock disposition is journaled as ROLLBACK and is never mistaken for an implicit commit', async () => {
+  const env = await createTestKernel()
+  try {
+    const saved = await connection(env)
+    const tx = await env.kernel.transactions.begin({ connectionId: saved.id }, owner)
+    const session = env.driver.runtime.opened.at(-1) as FakeSession
+    session.execute = async () => {
+      session.inTransaction = false
+      session.transactionDisposition = 'error-rollback'
+      throw Object.assign(new Error('Deadlock found'), { code: 'ER_LOCK_DEADLOCK', errno: 1213 })
+    }
+    const started = await env.kernel.query.startRun({ target: { connectionId: saved.id }, transactionId: tx.id, sql: 'SELECT DEADLOCK' }, owner)
+    const terminal = await env.kernel.supervisor.waitForTerminal(started.runId)
+    assert.equal(terminal.state, 'failed')
+    assert.equal(env.kernel.transactionsManager.get(tx.id), undefined)
+    const actions = eventsOf(env, tx.id)
+    assert.equal(actions.some((event) => event.action === 'implicit-commit' || event.action === 'commit'), false)
+    const rollback = actions.find((event) => event.action === 'rollback')
+    assert.equal(rollback?.outcome, 'ROLLBACK')
+    assert.equal(rollback?.state, 'disposed')
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
+  } finally { await env.close() }
+})
+
+test('an unknown transaction outcome loses the transaction and destroys the session without guessing', async () => {
+  const env = await createTestKernel()
+  try {
+    const saved = await connection(env)
+    const tx = await env.kernel.transactions.begin({ connectionId: saved.id }, owner)
+    const session = env.driver.runtime.opened.at(-1) as FakeSession
+    session.execute = async () => {
+      session.inTransaction = false
+      session.transactionDisposition = 'unknown'
+      throw new Error('connection dropped after write')
+    }
+    const started = await env.kernel.query.startRun({ target: { connectionId: saved.id }, transactionId: tx.id, sql: 'SELECT UNKNOWN_END' }, owner)
+    const terminal = await env.kernel.supervisor.waitForTerminal(started.runId)
+    assert.equal(terminal.state, 'failed')
+    assert.equal(env.kernel.transactionsManager.get(tx.id), undefined)
+    assert.equal(eventsOf(env, tx.id).at(-1)?.action, 'lost')
+    assert.equal(eventsOf(env, tx.id).some((event) => event.action === 'commit' || event.action === 'implicit-commit'), false)
+    assert.equal(session.closed, true)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
+  } finally { await env.close() }
+})
+
+test('a failed post-statement status read is fail-closed, including with stopOnError', async () => {
+  const env = await createTestKernel()
+  try {
+    const saved = await connection(env)
+    const tx = await env.kernel.transactions.begin({ connectionId: saved.id }, owner)
+    const session = env.driver.runtime.opened.at(-1) as FakeSession
+    const healthyStatus = session.transaction.status.bind(session.transaction)
+    let statementFailed = false
+    session.transaction.status = async () => {
+      if (statementFailed) throw new Error('cannot read transaction state')
+      return await healthyStatus()
+    }
+    session.execute = async () => {
+      statementFailed = true
+      throw Object.assign(new Error('duplicate key'), { code: '23505' })
+    }
+    const started = await env.kernel.query.startRun({ target: { connectionId: saved.id }, transactionId: tx.id, sql: 'INSERT DUP' }, owner)
+    const terminal = await env.kernel.supervisor.waitForTerminal(started.runId)
+    assert.equal(terminal.state, 'failed')
+    assert.equal(env.kernel.transactionsManager.get(tx.id), undefined)
+    assert.equal(eventsOf(env, tx.id).at(-1)?.action, 'lost')
+    assert.equal(session.closed, true, 'status failure destroys the physical session rather than keeping an unknown transaction')
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
+  } finally { await env.close() }
+})

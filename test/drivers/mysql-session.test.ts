@@ -60,6 +60,7 @@ function idRows(ids: readonly number[], asArray: boolean): unknown[] {
 function pagedResponder(allIds: readonly number[]): Responder {
   return (options) => {
     const sql = options.sql
+    if (sql === 'SELECT * FROM (SELECT ? AS x) AS `dc_page` LIMIT 2 OFFSET 0') return [idRows([5], options.rowsAsArray === true), [ID_FIELD]]
     const match = /LIMIT (\d+) OFFSET (\d+)$/.exec(sql)
     if (match !== null && sql.includes('dc_page')) {
       const limit = Number(match[1])
@@ -107,6 +108,28 @@ test('session execute: SELECT is wrapped with LIMIT+1, capped, continues by offs
   await session.continuation!.close()
   await session.continuation!.close()
   await assert.rejects(session.continuation!.fetch({ maxRows: 2, fetchSize: 2, signal }), (error: unknown) => error instanceof DriverFault && error.kind === 'unsupported')
+})
+
+test('session execute and continuation enforce maxBytes page budgets without skipping rows', async () => {
+  const fake = new FakeMysql(pagedResponder([1, 2, 3, 4, 5]))
+  const session = sessionWith(fake)
+  const signal = new AbortController().signal
+  const first = await session.execute({ sql: 'SELECT * FROM t', maxRows: 5, fetchSize: 5, offset: 0, continuable: true, maxBytes: 50, signal })
+  const firstRows = first.results[0]!
+  assert.equal(firstRows.kind, 'rows')
+  if (firstRows.kind !== 'rows') return
+  assert.equal(firstRows.rows.length, 1, 'one row fits the 50-byte page; the next would cross it')
+  assert.equal(firstRows.hasMore, true)
+  const ids = [firstRows.rows[0]![0]]
+  let more: boolean = firstRows.hasMore
+  while (more) {
+    const page = await session.continuation!.fetch({ maxRows: 5, fetchSize: 5, maxBytes: 50, signal })
+    assert.ok(page.rows.length <= 1, 'every continuation page uses the byte budget')
+    ids.push(...page.rows.map((row) => row[0]))
+    more = page.hasMore
+  }
+  assert.deepEqual(ids, [1, 2, 3, 4, 5].map((value) => ({ kind: 'int64', value: String(value) })))
+  await session.continuation!.close()
 })
 
 test('session execute: WITH … SELECT is capped like a read; WITH … INSERT runs as written', async () => {
@@ -199,8 +222,10 @@ test('session execute: a CALL returns every result set with its first page, serv
   assert.equal(status.kind, 'status')
   assert.equal(status.commandTag, 'CALL')
   assert.equal(status.affectedRows, 3)
-  assert.deepEqual(status.warnings, [{ level: 'warning', code: '1265', message: 'Data truncated' }], 'the OK packet\'s warning count gates SHOW WARNINGS for the whole call')
-  assert.deepEqual(sqls(fake), ['CALL dc_multi()', 'SHOW WARNINGS', 'DO 0'], 'one SHOW WARNINGS for the whole call, then the reset')
+  assert.deepEqual(first.warnings, [{ level: 'warning', code: '1265', message: 'Data truncated' }], 'the call\'s warnings belong to the statement once (first result)')
+  assert.deepEqual(second.warnings, [], 'warnings are not copied onto every result set')
+  assert.deepEqual(status.warnings, [], 'the trailing OK packet carries no duplicate diagnostics')
+  assert.deepEqual(sqls(fake), ['CALL dc_multi()', 'SHOW WARNINGS', 'DO 0', 'SELECT @@sql_mode AS sql_mode'], 'one SHOW WARNINGS for the whole call, then the reset; a CALL re-reads sql_mode')
 
   // fetch() drains the active set from memory; the statement is never re-run.
   const page2 = await session.continuation!.fetch({ maxRows: 100, fetchSize: 100, signal })
@@ -217,7 +242,7 @@ test('session execute: a CALL returns every result set with its first page, serv
   assert.equal(next.hasMore, false)
   assert.equal(next.columns[0]?.name, 'name')
   assert.equal(await session.continuation!.next!(), undefined, 'nothing is left')
-  assert.deepEqual(sqls(fake).slice(3), [], 'no further statement reached the server')
+  assert.deepEqual(sqls(fake).slice(4), [], 'no further statement reached the server')
   await session.continuation!.close()
 
   // next() without exhausting: the remainder of the current set is abandoned and the following set continues from its second page.
@@ -253,10 +278,11 @@ test('session execute: a CALL with OUT / INOUT parameters binds the inputs, rout
     sql: 'CALL dc_pick(?, ?, ?)', params: [{ kind: 'int64', value: '7' }, { kind: 'int64', value: '5' }, { kind: 'null' }],
     paramModes: ['in', 'inout', 'out'], maxRows: 10, fetchSize: 10, offset: 0, continuable: false, signal,
   })
-  assert.deepEqual(fake.calls.map((call) => [call.sql, call.values]).slice(0, 4), [
+  assert.deepEqual(fake.calls.map((call) => [call.sql, call.values]).slice(0, 5), [
     ['SET @dc_out_1 = ?', ['5']],
     ['SET @dc_out_2 = NULL', undefined],
     ['CALL dc_pick(?, @dc_out_1, @dc_out_2)', ['7']],
+    ['SELECT @@sql_mode AS sql_mode', undefined],
     ['SELECT @dc_out_1 AS `p1`, @dc_out_2 AS `p2`', undefined],
   ])
   assert.equal(fake.calls[2]?.method, 'query')
@@ -339,7 +365,8 @@ test('session initialize: MySQL bounds SELECT statements with max_execution_time
   await refused.initialize(signal)
   assert.equal((await refused.probe(signal)).facts.statementTimeout, 'host')
   assert.deepEqual(sqls(refusing).filter((sql) => sql.startsWith('SELECT @@tx')), ['SELECT @@tx_isolation AS v'], 'the pre-5.7.20 spelling is tried next')
-  assert.equal((await refused.transaction!.status()).isolation, undefined)
+  const refusedStatus = await refused.transaction!.status()
+  assert.deepEqual(refusedStatus, { state: 'none' })
 })
 
 test('session: the dialect follows the sql_mode read at initialise and re-read after SET sql_mode; facts report the escapes', async () => {
@@ -404,8 +431,8 @@ test('session execute: a truncated non-continuable read reports hasMore as a dat
   const showResult = show.results[0]!
   assert.equal(showResult.kind, 'rows')
   if (showResult.kind === 'rows') {
-    assert.equal(showResult.rows.length, 3)
-    assert.equal(showResult.hasMore, false)
+    assert.equal(showResult.rows.length, 1, 'the row budget is enforced even for a non-wrapped SHOW result')
+    assert.equal(showResult.hasMore, true)
     assert.equal(showResult.commandTag, 'SHOW')
   }
 
@@ -413,7 +440,7 @@ test('session execute: a truncated non-continuable read reports hasMore as a dat
   const parameterised = await session.execute({
     sql: 'SELECT ? AS x', params: [{ kind: 'int64', value: '5' }], maxRows: 1, fetchSize: 1, offset: 0, continuable: true, signal,
   })
-  assert.equal(fake.calls[0]?.sql, 'SELECT ? AS x')
+  assert.equal(fake.calls[0]?.sql, 'SELECT * FROM (SELECT ? AS x) AS `dc_page` LIMIT 2 OFFSET 0')
   assert.deepEqual(fake.calls[0]?.values, ['5'])
   const parameterisedResult = parameterised.results[0]!
   assert.equal(parameterisedResult.kind, 'rows')
@@ -446,7 +473,7 @@ test('session execute: an insert reports the AUTO_INCREMENT id; an insert withou
   assert.deepEqual(withoutId.results[0], { kind: 'status', commandTag: 'INSERT', affectedRows: 1, changedRows: 1, warnings: [] })
 })
 
-test('session execute: a new statement discards the previous cursor; wrap refusals fall back to the original SQL, classified as the original', async () => {
+test('session execute: a new statement discards the previous cursor; wrapper-only refusals are unsupported and never re-run unbounded', async () => {
   const allIds = [1, 2, 3, 4, 5]
   let refuseWrapped = false
   const fake = new FakeMysql((options) => {
@@ -466,14 +493,11 @@ test('session execute: a new statement discards the previous cursor; wrap refusa
   await assert.rejects(session.continuation!.fetch({ maxRows: 2, fetchSize: 2, signal }), (error: unknown) => error instanceof DriverFault && error.kind === 'unsupported')
 
   refuseWrapped = true
-  const fallback = await session.execute({ sql: 'SELECT * FROM t', maxRows: 2, fetchSize: 2, offset: 0, continuable: true, signal })
-  const fallbackResult = fallback.results[0]!
-  assert.equal(fallbackResult.kind, 'rows')
-  if (fallbackResult.kind === 'rows') {
-    // Uncapped by the wrapper's refusal: every row arrives and there is nothing left to continue.
-    assert.equal(fallbackResult.rows.length, 5)
-    assert.equal(fallbackResult.hasMore, false)
-  }
+  await assert.rejects(
+    session.execute({ sql: 'SELECT * FROM t', maxRows: 2, fetchSize: 2, offset: 0, continuable: true, signal }),
+    (error: unknown) => error instanceof DriverFault && error.kind === 'unsupported' && error.driverCode === 'DC_PAGE_UNSUPPORTED',
+  )
+  assert.deepEqual(sqls(fake).filter((sql) => sql === 'SELECT * FROM t'), [], 'the original statement is never executed uncapped')
   // When the original fails too, its own error is what the caller sees (classified by the runtime, never unknown).
   fake.respond(() => { throw Object.assign(new Error("Unknown column 'x' in 'field list'"), { code: 'ER_BAD_FIELD_ERROR', errno: 1054, sqlState: '42S22' }) })
   await assert.rejects(
@@ -497,39 +521,39 @@ test('session transactions: status() reads the protocol flag when mysql2 exposes
   })
   const session = sessionWith(fake)
   const signal = new AbortController().signal
-  assert.deepEqual(await session.transaction!.status(), { open: false, aborted: false })
+  assert.deepEqual(await session.transaction!.status(), { state: 'none' })
   assert.equal(sqls(fake).filter((sql) => sql.includes('in_transaction')).length, 1)
   await session.transaction!.begin(signal)
-  assert.deepEqual(await session.transaction!.status(), { open: true, aborted: false })
+  assert.deepEqual(await session.transaction!.status(), { state: 'open', aborted: false })
   assert.deepEqual(await session.transaction!.commit(signal), { commandTag: 'COMMIT' })
-  assert.deepEqual(await session.transaction!.status(), { open: false, aborted: false })
+  assert.deepEqual(await session.transaction!.status(), { state: 'ended', disposition: 'committed' })
 
   serverState = undefined
   fake.calls = []
   // Force the manual fallback for a new statement on the same connection.
   await session.execute({ sql: 'SELECT 1', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal: new AbortController().signal })
   await session.transaction!.begin(signal)
-  assert.deepEqual(await session.transaction!.status(), { open: true, aborted: false })
+  assert.deepEqual(await session.transaction!.status(), { state: 'open', aborted: false })
   assert.equal(sqls(fake).filter((sql) => sql.includes('in_transaction')).length, 1, 'the variable is asked once more, refused, and never again')
   await session.transaction!.status()
   assert.equal(sqls(fake).filter((sql) => sql.includes('in_transaction')).length, 1)
   await session.execute({ sql: 'CREATE TABLE t2 (id int)', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal: new AbortController().signal })
-  assert.deepEqual(await session.transaction!.status(), { open: false, aborted: false }, 'an implicit commit is mirrored')
+  assert.deepEqual(await session.transaction!.status(), { state: 'ended', disposition: 'implicit-commit' }, 'an implicit commit is mirrored')
   await session.transaction!.begin(signal)
   await session.transaction!.rollback(signal)
-  assert.deepEqual(await session.transaction!.status(), { open: false, aborted: false })
+  assert.deepEqual(await session.transaction!.status(), { state: 'ended', disposition: 'rolled-back' })
 
   // The protocol flag: no round trip at all, and a DDL inside the transaction is seen when the server clears IN_TRANS.
   const protocol = new FakeMysql(() => [{ affectedRows: 0, insertId: 0 }, undefined])
   protocol.connection.serverStatus = 2
   const live = sessionWith(protocol)
-  assert.deepEqual(await live.transaction!.status(), { open: false, aborted: false })
+  assert.deepEqual(await live.transaction!.status(), { state: 'none' })
   await live.transaction!.begin(signal)
   protocol.connection.serverStatus = 2 | IN_TRANS
-  assert.deepEqual(await live.transaction!.status(), { open: true, aborted: false })
+  assert.deepEqual(await live.transaction!.status(), { state: 'open', aborted: false })
   await live.execute({ sql: 'CREATE TABLE t3 (id int)', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal })
   protocol.connection.serverStatus = 2
-  assert.deepEqual(await live.transaction!.status(), { open: false, aborted: false }, 'the implicit commit of the DDL is the server\'s word')
+  assert.deepEqual(await live.transaction!.status(), { state: 'ended', disposition: 'implicit-commit' }, 'the implicit commit of the DDL is the server\'s word')
   assert.deepEqual(sqls(protocol), ['BEGIN', 'CREATE TABLE t3 (id int)'], 'status() costs no statement, and an OK packet without warnings costs no SHOW WARNINGS')
 })
 
@@ -549,13 +573,15 @@ test('session transactions: begin honours the declared isolation levels and read
 
   await session.transaction!.begin(signal)
   assert.deepEqual(sqlsSoFar(), ['BEGIN'], 'no options: a plain BEGIN')
-  assert.equal((await session.transaction!.status()).isolation, undefined, 'without a read session default nothing is claimed')
+  const defaultStatus = await session.transaction!.status()
+  assert.equal(defaultStatus.state, 'open')
+  assert.equal(defaultStatus.state === 'open' ? defaultStatus.isolation : 'unexpected', undefined, 'without a read session default nothing is claimed')
 
   fake.calls = []
   await session.transaction!.begin(signal, { isolation: 'serializable' })
   // `SET TRANSACTION ISOLATION LEVEL` scopes to the next transaction, which is the BEGIN that follows.
   assert.deepEqual(sqlsSoFar(), ['SET TRANSACTION ISOLATION LEVEL SERIALIZABLE', 'BEGIN'])
-  assert.deepEqual(await session.transaction!.status(), { open: true, aborted: false, isolation: 'serializable' })
+  assert.deepEqual(await session.transaction!.status(), { state: 'open', aborted: false, isolation: 'serializable' })
 
   fake.calls = []
   await session.transaction!.begin(signal, { readOnly: true, immediate: true })
@@ -564,7 +590,9 @@ test('session transactions: begin honours the declared isolation levels and read
   fake.calls = []
   await session.transaction!.begin(signal, { isolation: 'read-committed', readOnly: true })
   assert.deepEqual(sqlsSoFar(), ['SET TRANSACTION ISOLATION LEVEL READ COMMITTED', 'START TRANSACTION READ ONLY'])
-  assert.equal((await session.transaction!.status()).isolation, 'read-committed')
+  const readCommittedStatus = await session.transaction!.status()
+  assert.equal(readCommittedStatus.state, 'open')
+  assert.equal(readCommittedStatus.state === 'open' ? readCommittedStatus.isolation : 'unexpected', 'read-committed')
 
   fake.calls = []
   await assert.rejects(
@@ -577,13 +605,17 @@ test('session transactions: begin honours the declared isolation levels and read
   fake.calls = []
   await session.execute({ sql: 'SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal })
   await session.execute({ sql: 'START TRANSACTION', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal })
-  assert.equal((await session.transaction!.status()).isolation, 'read-uncommitted')
+  const readUncommittedStatus = await session.transaction!.status()
+  assert.equal(readUncommittedStatus.state, 'open')
+  assert.equal(readUncommittedStatus.state === 'open' ? readUncommittedStatus.isolation : 'unexpected', 'read-uncommitted')
   await session.execute({ sql: 'COMMIT', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal })
-  assert.deepEqual(await session.transaction!.status(), { open: false, aborted: false })
+  assert.deepEqual(await session.transaction!.status(), { state: 'ended', disposition: 'committed' })
   // A session default declared by hand is the level of the next BEGIN without an explicit one.
   await session.execute({ sql: "SET @@session.transaction_isolation = 'SERIALIZABLE'", maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal })
   await session.execute({ sql: 'BEGIN', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal })
-  assert.equal((await session.transaction!.status()).isolation, 'serializable')
+  const serializableStatus = await session.transaction!.status()
+  assert.equal(serializableStatus.state, 'open')
+  assert.equal(serializableStatus.state === 'open' ? serializableStatus.isolation : 'unexpected', 'serializable')
   await session.execute({ sql: 'ROLLBACK', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal })
 })
 
@@ -878,6 +910,11 @@ test('session planner: EXPLAIN FORMAT=JSON is parsed; a server without it gets t
   const analyzed = await session.planner!.explain('SELECT 1', { analyze: true, signal })
   assert.equal(analyzed.tree?.nodes[0]?.actualRows, 1)
   assert.equal(analyzed.summary?.actualTimeMs, 0.0035)
+  for (const unsupported of [{ verbose: true }, { buffers: true }, { costs: false }] as const) {
+    await assert.rejects(() => session.planner!.explain('SELECT 1', { analyze: false, ...unsupported, signal }),
+      (error: unknown) => error instanceof DriverFault && error.kind === 'unsupported' && error.driverCode === 'DC_EXPLAIN_OPTION_UNSUPPORTED',
+      `MySQL must refuse EXPLAIN options it cannot honor: ${JSON.stringify(unsupported)}`)
+  }
 })
 
 test('session probe: version, sql_mode fact, plan gates (version for MySQL, probe for OceanBase and Aurora), routine privilege', async () => {
@@ -1106,4 +1143,113 @@ test('session cancel: kills only when the connection still runs the tracked stat
   idle.release()
   await thirdPending
   await third.close()
+})
+
+test('session execute: parameterised SELECT is wrapped and every continuation page binds the same values', async () => {
+  const ids = [1, 2, 3, 4, 5]
+  const fake = new FakeMysql((options) => {
+    const match = /LIMIT (\d+) OFFSET (\d+)$/.exec(options.sql)
+    if (options.sql.includes('dc_page') && match !== null && options.sql.includes('WHERE id > ?')) {
+      const limit = Number(match[1]); const offset = Number(match[2])
+      return [idRows(ids.slice(offset, offset + limit), options.rowsAsArray === true), [ID_FIELD]]
+    }
+    return [[], []]
+  })
+  const session = sessionWith(fake)
+  const signal = new AbortController().signal
+  const first = await session.execute({
+    sql: 'SELECT id FROM t WHERE id > ? ORDER BY id', params: [{ kind: 'int64', value: '0' }],
+    maxRows: 2, fetchSize: 2, offset: 0, continuable: true, signal,
+  })
+  const firstRows = first.results[0]!
+  assert.equal(firstRows.kind, 'rows')
+  if (firstRows.kind !== 'rows') return
+  assert.equal(firstRows.rows.length, 2)
+  assert.equal(firstRows.hasMore, true)
+  const pageCalls = fake.calls.filter((call) => call.sql.includes('WHERE id > ?'))
+  assert.equal(pageCalls[0]?.sql, 'SELECT * FROM (SELECT id FROM t WHERE id > ? ORDER BY id) AS `dc_page` LIMIT 3 OFFSET 0')
+  assert.deepEqual(pageCalls[0]?.values, ['0'])
+  const page = await session.continuation!.fetch({ maxRows: 2, fetchSize: 2, signal })
+  assert.equal(page.rows.length, 2)
+  assert.equal(page.hasMore, true)
+  assert.deepEqual(page.warnings, [])
+  const fetchedCalls = fake.calls.filter((call) => call.sql.includes('WHERE id > ?'))
+  assert.equal(fetchedCalls[1]?.sql, 'SELECT * FROM (SELECT id FROM t WHERE id > ? ORDER BY id) AS `dc_page` LIMIT 3 OFFSET 2')
+  assert.deepEqual(fetchedCalls[1]?.values, ['0'], 'the encoded binds are replayed on the next page')
+})
+
+test('session execute: maxCellBytes truncates both the first page and fetched pages', async () => {
+  const TEXT_FIELD: FieldLike = { name: 'v', type: 253, flags: 0, characterSet: 224, columnLength: 40 }
+  const fake = new FakeMysql((options) => {
+    const match = /LIMIT (\d+) OFFSET (\d+)$/.exec(options.sql)
+    if (options.sql.includes('dc_page') && match !== null) {
+      const limit = Number(match[1]); const offset = Number(match[2])
+      return [['abcdef', 'ghijkl'].slice(offset, offset + limit).map((value) => [value]), [TEXT_FIELD]]
+    }
+    return [[], []]
+  })
+  const session = sessionWith(fake)
+  const signal = new AbortController().signal
+  const first = await session.execute({ sql: 'SELECT v FROM t', maxRows: 1, fetchSize: 1, offset: 0, continuable: true, maxCellBytes: 3, signal })
+  const firstRows = first.results[0]!
+  assert.equal(firstRows.kind, 'rows')
+  if (firstRows.kind !== 'rows') return
+  assert.deepEqual(firstRows.rows[0]?.[0], { kind: 'text', value: 'abc', truncated: true })
+  const page = await session.continuation!.fetch({ maxRows: 1, fetchSize: 1, signal, maxCellBytes: 3 })
+  assert.deepEqual(page.rows[0]?.[0], { kind: 'text', value: 'ghi', truncated: true })
+})
+
+test('session transactions: a failed statement forces status() to refresh the cached serverStatus', async () => {
+  const fake = new FakeMysql((options) => {
+    if (options.sql === 'SELECT 1') { fake.connection.serverStatus = 2; return [[], []] }
+    if (options.sql.includes('SELECT dead')) throw Object.assign(new Error('Deadlock found'), { code: 'ER_LOCK_DEADLOCK', errno: 1213, sqlState: '40001', sqlMessage: 'Deadlock found' })
+    return [[], []]
+  })
+  fake.connection.serverStatus = 3
+  const session = sessionWith(fake)
+  const signal = new AbortController().signal
+  await session.transaction!.begin(signal)
+  await assert.rejects(session.execute({ sql: 'SELECT dead', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal }))
+  assert.deepEqual(await session.transaction!.status(), { state: 'ended', disposition: 'error-rollback' })
+  assert.ok(sqls(fake).includes('SELECT 1'), 'status refreshes through a harmless statement after an ERR packet')
+})
+
+test('session cancel: unconfirmed KILL throws disconnect and invalidates the primary session', async () => {
+  const running = slowSession()
+  const killer = new FakeKiller()
+  killer.processlist = [{ info: 'SELECT * FROM (SELECT slow) AS `dc_page` LIMIT 1 OFFSET 0' }]
+  killer.failNext = Object.assign(new Error('KILL command denied'), { code: 'ER_SPECIFIC_ACCESS_DENIED_ERROR', errno: 1227 })
+  const session = sessionWithKiller(running.fake, killer)
+  const signal = new AbortController().signal
+  const pending = session.execute({ sql: 'SELECT slow', maxRows: 0, fetchSize: 1, offset: 0, continuable: false, signal })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  await assert.rejects(session.cancel('user'), (error: unknown) => error instanceof DriverFault && error.kind === 'disconnect' && error.driverCode === 'DC_CANCEL_FAILED')
+  assert.equal(session.lastCancelOutcome, 'failed')
+  assert.equal(running.fake.destroyed, true)
+  running.release()
+  await pending.catch(() => undefined)
+})
+
+test('session cancel: a parameterised CALL is matched through its actual text even while INFO shows the inner statement', async () => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const fake = new FakeMysql(async (options) => {
+    if (options.sql.startsWith('CALL p(?')) { await gate; return [[['42']], [{ name: 'x', type: 8, flags: 1 }]] as never }
+    return [[], []]
+  })
+  const killer = new FakeKiller()
+  killer.processlist = [{ info: 'SELECT SLEEP(5)' }]
+  const session = sessionWithKiller(fake, killer)
+  const signal = new AbortController().signal
+  const pending = session.execute({
+    sql: 'CALL p(?)', params: [{ kind: 'int64', value: '2' }],
+    maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal,
+  })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  await session.cancel('user')
+  assert.equal(session.lastCancelOutcome, 'killed')
+  assert.deepEqual(killer.kills, ['KILL QUERY 77'])
+  release()
+  await pending
+  await session.close()
 })

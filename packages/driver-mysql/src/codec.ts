@@ -70,6 +70,8 @@ const ENUM_FLAG = 256
 const AUTO_INCREMENT = 512
 const SET_FLAG = 2048
 const BINARY_CHARSET = 63
+/** Type codes shared by BLOB and TEXT: only the field charset distinguishes them. */
+const BLOB_TEXT_NAMES: Readonly<Record<number, string>> = { 249: 'TINYTEXT', 250: 'MEDIUMTEXT', 251: 'LONGTEXT', 252: 'TEXT' }
 /** Bytes per character of the charsets whose columnLength converts to a character count; unknown charsets report no length. */
 const BYTES_PER_CHAR: Readonly<Record<number, number>> = {
   1: 2, 5: 1, 8: 1, 11: 1, 13: 2, 19: 2, 24: 2, 28: 2, 33: 3, 35: 2, 38: 2, 45: 4, 47: 1, 48: 1, 49: 1, 50: 1, 51: 1, 52: 1, 53: 1,
@@ -97,6 +99,11 @@ export function columnFromField(field: FieldLike, ordinal: number): ColumnMetada
   // charset 63 is the binary collation; BINARY_FLAG alone is also set on some _bin text collations.
   const binaryCharset = charset === BINARY_CHARSET || (charset === undefined && hasFlag(field.flags, 'BINARY', BINARY_FLAG))
   const enumOrSet = hasFlag(field.flags, 'ENUM', ENUM_FLAG) || hasFlag(field.flags, 'SET', SET_FLAG)
+  const textBlob = BLOB_TEXT_NAMES[code]
+  if (textBlob !== undefined && charset !== undefined && charset !== BINARY_CHARSET) {
+    nativeType = textBlob
+    logicalType = 'text'
+  }
   if (binaryCharset && !enumOrSet && (code === 15 || code === 253 || code === 254)) {
     nativeType = code === 254 ? 'BINARY' : `VARBINARY`
     logicalType = 'bytes'
@@ -133,7 +140,8 @@ function numericBounds(code: number, length: number | undefined, decimals: numbe
   if (length === undefined) return undefined
   if (DECIMAL_TYPE_CODES.has(code)) {
     if (decimals === undefined) return undefined
-    const precision = decimals > 0 ? length - 2 : length - (unsigned ? 0 : 1)
+    // Wire length includes the sign (unless UNSIGNED) and, when scale > 0, the decimal point.
+    const precision = length - (decimals > 0 ? 1 : 0) - (unsigned ? 0 : 1)
     return { ...(precision > 0 ? { precision } : {}), ...(decimals > 0 ? { scale: decimals } : {}) }
   }
   if (FLOAT_TYPES.has(code)) {
@@ -177,12 +185,7 @@ function fieldSource(field: FieldLike): ColumnMetadata['source'] {
  * of the type or collation the server attached to the variable. Other types keep their wire type.
  */
 export function outParamColumns(fields: readonly FieldLike[] | undefined): ColumnMetadata[] {
-  const STRINGISH = new Set([15, 249, 250, 251, 252, 253, 254])
-  return (fields ?? []).map((field, ordinal) => {
-    const column = columnFromField(field, ordinal)
-    const type = field.type ?? field.columnType ?? -1
-    return STRINGISH.has(type) ? { ...column, nativeType: 'VARCHAR', logicalType: 'text' as const, editable: true } : column
-  })
+  return columnsFromFields(fields)
 }
 
 /**
@@ -256,24 +259,44 @@ export function isGeneratedExtra(extra: string): boolean {
   return normalized.includes('GENERATED') || normalized === 'VIRTUAL' || normalized === 'PERSISTENT'
 }
 
-function utf8Base64(raw: string): { base64: string; length: number } {
-  const bytes = Buffer.from(raw, 'utf8')
-  return { base64: bytes.toString('base64'), length: bytes.length }
+function byteLimit(value: number | undefined): number | undefined {
+  if (value === undefined || !Number.isFinite(value)) return undefined
+  return Math.max(0, Math.trunc(value))
 }
 
-function toBytes(raw: unknown): { base64: string; length: number } {
-  if (Buffer.isBuffer(raw)) return { base64: raw.toString('base64'), length: raw.length }
+function truncateUtf8(value: string, maxBytes: number): { readonly value: string; readonly truncated: boolean } {
+  if (Buffer.byteLength(value, 'utf8') <= maxBytes) return { value, truncated: false }
+  let used = 0
+  let text = ''
+  for (const character of value) {
+    const size = Buffer.byteLength(character, 'utf8')
+    if (used + size > maxBytes) break
+    text += character
+    used += size
+  }
+  return { value: text, truncated: true }
+}
+
+function boundedBytes(raw: Buffer, maxBytes: number | undefined): { base64: string; length: number; truncated?: true } {
+  const limit = byteLimit(maxBytes)
+  if (limit === undefined || raw.length <= limit) return { base64: raw.toString('base64'), length: raw.length }
+  const kept = raw.subarray(0, limit)
+  return { base64: kept.toString('base64'), length: kept.length, truncated: true }
+}
+
+function toBytes(raw: unknown, maxBytes?: number): { base64: string; length: number; truncated?: true } {
+  if (Buffer.isBuffer(raw)) return boundedBytes(raw, maxBytes)
   if (raw instanceof Uint8Array) {
     const buffer = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength)
-    return { base64: buffer.toString('base64'), length: buffer.length }
+    return boundedBytes(buffer, maxBytes)
   }
   if (raw instanceof ArrayBuffer) {
     const buffer = Buffer.from(raw)
-    return { base64: buffer.toString('base64'), length: buffer.length }
+    return boundedBytes(buffer, maxBytes)
   }
-  if (typeof raw === 'string') return utf8Base64(raw)
+  if (typeof raw === 'string') return boundedBytes(Buffer.from(raw, 'utf8'), maxBytes)
   const text = typeof raw === 'object' && raw !== null ? JSON.stringify(raw) : String(raw)
-  return utf8Base64(text ?? '')
+  return toBytes(text ?? '', maxBytes)
 }
 
 function asIntegerString(raw: unknown): string | undefined {
@@ -323,8 +346,7 @@ function jsonRaw(raw: unknown): string | undefined {
   try { return JSON.stringify(raw) ?? undefined } catch { return undefined }
 }
 
-export const valueCodec: ValueCodec = {
-  decode(raw: unknown, column: Pick<ColumnMetadata, 'nativeType' | 'logicalType'>): CellValue {
+function decodeCell(raw: unknown, column: Pick<ColumnMetadata, 'nativeType' | 'logicalType'>, maxCellBytes?: number): CellValue {
     if (raw === null || raw === undefined) return { kind: 'null' }
     switch (column.logicalType) {
       case 'bool': {
@@ -351,9 +373,9 @@ export const valueCodec: ValueCodec = {
         return opaque(raw, column)
       }
       case 'text':
-        return { kind: 'text', value: safeString(raw) }
+        return truncateCell({ kind: 'text', value: safeString(raw) }, maxCellBytes)
       case 'bytes':
-        return { kind: 'bytes', ...toBytes(raw) }
+        return { kind: 'bytes', ...toBytes(raw, maxCellBytes) }
       case 'date':
       case 'time':
       case 'timestamp':
@@ -366,7 +388,15 @@ export const valueCodec: ValueCodec = {
       }
       case 'json': {
         const text = jsonRaw(raw)
-        return text === undefined ? opaque(raw, column) : { kind: 'json', raw: text }
+        if (text === undefined) return opaque(raw, column)
+        const limit = byteLimit(maxCellBytes)
+        if (limit !== undefined && Buffer.byteLength(text, 'utf8') > limit) {
+          return {
+            kind: 'opaque', typeName: column.nativeType || 'JSON', display: truncateUtf8(text, limit).value,
+            reason: 'lob-truncated', fullLength: Buffer.byteLength(text, 'utf8'),
+          }
+        }
+        return { kind: 'json', raw: text }
       }
       case 'array': {
         // MySQL has no array type; a driver-native array is still folded element-wise.
@@ -377,6 +407,35 @@ export const valueCodec: ValueCodec = {
       default:
         return opaque(raw, column)
     }
+}
+
+/** Apply a single-cell byte budget to an already decoded cell (used again for buffered CALL pages). */
+export function truncateCell(cell: CellValue, maxCellBytes: number | undefined): CellValue {
+  const limit = byteLimit(maxCellBytes)
+  if (limit === undefined) return cell
+  if (cell.kind === 'text' && cell.truncated !== true) {
+    const cut = truncateUtf8(cell.value, limit)
+    return cut.truncated ? { ...cell, value: cut.value, truncated: true } : cell
+  }
+  if (cell.kind === 'bytes' && cell.truncated !== true) {
+    if (cell.length <= limit) return cell
+    const kept = bytesFromBase64Cell(cell).subarray(0, limit)
+    return { ...cell, base64: Buffer.from(kept).toString('base64'), length: kept.length, truncated: true }
+  }
+  if (cell.kind === 'json') {
+    const fullLength = Buffer.byteLength(cell.raw, 'utf8')
+    if (fullLength <= limit) return cell
+    return {
+      kind: 'opaque', typeName: 'JSON', display: truncateUtf8(cell.raw, limit).value,
+      reason: 'lob-truncated', fullLength,
+    }
+  }
+  return cell
+}
+
+export const valueCodec: ValueCodec = {
+  decode(raw: unknown, column: Pick<ColumnMetadata, 'nativeType' | 'logicalType'>): CellValue {
+    return decodeCell(raw, column)
   },
 
   encode(value: CellValue, column?: ColumnMetadata): unknown {
@@ -401,11 +460,11 @@ export const valueCodec: ValueCodec = {
   },
 }
 
-export function decodeRows(rawRows: readonly unknown[], columns: readonly ColumnMetadata[]): CellValue[][] {
+export function decodeRows(rawRows: readonly unknown[], columns: readonly ColumnMetadata[], maxCellBytes?: number): CellValue[][] {
   return rawRows.map((rawRow) => {
     const values: readonly unknown[] = Array.isArray(rawRow)
       ? rawRow
       : (typeof rawRow === 'object' && rawRow !== null ? columns.map((column) => (rawRow as Record<string, unknown>)[column.name]) : [])
-    return columns.map((column, index) => valueCodec.decode(values[index], column))
+    return columns.map((column, index) => decodeCell(values[index], column, maxCellBytes))
   })
 }

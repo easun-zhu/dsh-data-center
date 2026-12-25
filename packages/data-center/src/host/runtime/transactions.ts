@@ -146,25 +146,59 @@ export class TransactionManager implements TransactionRuntimePort {
     const entry = this.#entries.get(id)
     if (entry === undefined || entry.state !== 'active') return false
     entry.lastUsedAt = this.#now()
-    if (!status.open) { await this.#implicitCommit(entry); return true }
     entry.statementCount += count
-    if (status.isolation !== undefined) entry.isolation = status.isolation
-    if (status.aborted !== entry.aborted) {
-      entry.aborted = status.aborted
-      this.#emit(entry, 'aborted')
+    if (status.state === 'open') {
+      if (status.isolation !== undefined) entry.isolation = status.isolation
+      if (status.readOnly !== undefined) entry.readOnly = status.readOnly
+      if (status.aborted !== entry.aborted) {
+        entry.aborted = status.aborted
+        this.#emit(entry, 'aborted')
+      }
+      return false
     }
-    return false
+    if (status.state === 'ended' && (status.disposition === 'committed' || status.disposition === 'implicit-commit')) {
+      await this.#implicitCommit(entry, status.disposition === 'committed' ? 'commit' : 'implicit-commit')
+      return true
+    }
+    if (status.state === 'ended' && (status.disposition === 'rolled-back' || status.disposition === 'error-rollback')) {
+      entry.aborted = status.disposition === 'error-rollback'
+      await this.#implicitRollback(entry)
+      return true
+    }
+    const reason = status.state === 'ended'
+      ? status.reason ?? 'The driver could not determine the transaction outcome.'
+      : 'The driver reported no transaction while a managed transaction was active.'
+    await this.lose(id, { code: 'database/tx-lost', message: reason }, 'shutdown')
+    throw new DomainError('database/tx-lost', reason, { transactionId: id })
   }
 
   /** A statement committed the transaction behind the manager's back (DDL on a product that commits implicitly). */
-  async #implicitCommit(entry: TransactionEntry): Promise<void> {
+  async #implicitCommit(entry: TransactionEntry, action: 'commit' | 'implicit-commit' = 'implicit-commit'): Promise<void> {
     entry.state = 'disposed'
     entry.savepoints = []
+    entry.outcome = 'COMMIT'
     // A run holds the permit: its lease stays open for the rest of the batch and the run releases
     // it. Without a holder nothing would ever close the session, so it is released here.
     if (!entry.held) await this.#sessionRuntime.release(entry.lease, 'released').catch((error) => { this.#logger.warn?.(`db.tx.implicit-commit-release-failed: ${errorMessage(error)}`) })
     await this.#publishCatalogInvalidated(entry)
-    this.#emit(entry, 'implicit-commit', undefined, { outcome: 'COMMIT' })
+    this.#emit(entry, action, undefined, { outcome: 'COMMIT' })
+    this.#cleanup(entry)
+  }
+
+  /**
+   * The server rolled the transaction back on its own (SQLite `OR ROLLBACK` / `RAISE(ROLLBACK)`): a
+   * non-open status with `aborted: true`. This is NOT a commit: nothing changed in the catalog and
+   * the journal must say ROLLBACK. Uses the existing `rollback` action + `outcome: 'ROLLBACK'` so
+   * the shared event schema needs no new union member.
+   */
+  async #implicitRollback(entry: TransactionEntry): Promise<void> {
+    entry.state = 'disposed'
+    entry.savepoints = []
+    entry.outcome = 'ROLLBACK'
+    // A run holds the permit: the lease stays open for the rest of the batch (autocommit), exactly
+    // like a statement that committed implicitly. Without a holder, release it here.
+    if (!entry.held) await this.#sessionRuntime.release(entry.lease, 'rolled-back').catch((error) => { this.#logger.warn?.(`db.tx.implicit-rollback-release-failed: ${errorMessage(error)}`) })
+    this.#emit(entry, 'rollback', undefined, { outcome: 'ROLLBACK' })
     this.#cleanup(entry)
   }
 
@@ -294,14 +328,16 @@ export class TransactionManager implements TransactionRuntimePort {
       const abort = new AbortController()
       const timer = this.#scheduler.setTimeout(() => abort.abort(), timeout)
       let isolation: IsolationLevel | undefined
+      let reportedReadOnly: boolean | undefined
       try {
         await this.#sessionRuntime.use(lease, async (session) => {
           const transaction = session.transaction
           if (transaction === undefined) throw featureUnavailable('This product does not support managed transactions.')
           await transaction.begin(abort.signal, options)
           const status = await transaction.status()
-          if (!status.open) throw new DomainError('database/driver', 'The driver did not confirm BEGIN.', {})
+          if (status.state !== 'open') throw new DomainError('database/driver', 'The driver did not confirm an open transaction after BEGIN.', { state: status.state })
           isolation = status.isolation
+          reportedReadOnly = status.readOnly
         })
       } finally { timer.clear() }
       const now = this.#now()
@@ -313,7 +349,7 @@ export class TransactionManager implements TransactionRuntimePort {
         aborted: false, savepoints: [],
         // What the driver reports after BEGIN wins over what was asked for.
         ...(isolation === undefined ? (options.isolation === undefined ? {} : { isolation: options.isolation }) : { isolation }),
-        ...(options.readOnly === undefined ? {} : { readOnly: options.readOnly }),
+        ...(reportedReadOnly === undefined ? (options.readOnly === undefined ? {} : { readOnly: options.readOnly }) : { readOnly: reportedReadOnly }),
       }
       this.#entries.set(entry.id, entry)
       this.#byOwner.set(key, entry.id)
@@ -417,10 +453,30 @@ export class TransactionManager implements TransactionRuntimePort {
         const transaction = session.transaction
         if (transaction === undefined) throw featureUnavailable('This product does not support managed transactions.')
         if (action === 'commit') {
-          // An aborted transaction is still committed: the server decides, and says so through the tag.
-          entry.outcome = (await transaction.commit(abort.signal)).commandTag
-        } else await transaction.rollback(abort.signal)
-        if ((await transaction.status()).open) throw new Error(`The driver still reports a transaction after ${action === 'commit' ? 'COMMIT' : 'ROLLBACK'}.`)
+          // An aborted transaction is still sent COMMIT: the server decides and the status facet must
+          // report the actual disposition. A command tag alone is never enough to claim success.
+          const tag = (await transaction.commit(abort.signal)).commandTag
+          const status = await transaction.status()
+          if (status.state !== 'ended') {
+            throw new DomainError('database/tx-lost', `The driver reported "${status.state}" after COMMIT.`, { state: status.state })
+          }
+          if (status.disposition === 'committed') {
+            if (tag !== 'COMMIT') throw new DomainError('database/tx-lost', `The driver returned ${tag} for COMMIT but status reported committed.`)
+            entry.outcome = 'COMMIT'
+          } else if (status.disposition === 'rolled-back' || status.disposition === 'error-rollback') {
+            if (tag !== 'ROLLBACK') throw new DomainError('database/tx-lost', `The driver returned ${tag} for a rolled-back COMMIT.`)
+            entry.outcome = 'ROLLBACK'
+          } else {
+            throw new DomainError('database/tx-lost', `COMMIT ended with an unsupported transaction disposition: ${status.disposition}.`)
+          }
+        } else {
+          await transaction.rollback(abort.signal)
+          const status = await transaction.status()
+          if (status.state !== 'ended' || (status.disposition !== 'rolled-back' && status.disposition !== 'error-rollback')) {
+            const actual = status.state === 'ended' ? status.disposition : status.state
+            throw new DomainError('database/tx-lost', `The driver reported "${actual}" after ROLLBACK.`)
+          }
+        }
       })
       entry.state = 'disposed'
       // A commit the server turned into a rollback changed nothing: no catalog invalidation, and the
@@ -461,13 +517,20 @@ export class TransactionManager implements TransactionRuntimePort {
    * taken like a settle, so a running statement makes this `database/tx-busy`. The server's status is
    * read afterwards: a rollback to an earlier savepoint also clears an aborted transaction block.
    */
-  async savepoint(id: TransactionId, name: string, requester?: OwnerRef): Promise<TransactionView> { return this.#savepoint(id, name, 'savepoint', requester) }
-  async rollbackTo(id: TransactionId, name: string, requester?: OwnerRef): Promise<TransactionView> { return this.#savepoint(id, name, 'rollback-to', requester) }
+  async savepoint(id: TransactionId, name: string, requester?: OwnerRef, definition?: ResolvedConnection): Promise<TransactionView> { return this.#savepoint(id, name, 'savepoint', requester, definition) }
+  async rollbackTo(id: TransactionId, name: string, requester?: OwnerRef, definition?: ResolvedConnection): Promise<TransactionView> { return this.#savepoint(id, name, 'rollback-to', requester, definition) }
 
-  async #savepoint(id: TransactionId, name: string, action: 'savepoint' | 'rollback-to', requester?: OwnerRef): Promise<TransactionView> {
+  async #savepoint(id: TransactionId, name: string, action: 'savepoint' | 'rollback-to', requester?: OwnerRef, definition?: ResolvedConnection): Promise<TransactionView> {
     if (!SAVEPOINT_NAME.test(name)) throw new DomainError('database/bad-request', SAVEPOINT_NAME_MESSAGE, { name })
     const entry = this.#require(id)
     if (requester !== undefined) assertOwner(entry.owner, requester, 'transaction', id)
+    // The application gated capabilities on the target it resolved. Refuse a command whose target
+    // is not exactly the generation this transaction was opened on (another connection's limits
+    // must never authorize this one).
+    if (definition !== undefined
+      && (definition.scope.connectionId !== entry.scope.connectionId || this.#sessionRuntime.generationId(definition) !== entry.generationId)) {
+      throw new DomainError('database/target-stale', 'The transaction was opened on a different target generation.', { transactionId: id })
+    }
     if (entry.state !== 'active') throw this.#notActive(entry)
     if (!declaredTransactionLimits(entry.definition.manifest).savepoints) throw featureUnavailable('This product does not support savepoints.')
     if (entry.held) throw new DomainError('database/tx-busy', 'The transaction is busy; wait for the current operation to finish.', { transactionId: id })
@@ -487,7 +550,7 @@ export class TransactionManager implements TransactionRuntimePort {
           await transaction.rollbackTo(name, abort.signal)
         }
         const status = await transaction.status()
-        if (!status.open) throw new Error(`The driver reports no open transaction after ${action === 'savepoint' ? 'SAVEPOINT' : 'ROLLBACK TO'}.`)
+        if (status.state !== 'open') throw new Error(`The driver reports "${status.state}" after ${action === 'savepoint' ? 'SAVEPOINT' : 'ROLLBACK TO'}.`)
         if (status.isolation !== undefined) entry.isolation = status.isolation
         entry.aborted = status.aborted
       })
@@ -503,7 +566,47 @@ export class TransactionManager implements TransactionRuntimePort {
     } catch (error) {
       // A session the driver reported gone leaves the transaction's state unknown: lose it now
       // instead of leaving an entry whose every later command fails.
-      if (this.#sessionRuntime.isBroken(entry.lease)) await this.lose(id, error instanceof DomainError ? { code: error.code, message: error.message } : { code: 'database/tx-lost', message: errorMessage(error) }, 'shutdown')
+      if (this.#sessionRuntime.isBroken(entry.lease)) {
+        await this.lose(id, error instanceof DomainError ? { code: error.code, message: error.message } : { code: 'database/tx-lost', message: errorMessage(error) }, 'shutdown')
+      } else {
+        // A failed SAVEPOINT / ROLLBACK TO can leave the server block aborted (for example PG).
+        // Re-read the server's truth so the view and the journal do not keep the pre-failure flag.
+        try {
+          const status = await this.#sessionRuntime.use(entry.lease, async (session) => {
+            const transaction = session.transaction
+            if (transaction === undefined) throw featureUnavailable('This product does not support managed transactions.')
+            return transaction.status()
+          })
+          if (status.state !== 'open') {
+            // The server ended the transaction although the savepoint command failed. This hold is
+            // the savepoint command's own, not a run's: let the implicit-end path release the lease
+            // (a run's permit is different and is kept for the rest of its batch).
+            entry.held = false
+            if (status.state === 'ended' && (status.disposition === 'rolled-back' || status.disposition === 'error-rollback')) {
+              entry.aborted = status.disposition === 'error-rollback'
+              await this.#implicitRollback(entry)
+            } else if (status.state === 'ended' && (status.disposition === 'committed' || status.disposition === 'implicit-commit')) {
+              await this.#implicitCommit(entry)
+            } else {
+              const reason = status.state === 'ended' ? status.reason ?? `The transaction outcome is ${status.disposition}.` : 'The driver reported no transaction after a failed savepoint command.'
+              await this.lose(id, { code: 'database/tx-lost', message: reason }, 'shutdown')
+            }
+          } else {
+            if (status.isolation !== undefined) entry.isolation = status.isolation
+            if (status.aborted !== entry.aborted) {
+              entry.aborted = status.aborted
+              this.#emit(entry, 'aborted')
+            }
+          }
+        } catch (statusError) {
+          // Failure to read status is itself unknown transaction state. Even a non-fatal driver error
+          // closes the session: keeping an entry whose outcome cannot be proved would permit a later
+          // untracked COMMIT.
+          await this.lose(id, statusError instanceof DomainError
+            ? { code: statusError.code, message: statusError.message }
+            : { code: 'database/tx-lost', message: errorMessage(statusError) }, 'shutdown')
+        }
+      }
       throw error
     } finally {
       timer.clear()

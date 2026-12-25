@@ -126,7 +126,7 @@ export function columnBounds(row: OracleRow): Pick<ColumnMetadata, 'precision' |
   const charLength = countOf(rowValue(row, 'CHAR_LENGTH'))
   if (type === 'NUMBER' || type === 'FLOAT') {
     if (precision === undefined || precision === 0) return {}
-    return { precision, ...(type === 'NUMBER' && scale !== undefined && scale >= 0 ? { scale } : {}) }
+    return { precision, ...(type === 'NUMBER' && scale !== undefined ? { scale } : {}) }
   }
   if (/^(?:VARCHAR2|NVARCHAR2|CHAR|NCHAR)$/.test(type)) return charLength === undefined ? (length === undefined ? {} : { length }) : { length: charLength }
   if (type === 'RAW') return length === undefined ? {} : { length }
@@ -238,7 +238,7 @@ export function foldChecks(rows: readonly OracleRow[]): CheckConstraintInfo[] {
   const checks: CheckConstraintInfo[] = []
   for (const row of rows) {
     const expression = textOf(rowValue(row, 'SEARCH_CONDITION_VC')) ?? textOf(rowValue(row, 'SEARCH_CONDITION'))
-    if (expression === undefined || /^"?(?:[^"]|"")+"?\s+IS\s+NOT\s+NULL$/i.test(expression)) continue
+    if (expression === undefined || /^(?:"(?:""|[^"])+"|[A-Za-z_][\w$#]*)\s+IS\s+NOT\s+NULL$/i.test(expression.trim())) continue
     checks.push({ name: String(rowValue(row, 'CONSTRAINT_NAME')), expression })
   }
   return checks
@@ -269,7 +269,9 @@ export function foldPartition(table: OracleRow | undefined, keys: readonly Oracl
 async function objectType(ctx: OracleQueryContext, owner: string, name: string, signal?: AbortSignal): Promise<string | undefined> {
   const rows = await ctx.query(
     'SELECT object_type FROM all_objects WHERE owner = :1 AND object_name = :2 '
-    + "ORDER BY CASE object_type WHEN 'TABLE' THEN 0 WHEN 'VIEW' THEN 1 WHEN 'MATERIALIZED VIEW' THEN 2 "
+    // Oracle stores a materialized view as both TABLE and MATERIALIZED VIEW in ALL_OBJECTS. The
+    // more specific type must win for describe()/ddl(), or an MV is reported (and dumped) as a table.
+    + "ORDER BY CASE object_type WHEN 'MATERIALIZED VIEW' THEN 0 WHEN 'TABLE' THEN 1 WHEN 'VIEW' THEN 2 "
     + "WHEN 'SEQUENCE' THEN 3 WHEN 'TYPE' THEN 4 WHEN 'TRIGGER' THEN 5 WHEN 'FUNCTION' THEN 6 WHEN 'PROCEDURE' THEN 7 WHEN 'PACKAGE' THEN 8 WHEN 'PACKAGE BODY' THEN 9 ELSE 9 END",
     [owner, name], signal,
   )
@@ -437,7 +439,7 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
       const constraintRows = await ctx.query("SELECT constraint_name, constraint_type FROM all_constraints WHERE owner = :1 AND table_name = :2", [targetOwner, targetName], signal)
       for (const row of constraintRows) {
         const name = textOf(rowValue(row, 'CONSTRAINT_NAME'))
-        if (name !== undefined) rememberConstraintTable(name, targetName)
+        if (name !== undefined) rememberConstraintTable(name, targetName, targetOwner)
       }
       const indexSql = (withDescend: boolean): string => 'SELECT i.index_name, i.uniqueness, i.index_type, ic.column_name, ic.column_position'
         + (withDescend ? ', ic.descend' : '')
@@ -589,8 +591,18 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
       const kindCase = "CASE o.object_type WHEN 'TABLE' THEN 'table' WHEN 'VIEW' THEN 'view' WHEN 'MATERIALIZED VIEW' THEN 'materialized-view' "
         + "WHEN 'SEQUENCE' THEN 'sequence' WHEN 'TRIGGER' THEN 'trigger' WHEN 'TYPE' THEN 'type' WHEN 'SYNONYM' THEN 'synonym' "
         + "WHEN 'PROCEDURE' THEN 'procedure' WHEN 'PACKAGE' THEN 'package' WHEN 'PACKAGE BODY' THEN 'package-body' WHEN 'FUNCTION' THEN 'function' ELSE 'other' END AS kind"
+      const typeOfKind: Readonly<Partial<Record<ObjectKind, string>>> = {
+        table: 'TABLE', view: 'VIEW', 'materialized-view': 'MATERIALIZED VIEW', sequence: 'SEQUENCE', trigger: 'TRIGGER',
+        type: 'TYPE', synonym: 'SYNONYM', procedure: 'PROCEDURE', function: 'FUNCTION', package: 'PACKAGE', 'package-body': 'PACKAGE BODY',
+      }
+      const requestedTypes = options.kinds === undefined ? undefined
+        : [...new Set(options.kinds.flatMap((kind) => typeOfKind[kind] === undefined ? [] : [typeOfKind[kind]!]))]
+      if (requestedTypes !== undefined && requestedTypes.length === 0) return []
+      // The limit must be applied after the kind filter. Filtering only in JavaScript after ROWNUM
+      // let a page of matching tables starve every requested sequence/trigger beyond that page.
+      const kindCondition = requestedTypes === undefined ? '' : `AND o.object_type IN (${requestedTypes.map((type) => `'${type}'`).join(', ')}) `
       const from = `FROM all_objects o WHERE o.object_type IN ${SEARCHABLE_TYPES} `
-        + "AND UPPER(o.object_name) LIKE UPPER(:1) ESCAPE '\\' "
+        + `AND UPPER(o.object_name) LIKE UPPER(:1) ESCAPE '\\' ${kindCondition}`
       let filter: string
       let binds: unknown[]
       let useFallback = false
@@ -612,7 +624,7 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
         rows = await ctx.query(sql, binds, signal)
       } catch (error) {
         if (useFallback || !isUnknownIdentifierError(error)) throw error
-        const fallbackFilter = `AND o.owner NOT IN (${OB_MAINTAINED_SCHEMAS.map((name) => `'${name}'`).join(', ')}) `
+        const fallbackFilter = `AND o.owner NOT IN (${OB_MAINTAINED_SCHEMAS.map((name) => `'${name}'`).join(', ')}) ${kindCondition}`
         const fallbackSql = `SELECT schema_name, name, kind FROM (SELECT o.owner AS schema_name, o.object_name AS name, ${kindCase} ${from}${fallbackFilter}ORDER BY o.object_name, o.owner) WHERE ROWNUM <= :2`
         rows = await ctx.query(fallbackSql, [pattern, cap], signal)
       }

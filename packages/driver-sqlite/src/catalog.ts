@@ -14,7 +14,7 @@ import type { EncodedParam, RunnerColumn } from './protocol.ts'
 import { declaredTypeBounds, logicalTypeForNativeType } from './values.ts'
 import { objectNotFoundError } from './errors.ts'
 import { quoteIdentifier } from './dialect.ts'
-import { primaryKeyIsDescending, tableCheckConstraints, triggerHeader } from './ddl.ts'
+import { indexKeyTerms, primaryKeyIsDescending, tableCheckConstraints, triggerHeader } from './ddl.ts'
 
 export interface CatalogQuery {
   readonly columns: readonly RunnerColumn[]
@@ -168,8 +168,9 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
       // process, so every statement costs a full round trip.
       const infoRows = recordsOf(await deps.query(
         'SELECT il.seq AS index_seq, il.name AS index_name, il."unique" AS is_unique, il.origin AS origin, il.partial AS partial, '
-        + 'ii.seqno AS seqno, ii.name AS column_name '
-        + 'FROM pragma_index_list(?, ?) AS il JOIN pragma_index_info(il.name, ?) AS ii ORDER BY il.seq, ii.seqno',
+        + 'ii.seqno AS seqno, ii.name AS column_name, ii."desc" AS is_desc, ii.key AS is_key, '
+        + `(SELECT sql FROM ${master(schema)} WHERE type = 'index' AND name = il.name) AS index_sql `
+        + 'FROM pragma_index_list(?, ?) AS il JOIN pragma_index_xinfo(il.name, ?) AS ii ORDER BY il.seq, ii.seqno',
         [ref.name, schema, schema], signal,
       ))
       for (const [indexName, parts] of groupRows(infoRows, (row) => text(row.index_name))) {
@@ -177,11 +178,17 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
         const origin = text(entry.origin)
         const unique = integer(entry.is_unique) === 1
         const indexKind: IndexInfo['kind'] = origin === 'pk' ? 'primary' : unique ? 'unique' : 'nonUnique'
-        // `pragma_index_info` lists key columns by `seqno` (0-based); an expression column reports no
-        // name and is not a plain column reference. SQLite's index info declares no sort direction here.
-        const indexColumns: IndexColumn[] = parts.flatMap((row, index) => {
-          const name = text(row.column_name)
-          return name.length === 0 ? [] : [{ name, position: integer(row.seqno, index) + 1 }]
+        // xinfo includes auxiliary rowid columns (key=0); only key=1 entries are index columns.
+        // Expression keys report name=NULL, so recover their text from CREATE INDEX to keep every
+        // position present; DESC comes from xinfo rather than guessing from the name.
+        const terms = indexKeyTerms(text(entry.index_sql))
+        const indexColumns: IndexColumn[] = parts.filter((row) => integer(row.is_key) === 1).map((row) => {
+          const seqno = integer(row.seqno)
+          const name = text(row.column_name) || terms[seqno] || `(expression ${seqno + 1})`
+          return {
+            name, position: seqno + 1,
+            ...(integer(row.is_desc) === 1 ? { direction: 'desc' as const } : {}),
+          }
         })
         indexes.push({
           name: indexName, kind: indexKind, columns: indexColumns, method: 'BTREE',
@@ -272,9 +279,23 @@ export function createCatalogFacet(deps: CatalogDeps): SqliteCatalogFacet {
       const capped = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 10000) : 0
       if (capped === 0) return []
       const pattern = `%${escapeLike(searchText)}%`
+      // Filter kinds in SQL before LIMIT: filtering afterwards can return fewer than `limit` (or
+      // nothing) even though later matching objects of a requested kind exist.
+      let allowedTypes: string[] | undefined
+      if (options.kinds !== undefined) {
+        const types = new Set<string>()
+        for (const kind of options.kinds) {
+          if (kind === 'table') { types.add('table'); types.add('virtual') }
+          else if (kind === 'view' || kind === 'trigger' || kind === 'sequence') types.add(kind)
+        }
+        allowedTypes = [...types]
+        if (allowedTypes.length === 0) return []
+      }
+      const kindClause = allowedTypes === undefined ? '' : ` AND type IN (${allowedTypes.map(() => '?').join(', ')})`
+      const params: Parameters<typeof deps.query>[1] = [schema, pattern, ...(allowedTypes ?? []), capped]
       const result = await deps.query(
-        `SELECT name, type, tbl_name FROM (${listSql(schema)}) WHERE name LIKE ? ESCAPE '\\' ORDER BY name LIMIT ?`,
-        [schema, pattern, capped], signal,
+        `SELECT name, type, tbl_name FROM (${listSql(schema)}) WHERE name LIKE ? ESCAPE '\\'${kindClause} ORDER BY name LIMIT ?`,
+        params, signal,
       )
       return filterKinds(toObjects(schema, result), options)
     },

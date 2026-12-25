@@ -3,15 +3,16 @@ import assert from 'node:assert/strict'
 import { validateManifest, type ContinueRequest, type DriverContribution, type EditBuildRequest, type StatementOutcome } from '@dsh-data-center/driver-sdk/runtime'
 import { checkErrorSamples, checkLexicalSamples, runContractSuite } from '@dsh-data-center/driver-sdk/contract'
 import { cellValueSchema, driverId, productId, scan, type CellValue, type ColumnMetadata, type ObjectDescription, type ProductManifest, type ResultSet } from '@dsh-data-center/driver-sdk/wire'
+import { splitSqlBoundaries } from '@dsh-data-center/driver-sdk/sql'
 import { oracleManifest } from '../../packages/driver-oracle/src/manifest.ts'
 import { apply, contribution, inject, name } from '../../packages/driver-oracle/src/index.ts'
 import { createOracleRuntime } from '../../packages/driver-oracle/src/runtime.ts'
 import { applyCurrentSchema } from '../../packages/driver-oracle/src/runtime.ts'
 import { classifyOracleError, constraintTable, fault, isDriverError, isUnknownIdentifierError, isUnknownStatementError, kindForOracleNumber, rememberConstraintTable } from '../../packages/driver-oracle/src/errors.ts'
 import { oracleComparable, oracleDialect, oracleEditFacet, oracleIntervalSqlLiteral, oracleTimestampLiteral } from '../../packages/driver-oracle/src/dialect.ts'
-import { intervalText, oracleIntervalLiteral, oracleValueCodec, logicalTypeForNativeType, temporalFromDate } from '../../packages/driver-oracle/src/values.ts'
+import { columnMetadataFromOracleMeta, intervalText, oracleIntervalLiteral, oracleValueCodec, logicalTypeForNativeType, temporalFromDate } from '../../packages/driver-oracle/src/values.ts'
 import { OracleSession, isolationOfSetTransaction, type OracleSessionEnvironment } from '../../packages/driver-oracle/src/session.ts'
-import { compileTargetOf, compileDiagnostics, compileErrorsSql } from '../../packages/driver-oracle/src/compile.ts'
+import { compileTargetOf, compileDiagnostics, compileErrorsSql, wireSqlOf } from '../../packages/driver-oracle/src/compile.ts'
 import { currentSchemaStatement, upperCasedSchema } from '../../packages/driver-oracle/src/schema.ts'
 import {
   createSessionsFacet, foldChecks, foldForeignKeys, foldIndexes, foldPartition, foldSignatures, foldTriggers, kindOfObjectType,
@@ -45,7 +46,7 @@ test('manifest: first-party Oracle DriverPack with both products', () => {
     })
     assert.deepEqual(product.features['session.kill'], { available: true, limits: { modes: ['terminate'] } })
     assert.deepEqual(product.features['catalog.routines'], { available: true, limits: { kinds: ['procedure', 'function', 'package', 'package-body'] } })
-    assert.deepEqual(product.features['data.edit'], { available: true, limits: { rowidAliases: ['ROWID'] } })
+    assert.deepEqual(product.features['data.edit'], { available: true, limits: { rowidAliases: ['ROWID'], batchInsert: true } })
     assert.equal(product.features['catalog.browse']?.available, true)
     assert.equal(product.features['planner.analyze']?.available, true)
     // Features without a declared `limits` are unlimited.
@@ -55,7 +56,7 @@ test('manifest: first-party Oracle DriverPack with both products', () => {
     assert.deepEqual(product.namespaces, [{ key: 'schema', label: { zh: '模式', en: '模式' } }])
     assert.deepEqual(product.secretSlots.map((slot) => [slot.key, slot.required]), [['password', false]])
     const fields = Object.fromEntries(product.fields.map((field) => [field.key, field]))
-    assert.deepEqual(Object.keys(fields), ['host', 'port', 'user', 'service', 'tls'])
+    assert.deepEqual(Object.keys(fields), ['host', 'port', 'user', 'service', 'schema', 'tls'])
     assert.equal(fields.host?.required, true)
     assert.equal(fields.host?.default, 'localhost')
     assert.equal(fields.port?.min, 1)
@@ -63,6 +64,8 @@ test('manifest: first-party Oracle DriverPack with both products', () => {
     assert.equal(fields.port?.default, 1521)
     assert.equal(fields.user?.required, true)
     assert.equal(fields.service?.required, true)
+    assert.equal(fields.schema?.role, 'database')
+    assert.equal(fields.schema?.required, false)
     assert.equal(fields.tls?.default, 'prefer')
     assert.deepEqual(fields.tls?.options?.map((option) => option.value), ['disabled', 'prefer', 'require'])
     const a = product.authoring
@@ -303,14 +306,20 @@ test('dialect: identifiers, placeholders, typed timestamp / interval literals an
   assert.equal(oracleDialect.quoteIdentifier('Mixed"Name'), '"Mixed""Name"')
   assert.equal(oracleDialect.qualify({ namespace: ['APP'], name: 'ITEMS' }), '"APP"."ITEMS"')
   assert.equal(oracleDialect.qualify({ namespace: [], name: 'DUAL' }), '"DUAL"')
-  assert.equal(oracleDialect.placeholder(0), ':1')
-  assert.equal(oracleDialect.placeholder(4), ':5')
+  assert.equal(oracleDialect.placeholder(1), ':1')
+  assert.equal(oracleDialect.placeholder(5), ':5')
+  assert.throws(() => oracleDialect.placeholder(0), (error: unknown) => isDriverError(error) && error.driverCode === 'DC-BIND-INDEX')
   assert.equal(oracleDialect.literal(text("O'Reilly")), "'O''Reilly'")
   assert.equal(oracleDialect.literal(text("back\\slash")), "'back\\slash'")
   assert.equal(oracleDialect.literal({ kind: 'null' }), 'NULL')
   assert.equal(oracleDialect.literal({ kind: 'bool', value: true }), '1')
   assert.equal(oracleDialect.literal({ kind: 'number', value: 12.5 }), '12.5')
-  assert.equal(oracleDialect.literal({ kind: 'float-special', value: 'NaN' }), 'NaN')
+  assert.equal(oracleDialect.literal({ kind: 'float-special', value: 'NaN' }), 'BINARY_DOUBLE_NAN')
+  assert.equal(oracleDialect.literal({ kind: 'float-special', value: 'Infinity' }), 'BINARY_DOUBLE_INFINITY')
+  assert.equal(oracleDialect.literal({ kind: 'float-special', value: '-Infinity' }), '-BINARY_DOUBLE_INFINITY')
+  const floatColumn = { name: 'F', ordinal: 0, nativeType: 'BINARY_FLOAT', logicalType: 'number' as const, nullable: true, editable: true, generated: false, identity: false }
+  assert.equal(oracleDialect.literal({ kind: 'float-special', value: 'NaN' }, floatColumn), 'BINARY_FLOAT_NAN')
+  assert.equal(oracleDialect.literal({ kind: 'float-special', value: '-Infinity' }, floatColumn), '-BINARY_FLOAT_INFINITY')
   assert.equal(oracleDialect.literal(dec('-12345678901234567890.5')), '-12345678901234567890.5')
   assert.equal(oracleDialect.literal({ kind: 'bytes', base64: 'AQID', length: 3 }), "HEXTORAW('010203')")
   assert.equal(oracleDialect.literal({ kind: 'bytes', base64: 'AQID', length: 3, truncated: true }), undefined, 'a cut value has no faithful literal')
@@ -611,7 +620,7 @@ test('session: LOB locators of a cursor page are read once, when the page arrive
   assert.deepEqual(next.rows, [[dec('2'), { kind: 'text', value: '0123', truncated: true }]], 'the pending row 2 (already materialized) plus nothing more')
   assert.deepEqual(lobs.map((lob) => lob.pieces), [[[1, 4]], [[1, 4]], [[1, 4]]], 'the pending row was not read twice')
   const last = await session.continuation.fetch({ maxRows: 1, fetchSize: 1, signal: signal() })
-  assert.deepEqual(last, { rows: [[dec('3'), { kind: 'text', value: 'ABCD', truncated: true }]], hasMore: false })
+  assert.deepEqual(last, { rows: [[dec('3'), { kind: 'text', value: 'ABCD', truncated: true }]], hasMore: false, warnings: [] })
   await session.close()
 })
 
@@ -635,13 +644,34 @@ test('session: continuable result uses a real resultSet cursor with one pending 
   assert.equal(next.hasMore, true)
   assert.deepEqual(rs.calls, [3, 2])
   const last = await session.continuation.fetch({ maxRows: 2, fetchSize: 2, signal: signal() })
-  assert.deepEqual(last, { rows: [[dec('5')]], hasMore: false })
+  assert.deepEqual(last, { rows: [[dec('5')]], hasMore: false, warnings: [] })
   assert.equal(rs.closed, true)
   assert.equal(rs.closeCalls, 1)
   await session.continuation.close()
   await session.continuation.close()
   assert.equal(rs.closeCalls, 1)
   await assert.rejects(session.continuation.fetch({ maxRows: 2, fetchSize: 2, signal: signal() }), /cursor is closed/)
+  await session.close()
+})
+
+test('session: maxBytes caps the first Oracle cursor page and every continuation without losing rows', async () => {
+  const conn = new FakeConnection()
+  const rs = new FakeResultSet([['1'], ['2'], ['3'], ['4'], ['5']])
+  conn.handler = () => ({ metaData: [{ name: 'ID', dbTypeName: 'NUMBER', nullable: false }], resultSet: rs })
+  const session = new OracleSession(conn, baseEnv)
+  const first = rowsOf(await session.execute(request({ sql: 'SELECT id FROM t', maxRows: 5, continuable: true, maxBytes: 50 })))
+  assert.equal(first.rows.length, 1)
+  assert.equal(first.hasMore, true)
+  const values = [...first.rows.map((row) => row[0])]
+  let more: boolean = first.hasMore
+  while (more) {
+    const page = await session.continuation.fetch({ maxRows: 5, fetchSize: 5, maxBytes: 50, signal: signal() })
+    assert.ok(page.rows.length <= 1)
+    values.push(...page.rows.map((row) => row[0]))
+    more = page.hasMore
+  }
+  assert.deepEqual(values, ['1', '2', '3', '4', '5'].map(dec))
+  assert.equal(rs.closed, true)
   await session.close()
 })
 
@@ -724,18 +754,18 @@ test('session: managed transactions report status and isolation, take Oracle iso
   }
   const session = new OracleSession(conn, baseEnv)
   assert.equal('inTransaction' in session.transaction, false, 'the v3 transaction facet reports status(), not inTransaction()')
-  assert.deepEqual(await session.transaction.status(), { open: false, aborted: false })
+  assert.deepEqual(await session.transaction.status(), { state: 'none' })
   assert.equal(typeof session.transaction.savepoint, 'function')
   await session.transaction.begin(signal())
-  assert.deepEqual(await session.transaction.status(), { open: true, aborted: false })
+  assert.deepEqual(await session.transaction.status(), { state: 'open', aborted: false })
   assert.equal(conn.calls[0]?.sql, 'SET TRANSACTION READ WRITE')
   assert.equal(conn.calls[0]?.options?.autoCommit, false)
   await session.execute(request({ sql: 'INSERT INTO t VALUES (1)' }))
-  assert.equal((await session.transaction.status()).open, true)
+  assert.equal((await session.transaction.status()).state, 'open')
   assert.equal(conn.calls[1]?.options?.autoCommit, false)
   await session.execute(request({ sql: 'CREATE TABLE x (id NUMBER)' }))
   // DDL commits before and after itself: the transaction is closed, the managed mode stays armed.
-  assert.deepEqual(await session.transaction.status(), { open: false, aborted: false })
+  assert.deepEqual(await session.transaction.status(), { state: 'ended', disposition: 'implicit-commit' })
   await session.transaction.begin(signal())
   await assert.rejects(session.transaction.begin(signal()), (error: unknown) => isDriverError(error) && error.driverCode === 'DC-TX-ACTIVE')
   // Savepoints: `SAVEPOINT "x"` / `ROLLBACK TO SAVEPOINT "x"`, quoted, validated like the Host's rule.
@@ -744,43 +774,43 @@ test('session: managed transactions report status and isolation, take Oracle iso
   assert.equal(conn.calls[conn.calls.length - 1]?.sql, 'SAVEPOINT "sp1"')
   await session.transaction.rollbackTo!('sp1', signal())
   assert.equal(conn.calls[conn.calls.length - 1]?.sql, 'ROLLBACK TO SAVEPOINT "sp1"')
-  assert.equal((await session.transaction.status()).open, true)
+  assert.equal((await session.transaction.status()).state, 'open')
   await session.transaction.rollback(signal())
-  assert.equal((await session.transaction.status()).open, false)
+  assert.deepEqual(await session.transaction.status(), { state: 'ended', disposition: 'rolled-back' })
   assert.equal(conn.rolls, 1)
   await session.transaction.begin(signal())
   assert.deepEqual(await session.transaction.commit(signal()), { commandTag: 'COMMIT' })
-  assert.equal((await session.transaction.status()).open, false)
+  assert.deepEqual(await session.transaction.status(), { state: 'ended', disposition: 'committed' })
   assert.equal(conn.commits, 1)
   await session.execute(request({ sql: 'UPDATE t SET a = 2' }))
   assert.equal(conn.calls[conn.calls.length - 1]?.options?.autoCommit, true)
-  assert.equal((await session.transaction.status()).open, false)
+  assert.notEqual((await session.transaction.status()).state, 'open')
 
   // The two isolation levels Oracle has are spelled as SET TRANSACTION ISOLATION LEVEL, which is
   // itself the transaction's first statement; the three it lacks are refused as unsupported.
   await session.transaction.begin(signal(), { isolation: 'serializable' })
   assert.equal(conn.calls[conn.calls.length - 1]?.sql, 'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE')
-  assert.deepEqual(await session.transaction.status(), { open: true, aborted: false, isolation: 'serializable' })
+  assert.deepEqual(await session.transaction.status(), { state: 'open', aborted: false, isolation: 'serializable' })
   await session.transaction.rollback(signal())
-  assert.deepEqual(await session.transaction.status(), { open: false, aborted: false }, 'the isolation leaves with the transaction')
+  assert.deepEqual(await session.transaction.status(), { state: 'ended', disposition: 'rolled-back' }, 'the isolation leaves with the transaction')
   await session.transaction.begin(signal(), { isolation: 'read-committed' })
-  assert.deepEqual(await session.transaction.status(), { open: true, aborted: false, isolation: 'read-committed' })
+  assert.deepEqual(await session.transaction.status(), { state: 'open', aborted: false, isolation: 'read-committed' })
   await session.transaction.rollback(signal())
   for (const isolation of ['read-uncommitted', 'repeatable-read', 'snapshot'] as const) {
     await assert.rejects(session.transaction.begin(signal(), { isolation }),
       (error: unknown) => isDriverError(error) && error.kind === 'unsupported' && error.featureId === 'transaction.managed' && error.driverCode === 'DC-ISOLATION-UNSUPPORTED', isolation)
-    assert.deepEqual(await session.transaction.status(), { open: false, aborted: false }, `${isolation}: a refused begin leaves no managed transaction`)
+    assert.deepEqual(await session.transaction.status(), { state: 'ended', disposition: 'rolled-back' }, `${isolation}: a refused begin leaves the session as the last real rollback`)
   }
   // The `readOnly` option of begin is honoured on a read-write connection.
   await session.transaction.begin(signal(), { readOnly: true })
   assert.equal(conn.calls[conn.calls.length - 1]?.sql, 'SET TRANSACTION READ ONLY')
-  assert.deepEqual(await session.transaction.status(), { open: true, aborted: false, isolation: 'serializable' }, 'a read-only transaction is serializable by definition')
+  assert.deepEqual(await session.transaction.status(), { state: 'open', aborted: false, isolation: 'serializable' }, 'a read-only transaction is serializable by definition')
   await session.transaction.rollback(signal())
   // A hand-written SET TRANSACTION drives the same mirror.
   await session.execute(request({ sql: 'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE' }))
-  assert.deepEqual(await session.transaction.status(), { open: true, aborted: false, isolation: 'serializable' })
+  assert.deepEqual(await session.transaction.status(), { state: 'open', aborted: false, isolation: 'serializable' })
   await session.execute(request({ sql: 'ROLLBACK' }))
-  assert.deepEqual(await session.transaction.status(), { open: false, aborted: false })
+  assert.deepEqual(await session.transaction.status(), { state: 'ended', disposition: 'rolled-back' })
   assert.equal(isolationOfSetTransaction('SET TRANSACTION READ WRITE'), undefined)
   await session.close()
 
@@ -795,7 +825,7 @@ test('session: managed transactions report status and isolation, take Oracle iso
   await roSession.transaction.begin(signal(), { isolation: 'serializable' })
   assert.equal(roConn.calls[roConn.calls.length - 1]?.sql, 'SET TRANSACTION READ ONLY')
   await roSession.transaction.commit(signal())
-  assert.equal((await roSession.transaction.status()).open, false)
+  assert.deepEqual(await roSession.transaction.status(), { state: 'ended', disposition: 'committed' })
   await roSession.close()
 })
 
@@ -808,9 +838,9 @@ test('session: the server flag is the truth — a transaction the server rolled 
   }
   const session = new OracleSession(conn, baseEnv)
   await session.transaction.begin(signal())
-  assert.equal((await session.transaction.status()).open, true)
+  assert.equal((await session.transaction.status()).state, 'open')
   await assert.rejects(session.transaction.rollbackTo!('never_was', signal()), (error: unknown) => classifyOracleError(error).kind === 'data')
-  assert.deepEqual(await session.transaction.status(), { open: false, aborted: false }, 'Oracle rolled the transaction back: not aborted, closed')
+  assert.deepEqual(await session.transaction.status(), { state: 'ended', disposition: 'error-rollback' }, 'a failed savepoint rollback that closes the transaction is an error rollback')
   await session.close()
 })
 
@@ -823,12 +853,12 @@ test('session: OceanBase begin falls back when SET TRANSACTION (with or without 
   const session = new OracleSession(conn, { ...baseEnv, profile: ORACLE_PROFILES['oceanbase-oracle'] })
   await session.transaction.begin(signal())
   assert.equal(conn.calls[1]?.sql, 'SELECT 1 FROM DUAL')
-  assert.deepEqual(await session.transaction.status(), { open: true, aborted: false })
+  assert.deepEqual(await session.transaction.status(), { state: 'open', aborted: false })
   await session.transaction.rollback(signal())
   await session.transaction.begin(signal(), { isolation: 'serializable' })
   assert.equal(conn.calls[2]?.sql, 'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE')
   assert.equal(conn.calls[3]?.sql, 'SELECT 1 FROM DUAL')
-  assert.equal((await session.transaction.status()).open, true)
+  assert.equal((await session.transaction.status()).state, 'open')
   await session.transaction.rollback(signal())
   await session.close()
 })
@@ -1019,7 +1049,7 @@ test('catalog: describe folds all_tab_cols (identity, virtual, hidden), comments
   assert.equal(description.comment, 'people table')
   assert.ok(conn.calls.some((call) => call.sql.includes('all_tab_cols c')), 'ALL_TAB_COLS knows virtual / identity / hidden columns')
   assert.ok(!conn.calls.some((call) => call.sql.includes('FROM all_tab_columns')), 'the basic view is only the fallback')
-  assert.equal(constraintTable('S5_FK'), 'PEOPLE', 'constraint names are remembered for the error classifier')
+  assert.equal(constraintTable('S5_FK', 'APP'), 'PEOPLE', 'constraint names are remembered for the error classifier')
   await session.close()
 })
 
@@ -1490,16 +1520,49 @@ const PLAN_OWNERS_SQL = 'SELECT DISTINCT object_owner, object_name FROM plan_tab
 const PROBE_STATEMENT = `SELECT /*+ GATHER_PLAN_STATISTICS */ * FROM (SELECT 1 AS ok FROM dual\n) FETCH FIRST ${ACTUAL_PLAN_ROW_CAP} ROWS ONLY`
 const CURSOR = { SQL_ID: 'abcdefgh1', CHILD_NUMBER: 0 }
 
+interface OracleContractWorld {
+  nextSid: number
+  readonly serials: Map<number, number>
+  readonly running: Map<number, (error: unknown) => void>
+  readonly sessionIds: WeakMap<object, number>
+}
+
 /** A FakeConnection answering everything the contract suite asks for one product. */
-function contractConnection(version: string): FakeConnection {
+function contractConnection(version: string, world?: OracleContractWorld, sid = 42): FakeConnection {
   const conn = new FakeConnection()
-  conn.handler = (sql, binds) => {
+  const serial = sid * 10 + 9
+  world?.serials.set(sid, serial)
+  conn.handler = (sql, binds, options) => {
+    if (sql === 'SELECT slow FROM dual') {
+      return new Promise<OraResult>((_, reject) => {
+        const fail = (error: unknown): void => { world?.running.delete(sid); reject(error) }
+        conn.onBreak = () => fail(oraError(1013, 'ORA-01013: user requested cancel of current operation'))
+        world?.running.set(sid, fail)
+      })
+    }
+    if (world !== undefined && sql.startsWith('ALTER SYSTEM KILL SESSION')) {
+      const target = /^ALTER SYSTEM KILL SESSION '(\d+),(\d+)' IMMEDIATE$/.exec(sql)
+      const fail = target === null ? undefined : world.running.get(Number(target[1]))
+      if (target !== null) world.running.delete(Number(target[1]))
+      fail?.(oraError(3113, 'ORA-03113: end-of-file on communication channel'))
+      return {}
+    }
+    if (world !== undefined && sql.includes('v$session s') && !sql.includes('prev_sql_id')) {
+      return { rows: [...world.serials].map(([id, serialNumber]) => ({
+        SID: id, SERIAL: serialNumber, USERNAME: 'SCOTT', MACHINE: 'ws', PROGRAM: 'contract', SCHEMANAME: 'APP',
+        STATUS: world.running.has(id) ? 'ACTIVE' : 'INACTIVE', LAST_CALL_ET: 1, SQL_ID: null,
+        EVENT: null, WAIT_CLASS: null, BLOCKING_SESSION: null, FINAL_BLOCKING_SESSION: null,
+        IS_SELF: id === sid ? 'Y' : 'N',
+      })) }
+    }
     if (sql.includes('product_component_version') || sql.includes('ob_version')) return { rows: [{ V: version }] }
     if (sql === 'SELECT object_type FROM all_objects WHERE owner = :1 AND object_name = :2') return { rows: [{ OBJECT_TYPE: 'PROCEDURE' }, { OBJECT_TYPE: 'PACKAGE' }, { OBJECT_TYPE: 'PACKAGE BODY' }] }
     if (sql.includes('object_type FROM all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
     if (sql.includes('dbms_metadata.get_ddl')) return { rows: [{ DDL: 'CREATE TABLE "APP"."ITEMS" ("ID" NUMBER(10) NOT NULL ENABLE)' }] }
     if (sql.startsWith('SET TRANSACTION')) { conn.transactionInProgress = true; return {} }
-    if (sql.includes('COMMIT') || sql.includes('ROLLBACK')) { conn.transactionInProgress = false; return {} }
+    // ROLLBACK TO SAVEPOINT keeps the transaction open; only a transaction-wide COMMIT/ROLLBACK ends it.
+    if (sql.startsWith('ROLLBACK TO SAVEPOINT')) { conn.transactionInProgress = true; return {} }
+    if (sql.startsWith('COMMIT') || sql === 'ROLLBACK' || sql === 'ROLLBACK WORK') { conn.transactionInProgress = false; return {} }
     if (sql.includes('all_tab_cols c')) {
       return { rows: [
         { COLUMN_NAME: 'ID', COLUMN_ID: 1, DATA_TYPE: 'NUMBER', DATA_PRECISION: 10, DATA_SCALE: 0, NULLABLE: 'N', VIRTUAL_COLUMN: 'NO', IDENTITY_COLUMN: 'NO', HIDDEN_COLUMN: 'NO' },
@@ -1511,6 +1574,12 @@ function contractConnection(version: string): FakeConnection {
     if (sql.includes('DISPLAY_CURSOR')) return { rows: [{ P: ACTUAL_PLAN_TEXT }] }
     if (sql.includes('DBMS_XPLAN')) return { rows: [{ P: PLAN_TEXT }] }
     if (sql.includes('all_source')) return { rows: [{ TEXT: `-- ${String((binds as readonly unknown[])[2])}` }] }
+    if (sql.includes('FROM all_errors')) return { rows: [{ NAME: 'WARN_UNIT', TYPE: 'PROCEDURE', SEQUENCE: 1, LINE: 1, POSITION: 1, TEXT: 'PLW-05018: contract warning', ATTRIBUTE: 'WARNING' }] }
+    if (sql === 'SELECT id FROM contract_long ORDER BY id') {
+      const metaData = [{ name: 'ID', dbTypeName: 'NUMBER', nullable: false }]
+      const allRows = [['1'], ['2'], ['3'], ['4'], ['5']]
+      return options?.resultSet === true ? { metaData, resultSet: new FakeResultSet(allRows) } : { metaData, rows: allRows }
+    }
     if (sql === 'SELECT 1 / 0 FROM dual') throw oraError(1476, 'ORA-01476: divisor is equal to zero', 8)
     void binds
     return { rows: [] }
@@ -1520,11 +1589,24 @@ function contractConnection(version: string): FakeConnection {
 
 test('driver contract suite: both products honour their manifest, the shared Oracle plan path and the full sample tables', async () => {
   const sessions: OracleSession[] = []
+  const world: OracleContractWorld = { nextSid: 42, serials: new Map(), running: new Map(), sessionIds: new WeakMap() }
+  const waitForRunning = async (session: OracleSession): Promise<void> => {
+    const sid = world.sessionIds.get(session)
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if (sid !== undefined && world.running.has(sid)) return
+      await new Promise<void>((resolve) => setImmediate(resolve))
+    }
+    throw new Error('the blocking Oracle contract statement never reached the fake connection')
+  }
   const report = await runContractSuite(contribution, {
+    strict: true,
     connect: async (product: ProductManifest) => {
       const profile = profileOf(product.id)
       assert.ok(profile)
-      const session = new OracleSession(contractConnection(product.id === 'oracle' ? '19.3.0.0.0' : '4.2.1.0'), { ...baseEnv, profile })
+      const sid = world.nextSid
+      world.nextSid += 1
+      const session = new OracleSession(contractConnection(product.id === 'oracle' ? '19.3.0.0.0' : '4.2.1.0', world, sid), { ...baseEnv, profile, selfSid: sid })
+      world.sessionIds.set(session, sid)
       sessions.push(session)
       return session
     },
@@ -1536,6 +1618,15 @@ test('driver contract suite: both products honour their manifest, the shared Ora
       routineSource: { namespace: ['APP'], name: 'DO_IT' },
       edit: { ...editBase, operation: { kind: 'insert', values: { ID: dec('7'), NAME: text('x') } } },
       failingStatement: 'SELECT 1 / 0 FROM dual',
+      failingStatementAborts: false,
+      warning: { sql: 'CREATE OR REPLACE PROCEDURE WARN_UNIT AS BEGIN NULL; END' },
+      analyze: 'SELECT 1 FROM dual',
+      longRead: 'SELECT id FROM contract_long ORDER BY id',
+      cancel: { sql: 'SELECT slow FROM dual', waitUntilRunning: async (session) => waitForRunning(session as OracleSession) },
+      kill: {
+        sql: 'SELECT slow FROM dual', targetId: (_owner, peer) => world.sessionIds.get(peer)!,
+        waitUntilRunning: async (_owner, peer) => waitForRunning(peer as OracleSession),
+      },
     },
     errorSamples,
     lexicalSamples,
@@ -1549,15 +1640,14 @@ test('driver contract suite: both products honour their manifest, the shared Ora
   assert.equal(oceanbase.find((feature) => feature.id === 'planner.estimated')?.probeState, 'supported')
   assert.equal(oceanbase.find((feature) => feature.id === 'planner.estimated')?.exercised, true)
   assert.equal(oceanbase.find((feature) => feature.id === 'planner.analyze')?.probeState, 'supported')
-  // The contract suite never executes an actual plan itself; the probe already ran the path once.
-  assert.equal(oracle.find((feature) => feature.id === 'planner.analyze')?.exercised, false)
+  assert.equal(oracle.find((feature) => feature.id === 'planner.analyze')?.exercised, true)
   for (const product of report) {
     assert.equal(product.features.length, 13, product.productId)
     for (const feature of product.features) {
       assert.equal(feature.facet, 'present', `${product.productId}/${feature.id}`)
       assert.notEqual(feature.probeState, 'unknown', `${product.productId}/${feature.id}`)
     }
-    for (const id of ['query.execute', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.routines', 'catalog.search', 'planner.estimated', 'session.list', 'data.edit']) {
+    for (const id of ['query.execute', 'query.cancel', 'result.continue', 'transaction.managed', 'catalog.browse', 'catalog.ddl', 'catalog.routines', 'catalog.search', 'planner.estimated', 'planner.analyze', 'session.list', 'session.kill', 'data.edit']) {
       assert.equal(product.features.find((feature) => feature.id === id)?.exercised, true, `${product.productId}/${id}`)
     }
   }
@@ -1587,6 +1677,12 @@ test('planner: both products run the same EXPLAIN PLAN + DBMS_XPLAN path and cle
       assert.deepEqual(conn.calls.find((call) => call.sql.startsWith('DELETE FROM plan_table'))?.binds, [statementId], `${profile.id}: cleanup binds the statement id`)
       // The owner check reads the plan rows (object_owner / object_name) before the display.
       assert.ok(conn.calls.some((call) => call.sql === PLAN_OWNERS_SQL && JSON.stringify(call.binds) === JSON.stringify([statementId])), `${profile.id}: owners of the plan objects`)
+      const noCost = await session.planner!.explain('SELECT 1 FROM dual', { analyze: false, costs: false, signal: signal() })
+      assert.equal(noCost.format, 'text')
+      assert.ok(conn.calls.some((call) => call.sql.includes('DBMS_XPLAN.DISPLAY') && call.sql.includes("'BASIC +ROWS +PREDICATE'")), `${profile.id}: disabling costs removes +COST`)
+      await assert.rejects(() => session.planner!.explain('SELECT 1 FROM dual', { analyze: false, verbose: true, signal: signal() }),
+        (error: unknown) => isDriverError(error) && error.kind === 'unsupported' && error.driverCode === 'DC-PLAN-OPTION-UNSUPPORTED',
+        `${profile.id}: unsupported planner options are refused rather than silently ignored`)
     } finally {
       await session.close()
     }
@@ -1793,4 +1889,256 @@ test('temporal: wall clock for DATE / TIMESTAMP, local offset for TIMESTAMP WITH
   assert.deepEqual(temporalFromDate(instant, 'timestamptz'), { kind: 'temporal', subtype: 'timestamptz', value: expected })
   assert.deepEqual((temporalFromDate(new Date('2024-06-15T00:30:00.500Z'), 'timestamptz') as Extract<CellValue, { kind: 'temporal' }>).value, expected.replace(':00 ', ':00.500 '))
   assert.deepEqual(temporalFromDate(new Date(NaN), 'timestamp').kind, 'opaque')
+})
+
+test('edit facet: buildBatch builds one named-placeholder multi-row INSERT with table-ordered params', async () => {
+  const rows = await oracleEditFacet.buildBatch!([
+    { ...editBase, operation: { kind: 'insert', values: { ID: dec('7'), NAME: text("O'Reilly") } } },
+    { ...editBase, operation: { kind: 'insert', values: { NAME: text('second'), ID: dec('8') } } },
+  ])
+  const statement = rows.statements[0]!
+  assert.equal(statement.sql, 'INSERT INTO "APP"."ITEMS" ("ID", "NAME") VALUES (:1, :2), (:3, :4)')
+  assert.equal(statement.params?.length, 4)
+  assert.deepEqual(statement.params?.map((cell) => cell.kind), ['decimal', 'text', 'decimal', 'text'])
+  assert.equal(statement.preview, "INSERT INTO \"APP\".\"ITEMS\" (\"ID\", \"NAME\") VALUES (7, 'O''Reilly'), (8, 'second')")
+  assert.match(statement.summary, /2 rows, 2 columns/)
+})
+
+test('wire SQL: named END labels from the Host splitter receive the PL/SQL DDL terminator', () => {
+  const authoring = oracleManifest.products[0]!.authoring
+  for (const source of [
+    'CREATE OR REPLACE PROCEDURE p AS BEGIN NULL; END p;',
+    'CREATE OR REPLACE PACKAGE BODY pkg AS PROCEDURE p IS BEGIN NULL; END; END pkg;',
+    'CREATE OR REPLACE TRIGGER trg BEFORE INSERT ON t BEGIN NULL; END trg;',
+    'CREATE OR REPLACE PROCEDURE "P" AS BEGIN NULL; END "P";',
+  ]) {
+    const [slice] = splitSqlBoundaries(source, authoring)
+    assert.ok(slice)
+    assert.equal(wireSqlOf(slice.sql, false), `${slice.sql}\n;`, slice.sql.slice(-40))
+  }
+  assert.match(wireSqlOf('CREATE OR REPLACE PROCEDURE p AS BEGIN NULL; END p -- final note', false), /\n;$/)
+  assert.equal(wireSqlOf('CREATE OR REPLACE PROCEDURE p AS BEGIN NULL; END p;', false), 'CREATE OR REPLACE PROCEDURE p AS BEGIN NULL; END p;', 'an already present terminator is not doubled')
+  assert.equal(wireSqlOf('ALTER PROCEDURE p COMPILE', false), 'ALTER PROCEDURE p COMPILE', 'ALTER … COMPILE does not need a PL/SQL terminator')
+  assert.equal(wireSqlOf('CREATE OR REPLACE VIEW v AS SELECT x AS end FROM t', false), 'CREATE OR REPLACE VIEW v AS SELECT x AS end FROM t')
+  assert.deepEqual(compileTargetOf('CREATE OR REPLACE PROCEDURE "Mixed"."P" IS BEGIN NULL; END;'), { owner: 'Mixed', name: 'P', types: ['PROCEDURE'] })
+})
+
+test('errors: a rewritten NJS code wins over its retained ORA errorNum and marks the session broken', async () => {
+  const transformed = Object.assign(new Error('NJS-500: connection to Oracle Database was closed or broken\nORA-00028: your session has been killed'), { code: 'NJS-500', errorNum: 28 })
+  assert.equal(classifyOracleError(transformed).kind, 'disconnect')
+  assert.equal(classifyOracleError(transformed).driverCode, 'NJS-500')
+  const internal = Object.assign(new Error('NJS-500: connection was closed\nORA-00600: internal error'), { code: 'NJS-500', errorNum: 600 })
+  assert.equal(classifyOracleError(internal).kind, 'disconnect')
+  const thick = njsError('NJS-045', 'NJS-045: cannot load a node-oracledb Thick mode binary for Node.js. Please try using Thin mode.')
+  assert.equal(classifyOracleError(thick).kind, 'unsupported')
+  assert.equal(classifyOracleError(thick).retryable, false)
+
+  const conn = new FakeConnection()
+  conn.handler = (sql) => { if (sql === 'SELECT broken') throw transformed; return { rowsAffected: 0 } }
+  const session = new OracleSession(conn, baseEnv)
+  await assert.rejects(session.execute(request({ sql: 'SELECT broken' })), (error: unknown) => classifyOracleError(error).kind === 'disconnect')
+  await assert.rejects(session.execute(request({ sql: 'SELECT 1 FROM dual' })), (error: unknown) => isDriverError(error) && error.driverCode === 'DC-SESSION-BROKEN')
+  await session.close()
+})
+
+test('values: NUMBER fractional/negative scale, exact nanosecond intervals and Oracle float literal constants', () => {
+  const fractional = columnMetadataFromOracleMeta({ name: 'N45', dbTypeName: 'NUMBER', precision: 4, scale: 5 }, 0)
+  assert.deepEqual([fractional.nativeType, fractional.precision, fractional.scale], ['NUMBER(4,5)', 4, 5])
+  assert.equal((oracleValueCodec.decode('0.00001', fractional) as { scale?: number }).scale, 5)
+  const negative = columnMetadataFromOracleMeta({ name: 'NEG', dbTypeName: 'NUMBER', precision: 10, scale: -2 }, 1)
+  assert.deepEqual([negative.nativeType, negative.precision, negative.scale], ['NUMBER(10,-2)', 10, -2])
+  assert.equal((oracleValueCodec.decode('1200', negative) as { scale?: number }).scale, undefined, 'negative decimal scale is not sent as a negative CellValue.scale')
+
+  assert.equal(intervalText({ days: 0, hours: 0, minutes: 0, seconds: 0, fseconds: 123456789 }), '00:00:00.123456789')
+  assert.equal(intervalText({ days: 0, hours: 0, minutes: 0, seconds: 59, fseconds: 999999999 }), '00:00:59.999999999')
+  assert.equal(intervalText({ days: -1, hours: 0, minutes: 0, seconds: 0, fseconds: -999999999 }), '-1 day 00:00:00.999999999')
+
+  assert.equal(oracleDialect.literal({ kind: 'float-special', value: 'NaN' }), 'BINARY_DOUBLE_NAN')
+  assert.equal(oracleDialect.literal({ kind: 'float-special', value: 'Infinity' }), 'BINARY_DOUBLE_INFINITY')
+  assert.equal(oracleDialect.literal({ kind: 'float-special', value: '-Infinity' }), '-BINARY_DOUBLE_INFINITY')
+})
+
+test('session: LOB error/abort closes every locator and remains in flight while materializing', async () => {
+  const closed: string[] = []
+  const failing: OraLob = {
+    length: 10,
+    async getData() { throw new Error('lob read failed') },
+    async close() { closed.push('failing') },
+  }
+  const later: OraLob = {
+    length: 10,
+    async getData() { return 'never reached' },
+    async close() { closed.push('later') },
+  }
+  const conn = new FakeConnection()
+  conn.handler = (sql) => sql.startsWith('SELECT failing lobs')
+    ? { metaData: [{ name: 'A', dbTypeName: 'CLOB' }, { name: 'B', dbTypeName: 'CLOB' }], rows: [[failing, later]] }
+    : { rowsAffected: 0 }
+  const session = new OracleSession(conn, baseEnv)
+  await assert.rejects(session.execute(request({ sql: 'SELECT failing lobs', maxCellBytes: 4 })), /lob read failed/)
+  assert.ok(closed.includes('failing'))
+  assert.ok(closed.includes('later'), 'locators after the failing cell are closed by the page cleanup')
+  await session.close()
+
+  let started!: () => void
+  const reading = new Promise<void>((resolve) => { started = resolve })
+  let release!: (value: string) => void
+  let pendingClosed = false
+  const pending: OraLob = {
+    length: 10,
+    async getData() { started(); return await new Promise<string>((resolve) => { release = resolve }) },
+    async close() { await Promise.resolve(); pendingClosed = true },
+  }
+  const pendingConn = new FakeConnection()
+  pendingConn.handler = (sql) => sql.startsWith('SELECT pending lob') ? { metaData: [{ name: 'A', dbTypeName: 'CLOB' }], rows: [[pending]] } : { rowsAffected: 0 }
+  const aborting = new OracleSession(pendingConn, baseEnv)
+  const controller = new AbortController()
+  const running = aborting.execute(request({ sql: 'SELECT pending lob', maxCellBytes: 4, signal: controller.signal }))
+  await reading
+  controller.abort()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(pendingConn.breaks, 1, 'the LOB read still counts as an in-flight statement')
+  release('abcdefgh')
+  await assert.rejects(running, (error: unknown) => classifyOracleError(error).kind === 'cancelled')
+  assert.equal(pendingClosed, true, 'close is awaited in the read path')
+  await aborting.close()
+})
+
+test('session: per-request timeoutMs temporarily overrides callTimeout and always restores it', async () => {
+  const conn = new FakeConnection()
+  conn.callTimeout = 777
+  conn.handler = () => {
+    assert.equal(conn.callTimeout, 42, 'the statement ran with its own call timeout')
+    return { rows: [['1']], metaData: [{ name: 'N', dbTypeName: 'NUMBER' }] }
+  }
+  const session = new OracleSession(conn, baseEnv)
+  await session.execute(request({ sql: 'SELECT 1 AS n FROM dual', timeoutMs: 42 }))
+  assert.equal(conn.callTimeout, 777)
+  conn.handler = () => { assert.equal(conn.callTimeout, 55); throw oraError(1476, 'ORA-01476: divisor is equal to zero') }
+  await assert.rejects(session.execute(request({ sql: 'SELECT 1/0 FROM dual', timeoutMs: 55 })))
+  assert.equal(conn.callTimeout, 777, 'a failed statement also restores the connection default')
+  await session.close()
+})
+
+test('session: a late break resolution is waited for and absorbed before the next statement', async () => {
+  let finishBreak!: () => void
+  let settleSlow!: (result: OraResult) => void
+  let staleBreak = false
+  const conn = new FakeConnection()
+  conn.handler = (sql) => {
+    if (sql === 'SELECT slow') return new Promise<OraResult>((resolve) => { settleSlow = resolve })
+    if (sql === 'SELECT 1 AS ok FROM dual' && staleBreak) {
+      staleBreak = false
+      throw oraError(1013, 'ORA-01013: user requested cancel of current operation')
+    }
+    return { rowsAffected: 0 }
+  }
+  conn.break = async () => { await new Promise<void>((resolve) => { finishBreak = resolve }); staleBreak = true; conn.breaks += 1 }
+  const session = new OracleSession(conn, baseEnv)
+  const running = session.execute(request({ sql: 'SELECT slow' }))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const cancelling = session.cancel('user')
+  settleSlow({ rowsAffected: 0 })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  finishBreak()
+  await cancelling
+  assert.equal((await running).results[0]?.commandTag, 'SELECT')
+  assert.equal(conn.calls.filter((call) => call.sql === 'SELECT 1 AS ok FROM dual').length, 1, 'the late break was absorbed by a probe')
+  assert.deepEqual((await session.execute(request({ sql: 'SELECT next' }))).results[0]?.commandTag, 'SELECT', 'the next statement is not hit by a stray ORA-01013')
+  await session.close()
+})
+
+test('session: ALTER SESSION keeps the server transaction and real implicit/explicit end clears managed autocommit', async () => {
+  const conn = new FakeConnection()
+  conn.handler = (sql, _binds, options) => {
+    if (sql.startsWith('SET TRANSACTION')) { conn.transactionInProgress = true; return {} }
+    if (sql.startsWith('CREATE') || sql === 'COMMIT' || sql === 'ROLLBACK') { conn.transactionInProgress = false; return { rowsAffected: 0 } }
+    if (sql.startsWith('INSERT')) { if (options?.autoCommit !== true) conn.transactionInProgress = true; return { rowsAffected: 1 } }
+    return { rowsAffected: 0 }
+  }
+  const session = new OracleSession(conn, baseEnv)
+  await session.transaction.begin(signal())
+  await session.execute(request({ sql: 'INSERT INTO t VALUES (1)' }))
+  await session.execute(request({ sql: "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS'" }))
+  assert.deepEqual(await session.transaction.status(), { state: 'open', aborted: false }, 'ALTER SESSION is session control and did not commit')
+  await session.execute(request({ sql: 'CREATE TABLE after_alter (id NUMBER)' }))
+  assert.deepEqual(await session.transaction.status(), { state: 'ended', disposition: 'implicit-commit' })
+  await session.execute(request({ sql: 'INSERT INTO t VALUES (2)' }))
+  assert.equal(conn.calls.at(-1)?.options?.autoCommit, true, 'the statement after the implicit commit runs in Host-style autocommit')
+  assert.deepEqual(await session.transaction.status(), { state: 'ended', disposition: 'implicit-commit' })
+
+  await session.transaction.begin(signal())
+  await session.execute(request({ sql: 'INSERT INTO t VALUES (3)' }))
+  await session.execute(request({ sql: 'COMMIT' }))
+  assert.deepEqual(await session.transaction.status(), { state: 'ended', disposition: 'committed' })
+  await session.execute(request({ sql: 'INSERT INTO t VALUES (4)' }))
+  assert.equal(conn.calls.at(-1)?.options?.autoCommit, true, 'a user-written COMMIT also ends the managed lease')
+  await session.close()
+})
+
+test('catalog: materialized-view describe/ddl uses the specific type, checks keep composite predicates and search pushes kinds down', async () => {
+  const conn = new FakeConnection()
+  const ddlBinds: unknown[][] = []
+  conn.handler = (sql, binds) => {
+    if (sql.includes('dbms_metadata.get_ddl')) {
+      if (Array.isArray(binds)) ddlBinds.push([...binds])
+      else if (binds !== undefined) ddlBinds.push([...Object.values(binds)])
+      return { rows: [{ DDL: 'CREATE MATERIALIZED VIEW "APP"."MV1" AS SELECT 1 AS N FROM DUAL' }] }
+    }
+    if (sql.includes('object_type FROM all_objects') && sql.includes('ORDER BY CASE')) return { rows: [{ OBJECT_TYPE: 'MATERIALIZED VIEW' }] }
+    if (sql.includes('END AS kind')) return { rows: [{ SCHEMA_NAME: 'APP', NAME: 'ONLY_SEQ', KIND: 'sequence' }] }
+    return { rows: [] }
+  }
+  const session = new OracleSession(conn, baseEnv)
+  const described = await session.catalog.describe({ namespace: ['APP'], name: 'MV1' }, signal())
+  assert.equal(described.kind, 'materialized-view')
+  assert.equal(described.ref.kind, 'materialized-view')
+  assert.match(await session.catalog.ddl!({ namespace: ['APP'], name: 'MV1' }, signal()), /CREATE MATERIALIZED VIEW/)
+  assert.equal(ddlBinds[0]?.[0], 'MATERIALIZED_VIEW')
+  const typeSql = conn.calls.find((call) => call.sql.includes('object_type FROM all_objects'))?.sql ?? ''
+  assert.ok(typeSql.indexOf("'MATERIALIZED VIEW' THEN 0") < typeSql.indexOf("'TABLE' THEN 1"), 'MV takes priority over its synthetic TABLE row')
+  assert.deepEqual(foldChecks([
+    { CONSTRAINT_NAME: 'C_COMPOSITE', SEARCH_CONDITION_VC: 'n > 0 AND name IS NOT NULL' },
+    { CONSTRAINT_NAME: 'SYS_NN', SEARCH_CONDITION_VC: '"NAME" IS NOT NULL' },
+  ]), [{ name: 'C_COMPOSITE', expression: 'n > 0 AND name IS NOT NULL' }])
+
+  const found = await session.catalog.search!('x', ['APP'], 1, { kinds: ['sequence'] }, signal())
+  assert.deepEqual(found.map((item) => item.name), ['ONLY_SEQ'])
+  const searchSql = conn.calls.find((call) => call.sql.includes('END AS kind'))?.sql ?? ''
+  assert.match(searchSql, /AND o\.object_type IN \('SEQUENCE'\)/)
+  await session.close()
+})
+
+test('errors: constraint→table cache is owner-scoped', () => {
+  rememberConstraintTable('CK_SHARED_CASE', 'T_DC', 'DC')
+  rememberConstraintTable('CK_SHARED_CASE', 'T_HR', 'HR')
+  assert.equal(classifyOracleError(oraError(2290, 'ORA-02290: check constraint (HR.CK_SHARED_CASE) violated')).details?.table, 'T_HR')
+  assert.equal(classifyOracleError(oraError(2290, 'ORA-02290: check constraint (DC.CK_SHARED_CASE) violated')).details?.table, 'T_DC')
+  assert.equal(classifyOracleError(oraError(2290, 'ORA-02290: check constraint (XX.CK_SHARED_CASE) violated')).details?.table, undefined)
+})
+
+test('planner: parameterised EXPLAIN is refused as unsupported instead of silently dropping binds', async () => {
+  const conn = new FakeConnection()
+  const session = new OracleSession(conn, baseEnv)
+  for (const analyze of [false, true]) {
+    await assert.rejects(session.planner.explain('SELECT * FROM t WHERE id = :1', { analyze, params: [dec('1')], signal: signal() }),
+      (error: unknown) => isDriverError(error) && error.kind === 'unsupported' && error.driverCode === 'DC-PLAN-BINDS'
+        && error.featureId === (analyze ? 'planner.analyze' : 'planner.estimated'))
+  }
+  assert.equal(conn.calls.length, 0)
+  await session.close()
+})
+
+test('runtime: tolerant OceanBase NLS setup does not swallow its own timeout', async () => {
+  const conn = new FakeConnection()
+  conn.handler = (sql) => sql.startsWith('ALTER SESSION') ? new Promise<OraResult>(() => undefined) : { rows: [] }
+  const runtime = createOracleRuntime('oceanbase-oracle', { getConnection: async () => conn })
+  const connecting = runtime.connect({
+    connectionId: 'c-timeout', revision: 1, driverId: driverId('oracledb'), productId: productId('oceanbase-oracle'), namespace: [],
+    access: 'read-write', signal: new AbortController().signal,
+    options: { host: 'localhost', port: 1521, user: 'scott', service: 'XEPDB1', tls: 'disabled' }, secrets: { password: 'tiger' },
+    timeouts: { connectMs: 25, statementMs: 1000 },
+  })
+  await assert.rejects(connecting, (error: unknown) => isDriverError(error) && error.kind === 'timeout' && error.driverCode === 'DC-CONNECT-TIMEOUT')
+  assert.equal(conn.closes, 1)
 })

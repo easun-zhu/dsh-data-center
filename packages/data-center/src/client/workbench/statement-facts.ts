@@ -33,6 +33,8 @@ export interface StatementFactsSource {
   readonly statements: readonly StatementSummary[]
   /** The run's event log; its `statement/completed` events are the source while statements are not delivered yet. */
   readonly log: EventLog<RunEvent> | undefined
+  /** Whether `statements` are the terminal summaries (authoritative); defaults to `statements.length > 0` for pure callers. */
+  readonly settled?: boolean
 }
 
 type CompletedEvent = Extract<RunEvent, { type: 'statement/completed' }>
@@ -47,17 +49,26 @@ function isCompleted(event: RunEvent): event is CompletedEvent {
  * the moment its statement finishes rather than when the whole batch does.
  */
 export function statementFacts(source: StatementFactsSource): readonly StatementFact[] {
-  if (source.statements.length > 0) return source.statements.map(factOfSummary)
-  if (source.log === undefined) return []
-  const out: StatementFact[] = []
-  for (const event of logToArray(source.log)) {
-    if (!isCompleted(event)) continue
-    out.push({
-      index: event.index, sql: undefined, commandTag: event.commandTag, affectedRows: event.affectedRows, changedRows: event.changedRows,
-      outParams: event.outParams, diagnostics: event.diagnostics, durationMs: undefined,
-    })
+  const settled = source.settled ?? source.statements.length > 0
+  if (settled && source.statements.length > 0) return source.statements.map(factOfSummary)
+  // A resync can hand us a snapshot with pending / older statements while the run is still live.
+  // Keep those as the base, then overlay every completed event that arrived after the snapshot:
+  // the snapshot must not freeze the cards, OUT params or summary until the terminal event.
+  const byIndex = new Map<number, StatementFact>()
+  for (const statement of source.statements) byIndex.set(statement.index, factOfSummary(statement))
+  if (source.log !== undefined) {
+    for (const event of logToArray(source.log)) {
+      if (!isCompleted(event)) continue
+      const known = byIndex.get(event.index)
+      byIndex.set(event.index, {
+        index: event.index, sql: known?.sql, commandTag: event.commandTag ?? known?.commandTag,
+        affectedRows: event.affectedRows ?? known?.affectedRows, changedRows: event.changedRows ?? known?.changedRows,
+        outParams: event.outParams ?? known?.outParams, diagnostics: event.diagnostics ?? known?.diagnostics,
+        durationMs: known?.durationMs,
+      })
+    }
   }
-  return out
+  return [...byIndex.values()].sort((left, right) => left.index - right.index)
 }
 
 /** A statement that returned no result set but has something to show (a DML / DDL status, OUT parameters). */

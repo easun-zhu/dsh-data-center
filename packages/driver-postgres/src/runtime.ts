@@ -36,6 +36,8 @@ export interface PostgresConnectionOptions {
   readonly port: number
   readonly user: string
   readonly database: string
+  /** Connection-default namespace; Host also resolves it from `options.schema` into ConnectRequest.namespace. */
+  readonly schema?: string
   readonly ssl: SslMode
   /** File paths from the connection form; read at connect time. */
   readonly sslCa?: string
@@ -83,6 +85,11 @@ export function parsePostgresOptions(
   if (user.trim() === '') add('user', 'User is required.')
   const database = typeof options.database === 'string' ? options.database : ''
   if (database.trim() === '') add('database', 'Database is required.')
+  let schema: string | undefined
+  if (options.schema !== undefined && options.schema !== null) {
+    if (typeof options.schema !== 'string') add('schema', 'Schema must be a string.')
+    else if (options.schema.trim() !== '') schema = options.schema.trim()
+  }
   let ssl: SslMode = 'prefer'
   if (options.ssl !== undefined && options.ssl !== null) {
     if (typeof options.ssl === 'string' && (SSL_MODES as readonly string[]).includes(options.ssl)) ssl = options.ssl as SslMode
@@ -100,7 +107,12 @@ export function parsePostgresOptions(
   const sslKey = pathField('sslKey', 'Client key')
   if (secrets?.password !== undefined && typeof secrets.password !== 'string') add('password', 'Password must be a string.')
   if (issues.length > 0) return { issues }
-  return { values: { host, port, user, database, ssl, ...(sslCa === undefined ? {} : { sslCa }), ...(sslCert === undefined ? {} : { sslCert }), ...(sslKey === undefined ? {} : { sslKey }) }, issues }
+  return {
+    values: {
+      host, port, user, database, ssl, ...(schema === undefined ? {} : { schema }),
+      ...(sslCa === undefined ? {} : { sslCa }), ...(sslCert === undefined ? {} : { sslCert }), ...(sslKey === undefined ? {} : { sslKey }),
+    }, issues,
+  }
 }
 
 /** PEM text of a TLS file; an unreadable file is a configuration fault naming the field. */
@@ -219,6 +231,9 @@ export function createPostgresProductRuntime(deps: PostgresRuntimeDeps = {}): Pr
     // `prefer`: TLS first; a TLS failure that is not an authentication or network refusal means the
     // server has no TLS, and one plaintext retry is exactly what libpq does.
     let client = build(values.ssl !== 'disabled')
+    // The transport actually in use after a `prefer` fallback. Auxiliary connections (cancel,
+    // metadata) must use the same one or they would retry TLS against a plaintext-only server.
+    let plaintext = values.ssl === 'disabled'
     try {
       try {
         await dial(client, connectMs, deadline, request.signal)
@@ -231,6 +246,7 @@ export function createPostgresProductRuntime(deps: PostgresRuntimeDeps = {}): Pr
         if (Date.now() >= deadline) throw connectTimeoutError(connectMs)
         client = createClient(clientConfig(values, request.secrets, connectMs, 'dsh-data-center', undefined, true))
         client.on('error', () => undefined)
+        plaintext = true
         await dial(client, connectMs, deadline, request.signal)
       }
       const pidResult = await setupQuery(client, 'SELECT pg_backend_pid()', [], request.signal, deadline)
@@ -249,21 +265,35 @@ export function createPostgresProductRuntime(deps: PostgresRuntimeDeps = {}): Pr
           if (request.signal.aborted || kind === 'cancelled' || kind === 'timeout' || kind === 'disconnect' || kind === 'protocol') throw error
         }
       }
+      // The authoring profile and literal renderer are standard-conforming. Make that true of the
+      // session even when the server / role default is `off` (the user can still change it later;
+      // the session dialect then follows the explicit SET/RESET).
+      await setupQuery(client, 'SET standard_conforming_strings = on', [], request.signal, deadline)
+      // Temporal CellValues are pinned to ISO 8601 / PostgreSQL interval text; do not let a role or
+      // database DateStyle/IntervalStyle default change the wire spelling under the codec.
+      await setupQuery(client, "SET DateStyle = 'ISO, MDY'", [], request.signal, deadline)
+      await setupQuery(client, "SET IntervalStyle = 'postgres'", [], request.signal, deadline)
       if (request.access === 'read-only') {
         await setupQuery(client, 'SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY', [], request.signal, deadline)
       }
       // The target's schema is where unqualified names of a run resolve, as the catalog and the SQL tab show it.
-      const schema = request.namespace[0]
+      // Host puts the connection default (options.schema) into request.namespace; the fallback covers direct
+      // runtime users that only pass the connection options.
+      const namespace = request.namespace.length > 0 ? request.namespace : (values.schema === undefined ? [] : [values.schema])
+      const schema = namespace[0]
       if (schema !== undefined && schema.trim() !== '') {
         await setupQuery(client, `SET search_path TO ${quoteIdentifier(schema)}`, [], request.signal, deadline)
       }
-      const createCancelClient = (): PostgresClientLike => {
-        const cancel = createClient(clientConfig(values, request.secrets, Math.min(connectMs, cancelTimeoutMs), 'dsh-data-center-cancel', files))
-        cancel.on('error', () => undefined)
-        return cancel
+      const auxFiles = plaintext ? undefined : files
+      const createAuxClient = (applicationName: string): PostgresClientLike => {
+        const aux = createClient(clientConfig(values, request.secrets, Math.min(connectMs, cancelTimeoutMs), applicationName, auxFiles, plaintext))
+        aux.on('error', () => undefined)
+        return aux
       }
+      const createCancelClient = (): PostgresClientLike => createAuxClient('dsh-data-center-cancel')
       return new PostgresSession({
-        client, pid, access: request.access, defaultNamespace: request.namespace, createCancelClient,
+        client, pid, access: request.access, defaultNamespace: namespace, createCancelClient,
+        createLookupClient: () => createAuxClient('dsh-data-center-metadata'),
         ...(deps.cancelTimeoutMs === undefined ? {} : { cancelTimeoutMs: deps.cancelTimeoutMs }),
         ...(boundedStatementMs === undefined ? {} : { statementTimeoutMs: boundedStatementMs }),
       })

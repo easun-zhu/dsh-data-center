@@ -10,8 +10,9 @@ import { toUiError, type UiError } from '../api.ts'
 import { DIAGNOSTICS_POLL_MS, diagnosticsRows, useDiagnostics, type DiagnosticsApi, type DiagnosticsFeed } from './diagnostics.ts'
 import { useDriverRegistry, type SettingsApi } from './driver-registry.ts'
 import { DriverRegistryPanel } from './DriverRegistryPanel.tsx'
+import { ErrorCard } from './ErrorCard.tsx'
 import { formatClock } from './helpers.ts'
-import { formatLimitMs, formatLimitValue, groupLimits, limitMeta, type LimitMeta } from './limit-labels.ts'
+import { formatLimitMs, formatLimitValue, groupLimits, LIMIT_KEYS, limitGroupLabel, limitMeta, RUNTIME_SETTING_DEFAULTS, type LimitMeta } from './limit-labels.ts'
 
 function policySwitches(): readonly { readonly key: keyof AiPolicySettings; readonly label: string }[] {
   return [
@@ -61,6 +62,23 @@ function NumberField(props: { readonly label: string; readonly value: number; re
       <span className="dc-label" style={{ width: 142 }}>{props.label}</span>
       <NumberInput value={props.value} min={props.min} max={props.max} onCommit={props.onCommit} testId={props.testId} />
     </label>
+  )
+}
+
+/** A non-numeric deployment setting text: commits on blur or Enter; Escape restores the current value. */
+function SettingTextInput(props: { readonly value: string; readonly label: string; readonly disabled: boolean; readonly testId: string; readonly onCommit: (value: string) => void }): ReactNode {
+  const [text, setText] = useState(props.value)
+  useEffect(() => { setText(props.value) }, [props.value])
+  const commit = (): void => { if (text !== props.value) props.onCommit(text) }
+  return (
+    <input type="text" className="dc-input" style={{ width: 150, maxWidth: '100%' }} maxLength={32} value={text} disabled={props.disabled}
+      aria-label={props.label} data-dc-runtime-setting={props.testId}
+      onChange={(event) => setText(event.target.value)}
+      onBlur={commit}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter') { event.preventDefault(); commit() }
+        else if (event.key === 'Escape') { event.preventDefault(); setText(props.value) }
+      }} />
   )
 }
 
@@ -138,8 +156,31 @@ export function SettingsView({ preferences, api }: SettingsViewProps): ReactNode
   const runtime = prefs.runtime
   const limitRows = Object.entries(runtime.limits).filter(([key]) => runtime.ranges[key] !== undefined)
   const limitGroups = groupLimits(Object.fromEntries(limitRows))
+  const settingValues = runtime.settings.values
+  const settingKeys = Object.keys(settingValues).filter((key) => runtime.ranges[key] === undefined).sort((left, right) => {
+    const a = LIMIT_KEYS.indexOf(left); const b = LIMIT_KEYS.indexOf(right)
+    return (a < 0 ? Number.MAX_SAFE_INTEGER : a) - (b < 0 ? Number.MAX_SAFE_INTEGER : b)
+  })
+  const settingGroups: Array<{ readonly group: string; readonly label: string; readonly rows: string[] }> = []
+  for (const key of settingKeys) {
+    const meta = limitMeta(key)
+    let group = settingGroups[settingGroups.length - 1]
+    if (group === undefined || group.group !== meta.group) {
+      group = { group: meta.group, label: limitGroupLabel(meta.group), rows: [] }
+      settingGroups.push(group)
+    }
+    group.rows.push(key)
+  }
   const saveLimit = (key: string, value: number): void => { void preferences.saveRuntimeLimits({ [key]: value }) }
-  const resetLimits = (): void => { void preferences.saveRuntimeLimits(Object.fromEntries(Object.entries(runtime.ranges).map(([key, range]) => [key, range.defaultValue]))) }
+  const saveSetting = (key: string, value: boolean | string): void => { void preferences.saveRuntimeLimits({ [key]: value }) }
+  const resetLimits = (): void => {
+    const patch: Record<string, number | boolean | string> = Object.fromEntries(Object.entries(runtime.ranges).map(([key, range]) => [key, range.defaultValue]))
+    for (const key of settingKeys) {
+      const fallback = RUNTIME_SETTING_DEFAULTS[key]
+      if (fallback !== undefined) patch[key] = fallback
+    }
+    void preferences.saveRuntimeLimits(patch)
+  }
   return (
     <section data-dc-settings="" className="dc-panel" style={{ padding: 12, maxWidth: 620, gap: 6, flex: 1, overflow: 'auto' }}>
       <h3 className="dc-title">{t('数据库 · AI 策略')}</h3>
@@ -216,7 +257,7 @@ export function SettingsView({ preferences, api }: SettingsViewProps): ReactNode
         statement: COMMON_LIMITS[0] === undefined ? '' : formatLimitMs(runtime.ranges[COMMON_LIMITS[0]]?.defaultValue ?? 0),
         run: COMMON_LIMITS[1] === undefined ? '' : formatLimitMs(runtime.ranges[COMMON_LIMITS[1]]?.defaultValue ?? 0),
       })}{saving ? ` · ${t('保存中…')}` : ''}</p>
-      <button type="button" className="dc-header" style={DISCLOSURE_STYLE} aria-expanded={limitsOpen} aria-controls="dc-runtime-config" onClick={() => setLimitsOpen((value) => !value)} data-dc-runtime-toggle="">{t('全部限制项（{count}）', { count: limitRows.length })} <span aria-hidden="true">{limitsOpen ? '▾' : '▸'}</span></button>
+      <button type="button" className="dc-header" style={DISCLOSURE_STYLE} aria-expanded={limitsOpen} aria-controls="dc-runtime-config" onClick={() => setLimitsOpen((value) => !value)} data-dc-runtime-toggle="">{t('全部限制项（{count}）', { count: limitRows.length + settingKeys.length })} <span aria-hidden="true">{limitsOpen ? '▾' : '▸'}</span></button>
       {limitsOpen && <div id="dc-runtime-config">
         <p className="dc-muted" style={{ margin: 0 }}>{t('来源：{source}。修改后按回车或失焦保存。', { source: runtime.source })}</p>
         <table className="dc-table" data-dc-runtime-table=""><thead><tr><th className="dc-th">{t('限制项')}</th><th className="dc-th">{t('生效值')}</th><th className="dc-th">{t('最小')}</th><th className="dc-th">{t('最大')}</th><th className="dc-th">{t('默认')}</th></tr></thead><tbody>
@@ -246,11 +287,49 @@ export function SettingsView({ preferences, api }: SettingsViewProps): ReactNode
               })}
             </Fragment>
           ))}
+          {settingGroups.map((group) => (
+            <Fragment key={`settings-${group.group}`}>
+              <tr data-dc-runtime-group={group.group}><th className="dc-limit-group" colSpan={5} scope="colgroup">{t(group.label)}</th></tr>
+              {group.rows.map((key) => {
+                const meta = limitMeta(key)
+                const value = settingValues[key]
+                if (value === undefined) return null
+                return (
+                  <tr key={key} data-dc-runtime-row={key} data-dc-runtime-setting-row={key}>
+                    <td className="dc-td dc-limit-name">
+                      <div data-dc-runtime-label="">{t(meta.label)}</div>
+                      {meta.hint !== '' && <div className="dc-muted dc-limit-hint">{t(meta.hint)}</div>}
+                      <div className="dc-mono dc-limit-key">{key}</div>
+                    </td>
+                    <td className="dc-td">
+                      {typeof value === 'boolean'
+                        ? (
+                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <input type="checkbox" checked={value} disabled={saving} aria-label={t(meta.label)}
+                              data-dc-runtime-setting={key} onChange={(event) => saveSetting(key, event.target.checked)} />
+                            <span className="dc-muted dc-limit-now">{formatLimitValue(meta.unit, value)}</span>
+                          </label>
+                        )
+                        : (
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <SettingTextInput value={value} label={t(meta.label)} disabled={saving} testId={key} onCommit={(next) => saveSetting(key, next)} />
+                            <span className="dc-muted dc-limit-now">{formatLimitValue(meta.unit, value)}</span>
+                          </span>
+                        )}
+                    </td>
+                    <td className="dc-td dc-muted">—</td>
+                    <td className="dc-td dc-muted">—</td>
+                    <td className="dc-td dc-muted">—</td>
+                  </tr>
+                )
+              })}
+            </Fragment>
+          ))}
         </tbody></table>
         <div><button type="button" className="dc-btn" onClick={resetLimits} disabled={saving} data-dc-runtime-reset="">{t('全部恢复默认')}</button></div>
       </div>}
       {configError !== undefined && <div className="dc-error" role="alert">{configError}</div>}
-      {historyError !== undefined && <div className="dc-error" role="alert">{t('清空历史失败：{error}', { error: errorText(historyError) })}</div>}
+      {historyError !== undefined && <div data-dc-settings-history-error=""><span className="dc-muted">{t('清空历史失败：{error}', { error: '' })}</span><ErrorCard error={historyError} compact /></div>}
       {api !== undefined && (
         <>
           <button type="button" className="dc-header" style={DISCLOSURE_STYLE} aria-expanded={diagnosticsOpen} aria-controls="dc-diagnostics-section" onClick={() => setDiagnosticsOpen((value) => !value)} data-dc-diagnostics-toggle="">{t('运行状态（诊断）')} <span aria-hidden="true">{diagnosticsOpen ? '▾' : '▸'}</span></button>

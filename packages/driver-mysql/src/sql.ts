@@ -18,6 +18,7 @@ export const MYSQL_TRIVIA = Object.freeze({
   lineComments: mysqlAuthoring.lineComments,
   blockComments: mysqlAuthoring.blockComments,
   lineCommentRequiresWhitespace: mysqlAuthoring.lineCommentRequiresWhitespace,
+  lineCommentWhitespaceMarkers: mysqlAuthoring.lineCommentWhitespaceMarkers,
   executableComments: mysqlAuthoring.executableComments,
 })
 
@@ -73,9 +74,36 @@ export function paginateRead(sql: string, limit: number, offset: number): string
   if (!Number.isSafeInteger(limit) || limit < 0 || limit >= Number.MAX_SAFE_INTEGER) throw new RangeError('limit must be a non-negative safe integer.')
   nonNegativeInteger(offset, 'offset')
   let body = sql.trim()
-  while (body.endsWith(';')) body = body.slice(0, -1).trimEnd()
+  body = stripTrailingSemicolons(body).trim()
   if (endsWithLineComment(body)) body += '\n'
   return `SELECT * FROM (${body}) AS \`${PAGE_ALIAS}\` LIMIT ${limit + 1} OFFSET ${offset}`
+}
+
+/** A same-length copy with comments, strings and quoted identifiers blanked. Only code characters survive. */
+function maskLexicalRuns(sql: string): string {
+  const chars = sql.split('')
+  let index = 0
+  while (index < sql.length) {
+    const scan = scanLexicalRun(mysqlAuthoring, sql, index)
+    if (scan === undefined) { index += 1; continue }
+    const end = Math.min(scan.end, sql.length)
+    for (let at = index; at < end; at += 1) {
+      if (chars[at] !== '\n' && chars[at] !== '\r') chars[at] = ' '
+    }
+    index = Math.max(end, index + 1)
+  }
+  return chars.join('')
+}
+
+/** Drop every top-level statement terminator that is followed only by whitespace/comments. */
+function stripTrailingSemicolons(sql: string): string {
+  const chars = sql.split('')
+  for (;;) {
+    const masked = maskLexicalRuns(chars.join(''))
+    const trimmed = masked.replace(/\s+$/u, '')
+    if (trimmed === '' || trimmed[trimmed.length - 1] !== ';') return chars.join('')
+    chars[trimmed.length - 1] = ' '
+  }
 }
 
 /** True when the text's last lexical run is a `-- …` / `# …` comment that reaches the end without a newline. */
@@ -164,9 +192,21 @@ export function isolationFromSetTransaction(sql: string): { readonly scope: 'ses
   return level === undefined ? undefined : { scope: 'session', level }
 }
 
-/** True for `SET … sql_mode = …` in any spelling: the session re-reads the mode to pick its literal escaping. */
+/**
+ * True for a SET statement assigning `sql_mode` anywhere in its assignment list: the session
+ * re-reads the mode to pick its literal escaping. The check is deliberately conservative about
+ * strings/comments (a false positive only costs one read of @@sql_mode; a false negative leaves a
+ * stale dialect).
+ */
 export function setsSqlMode(sql: string): boolean {
-  return /^SET\s+(?:(?:PERSIST(?:_ONLY)?|GLOBAL|SESSION|LOCAL)\s+|@@(?:session\.)?|@@global\.)?sql_mode\s*=/i.test(leadingStatement(sql))
+  return leadingKeyword(sql) === 'SET' && /\bsql_mode\b/i.test(leadingStatement(sql))
+}
+
+/** Statements that can change `sql_mode` without naming it directly in the submitted text. */
+export function mayChangeSqlMode(sql: string): boolean {
+  const keyword = leadingKeyword(sql)
+  if (keyword === 'SET') return setsSqlMode(sql)
+  return keyword === 'CALL' || keyword === 'EXECUTE' || keyword === 'DO' || keyword === 'RESET'
 }
 
 /** Offsets of every `?` placeholder that binds a parameter: strings, quoted identifiers and comments are skipped. */

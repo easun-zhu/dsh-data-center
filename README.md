@@ -4,7 +4,7 @@
 
 **多数据库工作台 + 带审批门的 AI DBA 工具，嵌在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) Web UI 里。**
 
-![version](https://img.shields.io/badge/version-0.3.0--v2-4D6BFE)
+![version](https://img.shields.io/badge/version-0.3.0-4D6BFE)
 ![dsh](https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D%200.3.0--rc.4-4D6BFE)
 ![drivers](https://img.shields.io/badge/products-MySQL%20%C2%B7%20OceanBase%20%C2%B7%20PostgreSQL%20%C2%B7%20SQLite%20%C2%B7%20Oracle-8A5BE8)
 ![ai](https://img.shields.io/badge/AI%20tools-4%20%C2%B7%20approval%20gate-green)
@@ -170,7 +170,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 
 事务由 Host 持有，绑定到 SQL 标签。工具栏切「手动提交」后，下一次运行开启事务，「提交」/「回滚」结束。同一事务租约是 FIFO 互斥队列，忙时返回 `database/tx-busy`；空闲默认 5 分钟自动回滚；取消、超时或断连导致状态不明时事务进入 `lost`，不会继续宣称可提交。关闭事务标签前有提交 / 回滚确认。`watchTransactions` 以带 seq 的事件流推送状态，刷新页面可从 `afterSeq` 重放对账。
 
-**事务条**（手动提交模式下出现在工具栏下方）：没有活动事务时设置**下一次 BEGIN** 的隔离级别与只读（按驱动声明的 `transaction.managed` limits 显示可选值）；事务进行中显示服务器回报的隔离级别、只读、语句数和保存点列表——「+ 保存点」建立、点保存点回滚到它；`aborted` 事务（PostgreSQL 失败语句后）红标提示「只能回滚」，此时点「提交」会先确认「提交实际会回滚」；DDL 隐式提交后事务如实结束并提示。
+**事务条**（手动提交模式下出现在工具栏下方）：没有活动事务时设置**下一次 BEGIN** 的隔离级别与只读（按驱动声明的 `transaction.managed` limits 显示可选值）；事务进行中显示服务器回报的隔离级别、只读、语句数和保存点列表——「+ 保存点」建立、点保存点回滚到它；`aborted` 事务（PostgreSQL 失败语句后）红标提示「只能回滚」，此时点「提交」会先确认「提交实际会回滚」。驱动器用判别联合明确报告 `open / none / ended`，结束态区分正常提交、隐式提交、正常回滚、错误回滚与未知；Host 只按服务器事实处置，无法确认时销毁会话并把事务标为 `lost`，绝不从布尔值猜提交。
 
 ## 🌲 执行计划
 
@@ -239,7 +239,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 
 ## ⚙️ 设置与配置
 
-dsh **设置 → 数据库工作台** 分六块：
+dsh **设置 → 数据库工作台** 分七块：
 
 | 块 | 内容 |
 |---|---|
@@ -247,7 +247,7 @@ dsh **设置 → 数据库工作台** 分六块：
 | **工作台偏好** | 界面语言（中文 / English，与 dsh 语言设置共用，切换后整个客户端生效）、「格式化」样式（关键字大小写、缩进） |
 | **结果集** | 每次取回行数 `fetchSize`、单结果行数上限（1,000–1,000,000）、单结果大小上限 MB（8–4096）；存在 workspace 域，Host 按部署硬上限 clamp |
 | **执行历史** | 开 / 关、清空 |
-| **驱动包** | 列出 Host 已装的驱动目录（标签 / id / 版本 / 产品 / 来源）；外置驱动包可卸载；输入本地目录绝对路径加载 `node-pack` 驱动包（先确认：驱动包是任意 Node 代码，以插件权限在 Host 进程运行） |
+| **驱动包** | 列出 Host 已装的驱动目录（标签 / id / 版本 / 产品 / 来源）；外置驱动包可卸载；输入本地目录绝对路径加载 `node-pack` 驱动包：确认后先只读校验 `package.json#dshDataCenter.manifest` 指向的纯 JSON manifest 并返回内容摘要与 60 秒一次性 ticket，再凭 ticket 导入（驱动包是任意 Node 代码，以插件权限在 Host 进程运行；无静态 manifest 的旧包不再接受） |
 | **运行限制（部署配置）** | 26 项数值限制 + 2 项导出设置（CSV 公式防护、NULL 标记），按数据库连接 / 查询执行 / 数据浏览 / 事务 / 结果集 / 目录缓存 / 后台任务 / 导出分组，每项有中英文名称、一句说明和单位，毫秒 / MB 同时以「15 秒」「1 GB」显示，原始键小字保留以便对照 `cordis.patch.yml`；热字段在下一次操作边界生效 |
 | **运行状态（诊断）** | 运行时指标快照（会话 / 活跃与排队 run / 结果源 / 事务 / 任务队列 / zombie 会话 / 各计数器）、生效 Config 与来源、驱动目录与版本 |
 
@@ -326,10 +326,11 @@ npm install
 npm run generate      # 从 packages/data-center/src/shared/api.ts 生成 Host/Client RPC 绑定
 npm run build         # SDK → 四个驱动 → 核心 Host/Client/tools（报告写入 build-report.json）
 npm run typecheck     # 全工作区 strict TypeScript
-npm test              # SDK / Host 运行时 / 假驱动故障注入 / 驱动单元测试（600+ 个；38 个真库用例未设环境变量时 skip）
+npm test              # SDK / Host / Client 单元、合约与状态机测试；未设数据库环境变量时真库用例显式 skip
 npm run check         # 架构规则 R1–R20 + manifest / loader 契约 / 体积预算
 npm run stage         # 可安装 folder：stage/dsh-data-center 及四个驱动
 npm run verify        # build + typecheck + test + check
+npm run verify:release # 要求 MySQL/PG14/PG17/Oracle URL；全套验证 + 浏览器 E2E（缺必需环境直接失败）
 npm run test:e2e:browser   # 真实无头 Chromium/Edge E2E（不计入默认 npm test）
 ```
 

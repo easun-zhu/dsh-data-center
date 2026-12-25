@@ -5,6 +5,8 @@
  */
 import mysql from 'mysql2/promise'
 import type { Connection as MysqlConnection, ConnectionOptions } from 'mysql2/promise'
+import { isIP } from 'node:net'
+import { checkServerIdentity } from 'node:tls'
 import type { ConnectRequest, DriverContribution, DriverSession, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import { raceAbort } from '@dsh-data-center/driver-sdk/runtime'
 import { valueCodec } from './codec.ts'
@@ -17,12 +19,24 @@ import { MysqlSession } from './session.ts'
 export interface MysqlRuntimeDeps {
   /** Test seam: replaces `mysql.createConnection` for the primary connection. */
   readonly createConnection?: (options: ConnectionOptions) => Promise<MysqlConnection>
+  /** Test seam: replaces `mysql.createConnection` for cancel / session-kill secondary connections. */
+  readonly createSecondary?: (options: ConnectionOptions) => Promise<MysqlConnection>
   /** Receives non-fatal warnings (a `prefer` TLS handshake that fell back to plaintext). */
   readonly onWarning?: (message: string) => void
 }
 
 const defaultCreateConnection = (options: ConnectionOptions): Promise<MysqlConnection> => mysql.createConnection({ ...options }) as Promise<MysqlConnection>
 const defaultWarning = (message: string): void => { console.warn(message) }
+
+/** mysql2 skips hostname verification when `host` is an IP literal; verify-full must still check IP SANs. */
+function ipPeerIdentityError(conn: MysqlConnection, host: string): string | undefined {
+  if (isIP(host) === 0) return undefined
+  const stream = (conn as unknown as { connection?: { stream?: { getPeerCertificate?: (detailed?: boolean) => Record<string, unknown> } } }).connection?.stream
+  if (typeof stream?.getPeerCertificate !== 'function') return undefined
+  const certificate = stream.getPeerCertificate(true)
+  if (certificate === null || certificate === undefined || Object.keys(certificate).length === 0) return undefined
+  return checkServerIdentity(host, certificate as never)?.message
+}
 
 /** One dial bounded by the signal: a connection that finishes after the caller stopped waiting is destroyed, never leaked. */
 async function dial(create: (options: ConnectionOptions) => Promise<MysqlConnection>, options: ConnectionOptions, signal: AbortSignal): Promise<MysqlConnection> {
@@ -41,6 +55,7 @@ export async function connectWithSignal(request: ConnectRequest, profile: MysqlP
   const warn = deps.onWarning ?? defaultWarning
   const config = resolveConnectConfig(request)
   const connectionOptions = connectionOptionsFor(config)
+  let effectiveOptions: ConnectionOptions = connectionOptions
   // The dial is never abandoned: if the caller stops waiting, a connection that still arrives is destroyed.
   let conn: MysqlConnection
   let tls: 'tls' | 'plaintext-fallback' | undefined = config.tls === 'disabled' ? undefined : 'tls'
@@ -55,11 +70,21 @@ export async function connectWithSignal(request: ConnectRequest, profile: MysqlP
     delete plain.ssl
     warn(`db.mysql.tls-fallback: TLS handshake with ${config.host}:${config.port} failed (${errorMessage(error)}); connecting without TLS as tls=prefer allows`)
     conn = await dial(create, plain as ConnectionOptions, request.signal)
+    effectiveOptions = plain as ConnectionOptions
     tls = 'plaintext-fallback'
   }
   try {
     conn.on('error', () => undefined)
-    const session = new MysqlSession(conn, config, profile, connectionOptions, { tls })
+    if (config.tls === 'verify-full') {
+      const identityError = ipPeerIdentityError(conn, config.host)
+      if (identityError !== undefined) {
+        throw new DriverFault('protocol', `TLS certificate is not valid for ${config.host}: ${identityError}`, { driverCode: 'DC_TLS_IDENTITY' })
+      }
+    }
+    const session = new MysqlSession(conn, config, profile, effectiveOptions, {
+      tls,
+      ...(deps.createSecondary === undefined ? {} : { createSecondary: deps.createSecondary }),
+    })
     await session.initialize(request.signal)
     if (request.signal.aborted) { await session.close(); throw cancelledFault('Connecting was cancelled.') }
     return session

@@ -14,11 +14,12 @@ import { openRemoteRoutes, type RemoteRoutes } from './routes.ts'
 import type { OwnerRef } from '../../shared/types.ts'
 import type { AuditRecord } from '../application/audit.ts'
 import { newTraceId, runWithTraceId } from '../observability/trace.ts'
+import { auditDetailOf } from './audit-extra.ts'
 
 const SPECS = new Map<string, RouteSpec>(ROUTES.map((route) => [route.key, route]))
 const DENIED_CODES = new Set(['database/permission-denied', 'database/policy-denied', 'database/approval-policy-never'])
 /** Argument fields worth keeping in the audit trail: identifiers, labels and millisecond limits, never SQL, secrets or option bags. */
-const AUDIT_DETAIL_KEYS = [/(?:^|_)id$/i, /Id$/, /Ms$/, /^(?:name|kind|role|format|analyze|action)$/i] as const
+const AUDIT_DETAIL_KEYS = [/(?:^|_)id$/i, /Id$/, /Ms$/, /^(?:name|kind|role|format|analyze|action|path|contentDigest|digest|version)$/i] as const
 /** Free-form payloads that can contain user data or secrets: never descend into these containers. */
 const AUDIT_DETAIL_SKIP_KEYS = new Set(['sql', 'options', 'secrets', 'secretBindings', 'clearSecrets'])
 const AUDIT_DETAIL_MAX_DEPTH = 4
@@ -82,7 +83,7 @@ export abstract class DatabaseRemoteBase extends TypertRemoteService {
   }
 
   /** Identifiers and labels of a call for its audit record; SQL text, option bags and secrets never enter it. */
-  private auditDetail(spec: RouteSpec, args: readonly unknown[]): JsonValue | undefined {
+  private auditDetail(spec: RouteSpec, args: readonly unknown[], result?: unknown, extra?: Readonly<Record<string, JsonValue>>): JsonValue | undefined {
     const detail: Record<string, string | number | boolean> = {}
     const seen = new WeakSet<object>()
     const put = (path: string, value: string | number | boolean, max: number): void => {
@@ -111,13 +112,20 @@ export abstract class DatabaseRemoteBase extends TypertRemoteService {
         visit(param.name, value, 0)
       }
     })
+    if (result !== undefined) visit('result', result, 0)
+    if (extra !== undefined) {
+      for (const [key, value] of Object.entries(extra)) put(key, typeof value === 'string' ? value : String(value), 512)
+    }
     return Object.keys(detail).length === 0 ? undefined : detail
   }
 
   /** One audit record per audited route: actor, action, outcome (ok/failed/denied/cancelled), duration, error kind, identifiers. */
-  private async audit(spec: RouteSpec, caller: OwnerRef, outcome: AuditRecord['outcome'], startedAt: number, args: readonly unknown[], traceId: string, error?: unknown): Promise<void> {
+  private async audit(
+    spec: RouteSpec, caller: OwnerRef, outcome: AuditRecord['outcome'], startedAt: number, args: readonly unknown[], traceId: string,
+    error?: unknown, result?: unknown, extra?: Readonly<Record<string, JsonValue>>,
+  ): Promise<void> {
     if (spec.audit === undefined) return
-    const detail = this.auditDetail(spec, args)
+    const detail = this.auditDetail(spec, args, result, extra)
     const routes = await this.routes
     const kernel = routes.kernel
     const record: AuditRecord = {
@@ -160,11 +168,12 @@ export abstract class DatabaseRemoteBase extends TypertRemoteService {
         const handler = (routes as unknown as Record<string, (...values: unknown[]) => Promise<unknown>>)[key]
         if (typeof handler !== 'function') throw new DomainError('database/internal', `Route "${key}" is not implemented.`)
         const value = await handler(caller, ...parsed)
+        const auditExtra = auditDetailOf(value)
         const checked = spec.result.safeParse(value)
         if (!checked.success) {
           throw new DomainError('database/internal', `Route "${key}" returned an invalid value: ${checked.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ')}`)
         }
-        await this.audit(spec, caller, 'ok', startedAt, parsed, traceId)
+        await this.audit(spec, caller, 'ok', startedAt, parsed, traceId, undefined, checked.data, auditExtra)
         return checked.data
       } catch (error) {
         if (caller !== undefined && spec?.audit !== undefined) await this.audit(spec, caller, this.outcomeOf(error), startedAt, parsed, traceId, error)

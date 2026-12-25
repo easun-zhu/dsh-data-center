@@ -7,7 +7,7 @@ import { LOCAL_ACTOR } from '../ownership.ts'
 import type { TaskRuntimePort } from '../runtime/task-runtime-port.ts'
 import type { CapabilityService } from './capabilities.ts'
 import type { ConnectionResolver } from './connections.ts'
-import { splitSql } from './query-rules.ts'
+import { splitSql, sqlAuthoringForCapabilities } from './query-rules.ts'
 import { FEATURE_SLICES } from '../../shared/features.ts'
 
 export class TaskService {
@@ -23,7 +23,7 @@ export class TaskService {
     this.#capabilities.assertSupported(capabilities, FEATURE_SLICES.query.execute)
     // Exports stream through the supervisor's continuation path; refuse before a task record exists.
     this.#capabilities.assertSupported(capabilities, FEATURE_SLICES.result.continue)
-    const slices = splitSql(request.sql, definition.manifest.authoring)
+    const slices = splitSql(request.sql, sqlAuthoringForCapabilities(definition.manifest.authoring, capabilities.facts))
     if (slices.length !== 1) throw new DomainError('database/bad-request', 'An export accepts exactly one read statement.')
     if (slices[0]!.risk !== 'read') throw new DomainError('database/permission-denied', 'Only read statements can be exported.')
     if (request.format === 'insert' && (request.table === undefined || request.table.trim() === '')) throw new DomainError('database/bad-request', 'An INSERT export needs the target table name.')

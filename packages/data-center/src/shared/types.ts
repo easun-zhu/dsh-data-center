@@ -119,6 +119,8 @@ export interface DriverPackSource {
   readonly kind: 'node-pack'
   /** Absolute directory the pack was imported from. */
   readonly path: string
+  /** SHA-256 of the immutable content snapshot registered for this pack. */
+  readonly digest: string
 }
 export interface DriverPackView {
   readonly id: string
@@ -131,8 +133,20 @@ export interface DriverCatalogView {
   readonly packs: readonly DriverPackView[]
   readonly apiVersion: 3
 }
-/** Imports a `node-pack` DriverPack from an absolute directory and registers it; the module-level side effects of the pack are the user's responsibility. */
-export interface LoadExternalDriverRequest { readonly path: string }
+/** Read-only preflight of an external `node-pack`: parses its pure JSON manifest, validates it and computes its content digest without importing code. */
+export interface InspectExternalDriverRequest { readonly path: string }
+/** One-time, short-lived approval bound to a canonical path and content digest. Loading also requires this ticket. */
+export interface ExternalDriverCandidateView {
+  readonly ticket: string
+  readonly path: string
+  readonly driverId: string
+  readonly version: string
+  readonly label: DriverManifest['label']
+  readonly contentDigest: string
+  readonly expiresAt: number
+}
+/** Imports the inspected `node-pack` only when the one-time ticket still matches its canonical path and unchanged content digest. */
+export interface LoadExternalDriverRequest { readonly path: string; readonly ticket: string }
 /** Unregisters a pack that was loaded through `loadExternalDriver`; its open sessions are evicted first. */
 export interface UnloadExternalDriverRequest { readonly driverId: string }
 
@@ -240,6 +254,8 @@ export interface RunFailure {
 }
 
 export type TruncatedReason = 'row-limit' | 'byte-limit' | 'total-bytes' | 'statement-limit' | 'not-continuable' | 'projection'
+/** A server message with the Host-assigned identity the Client uses for idempotent output. */
+export interface ObservedDiagnostic extends Diagnostic { readonly eventId: string }
 export type LeaseDisposition = 'released' | 'rolled-back' | 'destroyed' | 'held-for-result-feed'
 export type CancelReason = 'user' | 'timeout' | 'target-invalidated' | 'shutdown' | 'client-disconnected'
 export type StatementStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped'
@@ -262,7 +278,7 @@ export interface StatementSummary {
   /** OUT / INOUT parameters of a `CALL` or anonymous block, by the driver's names. */
   readonly outParams?: Readonly<Record<string, CellValue>>
   /** Server messages raised by the statement (notices, warnings), merged from every result set. */
-  readonly diagnostics?: readonly Diagnostic[]
+  readonly diagnostics?: readonly ObservedDiagnostic[]
   /** True when a successful execution ends an open transaction (COMMIT / ROLLBACK, or DDL on a product that commits implicitly). */
   readonly endsTransaction?: boolean
   readonly rowCount?: number
@@ -280,7 +296,7 @@ export interface StatementCompletedEvent extends RunEventBase {
   readonly commandTag?: string
   readonly resultIds?: readonly ResultId[]
   readonly outParams?: Readonly<Record<string, CellValue>>
-  readonly diagnostics?: readonly Diagnostic[]
+  readonly diagnostics?: readonly ObservedDiagnostic[]
   readonly rowCount: number; readonly hasMore: boolean; readonly truncated: readonly TruncatedReason[]
 }
 export interface StatementFailedEvent extends RunEventBase { readonly type: 'statement/failed'; readonly index: number; readonly error: RunFailure }
@@ -353,7 +369,13 @@ export interface ResultPage {
   readonly rows: readonly (readonly CellValue[])[]
   readonly offset: number
   /** Server messages raised while fetching this page (notices, warnings). */
-  readonly diagnostics?: readonly Diagnostic[]
+  readonly diagnostics?: readonly ObservedDiagnostic[]
+  /**
+   * Sibling result sets changed by the same `fetchMore` call: a queued set that became active,
+   * rows appended while advancing to it, or a set dynamically revealed by `continuation.next()`.
+   * Each entry has the same shape as a page and uses its own result id and append offset.
+   */
+  readonly related?: readonly ResultPage[]
 }
 export interface ResultPageRequest { readonly resultId: ResultId; readonly offset: number; readonly limit: number }
 export interface ResultFetchRequest { readonly resultId: ResultId; readonly count?: number }
@@ -458,7 +480,20 @@ export interface ServerSessionKillRequest extends CatalogListRequest { readonly 
 
 /* -------------------------------- explain -------------------------------- */
 
-export interface ExplainRequest { readonly target: TargetRequest; readonly sql: string; readonly analyze?: boolean }
+export interface ExplainRequest {
+  readonly target: TargetRequest
+  readonly sql: string
+  readonly analyze?: boolean
+  /** Positional parameter values for placeholders in `sql`; omitted when the statement has none. */
+  readonly params?: readonly CellValue[]
+  /** Include driver-supported detail (plan output, join buffers, and similar). */
+  readonly verbose?: boolean
+  readonly buffers?: boolean
+  /** False suppresses estimated cost output where the planner supports toggling it. */
+  readonly costs?: boolean
+  /** Per-request planner deadline; Host's runtime deadline is always also enforced. */
+  readonly timeoutMs?: number
+}
 export interface ExplainResult extends PlanOutcome { readonly analyze: boolean; readonly scope: TargetScope; readonly generationId: string }
 
 /* -------------------------------- editing -------------------------------- */
@@ -486,7 +521,7 @@ export interface TableEditApplyResult { readonly applied: boolean; readonly affe
 
 export type HistoryOutcome = 'completed' | 'failed' | 'cancelled'
 export interface HistoryRecord {
-  readonly schemaVersion: 1
+  readonly schemaVersion: 2
   readonly id: string
   readonly at: number
   /** Trace of the run invocation whose terminal event produced this history entry; absent for untraced entries. */
@@ -496,7 +531,8 @@ export interface HistoryRecord {
   readonly sql: string
   readonly durationMs: number
   readonly outcome: HistoryOutcome
-  readonly errorKind?: string
+  /** Structured failure (classification, vendor code, SQLSTATE, server facts) for history replay. */
+  readonly error?: RunFailure
   readonly truncated?: boolean
 }
 export interface HistoryListRequest { readonly connectionId?: string; readonly before?: string; readonly limit?: number }
@@ -572,16 +608,22 @@ export interface ScriptFile {
   readonly name: string
   readonly content: string
 }
+export type RuntimeSettingValue = boolean | string
+/** Strongly typed non-numeric deployment settings, separate from the numeric limit/range table. */
+export interface RuntimeSettingsView {
+  readonly values: Readonly<Record<string, RuntimeSettingValue>>
+  readonly source: 'config'
+}
 export interface RuntimeLimitsView {
   readonly limits: Readonly<Record<string, number>>
   readonly ranges: Readonly<Record<string, { readonly min: number; readonly max: number; readonly defaultValue: number }>>
-  /** Non-numeric deployment settings (boolean switches, short texts) by the same `group.field` key. */
-  readonly settings?: Readonly<Record<string, boolean | string>>
+  /** Boolean switches / short texts by `group.field`, kept out of the numeric limits and ranges. */
+  readonly settings: RuntimeSettingsView
   readonly source: 'config'
 }
 /**
  * Deployment limit changes keyed by the flat `group.field` names of `RuntimeLimitsView.limits` /
- * `.settings` (for example `query.statementTimeoutMs`, `exports.csvFormulaGuard`). The Host
+ * `.settings.values` (for example `query.statementTimeoutMs`, `exports.csvFormulaGuard`). The Host
  * validates every key against its declared range, kind and length.
  */
 export type RuntimeLimitsPatch = Readonly<Record<string, number | boolean | string>>

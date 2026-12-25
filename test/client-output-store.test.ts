@@ -14,7 +14,9 @@ import { appendLog, emptyLog } from '../packages/data-center/src/client/workbenc
 import { isStatusFact, outParamText, resultTabLabel, showsStatementOverview, statementCountOf, statementFacts, statusFactsOf } from '../packages/data-center/src/client/workbench/statement-facts.ts'
 import type { EditorTabRecord } from '../packages/data-center/src/shared/types.ts'
 
-const notice = (message: string, level: 'info' | 'notice' | 'warning' = 'notice') => ({ level, message, ...(level === 'warning' ? { code: 'W1', sqlState: '01000' } : {}) })
+const notice = (message: string, level: 'info' | 'notice' | 'warning' = 'notice', eventId = message) => ({
+  eventId, level, message, ...(level === 'warning' ? { code: 'W1', sqlState: '01000' } : {}),
+})
 
 test('output store: entries carry level, code and source label; statement completions replayed after a resync are recorded once', () => {
   let clock = 1000
@@ -25,9 +27,10 @@ test('output store: entries carry level, code and source label; statement comple
   // The Host replays `statement/completed` when the stream resyncs: the same statement is not logged twice.
   assert.equal(output.record({ runId: 'run-1', statementIndex: 0 }, [notice('relation does not exist, creating')]), 0)
   assert.equal(output.record({ runId: 'run-1', statementIndex: 1 }, [notice('second statement')]), 1)
-  // Continuation pages are keyed by result set and are never deduplicated (each page's messages are new).
+  // Continuation pages get distinct event ids from the Host; replaying the same id is ignored.
   assert.equal(output.record({ runId: 'run-1', statementIndex: 0, resultIndex: 0 }, [notice('page one')]), 1)
   assert.equal(output.record({ runId: 'run-1', statementIndex: 0, resultIndex: 0 }, [notice('page two')]), 1)
+  assert.equal(output.record({ runId: 'run-1', statementIndex: 0, resultIndex: 0 }, [notice('page two')]), 0)
   const entries = output.store.get().entries
   assert.deepEqual(entries.map((entry) => [entry.id, entry.level, entry.message, entry.source]), [
     [1, 'notice', 'relation does not exist, creating', 'db · SQL 1 · 语句 1'],
@@ -65,7 +68,7 @@ const settle = async (rounds = 8): Promise<void> => { for (let index = 0; index 
 
 test('run store: a completed statement emits its server messages; a statement without messages emits nothing', async () => {
   const events: RunEvent[] = [
-    { type: 'statement/completed', seq: 1, ...base, index: 0, status: 'completed', rowCount: 0, hasMore: false, truncated: [], commandTag: 'INSERT', affectedRows: 3, diagnostics: [notice('row truncated', 'warning')] },
+    { type: 'statement/completed', seq: 1, ...base, index: 0, status: 'completed', rowCount: 0, hasMore: false, truncated: [], commandTag: 'INSERT', affectedRows: 3, diagnostics: [notice('row truncated', 'warning', 'run-1:s0:d0')] },
     { type: 'statement/completed', seq: 2, ...base, index: 1, status: 'completed', rowCount: 0, hasMore: false, truncated: [], commandTag: 'INSERT 0 1', affectedRows: 1 },
     { type: 'run/terminal', seq: 3, ...base, state: 'completed', leaseDisposition: 'released', resultIds: [], statements: [] },
   ]
@@ -89,7 +92,7 @@ test('run store: a completed statement emits its server messages; a statement wi
   await runs.execute(tab.id, 'all')
   await settle()
   assert.equal(runs.runOf(tab.id)?.state, 'completed')
-  assert.deepEqual(emitted, [{ runId: 'run-1', statementIndex: 0, diagnostics: [notice('row truncated', 'warning')] }])
+  assert.deepEqual(emitted, [{ runId: 'run-1', statementIndex: 0, diagnostics: [notice('row truncated', 'warning', 'run-1:s0:d0')] }])
   assert.deepEqual(begun, [[tab.id, tab.targetRef, tab.title, { isolation: 'serializable', readOnly: true }]], 'the tab\'s begin options reach the manual BEGIN')
 })
 

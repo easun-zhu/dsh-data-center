@@ -5,11 +5,10 @@
  * ResultStore (interactive) or streams every batch to a task-owned sink (export); the lease,
  * cancel, grace and terminal discipline are identical for both.
  */
-import { DRIVER_ERROR_KINDS, type CellValue, type Diagnostic, type DriverErrorDetails, type DriverErrorKind, type StatementOutcome } from '@dsh-data-center/driver-sdk/wire'
+import { DRIVER_ERROR_KINDS, type CellValue, type DriverErrorDetails, type DriverErrorKind, type StatementOutcome } from '@dsh-data-center/driver-sdk/wire'
 import type { DialectRuntime, ResultSet } from '@dsh-data-center/driver-sdk/runtime'
-type RowsResultSet = Extract<ResultSet, { kind: 'rows' }>
 import type {
-  CancelReason, LeaseDisposition, OwnerRef, QueryRunOptions, ResultId, RiskLevel, RunCancelResult, RunEvent,
+  CancelReason, LeaseDisposition, ObservedDiagnostic, OwnerRef, QueryRunOptions, ResultId, RiskLevel, RunCancelResult, RunEvent,
   RunFailure, RunId, RunSnapshot, RunStart, RunState, RunStatusView, StatementCategory, StatementSummary,
   TargetScope, TransactionId, TruncatedReason,
 } from '../../shared/types.ts'
@@ -29,6 +28,7 @@ import type { TransactionManager, TransactionPermit } from './transactions.ts'
 import type { WorkHandle, WorkScheduler } from './work-scheduler.ts'
 import { FEATURE_SLICES } from '../../shared/features.ts'
 import { currentTraceId, newTraceId } from '../observability/trace.ts'
+import { classifySql, splitSql } from '../application/query-rules.ts'
 
 const MB = 1024 * 1024
 const STREAM_FETCH = 500
@@ -60,6 +60,8 @@ export type RunSink = { readonly kind: 'result-store' } | {
 export interface SupervisorPlan {
   readonly definition: ResolvedConnection
   readonly owner: OwnerRef
+  /** Original user script, retained so a live lexical change cannot hide a boundary in an old slice. */
+  readonly sourceSql?: string
   readonly statements: readonly SupervisorStatement[]
   readonly options: QueryRunOptions
   readonly transactionId?: TransactionId
@@ -84,7 +86,7 @@ interface MutableStatement {
   changedRows?: number
   commandTag?: string
   outParams?: Readonly<Record<string, CellValue>>
-  diagnostics?: Diagnostic[]
+  diagnostics?: ObservedDiagnostic[]
   rowCount?: number
   durationMs?: number
   error?: RunFailure
@@ -170,10 +172,12 @@ function cursorOpen(outcome: StatementOutcome): boolean {
   return primary?.kind === 'rows' && primary.hasMore
 }
 
-/** Server messages of every result set of an outcome, in order. */
-function collectDiagnostics(outcome: StatementOutcome): Diagnostic[] {
-  const diagnostics: Diagnostic[] = []
-  for (const set of outcome.results) diagnostics.push(...set.warnings)
+/** Server messages of every result set of an outcome, with stable Host event identity. */
+function collectDiagnostics(outcome: StatementOutcome, eventPrefix: string): ObservedDiagnostic[] {
+  const diagnostics: ObservedDiagnostic[] = []
+  for (const set of outcome.results) {
+    for (const warning of set.warnings) diagnostics.push({ ...warning, eventId: `${eventPrefix}:d${diagnostics.length}` })
+  }
   return diagnostics
 }
 
@@ -364,6 +368,34 @@ export class ExecutionSupervisor {
         const summary = run.statements[index]!
         const lease = run.lease
         if (lease === undefined) throw new DomainError('database/internal', 'The run lost its session lease.')
+        // Session facts can change between statements (for example `SET sql_mode` in a script).
+        // Re-run the exact classification with the live authoring facts before every execution;
+        // an escalating risk/category invalidates the prepared statement instead of trusting it.
+        const liveAuthoring = this.#sessionRuntime.authoringOf(lease)
+        const liveSlices = splitSql(run.plan.sourceSql ?? planned.sql, liveAuthoring)
+        if (run.plan.sourceSql !== undefined) {
+          // Re-split the whole script, not just the previously chosen slice. A mode change can turn
+          // bytes that used to be inside a string into a separator followed by a new statement.
+          const matches = liveSlices.length === run.plan.statements.length && liveSlices.every((slice, at) => {
+            const expected = run.plan.statements[at]!
+            return slice.sql === expected.sql && slice.category === expected.category && slice.risk === expected.risk
+          })
+          if (!matches) {
+            throw new DomainError('database/approval-stale', 'The live SQL boundaries or classification changed with the session lexical settings; re-run the script.', {
+              plannedStatements: run.plan.statements.length, liveStatements: liveSlices.length,
+              plannedCategory: planned.category, liveCategories: liveSlices.map((slice) => slice.category),
+            })
+          }
+        } else {
+          const actual = liveSlices.length === 1 ? classifySql(liveAuthoring, planned.sql) : undefined
+          if (liveSlices.length !== 1 || liveSlices[0]!.sql !== planned.sql || actual === undefined
+            || actual.risk !== planned.risk || actual.category !== planned.category) {
+            throw new DomainError('database/approval-stale', 'The SQL classification changed with the session lexical settings; re-run the statement.', {
+              plannedCategory: planned.category, liveCategories: liveSlices.map((slice) => slice.category),
+              plannedRisk: planned.risk, liveRisks: liveSlices.map((slice) => slice.risk),
+            })
+          }
+        }
         run.currentIndex = index
         summary.status = 'running'
         const started = this.#now()
@@ -382,6 +414,7 @@ export class ExecutionSupervisor {
               // The driver bounds the statement itself (server-side timeout) and cuts any single value
               // at an eighth of the result budget; core still races its own deadline.
               timeoutMs: run.plan.options.statementTimeoutMs,
+              maxBytes: run.plan.options.maxBytes,
               ...(deriveMaxCellBytes(run.plan.options.maxBytes) === undefined ? {} : { maxCellBytes: deriveMaxCellBytes(run.plan.options.maxBytes) }),
               signal: run.abort.signal,
             }),
@@ -405,7 +438,7 @@ export class ExecutionSupervisor {
         const rowsResult = rowsResults[0]
         const affectedRows = status?.affectedRows
         const commandTag = primary.commandTag
-        const diagnostics = collectDiagnostics(outcome)
+        const diagnostics = collectDiagnostics(outcome, `${run.id}:statement:${index}`)
         summary.status = 'completed'
         summary.durationMs = this.#now() - started
         if (affectedRows !== undefined) summary.affectedRows = affectedRows
@@ -427,6 +460,7 @@ export class ExecutionSupervisor {
           // not part of the file and are reported.
           if (run.plan.sink?.kind === 'stream') run.plan.sink.resultSets?.(rowsResults.length)
           summary.rowCount = await this.#stream(run, lease, rowsResult, diagnostics)
+          if (diagnostics.length > 0) summary.diagnostics = diagnostics
           if (rowsResults.length > 1) {
             this.#logger.warn?.(`db.export.multi-result: statement ${String(index)} returned ${String(rowsResults.length)} result sets; only the first was exported`)
           }
@@ -461,14 +495,15 @@ export class ExecutionSupervisor {
             // and a set the driver reveals only after the queue drains is created on the same statement.
             const active = pending[0]!
             let spawned = created.length
-            const spawn = (set: RowsResultSet): ResultId => {
+            const spawn = (set: ResultSet): ResultId => {
               const result = this.#store.create({
-                runId: run.id, owner: run.plan.owner, statementIndex: index, resultIndex: spawned++, columns: set.columns, scope: run.target, generationId: run.generationId,
-                commandTag: set.commandTag,
+                runId: run.id, owner: run.plan.owner, statementIndex: index, resultIndex: spawned++, columns: set.kind === 'rows' ? set.columns : [],
+                scope: run.target, generationId: run.generationId, commandTag: set.commandTag,
+                ...(set.kind === 'status' ? { affectedRows: set.affectedRows } : {}),
                 maxRows: run.plan.options.maxRows, maxBytes: run.plan.options.maxBytes, ttlMs: this.#config().results.ttlMs,
                 totalLimitBytes: Math.max(32 * MB, run.plan.options.maxBytes * 4), now: this.#now(),
               })
-              this.#store.append(result.resultId, [])
+              if (set.kind === 'rows') this.#store.append(result.resultId, [])
               recordCreated(result.resultId, result.resultIndex)
               return result.resultId
             }
@@ -528,7 +563,7 @@ export class ExecutionSupervisor {
           if (run.plan.options.stopOnError !== false) {
             // The statement failed but the session is intact: a failed statement may still have aborted
             // the transaction block, and the view should say so before the user decides what to do.
-            if (run.lease !== undefined) await this.#recheckTransaction(run, run.lease, 0).catch((statusError) => { this.#logger.warn?.(`db.tx.status-after-failure-failed: ${errorMessage(statusError)}`) })
+            if (run.lease !== undefined) await this.#recheckTransaction(run, run.lease, 0)
             throw error
           }
           this.#markCurrentFailed(run, failure)
@@ -587,7 +622,7 @@ export class ExecutionSupervisor {
   }
 
   /** Stream every remaining batch to the sink; the cursor is always closed here, never handed off. Returns the total row count. */
-  async #stream(run: RunRecord, lease: Lease, first: { readonly rows: readonly (readonly CellValue[])[]; readonly hasMore: boolean; readonly columns: readonly { readonly name: string }[] }, diagnostics: Diagnostic[] = []): Promise<number> {
+  async #stream(run: RunRecord, lease: Lease, first: { readonly rows: readonly (readonly CellValue[])[]; readonly hasMore: boolean; readonly columns: readonly { readonly name: string }[] }, diagnostics: ObservedDiagnostic[] = []): Promise<number> {
     const sink = run.plan.sink
     if (sink?.kind !== 'stream') throw new DomainError('database/internal', 'Streaming run without a sink.')
     sink.bind?.({ dialect: this.#sessionRuntime.dialectOf(lease) })
@@ -603,11 +638,18 @@ export class ExecutionSupervisor {
           this.#sessionRuntime.use(lease, (session) => {
             const continuation = session.continuation
             if (continuation === undefined) throw new DomainError('database/unsupported', 'The driver did not provide a continuation source for streaming.', { featureId: FEATURE_SLICES.result.continue, reason: 'unsupported' })
-            return continuation.fetch({ maxRows: STREAM_FETCH, fetchSize: STREAM_FETCH, ...(maxCellBytes === undefined ? {} : { maxCellBytes }), signal: run.abort.signal })
+            const remainingRunMs = Math.max(1, (run.startedAt ?? this.#now()) + run.plan.options.runTimeoutMs - this.#now())
+            return continuation.fetch({
+              maxRows: STREAM_FETCH, fetchSize: STREAM_FETCH, maxBytes: run.plan.options.maxBytes,
+              timeoutMs: Math.max(1, Math.min(run.plan.options.statementTimeoutMs, remainingRunMs)),
+              ...(maxCellBytes === undefined ? {} : { maxCellBytes }), signal: run.abort.signal,
+            })
           }),
           run.forceCancel.then(() => { throw new CancellationSignal() }),
         ])
-        if (chunk.warnings !== undefined) diagnostics.push(...chunk.warnings)
+        if (chunk.warnings !== undefined) {
+          for (const warning of chunk.warnings) diagnostics.push({ ...warning, eventId: `${run.id}:statement:${String(run.currentIndex)}:stream:d${diagnostics.length}` })
+        }
         if (chunk.rows.length > 0) { total += chunk.rows.length; more = await sink.write(chunk.rows, first.columns) }
         hasMore = chunk.hasMore && chunk.rows.length > 0
       }
@@ -636,14 +678,24 @@ export class ExecutionSupervisor {
   async #recheckTransaction(run: RunRecord, lease: Lease, count = 1): Promise<void> {
     const transactionId = run.plan.transactionId
     if (transactionId === undefined || run.txPermit === undefined) return
-    const status = await this.#sessionRuntime.use(lease, async (session) => {
-      const transaction = session.transaction
-      if (transaction === undefined) throw new DomainError('database/internal', 'The session lost its transaction facet.')
-      return transaction.status()
-    })
-    if (await this.#transactions.noteStatement(transactionId, count, status)) {
-      run.txPermit.finish()
-      run.txPermit = undefined
+    try {
+      const status = await this.#sessionRuntime.use(lease, async (session) => {
+        const transaction = session.transaction
+        if (transaction === undefined) throw new DomainError('database/internal', 'The session lost its transaction facet.')
+        return transaction.status()
+      })
+      if (await this.#transactions.noteStatement(transactionId, count, status)) {
+        run.txPermit.finish()
+        run.txPermit = undefined
+      }
+    } catch (error) {
+      // A status read that fails is not a reason to keep the last known transaction state. Mark it
+      // lost and destroy the physical session so no later statement can commit an untracked block.
+      const failure = failureOf(error)
+      await this.#transactions.lose(transactionId, failure, 'shutdown').catch((loseError) => {
+        this.#logger.warn?.(`db.tx.lose-after-status-failed: ${errorMessage(loseError)}`)
+      })
+      throw error
     }
   }
 

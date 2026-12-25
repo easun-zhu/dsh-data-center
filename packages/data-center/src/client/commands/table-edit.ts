@@ -16,6 +16,8 @@ export interface TableRowsRequest {
   readonly authoring: SqlAuthoringProfile
   readonly maxRows: number
   readonly maxMb: number
+  /** Explicit column list (described columns, including Oracle's ROWID identity pseudo-column). */
+  readonly columns?: readonly string[]
 }
 
 export interface TableEditCommands {
@@ -38,7 +40,7 @@ export function createTableEditCommands(deps: {
     async loadRows(request, signal) {
       if (signal.aborted) throw abortError()
       const started = await deps.api.startRun({
-        target: request.target, sql: previewSelect(request.authoring, request.object.namespace, request.object.name),
+        target: request.target, sql: previewSelect(request.authoring, request.object.namespace, request.object.name, request.columns),
         maxRows: request.maxRows, fetchSize: request.maxRows, maxMb: request.maxMb, cancelOnDetach: true,
       })
       const runId = started.runId

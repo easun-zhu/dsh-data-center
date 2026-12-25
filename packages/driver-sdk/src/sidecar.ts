@@ -80,6 +80,7 @@ export class SidecarClient {
   #exitPromise: Promise<void> | undefined
   #resolveExit: (() => void) | undefined
   #closePromise: Promise<void> | undefined
+  #startPromise: Promise<void> | undefined
   #idleTimer: ReturnType<typeof setTimeout> | undefined
   #maxFrameBytes: number
   #idleMs: number
@@ -107,8 +108,9 @@ export class SidecarClient {
 
   /** Spawns the process. Resolves once it is running; a spawn failure is a `disconnect` fault. */
   start(): Promise<void> {
-    if (this.#child !== undefined) return Promise.resolve()
     if (this.#dead) return Promise.reject(this.#closedError ?? sessionClosedFault())
+    if (this.#startPromise !== undefined) return this.#startPromise
+    if (this.#child !== undefined) return Promise.resolve()
     this.#exitPromise = new Promise<void>((resolve) => { this.#resolveExit = resolve })
     let child: ChildProcessWithoutNullStreams
     try {
@@ -144,18 +146,37 @@ export class SidecarClient {
     })
     child.stdin.on('error', () => { /* an EPIPE after the sidecar died is reported through the exit handler */ })
     this.#armIdle()
-    return Promise.resolve()
+    const spawned = new Promise<void>((resolve, reject) => {
+      let settled = false
+      child.once('spawn', () => {
+        if (settled) return
+        settled = true
+        resolve()
+      })
+      child.once('error', (error) => {
+        if (settled) return
+        settled = true
+        reject(this.#closedError ?? new DriverFault('disconnect', `The ${this.#label} could not be started: ${error.message}`, { driverCode: 'DC_SIDECAR_SPAWN' }))
+      })
+    })
+    this.#startPromise = spawned.then(() => {
+      if (this.#dead) throw this.#closedError ?? sessionClosedFault()
+    })
+    return this.#startPromise
   }
 
   /** Sends one request and resolves with the reply body (every field but `id` and `ok`). */
   request<T extends JsonObject = JsonObject>(payload: JsonObject, options: SidecarRequestOptions = {}): Promise<T> {
     if (this.#dead) return Promise.reject(this.#closedError ?? sessionClosedFault())
     if (options.signal?.aborted) return Promise.reject(cancelledFault())
+    if (Object.prototype.hasOwnProperty.call(payload, 'id') || Object.prototype.hasOwnProperty.call(payload, 'ok')) {
+      return Promise.reject(new DriverFault('protocol', `A ${this.#label} request payload cannot set reserved fields "id" or "ok".`, { driverCode: 'DC_SIDECAR_RESERVED_FIELD' }))
+    }
     const child = this.#child
     if (child === undefined) return Promise.reject(new DriverFault('protocol', `The ${this.#label} was not started.`, { driverCode: 'DC_SIDECAR_NOT_STARTED' }))
     this.#disarmIdle()
     const id = this.#nextId++
-    const line = `${JSON.stringify({ id, ...payload })}\n`
+    const line = `${JSON.stringify({ ...payload, id })}\n`
     return new Promise<T>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined
       const settle = (): void => {
@@ -407,7 +428,8 @@ export async function serveSidecar(
       }
       try {
         const body = await handle(frame, write)
-        write({ id: frame.id, ok: true, ...(body ?? {}) })
+        const { id: _ignoredId, ok: _ignoredOk, ...rest } = body ?? {}
+        write({ ...rest, id: frame.id, ok: true })
       } catch (error) {
         write({ id: frame.id, ok: false, error: error instanceof Error ? { message: error.message, ...errorDetails(error) } : { message: String(error) } })
       }

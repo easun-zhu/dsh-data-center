@@ -7,7 +7,7 @@
  */
 import {
   validateManifest, type DriverContribution, type DriverRegistrar, type FeatureRegistry, type ProductRuntime,
-  type DriverManifest, type ProductManifest,
+  type DriverManifest, type ManifestIssue, type ProductManifest,
 } from '@dsh-data-center/driver-sdk/runtime'
 import type { DriverCatalogView, DriverPackSource, DriverPackView } from '../shared/types.ts'
 import { DomainError } from './errors.ts'
@@ -63,14 +63,42 @@ export class DriverCatalog implements DriverRegistrar {
    * import), never something this registry can check.
    */
   async registerExternal(contribution: DriverContribution, source: DriverPackSource): Promise<() => Promise<void>> {
-    if (source === null || typeof source !== 'object' || source.kind !== 'node-pack' || typeof source.path !== 'string' || source.path === '') {
-      throw new DomainError('database/bad-request', 'An external driver pack needs a source of kind "node-pack" with its directory path.', { source })
+    if (source === null || typeof source !== 'object' || source.kind !== 'node-pack' || typeof source.path !== 'string' || source.path === ''
+      || typeof source.digest !== 'string' || !/^[0-9a-f]{64}$/.test(source.digest)) {
+      throw new DomainError('database/bad-request', 'An external driver pack needs a source of kind "node-pack" with its directory path and SHA-256 digest.', { source })
     }
-    return this.#register(contribution, { kind: 'node-pack', path: source.path })
+    return this.#register(contribution, { kind: 'node-pack', path: source.path, digest: source.digest })
   }
 
   /** Where a pack was loaded from; undefined for the Host's own packs and for unknown ids. */
   sourceOf(driverId: string): DriverPackSource | undefined { return this.#entries.get(driverId)?.source }
+  /** Whether the id is registered or still draining; preflight callers must not import a duplicate's code. */
+  hasRegisteredDriver(driverId: string): boolean { return this.#entries.has(driverId) }
+
+  /**
+   * The same static manifest checks used by registration, without importing or executing any pack
+   * code. A two-step loader can call this on a pure JSON manifest before it issues a load ticket.
+   */
+  registrationIssues(manifest: DriverManifest): ManifestIssue[] {
+    const issues = validateManifest(manifest, this.#features.ids(), { requiredFeatureIds: this.#features.requiredIds() })
+    const products = Array.isArray(manifest?.products) ? manifest.products : []
+    for (const product of products) {
+      for (const problem of this.#features.validateDeclaration(product)) issues.push({ path: `products.${product.id}.features`, message: problem })
+    }
+    for (const required of this.#features.requiredIds()) {
+      for (const product of products) if (product.features[required]?.available !== true) issues.push({ path: `products.${product.id}.features.${required}`, message: `Required feature "${required}" must be declared available.` })
+    }
+    return issues
+  }
+
+  /** Fail before a pack module is evaluated when its static JSON manifest is incompatible. */
+  assertManifestValid(manifest: DriverManifest): void {
+    if (manifest?.apiVersion !== 3) {
+      throw new DomainError('database/driver-api-incompatible', `Driver "${manifest?.id ?? '<unknown>'}" uses unsupported API version ${String(manifest?.apiVersion)}; this core accepts apiVersion 3.`, { driverId: manifest?.id, apiVersion: manifest?.apiVersion })
+    }
+    const issues = this.registrationIssues(manifest)
+    if (issues.length > 0) throw new DomainError('database/driver-manifest-invalid', `Driver "${manifest.id}" has an invalid manifest: ${issues.map((issue) => `${issue.path}: ${issue.message}`).join('; ')}`, { driverId: manifest.id, issues })
+  }
 
   async #register(contribution: DriverContribution, source: DriverPackSource | undefined): Promise<() => Promise<void>> {
     if (this.#closed) throw new DomainError('database/shutdown', 'The DriverCatalog is shutting down.')
@@ -80,13 +108,7 @@ export class DriverCatalog implements DriverRegistrar {
     }
     if (typeof contribution.load !== 'function') throw new DomainError('database/driver-manifest-invalid', 'DriverContribution.load must be a function.')
     if (this.#entries.has(manifest.id)) throw new DomainError('database/already-exists', `Driver "${manifest.id}" is already registered.`, { driverId: manifest.id })
-    const issues = validateManifest(manifest, this.#features.ids(), { requiredFeatureIds: this.#features.requiredIds() })
-    for (const product of manifest.products) {
-      for (const problem of this.#features.validateDeclaration(product)) issues.push({ path: `products.${product.id}.features`, message: problem })
-    }
-    for (const required of this.#features.requiredIds()) {
-      for (const product of manifest.products) if (product.features[required]?.available !== true) issues.push({ path: `products.${product.id}.features.${required}`, message: `Required feature "${required}" must be declared available.` })
-    }
+    const issues = this.registrationIssues(manifest)
     if (issues.length > 0) {
       throw new DomainError('database/driver-manifest-invalid', `Driver "${manifest.id}" has an invalid manifest: ${issues.map((issue) => `${issue.path}: ${issue.message}`).join('; ')}`, { driverId: manifest.id, issues })
     }

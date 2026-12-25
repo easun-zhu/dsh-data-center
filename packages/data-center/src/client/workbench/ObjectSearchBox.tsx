@@ -7,7 +7,7 @@ import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { useTargetSnapshot } from './catalog-hooks.ts'
-import { groupObjectHits, isSupported, objectFactText, objectKindGlyph, objectKindLabel, targetFromConnection, targetKey } from './helpers.ts'
+import { groupObjectHits, isSupported, objectFactText, objectKindGlyph, objectKindLabel, synonymJumpOf, targetFromConnection, targetKey } from './helpers.ts'
 import { errorText } from './ui.tsx'
 
 const SEARCH_DEBOUNCE_MS = 300
@@ -68,7 +68,10 @@ export function ObjectSearchBox({ query, connectionId }: { readonly query: strin
 
   if (objectQuery === '') return null
   const open = (hit: ObjectInfo, section: 'columns' | 'data'): void => {
-    stores.editor.openObjectDetail(connectionId, hit, section, hit.schema === undefined || hit.schema === '' ? undefined : hit.schema)
+    const jump = synonymJumpOf(hit, hits)
+    if (jump?.kind === 'dblink') { stores.ui.notify(t('指向数据库链路，无法跳转')); return }
+    const target = jump?.kind === 'object' ? jump.object : hit
+    stores.editor.openObjectDetail(connectionId, target, section, target.schema === undefined || target.schema === '' ? undefined : target.schema)
   }
   const groups = groupObjectHits(hits)
   const flat = groups.flatMap((group) => group.hits)

@@ -7,6 +7,7 @@
  * instead of blocking `window.confirm` prompts.
  */
 import type { ResultOverlay } from '../workbench/view-model.ts'
+import type { ErrorSource } from '../workbench/error-facts.ts'
 import { createStateStore, type StateStore } from './store.ts'
 
 /** The two fixed tabs of the result area (the non-undefined overlays). */
@@ -35,6 +36,8 @@ export interface ConfirmDialogState extends ConfirmRequest {
 
 export interface UiState {
   readonly notice: string
+  /** Structured facts for a notice that is a failure (Workbench renders it with ErrorCard). */
+  readonly noticeError?: ErrorSource
   readonly overlay: ResultOverlay
   /** Fixed result-area tabs the user closed with their ×; `toggleOverlay` lists the tab again when it opens it. */
   readonly closedViews: readonly FixedView[]
@@ -47,6 +50,8 @@ export interface UiStore {
   readonly store: StateStore<UiState>
   /** Shows `message` in the notice line; it fades after `NOTICE_TTL_MS` unless `options.sticky`. */
   notify(message: string, options?: NotifyOptions): void
+  /** Shows a failure notice with its structured error facts (ErrorCard compact on the notice line). */
+  notifyError(error: ErrorSource, options?: NotifyOptions): void
   dismissNotice(): void
   setSidebarQuery(query: string): void
   setOverlay(overlay: ResultOverlay): void
@@ -78,21 +83,23 @@ export function createUiStore(): UiStore {
     state.update((current) => (current.confirm?.id === id ? { ...current, confirm: undefined } : current))
     resolve(accepted)
   }
+  const show = (text: string, noticeError: ErrorSource | undefined, options?: NotifyOptions): void => {
+    clearFade()
+    state.update((current) => ({ ...current, notice: text, noticeError }))
+    if (options?.sticky === true) return
+    fadeTimer = setTimeout(() => {
+      fadeTimer = undefined
+      // A newer notice re-armed its own timer; only the notice this one was armed for fades.
+      state.update((current) => (current.notice === text && current.noticeError === noticeError ? { ...current, notice: '', noticeError: undefined } : current))
+    }, NOTICE_TTL_MS)
+  }
   return {
     store: state,
-    notify: (message, options) => {
-      clearFade()
-      state.update((current) => ({ ...current, notice: message }))
-      if (options?.sticky === true) return
-      fadeTimer = setTimeout(() => {
-        fadeTimer = undefined
-        // A newer notice re-armed its own timer; only the notice this one was armed for fades.
-        state.update((current) => (current.notice === message ? { ...current, notice: '' } : current))
-      }, NOTICE_TTL_MS)
-    },
+    notify: (message, options) => { show(message, undefined, options) },
+    notifyError: (error, options) => { show(error.message !== '' ? error.message : error.code, error, options) },
     dismissNotice: () => {
       clearFade()
-      state.update((current) => (current.notice === '' ? current : { ...current, notice: '' }))
+      state.update((current) => (current.notice === '' && current.noticeError === undefined ? current : { ...current, notice: '', noticeError: undefined }))
     },
     setSidebarQuery: (query) => { state.update((current) => (current.sidebarQuery === query ? current : { ...current, sidebarQuery: query })) },
     // Selecting a view always lists its tab again, so "selected" never points at a closed tab.

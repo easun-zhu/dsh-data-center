@@ -53,8 +53,26 @@ export function toCsv(columns: readonly NamedColumn[], rows: readonly (readonly 
 }
 
 export function toJson(columns: readonly NamedColumn[], rows: readonly (readonly CellValue[])[]): string {
-  const objects = rows.map((row) => Object.fromEntries(columns.map((column, index) => [column.name, jsonValueOf(row[index] ?? { kind: 'null' })])))
-  return `${JSON.stringify(objects, null, 2)}\n`
+  // The server's JSON text is embedded verbatim: JSON.parse → JSON.stringify would round large
+  // integers (and normalise the text) even though the cell is meant to be the raw server value.
+  const objects = rows.map((row) => {
+    const fields = columns.map((column, index) => `    ${JSON.stringify(column.name)}: ${jsonCellText(row[index] ?? { kind: 'null' })}`)
+    return fields.length === 0 ? '  {}' : `  {\n${fields.join(',\n')}\n  }`
+  })
+  return objects.length === 0 ? '[]\n' : `[\n${objects.join(',\n')}\n]\n`
+}
+
+/** One cell as JSON text, preserving a JSON cell's raw text (arrays recurse so nested JSON stays exact). */
+function jsonCellText(cell: CellValue): string {
+  if (cell.kind === 'json') {
+    const raw = cell.raw.trim()
+    if (raw !== '') {
+      try { JSON.parse(raw); return raw } catch { /* not one complete JSON value: keep it as a string */ }
+    }
+    return JSON.stringify(cell.raw)
+  }
+  if (cell.kind === 'array') return `[${cell.value.map(jsonCellText).join(',')}]`
+  return JSON.stringify(jsonValueOf(cell)) ?? 'null'
 }
 
 export function toMarkdown(columns: readonly NamedColumn[], rows: readonly (readonly CellValue[])[], nullText = ''): string {

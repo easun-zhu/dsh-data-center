@@ -8,6 +8,7 @@ import { useWorkbench } from './bridge.ts'
 import { formatBytes, formatClock, formatDuration, shortId } from './helpers.ts'
 import { errorText } from './ui.tsx'
 import { taskWarningCount } from './view-model.ts'
+import { ErrorCard } from './ErrorCard.tsx'
 
 export function TasksPanel(): ReactNode {
   const { stores } = useWorkbench()
@@ -78,7 +79,7 @@ export function TasksPanel(): ReactNode {
         <span style={{ flex: 1 }} />
         <button type="button" className="dc-btn dc-btn-ghost" onClick={() => void tasks.reload().then(() => ui.notify(t('任务列表已刷新。')))}>{t('刷新')}</button>
       </div>
-      {tasksError !== undefined && <div className="dc-error" role="alert" style={{ padding: '4px 10px' }} data-dc-tasks-error="">{errorText(tasksError)}</div>}
+      {tasksError !== undefined && <ErrorCard error={tasksError} testId="data-dc-tasks-error" />}
       <div style={{ overflow: 'auto', flex: 1, minHeight: 0, padding: '6px 10px', display: 'flex', flexDirection: 'column', gap: 8 }}>
         {taskList.length === 0 && <div className="dc-muted">{t('还没有任务。执行一条 SQL 后，在结果上方的「导出」菜单里创建 CSV / JSONL 导出任务。')}</div>}
         {taskList.map((task) => (
@@ -93,7 +94,7 @@ export function TasksPanel(): ReactNode {
               {['queued', 'running', 'stopping'].includes(task.state) && <button type="button" className="dc-btn dc-btn-danger" disabled={task.state === 'stopping'} onClick={() => void tasks.cancelTask(task.id)} data-dc-task-cancel="">{t('取消任务')}</button>}
             </div>
             <div style={{ height: 4, background: 'var(--dsw-alias-bg-layer-1)', borderRadius: 2, margin: '4px 0', overflow: 'hidden' }}><div style={{ width: `${Math.round(Math.max(0, Math.min(1, task.progress)) * 100)}%`, height: '100%', background: 'var(--dsw-alias-state-business-primary)' }} /></div>
-            {task.error !== undefined && <div className="dc-error" role="alert">[{task.error.code}] {task.error.message}{task.error.driverCode === undefined ? '' : ` (${task.error.driverCode})`}</div>}
+            {task.error !== undefined && <ErrorCard error={task.error} compact />}
             <div className="dc-muted">{t('id {id} · 创建 {created} · 目标 {connection} / {namespace} · {time}{elapsed}', {
               id: task.id, created: formatClock(task.createdAt), connection: task.scope.connectionId, namespace: task.scope.namespace.join('.') || 'default',
               time: formatClock(task.finishedAt ?? task.startedAt ?? task.createdAt),

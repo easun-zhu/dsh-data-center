@@ -12,21 +12,30 @@ export function quoteIdentifier(name: string, quote: '"' | '`' | '['): string {
 }
 
 export type SqlTriviaSyntax = Pick<SqlAuthoringProfile, 'lineComments' | 'blockComments'>
-  & Pick<SqlAuthoringProfile, 'lineCommentRequiresWhitespace' | 'executableComments'>
+  & Pick<SqlAuthoringProfile, 'lineCommentRequiresWhitespace' | 'lineCommentWhitespaceMarkers' | 'executableComments'>
 
 export interface LeadingTokenOptions {
   /** Skip leading `(` before the keyword (dialects whose reads may open with a parenthesis). */
   readonly skipParentheses?: boolean
 }
 
+/** True when this line-comment marker requires whitespace/control after it. Marker-level facts win over the legacy boolean. */
+export function lineCommentRequiresWhitespace(syntax: Pick<SqlAuthoringProfile, 'lineCommentRequiresWhitespace' | 'lineCommentWhitespaceMarkers'>, marker: string): boolean {
+  if (syntax.lineCommentWhitespaceMarkers !== undefined) return syntax.lineCommentWhitespaceMarkers.includes(marker)
+  return syntax.lineCommentRequiresWhitespace === true
+}
+
+/** The whitespace/control test shared by boundary and skeleton scanners. End of input counts as a boundary. */
+export function lineCommentBoundaryAt(sql: string, after: number): boolean {
+  if (after >= sql.length) return true
+  return /[\s\u0000-\u001f]/.test(sql[after]!)
+}
+
 /** Index just past the comment at `index`, or -1 when none starts there. Nested only when the profile says so. */
 export function skipCommentAt(syntax: SqlTriviaSyntax, sql: string, index: number): number {
   const line = syntax.lineComments.find((marker) => sql.startsWith(marker, index))
   if (line !== undefined) {
-    if (syntax.lineCommentRequiresWhitespace === true) {
-      const after = sql[index + line.length]
-      if (after !== undefined && after !== ' ' && after !== '\t' && after !== '\r' && after !== '\n') return -1
-    }
+    if (lineCommentRequiresWhitespace(syntax, line) && !lineCommentBoundaryAt(sql, index + line.length)) return -1
     const rest = /[\n\r]/.exec(sql.slice(index + line.length))
     return rest === null ? sql.length : index + line.length + rest.index + 1
   }
@@ -48,6 +57,23 @@ export function skipCommentAt(syntax: SqlTriviaSyntax, sql: string, index: numbe
   return -1
 }
 
+/**
+ * For an executable-comment run at `from`, the first body position that is SQL code (after the
+ * optional version digits), or undefined when `from` is not an executable comment. `end` is the
+ * first position after its closing marker and `bodyEnd` the start of that marker.
+ */
+function executableCodeRange(syntax: SqlTriviaSyntax, sql: string, from: number): { readonly codeFrom: number; readonly bodyEnd: number; readonly end: number } | undefined {
+  const opener = syntax.executableComments?.find((marker) => marker.length > 0 && sql.startsWith(marker, from))
+  if (opener === undefined) return undefined
+  const block = syntax.blockComments.find((candidate) => candidate.start.length <= opener.length && opener.startsWith(candidate.start))
+  const closer = block?.end ?? '*/'
+  const close = sql.indexOf(closer, from + opener.length)
+  const bodyEnd = close < 0 ? sql.length : close
+  const afterOpener = from + opener.length
+  const version = /^\d{5,6}/.exec(sql.slice(afterOpener, Math.min(bodyEnd, afterOpener + 6)))
+  return { codeFrom: afterOpener + (version?.[0].length ?? 0), bodyEnd, end: close < 0 ? sql.length : close + closer.length }
+}
+
 /** First SQL keyword, upper-cased, after whitespace and comments; undefined for literals and other tokens. */
 export function leadingKeyword(sql: string, syntax: SqlTriviaSyntax, options: LeadingTokenOptions = {}): string | undefined {
   const match = /^[A-Za-z_][A-Za-z0-9_$]*/.exec(sql.slice(skipLeadingTrivia(sql, syntax, options)))
@@ -66,6 +92,14 @@ export function skipLeadingTrivia(sql: string, syntax: SqlTriviaSyntax, options:
   while (index < n) {
     const ch = sql[index]!
     if (/\s/.test(ch) || (options.skipParentheses === true && ch === '(')) { index += 1; continue }
+    const executable = executableCodeRange(syntax, sql, index)
+    if (executable !== undefined) {
+      // The optional version is not SQL. The body is: continue at its first real code position.
+      let code = executable.codeFrom
+      while (code < executable.bodyEnd && /\s/.test(sql[code]!)) code += 1
+      index = code >= executable.bodyEnd ? executable.end : code
+      continue
+    }
     const next = skipCommentAt(syntax, sql, index)
     if (next < 0) break
     index = next

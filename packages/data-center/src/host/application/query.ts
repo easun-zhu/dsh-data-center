@@ -8,7 +8,7 @@ import type { ConnectionRepository, HistoryRepository, PolicyRepository, Workspa
 import { historyIdForRun, HISTORY_SQL_MAX_BYTES } from '../storage/repositories.ts'
 import type { ConnectionResolver } from './connections.ts'
 import type { CapabilityService } from './capabilities.ts'
-import { assertReadOnlyAllowed, policyDecision, splitSql } from './query-rules.ts'
+import { assertReadOnlyAllowed, policyDecision, splitSql, sqlAuthoringForCapabilities } from './query-rules.ts'
 import type { OwnerRef } from '../../shared/types.ts'
 import type { CatalogService } from './catalog.ts'
 import type { QueryRuntimePort, QueryRuntimeStatement } from '../runtime/query-runtime-port.ts'
@@ -78,7 +78,7 @@ export class QueryService {
     this.#guard.assert(definition, actor, options)
     const capabilities = await this.#capabilities.get(definition)
     this.#capabilities.assertSupported(capabilities, FEATURE_SLICES.query.execute)
-    const slices = splitSql(request.sql, definition.manifest.authoring)
+    const slices = splitSql(request.sql, sqlAuthoringForCapabilities(definition.manifest.authoring, capabilities.facts))
     if (slices.length === 0) throw new DomainError('database/bad-request', 'There is no executable SQL statement.')
     if (definition.scope.access === 'read-only') assertReadOnlyAllowed(slices)
     if (actor.kind === 'agent') {
@@ -95,7 +95,7 @@ export class QueryService {
       ...(slice.endsTransaction ? { endsTransaction: true } : {}),
     }))
     return this.#runtime.startRun({
-      definition, owner: actor, statements,
+      definition, owner: actor, sourceSql: request.sql, statements,
       options: {
         maxRows, fetchSize, maxBytes: maxMb * 1024 * 1024,
         statementTimeoutMs: cfg.query.statementTimeoutMs, runTimeoutMs: cfg.query.runTimeoutMs, cancelGraceMs: cfg.query.cancelGraceMs,
@@ -124,12 +124,11 @@ export class QueryService {
       let sql = snapshot.statements.map((statement) => statement.sql).join(';\n')
       while (Buffer.byteLength(sql, 'utf8') > HISTORY_SQL_MAX_BYTES) sql = sql.slice(0, Math.floor(sql.length * 0.9))
       const connectionName = this.#records.get(snapshot.target.connectionId)?.name ?? snapshot.target.connectionId
-      const errorKind = snapshot.terminal?.error?.kind ?? snapshot.terminal?.error?.code
       await this.#history.append({
-        schemaVersion: 1, id: historyIdForRun(snapshot.runId, now), at: now, traceId: snapshot.traceId, connectionId: snapshot.target.connectionId, connectionName, sql,
+        schemaVersion: 2, id: historyIdForRun(snapshot.runId, now), at: now, traceId: snapshot.traceId, connectionId: snapshot.target.connectionId, connectionName, sql,
         durationMs: Math.max(0, now - snapshot.createdAt),
         outcome: snapshot.state === 'completed' ? 'completed' : snapshot.state === 'cancelled' ? 'cancelled' : 'failed',
-        ...(errorKind === undefined ? {} : { errorKind }), truncated: this.#runtime.resultStats(snapshot.resultIds).truncated,
+        ...(snapshot.terminal?.error === undefined ? {} : { error: snapshot.terminal.error }), truncated: this.#runtime.resultStats(snapshot.resultIds).truncated,
       })
     } catch (error) {
       this.#logger.warn?.(`db.history.append-failed: ${errorMessage(error)}`)

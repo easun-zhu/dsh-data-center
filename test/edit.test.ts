@@ -4,6 +4,7 @@ import type { EditOperation } from '@dsh-data-center/driver-sdk/wire'
 import { createTestKernel } from './helpers/kernel.ts'
 import type { FakeBehavior } from './helpers/fake-driver.ts'
 import { moveCell } from '../packages/data-center/src/client/workbench/helpers.ts'
+import { MAX_BATCH_PARAMS } from '../packages/data-center/src/host/application/edit.ts'
 
 test('edit preview is digest-bound, applies parameterised DML in one transaction, and cannot replay', async () => {
   const env = await createTestKernel()
@@ -210,6 +211,74 @@ test('inserts writing different column sets are batched per shape', async () => 
       'INSERT INTO "main"."items" ("name") VALUES ($1)',
       'INSERT INTO "main"."items" ("name", "note") VALUES ($1, $2), ($3, $4)',
     ], 'the two same-shape inserts share one statement regardless of key order in the request')
+  } finally { await env.close() }
+})
+
+test('large same-shape insert runs are split into placeholder-budget chunks', async () => {
+  const columnCount = 100
+  const editable = Array.from({ length: columnCount }, (_item, index) => ({
+    name: `c${String(index)}`, ordinal: index + 1, nativeType: 'TEXT', logicalType: 'text' as const,
+    nullable: true, editable: true, generated: false, identity: false,
+  }))
+  const env = await createTestKernel({
+    behavior: {
+      describe: {
+        columns: [
+          { name: 'id', ordinal: 0, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: true },
+          ...editable,
+        ],
+      },
+    },
+  })
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '分批插入', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const operations: EditOperation[] = Array.from({ length: 700 }, (_row, row) => ({
+      kind: 'insert',
+      values: Object.fromEntries(editable.map((column, index) => [column.name, { kind: 'text' as const, value: `${String(row)}-${String(index)}` }])),
+    }))
+    const preview = await env.kernel.edit.previewBatch({
+      target: { connectionId: saved.id, expectedRevision: saved.revision }, object: { namespace: ['main'], name: 'items' }, operations,
+    })
+    const perChunk = Math.floor(MAX_BATCH_PARAMS / columnCount)
+    assert.equal(perChunk, 300)
+    assert.equal(preview.statements.length, 3, '700 rows split as 300 + 300 + 100 instead of one over-budget statement')
+    assert.deepEqual(preview.statements.map((statement) => (statement.sql.match(/\$\d+/g) ?? []).length), [30_000, 30_000, 10_000])
+    assert.ok(preview.statements.every((statement) => (statement.sql.match(/\$\d+/g) ?? []).length <= MAX_BATCH_PARAMS))
+    assert.match(preview.statements[0]!.summary, /300 rows, 100 columns/)
+    assert.match(preview.statements[2]!.summary, /100 rows, 100 columns/)
+  } finally { await env.close() }
+})
+
+test('an edit is not applied when the server answers COMMIT with ROLLBACK', async () => {
+  const env = await createTestKernel()
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '回滚结果', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const originalConnect = env.driver.runtime.connect.bind(env.driver.runtime)
+    env.driver.runtime.connect = async (request) => {
+      const session = await originalConnect(request)
+      const transaction = session.facets.transaction
+      if (transaction === undefined) throw new Error('fake session has no transaction facet')
+      const begin = transaction.begin
+      transaction.begin = async (signal, options) => {
+        await begin(signal, options)
+        ;(session as unknown as { aborted: boolean }).aborted = true
+      }
+      return session
+    }
+    const preview = await env.kernel.edit.preview({
+      target: { connectionId: saved.id }, object: { namespace: ['main'], name: 'items' },
+      operation: { kind: 'insert', values: { name: { kind: 'text', value: 'rolled back' } } },
+    })
+    await assert.rejects(
+      () => env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest }),
+      (error: { code?: string; details?: { outcome?: string } }) => error.code === 'database/edit-conflict' && error.details?.outcome === 'ROLLBACK',
+      'a disposed transaction is not reported as applied when its commit outcome is ROLLBACK',
+    )
+    const committed = env.driver.runtime.opened.find((session) => session.commitCalls > 0)
+    assert.equal(committed?.commitCalls, 1)
+    assert.equal(committed?.rollbackCalls, 0, 'the server already rolled back; no second rollback is sent')
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
+    await assert.rejects(() => env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest }), (error: { code?: string }) => error.code === 'database/approval-stale')
   } finally { await env.close() }
 })
 

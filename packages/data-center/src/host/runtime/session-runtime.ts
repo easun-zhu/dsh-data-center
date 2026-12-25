@@ -430,6 +430,8 @@ export class SessionRuntime implements SessionRuntimePort {
   hasNext(lease: Lease): boolean { return this.#state(lease).session.facets.continuation?.next !== undefined }
   hasTransaction(lease: Lease): boolean { return this.#state(lease).session.facets.transaction !== undefined }
   dialectOf(lease: Lease): DialectRuntime { return this.#state(lease).session.dialect }
+  /** Live lexical facts for safety gates (session-dependent escapes/comments), when the driver exposes them. */
+  authoringOf(lease: Lease): import('@dsh-data-center/driver-sdk/runtime').SqlAuthoringProfile { return this.#state(lease).session.authoring }
   valueCodecOf(lease: Lease) { return this.#state(lease).generation.runtime.valueCodec }
   /**
    * The single place a driver failure is read: it classifies with the product's table and, when the

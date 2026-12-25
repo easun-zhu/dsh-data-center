@@ -6,11 +6,13 @@
  * together on "清空". A statement is recorded once: the Host replays `statement/completed`
  * after a stream resync and the same message must not appear twice.
  */
-import type { Diagnostic, DiagnosticLevel } from '@dsh-data-center/driver-sdk/wire'
+import type { DiagnosticLevel } from '@dsh-data-center/driver-sdk/wire'
+import type { ObservedDiagnostic } from '../../shared/types.ts'
 import { createStateStore, type StateStore } from './store.ts'
 
 export interface OutputEntry {
   readonly id: number
+  readonly eventId: string
   readonly at: number
   readonly level: DiagnosticLevel
   readonly code?: string
@@ -33,7 +35,7 @@ export interface OutputStoreState { readonly entries: readonly OutputEntry[] }
 export interface OutputStore {
   readonly store: StateStore<OutputStoreState>
   /** Appends every diagnostic with its source label; returns how many entries were added. */
-  record(source: OutputSource, diagnostics: readonly Diagnostic[] | undefined): number
+  record(source: OutputSource, diagnostics: readonly ObservedDiagnostic[] | undefined): number
   clear(): void
 }
 
@@ -47,22 +49,29 @@ export function createOutputStore(deps: { readonly describe: (source: OutputSour
     store: state,
     record: (source, diagnostics) => {
       if (diagnostics === undefined || diagnostics.length === 0) return 0
-      const key = `${source.runId}:${String(source.statementIndex)}:${source.resultIndex === undefined ? '' : String(source.resultIndex)}`
-      // Only statement completions are replayed; page diagnostics arrive once per fetch and are never keyed.
-      if (source.resultIndex === undefined) {
-        if (seen.has(key)) return 0
-        seen.add(key)
-      }
+      // Event identity is assigned by the Host and survives terminal replay and resync. Batch shape
+      // (run/statement/result) is not an identity: a later page legitimately has the same shape.
+      const fresh = diagnostics.filter((diagnostic) => {
+        if (seen.has(diagnostic.eventId)) return false
+        seen.add(diagnostic.eventId)
+        return true
+      })
+      if (fresh.length === 0) return 0
       const label = deps.describe(source)
       const now = deps.now?.() ?? Date.now()
-      const added = diagnostics.map((diagnostic): OutputEntry => ({
-        id: nextId++, at: now, level: diagnostic.level,
+      const added = fresh.map((diagnostic): OutputEntry => ({
+        id: nextId++, eventId: diagnostic.eventId, at: now, level: diagnostic.level,
         ...(diagnostic.code === undefined ? {} : { code: diagnostic.code }), ...(diagnostic.sqlState === undefined ? {} : { sqlState: diagnostic.sqlState }),
         message: diagnostic.message, ...(label === undefined ? {} : { source: label }),
       }))
       state.update((current) => {
         const entries = [...current.entries, ...added]
-        return { entries: entries.length > OUTPUT_CAP ? entries.slice(entries.length - OUTPUT_CAP) : entries }
+        const retained = entries.length > OUTPUT_CAP ? entries.slice(entries.length - OUTPUT_CAP) : entries
+        if (retained.length !== entries.length) {
+          seen.clear()
+          for (const entry of retained) seen.add(entry.eventId)
+        }
+        return { entries: retained }
       })
       return added.length
     },

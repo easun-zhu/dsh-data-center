@@ -8,6 +8,7 @@
  */
 import type { BuiltStatement, CellValue, ColumnMetadata, EditBuildRequest, EditOperation, EditPlan, ObjectRef } from './wire.ts'
 import { DriverFault } from './errors.ts'
+import { isTruncatedCell } from './cells.ts'
 
 /** The edited table as the summary sees it: the qualified SQL text and the plain object reference. */
 export interface EditTarget {
@@ -125,12 +126,13 @@ export function buildSimpleEdit(request: EditBuildRequest, hooks: EditDialectHoo
   }
   /**
    * Optimistic concurrency: the row must still carry every comparable value the editor saw. Opaque
-   * cells (unsupported types, truncated LOBs) carry no faithful value and never enter the predicate.
+   * and truncated cells (text/bytes cut at maxCellBytes, or lob-truncated opaque) carry no faithful
+   * value and never enter the predicate.
    */
   const expectedPredicates = (expected: Readonly<Record<string, CellValue>> | undefined, identityColumns: readonly string[]): void => {
     if (expected === undefined) return
     for (const [name, cell] of Object.entries(expected)) {
-      if (identityColumns.includes(name) || cell.kind === 'opaque') continue
+      if (identityColumns.includes(name) || cell.kind === 'opaque' || isTruncatedCell(cell)) continue
       const column = byName.get(name)
       if (column === undefined) throw new DriverFault('protocol', `Expected column "${name}" does not exist in the described table.`, { driverCode: CODE.unknownColumn })
       if (!comparable(column)) continue
@@ -210,6 +212,7 @@ export function buildBatchInsert(requests: readonly EditBuildRequest[], hooks: E
   const columns = first.columns
   const byName = new Map(columns.map((column) => [column.name, column]))
   const firstNames = Object.keys(inserts[0]!)
+  if (firstNames.length === 0) throw new DriverFault('protocol', 'A batch insert needs at least one column.', { driverCode: CODE.empty })
   const shape = [...firstNames].sort().join('\u0000')
   for (const [index, values] of inserts.entries()) {
     const names = Object.keys(values)

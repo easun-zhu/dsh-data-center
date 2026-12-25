@@ -143,21 +143,20 @@ export function tableCheckConstraints(sql: string): CheckConstraintText[] {
   const checks: CheckConstraintText[] = []
   let ordinal = 0
   for (const segment of segments) {
-    let at = 0
-    let name: string | undefined
-    if (isWord(segment[0], 'CONSTRAINT')) {
-      name = segment[1] === undefined ? undefined : nameOf(segment[1])
-      at = 2
-    } else if (!isTableConstraint(segment)) {
-      continue
+    for (let at = 0; at < segment.length; at += 1) {
+      if (!isWord(segment[at], 'CHECK')) continue
+      const open = segment[at + 1]
+      if (open === undefined || open.kind !== 'punct' || open.value !== '(' || open.depth !== segment[at]!.depth) continue
+      const close = matchingClose(tokens, indexOf(tokens, open))
+      if (close < 0) continue
+      let name: string | undefined
+      if (at >= 2 && isWord(segment[at - 2], 'CONSTRAINT')) {
+        const declared = segment[at - 1]
+        if (declared !== undefined && declared.kind !== 'string' && declared.kind !== 'punct') name = nameOf(declared)
+      }
+      ordinal += 1
+      checks.push({ name: name ?? `check_${ordinal}`, expression: sql.slice(open.end, tokens[close]!.start).trim() })
     }
-    if (!isWord(segment[at], 'CHECK')) continue
-    const open = segment[at + 1]
-    if (open === undefined || open.kind !== 'punct' || open.value !== '(') continue
-    const close = matchingClose(tokens, indexOf(tokens, open))
-    if (close < 0) continue
-    ordinal += 1
-    checks.push({ name: name ?? `check_${ordinal}`, expression: sql.slice(open.end, tokens[close]!.start).trim() })
   }
   return checks
 }
@@ -174,24 +173,40 @@ export function primaryKeyIsDescending(sql: string, pkColumn: string): boolean {
   for (const segment of segments) {
     const head = segment[0]
     if (head === undefined) continue
-    if (!isTableConstraint(segment)) {
-      // Column definition: `<name> <type…> PRIMARY KEY [ASC|DESC] …`.
-      if (!names(head, pkColumn)) continue
-      const key = segment.findIndex((token, at) => at > 0 && isWord(token, 'KEY') && isWord(segment[at - 1], 'PRIMARY'))
-      // A column-level key settles it; otherwise the key may still be declared at table level below.
-      if (key >= 0) return isWord(segment[key + 1], 'DESC')
-      continue
-    }
-    // Table-level: `PRIMARY KEY ( <col> [COLLATE x] [ASC|DESC] )` naming the one key column.
-    if (!isWord(head, 'PRIMARY') || !isWord(segment[1], 'KEY')) continue
-    const open = segment[2]
-    if (open === undefined || open.kind !== 'punct' || open.value !== '(') continue
-    const inner = segment.slice(3)
-    if (inner.some((token) => token.kind === 'punct' && token.value === ',')) continue
-    if (!names(inner[0], pkColumn)) continue
-    return inner.some((token) => isWord(token, 'DESC'))
+    // A table-level PRIMARY KEY (with or without DESC) does not cancel the rowid alias; neither
+    // does a named table constraint. Only the inline column constraint can trigger the exception.
+    if (isTableConstraint(segment)) continue
+    if (!names(head, pkColumn)) continue
+    const key = segment.findIndex((token, at) => at > 0 && isWord(token, 'KEY') && isWord(segment[at - 1], 'PRIMARY'))
+    if (key >= 0) return isWord(segment[key + 1], 'DESC')
   }
   return false
+}
+
+/**
+ * The parenthesised key terms of a `CREATE INDEX` DDL, in key order. SQLite's pragma_index_xinfo
+ * reports `name = NULL` for expression keys; this recovers the expression text so the catalog can
+ * keep every key position visible (ordinary column keys simply use the xinfo name instead).
+ */
+export function indexKeyTerms(sql: string): string[] {
+  const tokens = ddlTokens(sql)
+  const on = tokens.findIndex((token) => isWord(token, 'ON') && token.depth === 0)
+  if (on < 0) return []
+  const open = tokens.findIndex((token, at) => at > on && token.kind === 'punct' && token.value === '(' && token.depth === 0)
+  if (open < 0) return []
+  const close = matchingClose(tokens, open)
+  if (close < 0) return []
+  const terms: string[] = []
+  const segmentDepth = tokens[open]!.depth + 1
+  let from = open + 1
+  for (let at = open + 1; at <= close; at += 1) {
+    const token = tokens[at]
+    if (at === close || (token?.kind === 'punct' && token.value === ',' && token.depth === segmentDepth)) {
+      if (at > from) terms.push(sql.slice(tokens[from]!.start, tokens[at - 1]!.end).trim())
+      from = at + 1
+    }
+  }
+  return terms
 }
 
 export interface TriggerHeader { readonly timing: string; readonly event: string }

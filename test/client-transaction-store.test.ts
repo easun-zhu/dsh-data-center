@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseClientError } from '../packages/data-center/src/client/generated-api.ts'
-import { createTransactionStore, isolationLabel, transactionLimitsOf } from '../packages/data-center/src/client/store/transactionStore.ts'
+import { createTransactionStore, filterBeginOptions, isolationLabel, transactionLimitsOf } from '../packages/data-center/src/client/store/transactionStore.ts'
 import type { TransactionEvent, TransactionView } from '../packages/data-center/src/shared/types.ts'
 
 const txEvent = (seq: number): TransactionEvent => ({
@@ -266,4 +266,40 @@ test('the transaction journal announces an aborted block once and every implicit
     controller.abort()
     await watching
   }
+})
+
+test('an aborted block that recovers through ROLLBACK TO notifies again when it aborts a second time', async () => {
+  const controller = new AbortController()
+  const notifications: string[] = []
+  let delivered!: () => void
+  const done = new Promise<void>((resolve) => { delivered = resolve })
+  const aborted = (seq: number, flag: boolean): TransactionEvent => ({ ...txEvent(seq), action: 'aborted', aborted: flag })
+  const api = {
+    beginTransaction: unused, savepointTransaction: unused, commitTransaction: unused, rollbackTransaction: unused,
+    listTransactions: async () => [],
+    watchTransactions: (_afterSeq: number, signal: AbortSignal) => (async function* (): AsyncGenerator<TransactionEvent> {
+      yield aborted(1, true)
+      yield aborted(2, false)
+      yield aborted(3, true)
+      delivered()
+      await new Promise<void>((resolve) => { if (signal.aborted) resolve(); else signal.addEventListener('abort', () => resolve(), { once: true }) })
+    })(),
+  }
+  const store = createTransactionStore({ api: api as never, ui: { notify: (message: string) => { notifications.push(message) } }, onError: () => undefined })
+  const watching = store.watch(controller.signal)
+  try {
+    await within(done, 2_000, controller, 'recovered then re-aborted events')
+    assert.equal(notifications.filter((message) => message.startsWith('事务中有语句失败')).length, 2)
+  } finally {
+    controller.abort()
+    await watching
+  }
+})
+
+test('BEGIN options are filtered against the rebound target limits', () => {
+  const limits = transactionLimitsOf({ state: 'supported', limits: { isolations: ['read-committed'], savepoints: true, readOnlyBegin: true } })
+  assert.deepEqual(filterBeginOptions({ isolation: 'read-committed', readOnly: true }, limits), { isolation: 'read-committed', readOnly: true })
+  assert.deepEqual(filterBeginOptions({ isolation: 'serializable', readOnly: true }, limits), { readOnly: true }, 'an unsupported isolation is dropped, the supported read-only survives')
+  assert.equal(filterBeginOptions({ isolation: 'serializable', readOnly: true }, transactionLimitsOf({ state: 'supported', limits: { isolations: ['read-committed'], savepoints: true, readOnlyBegin: false } })), undefined)
+  assert.equal(filterBeginOptions(undefined, limits), undefined)
 })

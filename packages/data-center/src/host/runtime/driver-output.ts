@@ -25,7 +25,7 @@ import type { RuntimeLogger } from './environment.ts'
 
 const PROBLEM_LIMIT = 220
 const INT64 = /^-?\d+$/
-const DECIMAL = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
+const DECIMAL = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d{1,6})?$/
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
 const TEMPORAL_SUBTYPES: ReadonlySet<string> = new Set(['date', 'time', 'timestamp', 'timestamptz', 'interval'])
 
@@ -97,9 +97,12 @@ function validCell(cell: unknown, depth = 0): boolean {
         && (cell.scale === undefined || (typeof cell.scale === 'number' && Number.isInteger(cell.scale) && cell.scale >= 0))
     case 'text': return typeof cell.value === 'string' && (cell.truncated === undefined || cell.truncated === true)
     case 'bytes':
-      return typeof cell.base64 === 'string' && BASE64.test(cell.base64)
-        && typeof cell.length === 'number' && Number.isInteger(cell.length) && cell.length >= 0
-        && (cell.truncated === undefined || cell.truncated === true)
+      if (typeof cell.base64 !== 'string' || !BASE64.test(cell.base64)
+        || typeof cell.length !== 'number' || !Number.isInteger(cell.length) || cell.length < 0
+        || (cell.truncated !== undefined && cell.truncated !== true)) return false
+      // Decode length is arithmetic on the validated base64 alphabet: a declared length that
+      // does not match would let a bad driver bypass the result byte accounting.
+      return Math.floor(cell.base64.length * 3 / 4) - (cell.base64.endsWith('==') ? 2 : cell.base64.endsWith('=') ? 1 : 0) === cell.length
     case 'temporal':
       return typeof cell.subtype === 'string' && TEMPORAL_SUBTYPES.has(cell.subtype) && typeof cell.value === 'string'
         && (cell.precision === undefined || (typeof cell.precision === 'number' && Number.isInteger(cell.precision) && cell.precision >= 0 && cell.precision <= 9))
@@ -139,7 +142,8 @@ function checkedColumns(columns: unknown[]): readonly ColumnMetadata[] {
 function validWarnings(warnings: unknown, label: string): void {
   if (!Array.isArray(warnings)) protocolViolation(label, 'warnings must be an array')
   for (const [index, entry] of warnings.entries()) {
-    if (!isRecord(entry) || (entry.level !== 'info' && entry.level !== 'notice' && entry.level !== 'warning') || typeof entry.message !== 'string') {
+    if (!isRecord(entry) || (entry.level !== 'info' && entry.level !== 'notice' && entry.level !== 'warning') || typeof entry.message !== 'string'
+      || (entry.code !== undefined && typeof entry.code !== 'string') || (entry.sqlState !== undefined && typeof entry.sqlState !== 'string')) {
       protocolViolation(label, `warning ${index} is not a diagnostic`)
     }
   }
@@ -153,7 +157,7 @@ function checkedResultSetInPlace(set: unknown, label: string, index: number): vo
   if (set.kind === 'status') {
     if (typeof set.commandTag !== 'string') protocolViolation(at, 'commandTag must be a string')
     if (typeof set.affectedRows !== 'number' || !Number.isInteger(set.affectedRows) || set.affectedRows < 0) protocolViolation(at, 'affectedRows must be a non-negative integer')
-    if (set.changedRows !== undefined && (typeof set.changedRows !== 'number' || set.changedRows < 0)) protocolViolation(at, 'changedRows must be a non-negative number')
+    if (set.changedRows !== undefined && (typeof set.changedRows !== 'number' || !Number.isInteger(set.changedRows) || set.changedRows < 0)) protocolViolation(at, 'changedRows must be a non-negative integer')
     if (set.insertId !== undefined && typeof set.insertId !== 'string') protocolViolation(at, 'insertId must be a string')
     return
   }
@@ -190,7 +194,7 @@ export function checkedRowsChunk(value: unknown): RowsChunk {
   if (!isRecord(value)) protocolViolation(label, `expected an object, received ${describe(value)}`)
   if (!Array.isArray(value.rows)) protocolViolation(label, `rows must be an array, received ${describe(value.rows)}`)
   if (typeof value.hasMore !== 'boolean') protocolViolation(label, 'hasMore must be a boolean')
-  if (value.warnings !== undefined) validWarnings(value.warnings, label)
+  validWarnings(value.warnings, label)
   validRows(value.rows, label)
   if (value.hasMore && value.rows.length === 0) protocolViolation(label, 'hasMore is true without rows')
   return value as unknown as RowsChunk

@@ -6,6 +6,7 @@
  * into text by accident.
  */
 import type { CellValue, ColumnMetadata, FloatSpecial, JsonValue, LogicalType } from './wire.ts'
+import { DECIMAL_TEXT_PATTERN } from './kinds.ts'
 import { DriverFault } from './errors.ts'
 
 export const NULL_CELL: CellValue = Object.freeze({ kind: 'null' })
@@ -24,18 +25,26 @@ function bytesBase64(bytes: Uint8Array): string {
   return btoa(binary)
 }
 
-/** Decimal text as sign, unscaled digits and scale; accepts `.5`, `1.`, `-0` and exponents. */
-function normalizeDecimal(value: string): { digits: string; scale: number } | undefined {
+/**
+ * Canonical arbitrary-precision decimal: value = sign × integer(digits) × 10^exponent, with no
+ * leading/trailing zeros in `digits`. Accepts `.5`, `1.`, `-0` and arbitrary-width exponent text.
+ * Deliberately never expands the exponent (a `1e1000000000` input stays four tiny fields).
+ */
+interface CanonicalDecimal { readonly sign: -1 | 0 | 1; readonly digits: string; readonly exponent: bigint }
+function normalizeDecimal(value: string): CanonicalDecimal | undefined {
   const match = /^(-?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(value.trim())
   if (match === null) return undefined
-  const sign = match[1] === '-' ? '-' : ''
   const integer = match[2] ?? ''
   const fraction = match[3] ?? match[4] ?? ''
-  let digits = `${integer}${fraction}`.replace(/^0+(?=\d)/, '')
-  let scale = fraction.length - Number(match[5] ?? 0)
-  if (scale < 0) { digits += '0'.repeat(-scale); scale = 0 }
-  // Negative zero compares equal to zero.
-  return { digits: digits === '0' ? '0' : `${sign}${digits}`, scale }
+  const rawDigits = integer + fraction
+  const firstSignificant = rawDigits.search(/[1-9]/)
+  if (firstSignificant < 0) return { sign: 0, digits: '', exponent: 0n }
+  const strippedLeading = rawDigits.slice(firstSignificant)
+  const digits = strippedLeading.replace(/0+$/, '')
+  const trailingZeros = strippedLeading.length - digits.length
+  // The exponent text itself is the input size; BigInt handles its value without allocating by magnitude.
+  const exponent = BigInt(match[5] ?? '0') - BigInt(fraction.length) + BigInt(trailingZeros)
+  return { sign: match[1] === '-' ? -1 : 1, digits, exponent }
 }
 
 /** Compare two arbitrary-precision decimals without converting them to IEEE numbers. */
@@ -43,22 +52,20 @@ export function compareDecimals(left: string, right: string): number {
   const a = normalizeDecimal(left)
   const b = normalizeDecimal(right)
   if (a === undefined || b === undefined) return left < right ? -1 : left > right ? 1 : 0
-  if (a.digits === '0' && b.digits === '0') return 0
-  const negativeA = a.digits.startsWith('-')
-  const negativeB = b.digits.startsWith('-')
-  if (negativeA !== negativeB) return negativeA ? -1 : 1
-  const scale = Math.max(a.scale, b.scale)
-  const sign = negativeA ? -1 : 1
-  let av = `${a.digits.replace('-', '')}${'0'.repeat(scale - a.scale)}`.replace(/^0+/, '') || '0'
-  let bv = `${b.digits.replace('-', '')}${'0'.repeat(scale - b.scale)}`.replace(/^0+/, '') || '0'
-  if (av.length !== bv.length) return sign * (av.length < bv.length ? -1 : 1)
-  if (av === bv) return 0
-  return sign * (av < bv ? -1 : 1)
+  if (a.sign === 0 || b.sign === 0) return a.sign === b.sign ? 0 : a.sign === 0 ? -1 : 1
+  if (a.sign !== b.sign) return a.sign < b.sign ? -1 : 1
+  // digits has no leading/trailing zeros, so the decimal point position orders magnitudes first.
+  const orderA = BigInt(a.digits.length) + a.exponent
+  const orderB = BigInt(b.digits.length) + b.exponent
+  let magnitude = orderA === orderB ? 0 : orderA < orderB ? -1 : 1
+  if (magnitude === 0 && a.digits !== b.digits) magnitude = a.digits < b.digits ? -1 : 1
+  if (magnitude === 0) return 0
+  return a.sign === 1 ? magnitude : -magnitude
 }
 
 /** Decimal text that is a plain finite number (`1.5`, `.5`, `-2`); the grid's numeric filter accepts nothing else. */
 export function isDecimalText(text: string): boolean {
-  return /^-?(?:(?:\d+)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(text)
+  return DECIMAL_TEXT_PATTERN.test(text)
 }
 
 type NumericCell = Extract<CellValue, { kind: 'number' | 'int64' | 'decimal' | 'float-special' }>
@@ -162,6 +169,31 @@ export function numberCell(value: number): CellValue {
 export function isTruncatedCell(cell: CellValue): boolean {
   if (cell.kind === 'text' || cell.kind === 'bytes') return cell.truncated === true
   return cell.kind === 'opaque' && cell.reason === 'lob-truncated'
+}
+
+/** True when a value (or any array element) has no faithful literal form and must not be rendered. */
+export function hasUnrenderableLiteralValue(cell: CellValue): boolean {
+  if (cell.kind === 'opaque' || isTruncatedCell(cell)) return true
+  if (cell.kind === 'number' && !Number.isFinite(cell.value)) return true
+  return cell.kind === 'array' && cell.value.some(hasUnrenderableLiteralValue)
+}
+
+export type LiteralRenderer = (cell: CellValue, column?: ColumnMetadata) => string | undefined
+
+/**
+ * Apply a dialect literal renderer under the v3 `string | undefined` contract. Opaque/truncated
+ * values (recursively through arrays) and non-finite raw numbers never reach the renderer; a renderer
+ * that returns undefined or throws (for example a server type it cannot spell) becomes undefined,
+ * so exporters can skip/write NULL instead of turning one cell into an internal task failure.
+ */
+export function literalOrUndefined(cell: CellValue, renderer: LiteralRenderer, column?: ColumnMetadata): string | undefined {
+  if (hasUnrenderableLiteralValue(cell)) return undefined
+  try {
+    const rendered = renderer(cell, column)
+    return typeof rendered === 'string' ? rendered : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** Original size of a truncated value when the driver knew it; undefined otherwise. */

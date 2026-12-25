@@ -40,6 +40,8 @@ export interface ConnectionsStore {
   bootstrap(): Promise<void>
   /** Re-reads the connection list; removed connections are reported through `onRemoved`. */
   reload(): Promise<void>
+  /** Installs a driver catalog freshly answered by the Host (settings load / unload, no bootstrap). */
+  setDrivers(drivers: DriverCatalogView): void
   connect(id: string, expectedRevision?: number): Promise<boolean>
   /** Asks through the shared confirm dialog, then closes the Host session and reports `onDisconnected`. */
   disconnect(id: string): Promise<void>
@@ -188,6 +190,7 @@ export function createConnectionsStore(deps: ConnectionsStoreDependencies): Conn
       }
     },
     reload: async () => { applyConnections(await deps.api.listConnections()) },
+    setDrivers: (drivers) => { state.update((current) => (current.drivers === drivers ? current : { ...current, drivers })) },
     connect,
     disconnect,
     refreshSessions,

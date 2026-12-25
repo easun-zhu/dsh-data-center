@@ -83,8 +83,8 @@ const preferences = {
   language: 'zh',
   layout: {},
 }
-const runtime = { limits: {}, ranges: {}, source: 'config' }
-const drivers = { apiVersion: 2, packs: [] }
+const runtime = { limits: {}, ranges: {}, settings: { values: {}, source: 'config' }, source: 'config' }
+const drivers = { apiVersion: 3, packs: [] }
 const metrics = {
   at: 0, openSessions: 0, busySessions: 0, idleSessions: 0, zombieSessions: 0, activeRuns: 0, queuedRuns: 0,
   resultSources: 0, activeTransactions: 0, taskQueue: 0, generations: [], counters: {},

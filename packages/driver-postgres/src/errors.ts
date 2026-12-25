@@ -13,6 +13,8 @@ const PG_EXACT: Readonly<Record<string, DriverErrorKind>> = {
   '3D000': 'not-found',  // invalid_catalog_name: the database does not exist
   '3F000': 'not-found',  // invalid_schema_name
   '42703': 'not-found',  // undefined_column
+  '25P03': 'disconnect', // idle_in_transaction_session_timeout: FATAL, the backend is gone
+  '25P04': 'disconnect', // transaction_timeout (PG17+): FATAL, the backend is gone
   '57P04': 'disconnect', // database_dropped: the server ended the session
   '57P05': 'disconnect', // idle_session_timeout: the server ended the session
   '57P03': 'transient',  // cannot_connect_now: the server is starting up

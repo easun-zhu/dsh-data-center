@@ -59,7 +59,7 @@ export interface ResultViewContribution {
   /** Items this contribution can show now; empty hides it. */
   items(ctx: ResultViewContext): readonly ResultViewItem[]
   render(item: ResultViewItem, ctx: ResultViewContext): ReactNode
-  /** Kind-specific close (a result releases its Host cursor); when absent the pane only dismisses the tab. */
+  /** Kind-specific close (the plan tab drops the plan); when absent the pane only dismisses the tab locally. */
   close?(item: ResultViewItem, ctx: ResultViewContext): void
 }
 

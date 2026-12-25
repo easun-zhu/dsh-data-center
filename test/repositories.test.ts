@@ -45,7 +45,7 @@ test('history repository: list, delete one entry, clear all; the store keeps the
   try {
     const repo = env.kernel.historyRepo
     const record = (id: string, at: number) => ({
-      schemaVersion: 1 as const, id, at, traceId: 'tr_test_trace_0001', connectionId: 'c', connectionName: 'conn', sql: 'SELECT 1', durationMs: 1,
+      schemaVersion: 2 as const, id, at, traceId: 'tr_test_trace_0001', connectionId: 'c', connectionName: 'conn', sql: 'SELECT 1', durationMs: 1,
       outcome: 'completed' as const, truncated: false,
     })
     await repo.append(record('h1', 1)); await repo.append(record('h2', 2)); await repo.append(record('h3', 3))
@@ -65,7 +65,7 @@ test('history repository: untraced persisted entries remain readable and new ent
   try {
     const repo = env.kernel.historyRepo
     const base = {
-      schemaVersion: 1 as const, at: 1, connectionId: 'c', connectionName: 'conn', sql: 'SELECT 1', durationMs: 1,
+      schemaVersion: 2 as const, at: 1, connectionId: 'c', connectionName: 'conn', sql: 'SELECT 1', durationMs: 1,
       outcome: 'completed' as const, truncated: false,
     }
     await repo.append({ ...base, id: 'untraced' })
@@ -73,5 +73,24 @@ test('history repository: untraced persisted entries remain readable and new ent
     const items = repo.list().items
     assert.equal(items.find((item) => item.id === 'untraced')?.traceId, undefined)
     assert.equal(items.find((item) => item.id === 'traced')?.traceId, 'tr_history_00001')
+  } finally { await env.close() }
+})
+
+test('history record v2 persists structured driver errors for history replay', async () => {
+  const env = await createTestKernel()
+  try {
+    const error = {
+      code: 'database/driver' as const, message: 'duplicate key', kind: 'constraint' as const,
+      driverCode: '23505', sqlState: '23505', retryable: false,
+      details: { constraint: 'items_pkey', table: 'items', column: 'id', hint: 'pick another id' },
+    }
+    await env.kernel.historyRepo.append({
+      schemaVersion: 2, id: 'hist-error', at: 1, connectionId: 'c', connectionName: 'conn', sql: 'INSERT INTO items VALUES (1)', durationMs: 2,
+      outcome: 'failed', error,
+    })
+    const stored = env.kernel.historyRepo.list().items[0]
+    assert.deepEqual(stored?.error, error)
+    assert.equal(stored?.schemaVersion, 2)
+    await assert.rejects(() => env.kernel.historyRepo.append({ ...stored!, schemaVersion: 1 } as never), 'old history schema is not accepted')
   } finally { await env.close() }
 })

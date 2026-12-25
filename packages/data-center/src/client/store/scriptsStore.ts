@@ -59,7 +59,7 @@ export interface ScriptsStoreDependencies {
   readonly api: Pick<DatabaseApi, 'listScripts' | 'readScript' | 'writeScript'>
   readonly editor: EditorStore
   readonly preferences: Pick<PreferencesStore, 'savePatch'> & { readonly store: PreferencesStore['store'] }
-  readonly ui: Pick<UiStore, 'notify'>
+  readonly ui: Pick<UiStore, 'notify'> & Partial<Pick<UiStore, 'notifyError'>>
 }
 
 const INITIAL: ScriptsState = { tree: undefined, loading: false, error: undefined, pendingSave: undefined, saveError: undefined, saving: false, collapsed: new Set() }
@@ -126,6 +126,7 @@ export function createScriptsStore(deps: ScriptsStoreDependencies): ScriptsStore
     } catch (cause) {
       const inDialog = state.get().pendingSave !== undefined
       if (inDialog) state.update((current) => ({ ...current, saveError: toUiError(cause) }))
+      else if (deps.ui.notifyError !== undefined) deps.ui.notifyError(toUiError(cause), { sticky: true })
       else deps.ui.notify(errorText(cause), { sticky: true })
       return undefined
     } finally {
@@ -146,7 +147,11 @@ export function createScriptsStore(deps: ScriptsStoreDependencies): ScriptsStore
   const chooseFolder = async (): Promise<string | null> => {
     if (picker === undefined) { deps.ui.notify(t('目录选择器不可用，无法选择脚本文件夹。'), { sticky: true }); return null }
     try { return await picker() }
-    catch (cause) { deps.ui.notify(errorText(cause), { sticky: true }); return null }
+    catch (cause) {
+      if (deps.ui.notifyError !== undefined) deps.ui.notifyError(toUiError(cause), { sticky: true })
+      else deps.ui.notify(errorText(cause), { sticky: true })
+      return null
+    }
   }
 
   return {

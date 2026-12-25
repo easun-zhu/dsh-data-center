@@ -68,8 +68,10 @@ export class TransactionService {
     const capabilities = await this.#capabilities.get(definition)
     this.#capabilities.assertSupported(capabilities, FEATURE_SLICES.transaction.managed)
     if (!transactionLimitsOfCapabilities(capabilities).savepoints) throw unsupported('This product does not support savepoints.')
+    // The capability gate above was evaluated for this definition; the runtime refuses the command
+    // unless the transaction's own generation is exactly this target (never another connection's).
     return action === 'savepoint'
-      ? this.#transactions.savepoint(request.transactionId, request.name, owner)
-      : this.#transactions.rollbackTo(request.transactionId, request.name, owner)
+      ? this.#transactions.savepoint(request.transactionId, request.name, owner, definition)
+      : this.#transactions.rollbackTo(request.transactionId, request.name, owner, definition)
   }
 }

@@ -15,13 +15,14 @@
 import { existsSync } from 'node:fs'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { base64ToBytes, bytesToBase64, utf8Bytes } from '@dsh-data-center/driver-sdk/cells'
-import { leadingKeyword, serveSidecar, skipLeadingTrivia } from '@dsh-data-center/driver-sdk/runtime'
-import { SqlBoundaryError, splitSqlBoundaries } from '@dsh-data-center/driver-sdk/sql'
+import { serveSidecar, skipLeadingTrivia } from '@dsh-data-center/driver-sdk/runtime'
+import { SqlBoundaryError, tokenizeSql } from '@dsh-data-center/driver-sdk/sql'
 import type { JsonObject } from '@dsh-data-center/driver-sdk/wire'
 import { authoring } from './manifest.ts'
+import { isDmlCommand, mainCommandOf } from './sql.ts'
 import {
   DEFAULT_BUSY_TIMEOUT_MS, batchCount, busyTimeoutOf, positiveLimit,
-  type EncodedParam, type RawCell, type RunnerColumn, type RunnerMessage, type RunnerOkReply,
+  type EncodedParam, type RawCell, type RunnerColumn, type RunnerMessage, type RunnerOkReply, type RunnerTransactionOutcome,
 } from './protocol.ts'
 
 interface Cursor {
@@ -34,6 +35,8 @@ interface Cursor {
 let db: DatabaseSync | undefined
 let nextCursorId = 1
 const cursors = new Map<number, Cursor>()
+/** Why the last transaction ended. Kept until a new transaction starts so status() can distinguish rollback from commit. */
+let transactionOutcome: RunnerTransactionOutcome | undefined
 
 /* -------------------------------------------------------------------------- */
 /* Encoding                                                                    */
@@ -160,45 +163,57 @@ function closeAllCursors(): void {
   cursors.clear()
 }
 
-/**
- * The one statement SQLite will run. node:sqlite silently drops everything after the first `;`
- * (and exposes no tail), so the text is checked here: more than one statement is `unsupported`
- * (`DC_MULTI_STATEMENT`), none at all is a data error (`DC_EMPTY_STATEMENT`), and a text the
- * splitter cannot read (an unterminated literal or comment) goes to SQLite as it is — the server
- * reports the syntax error itself and the splitter never guesses a boundary.
- */
-function singleStatement(sql: string): string {
-  let ranges
-  try {
-    ranges = splitSqlBoundaries(sql, authoring)
-  } catch (error) {
-    if (error instanceof SqlBoundaryError) return sql
-    throw error
+/** True only when text beyond already-skipped trivia contains something other than empty `;` separators. */
+function hasExecutableSql(sql: string): boolean {
+  let rest = sql
+  for (;;) {
+    rest = rest.slice(skipLeadingTrivia(rest, authoring))
+    if (rest.length === 0) return false
+    if (rest[0] !== ';') return true
+    rest = rest.slice(1)
   }
-  if (ranges.length === 0) throw Object.assign(new Error('The SQLite statement is empty (whitespace or comments only).'), { code: 'DC_EMPTY_STATEMENT' })
-  if (ranges.length > 1) {
-    throw Object.assign(new Error(`SQLite runs one statement per execute; ${ranges.length} statements were sent.`), { code: 'DC_MULTI_STATEMENT' })
-  }
-  const first = ranges[0]!
-  const text = sql.slice(first.start, first.end)
-  // A segment holding only comments (`SELECT 1; /* ; */ ; SELECT 2`) is no statement either.
-  if (skipLeadingTrivia(text, authoring) >= text.length) {
-    throw Object.assign(new Error('The SQLite statement is empty (whitespace or comments only).'), { code: 'DC_EMPTY_STATEMENT' })
-  }
-  return text
 }
 
-/** `total_changes` is never reset by DDL and counts every row a statement (and its triggers) changed. */
-function totalChanges(): number {
+/**
+ * Prepare exactly one statement. The shared tokenizer proves the lexical text is well formed
+ * (unterminated literals/comments must never reach SQLite's "prepare the first statement" path).
+ * `StatementSync.sourceSQL` is the exact prefix SQLite compiled; any executable text after that
+ * prefix is a second statement and is refused whole. Nothing is executed by prepare itself.
+ */
+function prepareSingleStatement(sql: string): StatementSync {
+  try {
+    tokenizeSql(authoring, sql)
+  } catch (error) {
+    if (error instanceof SqlBoundaryError) {
+      throw Object.assign(new Error(error.message), { code: 'DC_SQL_BOUNDARY' })
+    }
+    throw error
+  }
+  if (!hasExecutableSql(sql)) {
+    throw Object.assign(new Error('The SQLite statement is empty (whitespace or comments only).'), { code: 'DC_EMPTY_STATEMENT' })
+  }
+  if (db === undefined) throw new Error('The SQLite database is not open.')
+  const statement = db.prepare(sql)
+  const prepared = statement.sourceSQL
+  // Node 24 exposes the exact prepared prefix. If that proof is unavailable or inconsistent, fail
+  // closed rather than handing SQLite text whose tail it might silently discard.
+  if (typeof prepared !== 'string' || !sql.startsWith(prepared) || hasExecutableSql(sql.slice(prepared.length))) {
+    throw Object.assign(new Error('SQLite runs one statement per execute; trailing SQL was refused.'), { code: 'DC_MULTI_STATEMENT' })
+  }
+  return statement
+}
+
+/** SQLite's direct change count for the just-finished DML. Unlike total_changes(), it excludes trigger writes. */
+function currentChanges(): number {
   if (db === undefined) return 0
-  const row = db.prepare('SELECT total_changes() AS n').get() as { n?: unknown } | undefined
+  const row = db.prepare('SELECT changes() AS n').get() as { n?: unknown } | undefined
   return Number(row?.n ?? 0)
 }
 
-/** The status of a statement without result columns: this statement's own row count, plus the insert id of an INSERT / REPLACE. */
+/** Direct statement count plus the insert id of a successful INSERT / REPLACE. */
 function statusOf(sql: string, changes: number): { affectedRows: number; insertId?: string } {
-  if (db === undefined) return { affectedRows: changes }
-  const keyword = leadingKeyword(sql, authoring)
+  if (db === undefined || changes <= 0) return { affectedRows: changes }
+  const keyword = mainCommandOf(sql)
   if (keyword !== 'INSERT' && keyword !== 'REPLACE') return { affectedRows: changes }
   try {
     const row = db.prepare('SELECT last_insert_rowid() AS insert_id').get() as { insert_id?: unknown } | undefined
@@ -249,6 +264,66 @@ function pullRows(cursor: Cursor, count: number, maxBytes: number): { rows: RawC
   }
 }
 
+/**
+ * Consume and finalize a RETURNING cursor, returning the rows not yet delivered to the caller.
+ * SQLite updates `changes()` only when the DML statement is finalized, so a continuable RETURNING
+ * result is finalized here to learn its affected-row count; the remaining raw rows are replayed
+ * from memory by a cursor that preserves maxRows/maxBytes on later fetch calls.
+ */
+function drainCursor(cursor: Cursor): RawCell[][] {
+  const rest: RawCell[][] = []
+  try {
+    if (cursor.pending !== undefined) {
+      rest.push(cursor.pending)
+      cursor.pending = undefined
+    }
+    while (!cursor.exhausted) {
+      const next = cursor.iterator.next()
+      if (next.done === true) {
+        cursor.exhausted = true
+        break
+      }
+      rest.push(next.value)
+    }
+    closeIterator(cursor)
+    return rest
+  } catch (error) {
+    closeIterator(cursor)
+    throw error
+  }
+}
+
+/** Record a successful/failed statement's effect on the transaction, including SQLite's whole-transaction conflict rollback. */
+function recordTransactionEffect(sql: string, wasInTransaction: boolean, failed: boolean): void {
+  if (db === undefined) return
+  if (wasInTransaction && !db.isTransaction) {
+    if (failed) {
+      transactionOutcome = 'error-rollback'
+      return
+    }
+    const command = mainCommandOf(sql)
+    if (command === 'COMMIT' || command === 'END' || command === 'RELEASE') transactionOutcome = 'commit'
+    else if (command === 'ROLLBACK') transactionOutcome = 'rollback'
+  } else if (!wasInTransaction && db.isTransaction) {
+    // A raw BEGIN / SAVEPOINT or a transaction-facet begin starts a new transaction.
+    transactionOutcome = undefined
+  }
+}
+
+function runTransactionSql(sql: string, successfulOutcome?: RunnerTransactionOutcome): RunnerTransactionOutcome | undefined {
+  if (db === undefined) throw new Error('The SQLite database is not open.')
+  const wasInTransaction = db.isTransaction
+  try {
+    db.exec(sql)
+    if (wasInTransaction && !db.isTransaction) transactionOutcome = successfulOutcome ?? transactionOutcome
+    else if (!wasInTransaction && db.isTransaction) transactionOutcome = undefined
+    return transactionOutcome
+  } catch (error) {
+    recordTransactionEffect(sql, wasInTransaction, true)
+    throw error
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 /* Request handling                                                            */
 /* -------------------------------------------------------------------------- */
@@ -267,6 +342,7 @@ function openDatabase(message: Extract<RunnerMessage, { kind: 'open' }>): Runner
     // `timeout` is PRAGMA busy_timeout: 0 makes a locked database fail at once with SQLITE_BUSY.
     db = new DatabaseSync(path, { readOnly: message.readOnly, timeout: busy, open: true })
     db.exec('PRAGMA foreign_keys = ON')
+    transactionOutcome = undefined
     const row = db.prepare('SELECT sqlite_version() AS version').get() as { version?: unknown } | undefined
     return { kind: 'open', version: String(row?.version ?? ''), inTransaction: db.isTransaction }
   } catch (error) {
@@ -291,15 +367,44 @@ function handle(message: RunnerMessage): RunnerOkReply {
       closing.close()
       return { kind: 'close' }
     }
-    case 'inTransaction':
-      return { kind: 'inTransaction', inTransaction: db.isTransaction }
+    case 'inTransaction': {
+      const inTransaction = db.isTransaction
+      return {
+        kind: 'inTransaction', inTransaction,
+        ...(inTransaction ? {} : {
+          aborted: transactionOutcome === 'error-rollback',
+          ...(transactionOutcome === undefined ? {} : { outcome: transactionOutcome }),
+        }),
+      }
+    }
     case 'transaction': {
+      let sql: string
+      let successfulOutcome: RunnerTransactionOutcome | undefined
+      if (message.action === 'begin') {
+        sql = message.immediate === true ? 'BEGIN IMMEDIATE' : 'BEGIN'
+      } else if (message.action === 'commit') {
+        sql = 'COMMIT'; successfulOutcome = 'commit'
+      } else if (message.action === 'rollback') {
+        sql = 'ROLLBACK'; successfulOutcome = 'rollback'
+      } else {
+        if (typeof message.name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(message.name)) {
+          throw Object.assign(
+            new Error('A SQLite savepoint name must be 1–64 letters, digits or underscores and start with a letter or underscore.'),
+            { code: 'DC_SAVEPOINT_NAME' },
+          )
+        }
+        const named = `"${message.name.replaceAll('"', '""')}"`
+        if (message.action === 'savepoint') sql = `SAVEPOINT ${named}`
+        else if (message.action === 'rollbackTo') sql = `ROLLBACK TO SAVEPOINT ${named}`
+        else if (message.action === 'release') { sql = `RELEASE SAVEPOINT ${named}`; successfulOutcome = 'commit' }
+        else throw new Error('Unknown SQLite transaction action.')
+      }
       closeAllCursors()
-      // `BEGIN IMMEDIATE` takes the write lock at once (the plain `BEGIN` defers it to the first write).
-      const sql = message.action === 'begin' ? (message.immediate === true ? 'BEGIN IMMEDIATE' : 'BEGIN')
-        : message.action === 'commit' ? 'COMMIT' : 'ROLLBACK'
-      db.exec(sql)
-      return { kind: 'transaction', inTransaction: db.isTransaction }
+      const outcome = runTransactionSql(sql, successfulOutcome)
+      return {
+        kind: 'transaction', inTransaction: db.isTransaction,
+        ...(db.isTransaction || outcome === undefined ? {} : { outcome }),
+      }
     }
     case 'cursorClose': {
       const cursor = cursors.get(message.cursorId)
@@ -312,16 +417,23 @@ function handle(message: RunnerMessage): RunnerOkReply {
     case 'fetch': {
       const cursor = cursors.get(message.cursorId)
       if (cursor === undefined) throw Object.assign(new Error('No active continuation cursor.'), { code: 'DC_NO_ACTIVE_CURSOR' })
-      const count = batchCount(message.maxRows, message.fetchSize)
-      const batch = pullRows(cursor, count, positiveLimit(message.maxBytes) ?? Number.POSITIVE_INFINITY)
-      if (!batch.hasMore) {
-        cursors.delete(message.cursorId)
-        closeIterator(cursor)
+      const wasInTransaction = db.isTransaction
+      try {
+        const count = batchCount(message.maxRows, message.fetchSize)
+        const batch = pullRows(cursor, count, positiveLimit(message.maxBytes) ?? Number.POSITIVE_INFINITY)
+        if (!batch.hasMore) {
+          cursors.delete(message.cursorId)
+          closeIterator(cursor)
+        }
+        recordTransactionEffect('', wasInTransaction, false)
+        return { kind: 'fetch', rows: batch.rows, hasMore: batch.hasMore }
+      } catch (error) {
+        recordTransactionEffect('', wasInTransaction, true)
+        throw error
       }
-      return { kind: 'fetch', rows: batch.rows, hasMore: batch.hasMore }
     }
     case 'query': {
-      const statement = db.prepare(singleStatement(message.sql))
+      const statement = prepareSingleStatement(message.sql)
       const arrays = configureStatement(statement)
       const columns = columnsOf(statement)
       if (columns.length === 0) return { kind: 'query', columns, rows: [] }
@@ -338,40 +450,75 @@ function handle(message: RunnerMessage): RunnerOkReply {
     }
     case 'execute': {
       closeAllCursors()
-      const sql = singleStatement(message.sql)
-      const statement = db.prepare(sql)
-      const arrays = configureStatement(statement)
-      const columns = columnsOf(statement)
-      const budget: CellBudget = { maxCellBytes: positiveLimit(message.maxCellBytes) ?? Number.POSITIVE_INFINITY }
-      const params = message.params.map(encodeParam) as never[]
-      const before = totalChanges()
-      if (columns.length === 0) {
-        // No result columns: the statement produces a status. `changes()` would echo the previous
-        // DML after a DDL statement; the `total_changes` delta is this statement's own count.
-        statement.run(...params)
-        return { kind: 'execute', columns: [], rows: [], hasMore: false, continuation: false, ...statusOf(sql, totalChanges() - before) }
+      const sql = message.sql
+      const wasInTransaction = db.isTransaction
+      try {
+        const statement = prepareSingleStatement(sql)
+        const command = mainCommandOf(sql)
+        const arrays = configureStatement(statement)
+        const columns = columnsOf(statement)
+        const budget: CellBudget = { maxCellBytes: positiveLimit(message.maxCellBytes) ?? Number.POSITIVE_INFINITY }
+        const params = message.params.map(encodeParam) as never[]
+        if (columns.length === 0) {
+          // StatementSync.run reports SQLite's direct changes(), which excludes trigger writes. DDL
+          // and other non-DML statements report zero instead of SQLite's stale previous DML count.
+          const result = statement.run(...params)
+          const affectedRows = isDmlCommand(command) ? Number(result.changes) : 0
+          recordTransactionEffect(sql, wasInTransaction, false)
+          return { kind: 'execute', columns: [], rows: [], hasMore: false, continuation: false, ...statusOf(sql, affectedRows) }
+        }
+        // Result columns (a read, PRAGMA, EXPLAIN, or DML with RETURNING) stream as rows.
+        const iterator = wrapIterator(statement.iterate(...params) as IterableIterator<unknown>, columns, arrays, budget)
+        const cursor: Cursor = { id: 0, iterator, pending: undefined, exhausted: false }
+        const offset = Number.isFinite(message.offset) && message.offset > 0 ? Math.floor(message.offset) : 0
+        let skipped = 0
+        while (skipped < offset) {
+          const next = cursor.iterator.next()
+          if (next.done === true) { cursor.exhausted = true; break }
+          skipped += 1
+        }
+        const count = batchCount(message.maxRows, message.fetchSize)
+        const batch = pullRows(cursor, count, positiveLimit(message.maxBytes) ?? Number.POSITIVE_INFINITY)
+        const returning = isDmlCommand(command)
+        let more = batch.hasMore
+        let finalCursor = cursor
+        let affectedRows: number | undefined
+        if (returning) {
+          if (more && message.continuable) {
+            // changes() is final only after the DML statement is finalized. Buffer its remaining
+            // RETURNING rows now so the count is correct while later fetch still pages normally.
+            const rest = drainCursor(cursor)
+            affectedRows = currentChanges()
+            finalCursor = { id: 0, iterator: rest.values(), pending: undefined, exhausted: false }
+          } else {
+            closeIterator(cursor)
+            affectedRows = currentChanges()
+            more = false
+          }
+        } else if (!message.continuable) {
+          closeIterator(cursor)
+          more = false
+        }
+        if (more && message.continuable) {
+          const cursorId = nextCursorId++
+          finalCursor.id = cursorId
+          cursors.set(cursorId, finalCursor)
+          recordTransactionEffect(sql, wasInTransaction, false)
+          return {
+            kind: 'execute', columns, rows: batch.rows, hasMore: true, continuation: true, cursorId,
+            ...(affectedRows === undefined ? {} : statusOf(sql, affectedRows)),
+          }
+        }
+        closeIterator(finalCursor)
+        recordTransactionEffect(sql, wasInTransaction, false)
+        return {
+          kind: 'execute', columns, rows: batch.rows, hasMore: false, continuation: false,
+          ...(affectedRows === undefined ? {} : statusOf(sql, affectedRows)),
+        }
+      } catch (error) {
+        recordTransactionEffect(sql, wasInTransaction, true)
+        throw error
       }
-      // Result columns (a read, `PRAGMA`, `EXPLAIN`, or DML with `RETURNING`) stream as rows; the
-      // session reports them as a rows result and no affected-row count.
-      const iterator = wrapIterator(statement.iterate(...params) as IterableIterator<unknown>, columns, arrays, budget)
-      const cursor: Cursor = { id: 0, iterator, pending: undefined, exhausted: false }
-      const offset = Number.isFinite(message.offset) && message.offset > 0 ? Math.floor(message.offset) : 0
-      let skipped = 0
-      while (skipped < offset) {
-        const next = cursor.iterator.next()
-        if (next.done === true) { cursor.exhausted = true; break }
-        skipped += 1
-      }
-      const count = batchCount(message.maxRows, message.fetchSize)
-      const batch = pullRows(cursor, count, positiveLimit(message.maxBytes) ?? Number.POSITIVE_INFINITY)
-      if (batch.hasMore && message.continuable) {
-        const cursorId = nextCursorId++
-        cursor.id = cursorId
-        cursors.set(cursorId, cursor)
-        return { kind: 'execute', columns, rows: batch.rows, hasMore: true, continuation: true, cursorId }
-      }
-      closeIterator(cursor)
-      return { kind: 'execute', columns, rows: batch.rows, hasMore: batch.hasMore, continuation: false }
     }
     default:
       throw new Error('Unknown SQLite runner request.')
@@ -386,6 +533,7 @@ function shutdownDatabase(): void {
   try { closeAllCursors() } catch { /* best effort */ }
   try { db?.close() } catch { /* best effort */ }
   db = undefined
+  transactionOutcome = undefined
 }
 
 /** One request → one reply body; errors carry their codes so the host classifies them exactly. */

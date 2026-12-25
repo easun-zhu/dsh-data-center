@@ -1,8 +1,8 @@
 /** Query slice schemas: statement runs, run events, snapshots and cancellation. */
 import { z } from 'zod'
-import { cellValueSchema, diagnosticsSchema } from '@dsh-data-center/driver-sdk/wire'
+import { cellValueSchema } from '@dsh-data-center/driver-sdk/wire'
 import type * as T from '../types.ts'
-import { actorSchema, failureSchema, targetRequestSchema, targetScopeSchema, truncatedReason } from './base.ts'
+import { actorSchema, failureSchema, observedDiagnosticsSchema, targetRequestSchema, targetScopeSchema, truncatedReason } from './base.ts'
 
 export const queryRunRequestSchema = z.object({
   target: targetRequestSchema, sql: z.string().min(1).max(4_000_000), transactionId: z.string().min(1).optional(),
@@ -13,7 +13,7 @@ const statementSummarySchema = z.object({
   index: z.number().int(), sql: z.string(), category: z.string(), risk: z.string(),
   status: z.enum(['pending', 'running', 'completed', 'failed', 'skipped']), resultId: z.string().optional(), resultIds: z.array(z.string()).optional(),
   affectedRows: z.number().optional(), changedRows: z.number().optional(), commandTag: z.string().optional(),
-  outParams: z.record(z.string(), cellValueSchema).optional(), diagnostics: diagnosticsSchema.optional(),
+  outParams: z.record(z.string(), cellValueSchema).optional(), diagnostics: observedDiagnosticsSchema.optional(),
   endsTransaction: z.boolean().optional(),
   rowCount: z.number().optional(), durationMs: z.number().optional(), error: failureSchema.optional(),
 }) as unknown as z.ZodType<T.StatementSummary>
@@ -25,7 +25,7 @@ export const runEventSchema = z.union([
   z.object({ ...eventBase, type: z.literal('result/created'), index: z.number().int(), resultId: z.string(), resultIndex: z.number().int().nonnegative().optional() }),
   z.object({
     ...eventBase, type: z.literal('statement/completed'), index: z.number().int(), status: z.literal('completed'), affectedRows: z.number().optional(), changedRows: z.number().optional(),
-    commandTag: z.string().optional(), resultIds: z.array(z.string()).optional(), outParams: z.record(z.string(), cellValueSchema).optional(), diagnostics: diagnosticsSchema.optional(),
+    commandTag: z.string().optional(), resultIds: z.array(z.string()).optional(), outParams: z.record(z.string(), cellValueSchema).optional(), diagnostics: observedDiagnosticsSchema.optional(),
     rowCount: z.number(), hasMore: z.boolean(), truncated: z.array(truncatedReason),
   }),
   z.object({ ...eventBase, type: z.literal('statement/failed'), index: z.number().int(), error: failureSchema }),

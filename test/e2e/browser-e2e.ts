@@ -95,6 +95,16 @@ interface PartsHarnessState {
   beginOptions?: unknown
 }
 
+interface ResultSourceHarnessState {
+  done: boolean
+  phase: string
+  errors: string[]
+  checks: Record<string, boolean>
+  finalRows: Record<string, string[]>
+  visibleIds: string[]
+  outputIds: string[]
+}
+
 interface PageState {
   readonly done: boolean
   readonly phase: string
@@ -112,6 +122,7 @@ const GRID_HARNESS = fileURLToPath(new URL('./grid-harness.tsx', import.meta.url
 const SETTINGS_HARNESS = fileURLToPath(new URL('./settings-harness.tsx', import.meta.url))
 const RESULT_PANE_HARNESS = fileURLToPath(new URL('./result-pane-harness.tsx', import.meta.url))
 const PARTS_HARNESS = fileURLToPath(new URL('./workbench-parts-harness.tsx', import.meta.url))
+const RESULT_SOURCE_HARNESS = fileURLToPath(new URL('./result-source-harness.ts', import.meta.url))
 const SHELL_URL = '/plugins/??dsh-data-center/client.js&rev=e2e-combo'
 
 function findBrowser(): string | undefined {
@@ -342,7 +353,7 @@ test('browser E2E: the settings limits table describes every deployment limit in
     const expected = ['driverRegistryListed', 'driverRegistryLoad', 'driverRegistryUnload', 'enCommonHints', 'enGroups', 'enHint', 'enReadable', 'enRowsDescribed', 'languageSelectZh', 'tableFitsPanel', 'zhCommonHints', 'zhGroups', 'zhReadable', 'zhRowsDescribed']
     assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every settings check ran')
     for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify({ zh: snapshot.zh?.groups, en: snapshot.en?.groups })}`)
-    assert.deepEqual(snapshot.driverCalls, ['load E:\\packs\\extra', 'unload extra'], 'the registry section drives load and unload through the Host')
+    assert.deepEqual(snapshot.driverCalls, ['inspect E:\\packs\\extra', 'load E:\\packs\\extra', 'unload extra'], 'the registry section inspects, then loads with the one-time ticket and unloads through the Host')
     const keys = Object.keys(CONFIG_RANGES)
     assert.equal(snapshot.zh?.rows.length, keys.length, 'every CONFIG_RANGES key gets a row')
     for (const [index, key] of keys.entries()) {
@@ -366,6 +377,21 @@ test('browser E2E: the result pane selects a delivered plan tab and lists output
       'tasksCloseHidesTab', 'tasksTabShowsPanel', 'userPickKept']
     assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every result-pane check ran')
     for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify(snapshot.steps)}`)
+  })
+
+test('browser E2E: real result/output stores adopt a dynamic next() sibling, page both sets and dedupe diagnostics',
+  { skip: SKIP },
+  async () => {
+    const { snapshot, requests } = await runInBrowser<ResultSourceHarnessState>(RESULT_SOURCE_HARNESS, '__dcResultSourceE2e', () => undefined)
+    assert.deepEqual(snapshot.errors, [], `page errors: ${snapshot.errors.join(' | ')}`)
+    assert.equal(snapshot.phase, 'done')
+    assert.ok(requests.includes('/harness.js'))
+    const expected = ['dynamicSiblingRegistered', 'expectedCalls', 'firstSiblingStillOpen', 'noDuplicateOutput', 'noFetchStuck', 'sharedDiagnosticDeduplicated', 'siblingPagedToEnd']
+    assert.deepEqual(Object.keys(snapshot.checks).sort(), expected)
+    for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify(snapshot)}`)
+    assert.deepEqual(snapshot.visibleIds, ['r1', 'r2'])
+    assert.deepEqual(snapshot.finalRows, { r1: ['1', '2'], r2: ['10', '11'] })
+    assert.deepEqual(snapshot.outputIds, ['run-1:s0:d0'])
   })
 
 test('browser E2E: the v3 result area shows per-statement result tabs, a command-tag card, summary lines, the overview and structured error cards; the transaction bar drives begin options and savepoints',

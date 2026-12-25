@@ -7,6 +7,7 @@
  */
 import type { DatabaseApi } from '../generated-api.ts'
 import { t } from '../i18n.ts'
+import { subscribeDriverCatalog } from '../driver-catalog-events.ts'
 import type { ControlInvalidationEvent } from '../../shared/types.ts'
 import { targetFromConnection } from '../workbench/helpers.ts'
 import { createCatalogStore, type CatalogStore } from './catalogStore.ts'
@@ -75,6 +76,13 @@ export function createWorkbenchStores(deps: WorkbenchStoreDependencies): Workben
       preferences.apply(boot.preferences, boot.policy)
       editor.restore(boot.preferences.workspace, boot.connections)
     },
+  })
+  // A driver pack loaded / unloaded in the separate settings mount is broadcast over the window;
+  // keep the product picker and the saved connections' `driverInstalled` flags in step without a
+  // full workbench reload.
+  const unsubscribeDriverCatalog = subscribeDriverCatalog((view) => {
+    connections.setDrivers(view)
+    void connections.reload().catch(() => undefined)
   })
   const editor = createEditorStore({
     drivers: () => connections.store.get().drivers,
@@ -223,6 +231,7 @@ export function createWorkbenchStores(deps: WorkbenchStoreDependencies): Workben
       opened = false
       started = false
       controlWatch.stop()
+      unsubscribeDriverCatalog()
       for (const timer of pendingRefreshes.values()) clearTimeout(timer)
       pendingRefreshes.clear()
       transactionWatch?.abort(); transactionWatch = undefined

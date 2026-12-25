@@ -9,6 +9,7 @@ import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { ErrorCard } from './ErrorCard.tsx'
+import { columnFactLines } from './cell-display.ts'
 import { clearedCell, columnLockReason, editErrorText, featureReason, isSupported, moveCell, rowMatchesFilter, targetKey, type GridKey } from './helpers.ts'
 import { errorText, Modal, ui } from './ui.tsx'
 
@@ -122,6 +123,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
     setLoading(true); setError(undefined); setPreview(undefined); setEditor(undefined)
     void commands.tableEdit.loadRows({
       target, object: description.ref, authoring, maxRows: EDIT_ROWS, maxMb: prefs?.preferences.results.maxMb ?? 16,
+      columns: description.columns.map((column) => column.name),
     }, controller.signal).then((loaded) => {
         if (cancelled) return
         setRows(loaded.map((row, index): WorkRow => ({ key: `r${index}`, original: [...row], values: [...row], deleted: false })))
@@ -290,7 +292,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
           <table className="dc-table dc-mono" style={{ width: 'max-content', minWidth: '100%' }}>
             <thead><tr><th className="dc-th">#</th>{description.columns.map((column) => {
               const lock = columnLock(column)
-              return <th key={column.name} className="dc-th" title={`${column.logicalType} / ${column.nativeType}${lock === undefined ? '' : ` · ${lock}`}`}>{column.name}<span className="dc-muted" style={{ marginLeft: 4, fontWeight: 400 }}>{column.logicalType}</span>{lock !== undefined && <span aria-label={t('不可编辑：{reason}', { reason: lock })} title={lock} data-dc-edit-lock={column.name} style={{ marginLeft: 4 }}>🔒</span>}</th>
+              return <th key={column.name} className="dc-th" title={`${column.logicalType} / ${column.nativeType}${lock === undefined ? '' : ` · ${lock}`}${columnFactLines(column).length === 0 ? '' : `\n${columnFactLines(column).join('\n')}`}`}>{column.name}<span className="dc-muted" style={{ marginLeft: 4, fontWeight: 400 }}>{column.logicalType}</span>{lock !== undefined && <span aria-label={t('不可编辑：{reason}', { reason: lock })} title={lock} data-dc-edit-lock={column.name} style={{ marginLeft: 4 }}>🔒</span>}</th>
             })}</tr></thead>
             <tbody>
               {visibleRowIndexes.map((rowIndex) => {

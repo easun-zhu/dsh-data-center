@@ -19,6 +19,8 @@ export interface QueryRuntimeStatement {
 export interface QueryRuntimePlan {
   readonly definition: ResolvedConnection
   readonly owner: OwnerRef
+  /** Original user script. Every execution re-splits this text with the live session authoring. */
+  readonly sourceSql?: string
   readonly statements: readonly QueryRuntimeStatement[]
   readonly options: QueryRunOptions
   readonly transactionId?: TransactionId

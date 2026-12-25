@@ -3,6 +3,7 @@ import type { CellValue, ColumnMetadata, ObjectRef } from '@dsh-data-center/driv
 import { bytesFromBase64Cell, cellToPlainJson } from '@dsh-data-center/driver-sdk/cells'
 import { quoteIdentifier as quoteWith, type DialectRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import { unsupportedError } from './errors.ts'
+import { INT64_MAX, INT64_MIN } from './values.ts'
 
 export function quoteIdentifier(name: string): string {
   return quoteWith(name, '"')
@@ -27,6 +28,9 @@ export function literal(value: CellValue, _column?: ColumnMetadata): string | un
       return Object.is(value.value, -0) ? '0' : String(value.value)
     case 'int64':
       if (!/^-?\d+$/.test(value.value)) throw unsupportedError('Invalid int64 cell.', 'DC_BAD_CELL')
+      // SQLite INTEGER is signed 64-bit. A wider bare literal would silently become a REAL; like
+      // opaque / IEEE specials it has no exact literal form, so the exporter can write NULL and count it.
+      if (BigInt(value.value) < INT64_MIN || BigInt(value.value) > INT64_MAX) return undefined
       return value.value
     case 'decimal':
       if (!/^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value.value)) throw unsupportedError('Invalid decimal cell.', 'DC_BAD_CELL')

@@ -65,7 +65,7 @@ export function DriverRegistryPanel({ registry }: { readonly registry: DriverReg
         ))}
       </tbody></table>
       <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 6 }} data-dc-driver-load="">
-        <input className="dc-input" style={{ flex: 1 }} value={path} placeholder={t('本地驱动包目录的绝对路径（含 package.json 与 dshDataCenter.entries）')} aria-label={t('驱动包目录')} onChange={(event) => setPath(event.target.value)}
+        <input className="dc-input" style={{ flex: 1 }} value={path} placeholder={t('本地驱动包目录的绝对路径（package.json 的 dshDataCenter.manifest 提供纯 JSON manifest，入口导出 contribution）')} aria-label={t('驱动包目录')} onChange={(event) => setPath(event.target.value)}
           onKeyDown={(event) => { if (event.key === 'Enter') submit() }} data-dc-driver-path="" />
         <button type="button" className="dc-btn" disabled={path.trim() === '' || registry.busy !== undefined} onClick={submit} data-dc-driver-load-submit="">{registry.busy === path.trim() && registry.busy !== '' ? t('加载中…') : t('加载')}</button>
         <button type="button" className="dc-btn dc-btn-ghost" onClick={() => void registry.reload()} disabled={registry.loading || registry.busy !== undefined} data-dc-driver-reload="">{t('刷新')}</button>
@@ -79,7 +79,7 @@ export function DriverRegistryPanel({ registry }: { readonly registry: DriverReg
           {pending.kind === 'load'
             ? <>
               <div>{t('将从 {path} 导入驱动包；它的模块级代码会以本插件的权限在 Host 进程中运行。', { path: pending.path })}</div>
-              <div className="dc-muted">{t('Host 会先校验 manifest（apiVersion 与必需能力）；只加载你信任的来源。')}</div>
+              <div className="dc-muted">{t('确认后 Host 会先只读校验静态 manifest 与内容摘要，再导入入口模块（模块级代码此时以本插件权限执行）；只加载你信任的来源。')}</div>
             </>
             : <>
               <div>{t('{name} 的会话会先被断开；使用它的连接在重新加载前无法连接。', { name: driverPackLabel(pending.pack) })}</div>

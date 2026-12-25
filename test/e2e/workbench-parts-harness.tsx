@@ -103,7 +103,10 @@ const results = {
   resultsOfRun: (runId: string | undefined) => (runId === RUN ? RESULTS : []),
   fetchMore: () => undefined, fetchAll: async () => undefined, releaseResult: async () => undefined,
 }
-const diagnostics = [{ level: 'notice' as const, message: 'notice one' }, { level: 'warning' as const, code: 'W1', sqlState: '01000', message: 'warning one' }]
+const diagnostics = [
+  { eventId: 'run:s0:d0', level: 'notice' as const, message: 'notice one' },
+  { eventId: 'run:s0:d1', level: 'warning' as const, code: 'W1', sqlState: '01000', message: 'warning one' },
+]
 const statements: readonly StatementSummary[] = [
   { index: 0, sql: 'CALL MULTI()', category: 'call', risk: 'write', status: 'completed', resultId: 'r1' as never, resultIds: ['r1', 'r2'] as never, commandTag: 'CALL',
     outParams: { p_total: { kind: 'int64', value: '120' }, p_name: { kind: 'text', value: 'x' } }, diagnostics, rowCount: 2, durationMs: 5 },

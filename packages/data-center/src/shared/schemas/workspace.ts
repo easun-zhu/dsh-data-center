@@ -1,12 +1,12 @@
 /** History, workspace preferences, AI policy and session-binding schemas (workspace/control aggregates). */
 import { z } from 'zod'
 import type * as T from '../types.ts'
-import { runtimeLimitsViewSchema, targetRequestSchema } from './base.ts'
+import { failureSchema, runtimeLimitsViewSchema, targetRequestSchema } from './base.ts'
 
 export const historyRecordSchema = z.object({
-  schemaVersion: z.literal(1), id: z.string(), at: z.number(), traceId: z.string().optional(), connectionId: z.string(), connectionName: z.string(),
+  schemaVersion: z.literal(2), id: z.string(), at: z.number(), traceId: z.string().optional(), connectionId: z.string(), connectionName: z.string(),
   sql: z.string().max(200_000), durationMs: z.number().nonnegative(), outcome: z.enum(['completed', 'failed', 'cancelled']),
-  errorKind: z.string().optional(), truncated: z.boolean().optional(),
+  error: failureSchema.optional(), truncated: z.boolean().optional(),
 }) as unknown as z.ZodType<T.HistoryRecord>
 export const historyListRequestSchema = z.object({ connectionId: z.string().optional(), before: z.string().optional(), limit: z.number().int().positive().max(500).optional() }) as unknown as z.ZodType<T.HistoryListRequest>
 export const historyListSchema = z.object({ items: z.array(historyRecordSchema), nextBefore: z.string().optional() }) as unknown as z.ZodType<T.HistoryList>

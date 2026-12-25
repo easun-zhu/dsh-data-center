@@ -25,7 +25,7 @@ export interface TransactionState {
 
 export interface TransactionStoreDependencies {
   readonly api: Pick<DatabaseApi, 'beginTransaction' | 'savepointTransaction' | 'rollbackToSavepoint' | 'commitTransaction' | 'rollbackTransaction' | 'listTransactions' | 'watchTransactions'>
-  readonly ui: Pick<UiStore, 'notify'>
+  readonly ui: Pick<UiStore, 'notify'> & Partial<Pick<UiStore, 'notifyError'>>
   readonly onError: (tabId: string, error: UiError) => void
 }
 
@@ -116,6 +116,21 @@ export function isolationLabel(level: IsolationLevel | string): string {
   }
 }
 
+/**
+ * Keep only the BEGIN options the current target's `transaction.managed` limits accept. After a
+ * tab rebinds to another connection the old selection must not be sent blindly (the Host would
+ * reject the whole transaction) or start an option the new UI cannot show.
+ */
+export function filterBeginOptions(options: TransactionBeginOptions | undefined, limits: TransactionLimits | undefined): TransactionBeginOptions | undefined {
+  if (options === undefined) return undefined
+  const isolation = options.isolation !== undefined && limits?.isolations.includes(options.isolation) === true ? options.isolation : undefined
+  const readOnly = options.readOnly === true && limits?.readOnlyBegin === true ? true : undefined
+  return isolation === undefined && readOnly === undefined ? undefined : {
+    ...(isolation === undefined ? {} : { isolation }),
+    ...(readOnly === undefined ? {} : { readOnly }),
+  }
+}
+
 export function createTransactionStore(deps: TransactionStoreDependencies): TransactionStore {
   const state = createStateStore<TransactionState>({ transactions: [], manualTabs: {}, beginOptions: {} })
   const sequence = new Sequence()
@@ -129,7 +144,12 @@ export function createTransactionStore(deps: TransactionStoreDependencies): Tran
       const items = await deps.api.listTransactions()
       if (sequence.isCurrent('list', token)) state.update((current) => ({ ...current, transactions: retainArray(current.transactions, items) }))
     } catch (cause) {
-      if (sequence.isCurrent('list', token)) deps.ui.notify(t('事务对账失败：{message}', { message: toUiError(cause).message }), { sticky: true })
+      if (sequence.isCurrent('list', token)) {
+        const error = toUiError(cause)
+        const message = t('事务对账失败：{message}', { message: error.message })
+        if (deps.ui.notifyError !== undefined) deps.ui.notifyError({ ...error, message }, { sticky: true })
+        else deps.ui.notify(message, { sticky: true })
+      }
     }
   }
   const settle = async (tabId: string, run: (transactionId: TransactionView['id']) => Promise<TransactionView>, done: string | ((view: TransactionView) => string)): Promise<boolean> => {
@@ -218,6 +238,8 @@ export function createTransactionStore(deps: TransactionStoreDependencies): Tran
             cursor = event.seq
             // Server facts a user must see at once: a failed statement aborted the block (only
             // ROLLBACK from here), or a statement committed implicitly and ended the transaction.
+            // A rollback to a savepoint clears PG's aborted flag; a later failure must notify again.
+            if (event.aborted === false || event.state !== 'active') abortedSeen.delete(event.transactionId)
             if (event.action === 'aborted' && event.aborted === true && !abortedSeen.has(event.transactionId)) {
               abortedSeen.add(event.transactionId)
               deps.ui.notify(t('事务中有语句失败：事务已中止，后续语句会被拒绝，提交将实际回滚。'), { sticky: true })

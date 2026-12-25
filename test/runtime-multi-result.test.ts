@@ -7,6 +7,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createTestKernel, type TestKernel } from './helpers/kernel.ts'
+import type { FakeSession } from './helpers/fake-driver.ts'
+import type { ResultPage } from '../packages/data-center/src/shared/types.ts'
 import { DEFAULT_RUNTIME_CONFIG } from '../packages/data-center/src/host/config.ts'
 
 async function connection(env: TestKernel, name = 'db') {
@@ -18,6 +20,19 @@ function queryConfig(patch: Partial<typeof DEFAULT_RUNTIME_CONFIG.query> = {}) {
 }
 
 const owner = { kind: 'user', id: 'u' } as const
+
+/** Fail fast when a promise that should settle hangs (a regression to the old close/fetch cycle). */
+async function within<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms: ${label}`)), ms) }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
 
 async function run(env: TestKernel, sql: string, options: { maxRows?: number; maxMb?: number; fetchSize?: number } = {}) {
   const saved = await connection(env)
@@ -68,7 +83,7 @@ test('a multi-result statement yields one result set per rows result, OUT parame
   } finally { await env.close() }
 })
 
-test('sets the driver reveals only through next() are created on the fly; a status result inside the stream only leaves diagnostics', async () => {
+test('sets the driver reveals only through next() are created on the fly, including status results with their own diagnostics', async () => {
   const env = await createTestKernel()
   try {
     const { started, terminal } = await run(env, 'CALL CHAIN()', { maxRows: 10 })
@@ -76,15 +91,32 @@ test('sets the driver reveals only through next() are created on the fly; a stat
     const [firstId] = terminal.resultIds
     const page = await env.kernel.query.fetchMore({ resultId: firstId!, count: 10 })
     assert.deepEqual(page.rows.map((row) => row[0]), [{ kind: 'int64', value: '1' }])
-    assert.deepEqual(page.diagnostics, [{ level: 'warning', message: 'routine warning' }])
+    assert.equal(page.diagnostics, undefined, 'a warning from a later result is not copied onto the requested page')
     const created = env.kernel.supervisor.status(started.runId, 0).events.filter((event) => event.type === 'result/created')
-    assert.deepEqual(created.map((event) => event.type === 'result/created' ? event.resultIndex : undefined), [0, 1], 'the revealed set was created as result 1 of the same statement')
-    const spawnedId = created[1]!.resultId
+    assert.deepEqual(created.map((event) => event.type === 'result/created' ? event.resultIndex : undefined), [0, 1, 2], 'the status and rows sets become children of the same statement')
+    const statusId = created[1]!.resultId
+    const spawnedId = created[2]!.resultId
     const spawned = env.kernel.resultStore.info(spawnedId)
     assert.equal(spawned.rowCount, 1)
     assert.equal(spawned.commandTag, 'SELECT 2')
     assert.equal(spawned.hasMore, false)
     assert.equal(spawned.sourceClosed, true)
+    // The spawned set is invisible to a watcher that stopped at the terminal event, so the same
+    // fetchMore response carries it as a related page (current info + the rows it was born with).
+    const related = (page as ResultPage & { readonly related?: readonly ResultPage[] }).related
+    assert.equal(related?.length, 2)
+    assert.equal(related![0]!.result.resultId, statusId)
+    assert.equal(related![0]!.result.commandTag, 'INSERT 0 1')
+    assert.equal(related![0]!.result.affectedRows, 1)
+    assert.equal(related![0]!.result.rowCount, 0)
+    assert.equal(related![0]!.diagnostics?.[0]?.message, 'routine warning')
+    assert.match(related![0]!.diagnostics![0]!.eventId, /^res_.+:d0$/)
+    assert.equal(related![1]!.result.resultId, spawnedId)
+    assert.deepEqual(related![1]!.rows.map((row) => row[0]), [{ kind: 'int64', value: '10' }])
+    assert.equal(related![1]!.offset, 0)
+    assert.equal(related![1]!.result.rowCount, 1)
+    assert.equal(related![1]!.result.hasMore, false)
+    assert.equal(related![1]!.result.sourceClosed, true)
     assert.equal(env.driver.runtime.opened.at(-1)!.nextCalls, 3, 'status, the rows set, then the end')
     assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
   } finally { await env.close() }
@@ -177,6 +209,198 @@ test('warnings raised while fetching travel with the page', async () => {
     const { terminal } = await run(env, 'SELECT MANY', { maxRows: 20, fetchSize: 3 })
     const resultId = terminal.resultIds[0]!
     const page = await env.kernel.query.fetchMore({ resultId, count: 3 })
-    assert.deepEqual(page.diagnostics, [{ level: 'warning', message: 'fake chunk warning' }])
+    assert.equal(page.diagnostics?.length, 1)
+    assert.equal(page.diagnostics![0]!.message, 'fake chunk warning')
+    assert.match(page.diagnostics![0]!.eventId, /^res_.+:d0$/)
+  } finally { await env.close() }
+})
+
+test('releasing while the final page is in flight waits, then closes — no close/fetch cycle', async () => {
+  const env = await createTestKernel({ behavior: { rows: 10, slowMs: 120, ignoreCancel: true }, config: queryConfig({ cancelGraceMs: 5_000 }) })
+  try {
+    const { terminal } = await run(env, 'SELECT MANY', { maxRows: 20, fetchSize: 5 })
+    const resultId = terminal.resultIds[0]!
+    const inflight = env.kernel.query.fetchMore({ resultId, count: 5 })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const releasing = env.kernel.sources.release(resultId)
+    const [page] = await within(Promise.all([inflight, releasing]), 3_000, 'fetch/release of the final page')
+    assert.equal(page!.rows.length, 5)
+    assert.equal(page!.result.hasMore, false)
+    assert.equal(env.kernel.resultStore.info(resultId).sourceClosed, true)
+    assert.equal(env.kernel.sources.activeCount(), 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
+  } finally { await env.close() }
+})
+
+test('a release whose grace expires aborts the final fetch and still closes the source', async () => {
+  const env = await createTestKernel({ behavior: { rows: 10, slowMs: 300, ignoreCancel: true }, config: queryConfig({ cancelGraceMs: 50 }) })
+  try {
+    const { terminal } = await run(env, 'SELECT MANY', { maxRows: 20, fetchSize: 5 })
+    const resultId = terminal.resultIds[0]!
+    const inflight = env.kernel.query.fetchMore({ resultId, count: 5 }).then(() => 'fulfilled', (error: { code?: string }) => `rejected:${error.code}`)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const releasing = env.kernel.sources.release(resultId)
+    const [fetched] = await within(Promise.all([inflight, releasing]), 3_000, 'grace-expired release')
+    assert.equal(fetched, 'rejected:database/cancelled')
+    assert.equal(env.kernel.resultStore.info(resultId).sourceClosed, true)
+    assert.equal(env.kernel.sources.activeCount(), 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
+  } finally { await env.close() }
+})
+
+test('a failing fetch being released settles instead of deadlocking in the catch/close cycle', async () => {
+  const env = await createTestKernel()
+  try {
+    const originalConnect = env.driver.runtime.connect.bind(env.driver.runtime)
+    env.driver.runtime.connect = async (request) => {
+      const session = await originalConnect(request) as FakeSession
+      session.continuation.fetch = async () => {
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        throw Object.assign(new Error('fake fetch failed'), { code: '08006' })
+      }
+      return session
+    }
+    const { terminal } = await run(env, 'SELECT MANY', { maxRows: 20, fetchSize: 3 })
+    const resultId = terminal.resultIds[0]!
+    const inflight = env.kernel.query.fetchMore({ resultId, count: 3 }).then(() => 'fulfilled', (error: { code?: string; details?: { kind?: string } }) => `rejected:${error.code}:${error.details?.kind}`)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const releasing = env.kernel.sources.release(resultId)
+    const [fetched] = await within(Promise.all([inflight, releasing]), 3_000, 'failing fetch + release')
+    assert.equal(fetched, 'rejected:database/driver:disconnect')
+    assert.equal(env.kernel.resultStore.info(resultId).sourceClosed, true)
+    assert.equal(env.kernel.sources.activeCount(), 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
+  } finally { await env.close() }
+})
+
+test('shutdown during a final fetch completes instead of hanging', async () => {
+  const env = await createTestKernel({ behavior: { rows: 10, slowMs: 120, ignoreCancel: true }, config: queryConfig({ cancelGraceMs: 5_000 }) })
+  try {
+    const { terminal } = await run(env, 'SELECT MANY', { maxRows: 20, fetchSize: 5 })
+    const resultId = terminal.resultIds[0]!
+    const inflight = env.kernel.query.fetchMore({ resultId, count: 5 }).then(() => 'fulfilled', (error: { code?: string }) => `rejected:${error.code}`)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await within(env.kernel.sources.shutdown(), 3_000, 'sources.shutdown during fetch')
+    await within(inflight, 3_000, 'the in-flight fetch after shutdown')
+    assert.equal(env.kernel.sources.activeCount(), 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
+  } finally { await env.close() }
+})
+
+test('a hanging next() is bounded by the run deadline, not the longer statement timeout', async () => {
+  const env = await createTestKernel({ config: queryConfig({ statementTimeoutMs: 5_000, runTimeoutMs: 800, cancelGraceMs: 30 }) })
+  try {
+    const originalConnect = env.driver.runtime.connect.bind(env.driver.runtime)
+    env.driver.runtime.connect = async (request) => {
+      const session = await originalConnect(request) as FakeSession
+      session.continuation.next = () => new Promise(() => undefined)
+      return session
+    }
+    const { terminal } = await run(env, 'CALL CHAIN()', { maxRows: 20, fetchSize: 1 })
+    const firstId = terminal.resultIds[0]!
+    const started = Date.now()
+    const failure = await within(
+      env.kernel.query.fetchMore({ resultId: firstId, count: 1 }).then(() => undefined, (error: { code?: string }) => error),
+      2_500, 'a hanging next()',
+    )
+    assert.equal(failure?.code, 'database/timeout')
+    assert.ok(Date.now() - started < 2_000, 'next() must not wait for the statement timeout')
+    assert.equal(env.kernel.sources.activeCount(), 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
+  } finally { await env.close() }
+})
+
+test('releasing while next() is pending cancels the wait and closes both sides', async () => {
+  const env = await createTestKernel({ config: queryConfig({ statementTimeoutMs: 400, runTimeoutMs: 5_000, cancelGraceMs: 20 }) })
+  try {
+    let resolveNextStarted!: () => void
+    const nextStarted = new Promise<void>((resolve) => { resolveNextStarted = resolve })
+    const originalConnect = env.driver.runtime.connect.bind(env.driver.runtime)
+    env.driver.runtime.connect = async (request) => {
+      const session = await originalConnect(request) as FakeSession
+      session.continuation.next = () => { resolveNextStarted(); return new Promise(() => undefined) }
+      return session
+    }
+    const { terminal } = await run(env, 'CALL CHAIN()', { maxRows: 20, fetchSize: 1 })
+    const firstId = terminal.resultIds[0]!
+    const inflight = env.kernel.query.fetchMore({ resultId: firstId, count: 1 }).then(() => 'fulfilled', (error: { code?: string }) => `rejected:${error.code}`)
+    await within(nextStarted, 2_000, 'next() to start')
+    const releasing = env.kernel.sources.release(firstId)
+    const [fetched] = await within(Promise.all([inflight, releasing]), 2_000, 'release while next() is pending')
+    assert.equal(fetched, 'rejected:database/cancelled')
+    assert.equal(env.kernel.sources.activeCount(), 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
+  } finally { await env.close() }
+})
+
+test('a queued set reports real continuation state through related; sibling fetches never advance the cursor', async () => {
+  const env = await createTestKernel()
+  try {
+    let nextCalls = 0
+    let fetches = 0
+    const originalConnect = env.driver.runtime.connect.bind(env.driver.runtime)
+    env.driver.runtime.connect = async (request) => {
+      const session = await originalConnect(request) as FakeSession
+      const oldExecute = session.execute.bind(session)
+      const column = (name: string) => ({ name, ordinal: 0, nativeType: 'INTEGER', logicalType: 'integer' as const, nullable: false, editable: false, generated: false, identity: false })
+      const cell = (value: string) => [{ kind: 'int64' as const, value }]
+      session.execute = async (req) => {
+        if (req.sql.trim() !== 'CALL MIXED') return oldExecute(req)
+        return { results: [
+          { kind: 'rows' as const, columns: [column('a')], rows: [cell('1')], hasMore: true, commandTag: 'CALL', warnings: [] },
+          { kind: 'rows' as const, columns: [column('b')], rows: [cell('10')], hasMore: true, commandTag: 'CALL', warnings: [] },
+        ] }
+      }
+      session.continuation.fetch = async () => {
+        fetches += 1
+        return fetches === 1
+          ? { rows: [cell('2')], hasMore: false, warnings: [] }
+          : { rows: [cell('12')], hasMore: false, warnings: [] }
+      }
+      session.continuation.next = async () => {
+        nextCalls += 1
+        if (nextCalls === 1) {
+          return {
+            kind: 'rows' as const, columns: [column('b')], rows: [cell('11')], hasMore: true, commandTag: 'CALL',
+            warnings: [{ level: 'warning' as const, message: 'second page warning' }],
+          }
+        }
+        return undefined
+      }
+      return session
+    }
+    const { terminal } = await run(env, 'CALL MIXED', { maxRows: 20, fetchSize: 1 })
+    const [a, b] = terminal.resultIds
+    assert.equal(terminal.resultIds.length, 2)
+    assert.equal(env.kernel.resultStore.info(a!).hasMore, true)
+    assert.equal(env.kernel.resultStore.info(b!).hasMore, false, 'a queued set does not advertise continuation until the cursor reaches it')
+    await assert.rejects(() => env.kernel.query.fetchMore({ resultId: b!, count: 1 }), (error: { code?: string }) => error.code === 'database/result-busy')
+    assert.equal(nextCalls, 0, 'a sibling fetch never advances the cursor')
+    assert.equal(env.kernel.resultStore.info(a!).rowCount, 1)
+
+    const pageA = await env.kernel.query.fetchMore({ resultId: a!, count: 1 })
+    assert.deepEqual(pageA.rows.map((row) => row[0]), [{ kind: 'int64', value: '2' }])
+    assert.equal(pageA.result.hasMore, false)
+    const related = (pageA as ResultPage & { readonly related?: readonly ResultPage[] }).related
+    assert.equal(related?.length, 1)
+    assert.equal(related![0]!.result.resultId, b)
+    assert.deepEqual(related![0]!.rows.map((row) => row[0]), [{ kind: 'int64', value: '11' }])
+    assert.equal(related![0]!.offset, 1)
+    assert.equal(related![0]!.result.rowCount, 2)
+    assert.equal(related![0]!.result.hasMore, true)
+    assert.equal(related![0]!.result.sourceClosed, false)
+    assert.deepEqual(related![0]!.diagnostics?.map((entry) => entry.message), ['second page warning'])
+    await assert.rejects(() => env.kernel.query.fetchMore({ resultId: a!, count: 1 }), (error: { code?: string }) => error.code === 'database/result-busy')
+    assert.equal(nextCalls, 1)
+
+    const pageB = await env.kernel.query.fetchMore({ resultId: b!, count: 1 })
+    assert.deepEqual(pageB.rows.map((row) => row[0]), [{ kind: 'int64', value: '12' }])
+    assert.equal(pageB.result.rowCount, 3)
+    assert.equal(pageB.result.hasMore, false)
+    assert.equal(pageB.result.sourceClosed, true)
+    assert.equal(env.kernel.resultStore.info(a!).sourceClosed, true, 'closing the source covers every child result')
+    assert.equal(env.kernel.sources.activeCount(), 0)
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
+    assert.equal(nextCalls, 2)
   } finally { await env.close() }
 })

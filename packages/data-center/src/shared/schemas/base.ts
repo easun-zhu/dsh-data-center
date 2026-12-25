@@ -3,11 +3,15 @@
  * Feature slices import these; nothing here belongs to one driver feature.
  */
 import { z } from 'zod'
+import { diagnosticsSchema } from '@dsh-data-center/driver-sdk/wire'
 import {
   DRIVER_ERROR_KINDS, effectiveCapabilitiesSchema, featureStateSchema, jsonObjectSchema, jsonValueSchema, localizedTextSchema,
 } from '@dsh-data-center/driver-sdk/wire'
 import { ERROR_CODES } from '../error-codes.ts'
 import type * as T from '../types.ts'
+
+/** Host-assigned event identity makes output consumption idempotent across snapshots and replays. */
+export const observedDiagnosticsSchema = z.array(diagnosticsSchema.element.extend({ eventId: z.string().min(1) }))
 
 export const recordString = z.record(z.string(), z.string())
 /** The structured server facts a driver failure may carry; kept verbatim for the Client's error card. */
@@ -30,9 +34,12 @@ export const failureSchema = z.object({
 export const truncatedReason = z.enum(['row-limit', 'byte-limit', 'total-bytes', 'statement-limit', 'not-continuable', 'projection'])
 /** Non-numeric deployment settings: `group.field` → the boolean / short text in effect. */
 export const runtimeSettingValueSchema = z.union([z.boolean(), z.string().max(64)])
+export const runtimeSettingsViewSchema = z.object({
+  values: z.record(z.string(), runtimeSettingValueSchema), source: z.literal('config'),
+})
 export const runtimeLimitsViewSchema = z.object({
   limits: z.record(z.string(), z.number()), ranges: z.record(z.string(), z.object({ min: z.number(), max: z.number(), defaultValue: z.number() })),
-  settings: z.record(z.string(), runtimeSettingValueSchema).optional(), source: z.literal('config'),
+  settings: runtimeSettingsViewSchema, source: z.literal('config'),
 })
 export const runtimeLimitsPatchSchema = z.record(z.string(), z.union([z.number(), runtimeSettingValueSchema])) as unknown as z.ZodType<T.RuntimeLimitsPatch>
 
@@ -82,7 +89,7 @@ export const connectionTestResultSchema = z.object({
 }) as unknown as z.ZodType<T.ConnectionTestResult>
 const localizedText = localizedTextSchema
 /** Where a pack was loaded from; only packs imported through `loadExternalDriver` carry one. */
-export const driverPackSourceSchema = z.object({ kind: z.literal('node-pack'), path: z.string().min(1) })
+export const driverPackSourceSchema = z.object({ kind: z.literal('node-pack'), path: z.string().min(1), digest: z.string().regex(/^[0-9a-f]{64}$/) })
 export const driverCatalogViewSchema = z.object({
   apiVersion: z.literal(3),
   packs: z.array(z.object({ id: z.string(), version: z.string(), label: localizedText, products: z.array(z.object({
@@ -102,7 +109,14 @@ export const connectionsExportSchema = z.object({
 }) as unknown as z.ZodType<T.ConnectionsExport>
 export const connectionsImportOptionsSchema = z.object({ overwrite: z.boolean().optional() }) as unknown as z.ZodType<T.ConnectionsImportOptions>
 /** `path` must be absolute (checked on the Host, where the platform's path rules are known). */
-export const loadExternalDriverRequestSchema = z.object({ path: z.string().min(1).max(4_096) }) as unknown as z.ZodType<T.LoadExternalDriverRequest>
+export const inspectExternalDriverRequestSchema = z.object({ path: z.string().min(1).max(4_096) }) as unknown as z.ZodType<T.InspectExternalDriverRequest>
+export const externalDriverCandidateViewSchema = z.object({
+  ticket: z.string().min(1).max(256), path: z.string().min(1).max(4_096), driverId: z.string().min(1), version: z.string().min(1),
+  label: localizedText, contentDigest: z.string().regex(/^[0-9a-f]{64}$/), expiresAt: z.number().finite(),
+}) as unknown as z.ZodType<T.ExternalDriverCandidateView>
+export const loadExternalDriverRequestSchema = z.object({
+  path: z.string().min(1).max(4_096), ticket: z.string().min(1).max(256),
+}) as unknown as z.ZodType<T.LoadExternalDriverRequest>
 export const unloadExternalDriverRequestSchema = z.object({ driverId: z.string().min(1) }) as unknown as z.ZodType<T.UnloadExternalDriverRequest>
 export const connectionsImportResultSchema = z.object({
   imported: z.array(connectionViewSchema),

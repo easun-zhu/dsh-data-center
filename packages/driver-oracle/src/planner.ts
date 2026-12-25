@@ -10,7 +10,7 @@
 import type { PlanOutcome, PlanSummary, PlanTree } from '@dsh-data-center/driver-sdk/wire'
 import type { ExplainOptions, PlannerFacet } from '@dsh-data-center/driver-sdk/runtime'
 import { isDriverError, planNormalizer } from '@dsh-data-center/driver-sdk/runtime'
-import { classifyOracleError, fault } from './errors.ts'
+import { classifyOracleError, fault, featureFault } from './errors.ts'
 import { rowValue, type OracleQuery } from './catalog.ts'
 
 /**
@@ -205,37 +205,67 @@ let planSequence = 0
 
 export function createPlannerFacet(ctx: { readonly query: OracleQuery }): PlannerFacet {
   return {
-    // Only `analyze` and `signal` are read: Oracle has no EXPLAIN with binds, and the verbose /
-    // buffers / costs / timeout switches have no DBMS_XPLAN equivalent (a bind-parameterised
-    // statement is planned with its literal text).
+    // Oracle's EXPLAIN PLAN wraps SQL as DDL text, so this driver cannot bind parameters for it.
+    // Returning `unsupported` is required by the SDK (silently dropping binds would send :n
+    // placeholders with no binds or plan a different statement).
     async explain(sql: string, options: ExplainOptions): Promise<PlanOutcome> {
-      if (options.analyze) return explainOracleActualPlan(ctx.query, sql, options.signal)
-      if (sql.trim() === '') throw fault('protocol', 'DC-EMPTY-SQL', 'Cannot explain an empty statement.')
-      planSequence += 1
-      const statementId = `DC_${Date.now().toString(36)}_${planSequence.toString(36)}`.toUpperCase().slice(0, 30)
-      let primaryError: unknown
+      if (options.params !== undefined && options.params.length > 0) {
+        throw featureFault(options.analyze ? 'planner.analyze' : 'planner.estimated', 'DC-PLAN-BINDS',
+          'Oracle EXPLAIN PLAN cannot bind parameters; execute the query with binds or inline the values before explaining.')
+      }
+      if (options.verbose === true || options.buffers === true) {
+        throw featureFault(options.analyze ? 'planner.analyze' : 'planner.estimated', 'DC-PLAN-OPTION-UNSUPPORTED',
+          'Oracle DBMS_XPLAN cannot expose verbose or buffer counters through this planner path.')
+      }
+      if (options.analyze && options.costs === false) {
+        throw featureFault('planner.analyze', 'DC-PLAN-OPTION-UNSUPPORTED',
+          'Oracle actual plans always include cost; disabling costs is not supported for planner.analyze.')
+      }
+      const timeoutMs = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+        ? Math.max(1, Math.trunc(options.timeoutMs)) : undefined
+      const timeout = new AbortController()
+      const timer = timeoutMs === undefined ? undefined : setTimeout(() => timeout.abort(), timeoutMs)
+      const signal = timeoutMs === undefined ? options.signal : AbortSignal.any([options.signal, timeout.signal])
+      const run = async (): Promise<PlanOutcome> => {
+        if (options.analyze) return explainOracleActualPlan(ctx.query, sql, signal)
+        if (sql.trim() === '') throw fault('protocol', 'DC-EMPTY-SQL', 'Cannot explain an empty statement.')
+        planSequence += 1
+        const statementId = `DC_${Date.now().toString(36)}_${planSequence.toString(36)}`.toUpperCase().slice(0, 30)
+        let primaryError: unknown
+        try {
+          await ctx.query(`EXPLAIN PLAN SET STATEMENT_ID = '${statementId}' FOR ${sql}`, [], signal)
+          // The owner check reads the plan rows before the display text (a refused plan still cleans up).
+          await refuseAmbiguousObjects(ctx.query, PLAN_TABLE_OWNERS_SQL, [statementId], signal, false)
+          const format = options.costs === false ? 'BASIC +ROWS +PREDICATE' : 'BASIC +ROWS +COST +PREDICATE'
+          const rows = await ctx.query(
+            `SELECT plan_table_output AS p FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, '${statementId}', '${format}')) t`,
+            [], signal,
+          )
+          const text = rows.map((row) => String(rowValue(row, 'P') ?? '')).join('\n').replace(/\s+$/, '')
+          if (text === '') throw fault('unknown', 'DC-PLAN-EMPTY', 'The server returned an empty execution plan.')
+          const tree = normalizeOraclePlan(text)
+          const summary = summaryOf(tree, false)
+          return { format: 'text', text, ...(tree === undefined ? {} : { tree }), ...(summary === undefined ? {} : { summary }) }
+        } catch (error) {
+          primaryError = error
+          throw error
+        } finally {
+          // PLAN_TABLE is a real table; clean our own row. A cancelled statement leaves the session alone
+          // (the Host is cancelling or closing it), and a cleanup failure never hides the plan error.
+          if (primaryError === undefined || !(isDriverError(primaryError) && primaryError.kind === 'cancelled')) {
+            try { await ctx.query('DELETE FROM plan_table WHERE statement_id = :1', [statementId]) } catch { /* best effort */ }
+          }
+        }
+      }
       try {
-        await ctx.query(`EXPLAIN PLAN SET STATEMENT_ID = '${statementId}' FOR ${sql}`, [], options.signal)
-        // The owner check reads the plan rows before the display text (a refused plan still cleans up).
-        await refuseAmbiguousObjects(ctx.query, PLAN_TABLE_OWNERS_SQL, [statementId], options.signal, false)
-        const rows = await ctx.query(
-          `SELECT plan_table_output AS p FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, '${statementId}', 'BASIC +ROWS +COST +PREDICATE')) t`,
-          [], options.signal,
-        )
-        const text = rows.map((row) => String(rowValue(row, 'P') ?? '')).join('\n').replace(/\s+$/, '')
-        if (text === '') throw fault('unknown', 'DC-PLAN-EMPTY', 'The server returned an empty execution plan.')
-        const tree = normalizeOraclePlan(text)
-        const summary = summaryOf(tree, false)
-        return { format: 'text', text, ...(tree === undefined ? {} : { tree }), ...(summary === undefined ? {} : { summary }) }
+        return await run()
       } catch (error) {
-        primaryError = error
+        if (timeout.signal.aborted && !options.signal.aborted) {
+          throw fault('timeout', 'DC-PLAN-TIMEOUT', `EXPLAIN exceeded ${String(timeoutMs)} ms.`)
+        }
         throw error
       } finally {
-        // PLAN_TABLE is a real table; clean our own row. A cancelled statement leaves the session alone
-        // (the Host is cancelling or closing it), and a cleanup failure never hides the plan error.
-        if (primaryError === undefined || !(isDriverError(primaryError) && primaryError.kind === 'cancelled')) {
-          try { await ctx.query('DELETE FROM plan_table WHERE statement_id = :1', [statementId]) } catch { /* best effort */ }
-        }
+        if (timer !== undefined) clearTimeout(timer)
       }
     },
   }

@@ -102,7 +102,7 @@ export function ValueViewer({ column, value, rowIndex, onClose }: { readonly col
           <>
             <div className="dc-muted">{t('展开节点查看结构，或复制 JSON 路径。')}{tree.truncated && <span className="dc-error" data-dc-json-truncated="">{' '}{t('树已截断；原始 JSON 仍可复制。')}</span>}</div>
             <div className="dc-box" style={{ maxHeight: '55vh', overflow: 'auto', padding: '2px 4px' }} data-dc-json-tree="">{renderNode(tree.root, 0)}</div>
-            <details data-dc-json-raw=""><summary className="dc-muted">{t('原始 JSON')}</summary><pre className="dc-pre" style={{ margin: 0, padding: '4px 8px' }}>{prettyJson(preview.jsonValue)}</pre></details>
+            <details data-dc-json-raw=""><summary className="dc-muted">{t('原始 JSON')}</summary><pre className="dc-pre" style={{ margin: 0, padding: '4px 8px' }}>{value.kind === 'json' ? value.raw : prettyJson(preview.jsonValue)}</pre></details>
           </>
         )}
         {mode === 'hex' && (

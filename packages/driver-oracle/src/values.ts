@@ -48,7 +48,9 @@ function numberBounds(precision: unknown, scale: unknown): { precision?: number;
   const p = typeof precision === 'number' ? precision : Number(precision)
   const s = typeof scale === 'number' ? scale : Number(scale)
   if (!Number.isInteger(p) || p <= 0 || p > 38) return {}
-  return { precision: p, ...(Number.isInteger(s) && s >= 0 && s <= p ? { scale: s } : {}) }
+  // Oracle allows fractional scales beyond the precision (NUMBER(4,5)) and negative scales
+  // (NUMBER(10,-2)). Precision=0 (the unscaled sentinel that reports scale=-127) was filtered above.
+  return { precision: p, ...(Number.isInteger(s) && s >= -84 && s <= 127 ? { scale: s } : {}) }
 }
 
 /**
@@ -60,7 +62,11 @@ export function columnMetadataFromOracleMeta(meta: OraMetaData, index: number): 
   const normalized = normalizeNativeType(dbTypeName)
   let nativeType = dbTypeName === '' ? 'UNKNOWN' : normalized
   const bounds = normalized === 'NUMBER' ? numberBounds(meta.precision, meta.scale) : {}
-  if (normalized === 'NUMBER' && bounds.precision !== undefined) nativeType = bounds.scale === undefined || bounds.scale === 0 ? `NUMBER(${bounds.precision})` : `NUMBER(${bounds.precision},${bounds.scale})`
+  if (normalized === 'NUMBER' && bounds.precision !== undefined) {
+    nativeType = bounds.scale === undefined || bounds.scale === 0
+      ? `NUMBER(${bounds.precision})`
+      : `NUMBER(${bounds.precision},${bounds.scale})`
+  }
   const byteSize = typeof meta.byteSize === 'number' && meta.byteSize > 0 ? meta.byteSize : undefined
   const charType = /^(?:VARCHAR2|NVARCHAR2|VARCHAR|CHAR|NCHAR|RAW)$/.test(normalized)
   const temporalPrecision = /TIMESTAMP/.test(normalized) && typeof meta.precision === 'number' && Number.isInteger(meta.precision) && meta.precision >= 0 ? meta.precision : undefined
@@ -180,21 +186,39 @@ export function intervalText(raw: unknown): string | undefined {
   }
   const days = number('days'), hours = number('hours'), minutes = number('minutes'), seconds = number('seconds')
   if (days === undefined || hours === undefined || minutes === undefined || seconds === undefined) return undefined
-  const fraction = (number('fseconds') ?? 0) / 1_000_000_000
-  const parts = [days, hours, minutes, seconds + fraction]
-  const negative = parts.some((part) => part !== 0) && parts.every((part) => part === 0 || part < 0)
-  const mixed = !negative && parts.some((part) => part < 0)
-  // `HH:MM:SS[.ffffff]`; a clock field of a mixed-sign interval carries its own sign.
-  const clock = (hh: number, mm: number, ss: number): string => {
-    const field = (n: number): string => `${n < 0 ? '-' : ''}${pad(Math.abs(n))}`
-    const whole = Math.trunc(Math.abs(ss))
-    const fractionText = (Math.abs(ss) - whole).toFixed(6).slice(1).replace(/\.?0+$/, '')
-    return `${field(hh)}:${field(mm)}:${ss < 0 ? '-' : ''}${pad(whole)}${fractionText}`
+  // Keep fseconds as an integer number of nanoseconds. Converting it to a JS fraction and using
+  // toFixed(6) rounded 59.999999999 seconds to "59" (and 0.999999999 to "0"): nearly a whole second
+  // vanished. Oracle's interval objects preserve up to nine fractional digits, so format those
+  // digits exactly and carry only real integer overflow (not a rounded display).
+  const fseconds = number('fseconds') ?? 0
+  const parts = [days, hours, minutes, seconds, fseconds]
+  const nonzero = parts.filter((part) => part !== 0)
+  const negative = nonzero.length > 0 && nonzero.every((part) => part < 0)
+  const mixed = nonzero.some((part) => part < 0) && nonzero.some((part) => part > 0)
+  const fractionText = (fs: number): string => {
+    const digits = String(Math.abs(Math.trunc(fs))).padStart(9, '0').replace(/0+$/, '')
+    return digits === '' ? '' : `.${digits}`
   }
-  if (mixed) return `${plural(days, 'day')} ${clock(hours, minutes, seconds + fraction)}`.replace(/^0 days /, '')
-  const magnitudes = parts.map((part) => Math.abs(part))
-  const dayPart = magnitudes[0] === 0 ? '' : `${plural(magnitudes[0]!, 'day')} `
-  return `${negative ? '-' : ''}${dayPart}${clock(magnitudes[1]!, magnitudes[2]!, magnitudes[3]!)}`.trim()
+  if (mixed) {
+    const field = (n: number): string => `${n < 0 ? '-' : ''}${pad(Math.abs(n))}`
+    const secSign = seconds < 0 || (seconds === 0 && fseconds < 0) ? '-' : ''
+    const secAbs = Math.abs(seconds) + Math.floor(Math.abs(fseconds) / 1_000_000_000)
+    const day = days === 0 ? '' : `${plural(days, 'day')} `
+    return `${day}${field(hours)}:${field(minutes)}:${secSign}${pad(secAbs)}${fractionText(fseconds)}`.trim()
+  }
+  // The leading sign applies to every field. Normalize only exact arithmetic (e.g. fseconds
+  // carrying seconds/minutes/hours/days), preserving the complete nanosecond fraction.
+  const carrySeconds = Math.floor(Math.abs(fseconds) / 1_000_000_000)
+  let totalSeconds = Math.abs(seconds) + carrySeconds
+  let totalMinutes = Math.abs(minutes) + Math.floor(totalSeconds / 60)
+  totalSeconds %= 60
+  let totalHours = Math.abs(hours) + Math.floor(totalMinutes / 60)
+  totalMinutes %= 60
+  const totalDays = Math.abs(days) + Math.floor(totalHours / 24)
+  totalHours %= 24
+  const dayPart = totalDays === 0 ? '' : `${plural(totalDays, 'day')} `
+  const clock = `${pad(totalHours)}:${pad(totalMinutes)}:${pad(totalSeconds)}${fractionText(fseconds)}`
+  return `${negative ? '-' : ''}${dayPart}${clock}`
 }
 
 /** PG interval text as node-oracledb / Oracle spell an interval (`1 02:03:04`, `1-6`): what `encode` binds. */

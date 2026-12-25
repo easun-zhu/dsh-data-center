@@ -1,6 +1,6 @@
 {
   "name": "dsh-data-center",
-  "version": "0.3.0-v2",
+  "version": "0.3.0",
   "description": "Database workbench for DeepSeek Harness: manifest-driven drivers, managed sessions and typed results.",
   "type": "module",
   "main": "lib/index.js",

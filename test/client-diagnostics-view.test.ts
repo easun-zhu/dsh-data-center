@@ -18,7 +18,7 @@ const view: DiagnosticsView = {
     ],
     counters: { results: 9, started: 10, failed: 1, Forced: 2, 'a.b/c': 3 },
   },
-  config: { limits: {}, ranges: {}, source: 'config' },
+  config: { limits: {}, ranges: {}, settings: { values: {}, source: 'config' }, source: 'config' },
   drivers: {
     apiVersion: 3,
     packs: [

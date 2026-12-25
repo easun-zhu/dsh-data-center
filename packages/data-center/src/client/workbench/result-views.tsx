@@ -28,7 +28,7 @@ function truncatedWarn(info: { readonly truncated: readonly string[] }): ReactNo
 
 /** The context seen through `statement-facts.ts`: terminal summaries, else the run's event log. */
 function factsSource(ctx: ResultViewContext): StatementFactsSource {
-  return { statements: ctx.statements, log: ctx.run?.log }
+  return { statements: ctx.statements, log: ctx.run?.log, settled: ctx.terminal !== undefined }
 }
 
 /* --------------------------- shared summary pieces --------------------------- */
@@ -141,9 +141,6 @@ const resultTable: ResultViewContribution = {
       </div>
     )
   },
-  // Closing a result tab is the only per-result release: it frees the Host cursor/buffer instead of
-  // merely hiding the tab (idle sources and expired results are reclaimed by the Host on their own).
-  close: (item, ctx) => ctx.actions.release(item.key),
 }
 
 function statementCount(ctx: ResultViewContext): number {

@@ -25,6 +25,8 @@ export interface PgTypeInfo {
   readonly schema?: string
   /** The base type's name of a domain (its typmod belongs to the base type). */
   readonly baseName?: string
+  /** For domains: the resolved underlying type info; decoding follows its representation. */
+  readonly base?: PgTypeInfo
 }
 
 const SCALAR_ROWS: readonly (readonly [number, string, LogicalType])[] = [
@@ -149,7 +151,9 @@ export function typeInfoFromRow(row: PgTypeRow, lookup: (oid: number) => PgTypeI
     case 'e': return { ...base, logicalType: 'text' }
     case 'd': {
       const foundation = lookup(row.baseOid)
-      return foundation === undefined ? undefined : { ...base, logicalType: foundation.logicalType, baseName: foundation.name }
+      return foundation === undefined
+        ? undefined
+        : { ...base, logicalType: foundation.logicalType, baseName: foundation.name, base: foundation }
     }
     case 'b': {
       if (row.name.startsWith('_') && row.elementOid > 0) {
@@ -170,7 +174,12 @@ export function typeInfoFromRow(row: PgTypeRow, lookup: (oid: number) => PgTypeI
 export function typmodBounds(name: string, typmod: number): Pick<ColumnMetadata, 'precision' | 'scale' | 'length'> {
   if (!Number.isInteger(typmod) || typmod < 0) return {}
   switch (name.replace(/^_/, '')) {
-    case 'numeric': { const value = typmod - 4; return { precision: value >> 16, scale: value & 0xffff } }
+    case 'numeric': {
+      const value = typmod - 4
+      // PostgreSQL 15+ stores scale as a signed 11-bit field (numeric(5,-2) has scale -2).
+      const rawScale = value & 0x7ff
+      return { precision: value >> 16, scale: rawScale >= 0x400 ? rawScale - 0x800 : rawScale }
+    }
     case 'varchar': case 'bpchar': return { length: typmod - 4 }
     case 'bit': case 'varbit': return { length: typmod }
     case 'timestamp': case 'timestamptz': case 'time': case 'timetz': return { precision: typmod }
@@ -279,9 +288,16 @@ function rawBytes(raw: unknown): CellValue | undefined {
   return { kind: 'bytes', base64: Buffer.from(bytes).toString('base64'), length: bytes.length }
 }
 
+/** PostgreSQL prints a zero-minute offset without `:00`; the CellValue contract pins `±HH:MM`. */
+function normalizeTimestamptz(value: string): string {
+  const match = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?)([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?$/.exec(value)
+  if (match === null) return value
+  return `${match[1]} ${match[2]}${match[3]}${match[4]}:${match[5] ?? '00'}`
+}
+
 function rawTemporal(raw: unknown, subtype: 'date' | 'time' | 'timestamp' | 'timestamptz' | 'interval'): CellValue | undefined {
   if (typeof raw !== 'string' || raw === '') return undefined
-  return { kind: 'temporal', subtype, value: raw }
+  return { kind: 'temporal', subtype, value: subtype === 'timestamptz' ? normalizeTimestamptz(raw) : raw }
 }
 
 /**
@@ -383,6 +399,12 @@ function decodeArrayValue(raw: unknown, element: PgTypeInfo): CellValue | undefi
 
 function decodeWithInfo(raw: unknown, info: PgTypeInfo): CellValue | undefined {
   if (raw === null || raw === undefined) return { kind: 'null' }
+  // A domain is represented on the wire by its base type's format; decode it with that base
+  // codec (this matters for arrays of domains, whose element type is the domain itself).
+  if (info.base !== undefined) {
+    if (info.base.unsupported === true) return opaqueCell(raw, info.name, 'unsupported-type')
+    return decodeWithInfo(raw, info.base)
+  }
   if (info.arrayElementOid !== undefined) return decodeArrayValue(raw, info.element ?? pgTypeInfo(info.arrayElementOid))
   switch (info.oid) {
     case 16: { const value = rawBool(raw); return value === undefined ? undefined : { kind: 'bool', value } }
@@ -442,6 +464,36 @@ export function decodeCell(raw: unknown, column: Pick<ColumnMetadata, 'nativeTyp
   const resolved = info ?? findTypeInfo(column.nativeType)
   if (resolved !== undefined) return decodeWithInfo(raw, resolved) ?? opaqueCell(raw, resolved.name, resolved.unsupported === true ? 'unsupported-type' : undefined)
   return decodeByLogicalType(raw, column.logicalType, column.nativeType)
+}
+
+function truncateUtf8(text: string, limit: number): string {
+  const bytes = Buffer.from(text, 'utf8')
+  if (bytes.length <= limit) return text
+  let end = limit
+  // Never cut a multi-byte UTF-8 sequence in half: a continuation byte is 10xxxxxx.
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end -= 1
+  return bytes.subarray(0, end).toString('utf8')
+}
+
+/**
+ * Apply `maxCellBytes` to a decoded value. Only the LOB-like scalar cells are cut:
+ * `text` (including enum / domain / money text) and `bytes`. `json` stays raw and complete so it
+ * remains parseable (documented in the README); arrays keep their elements intact.
+ */
+export function limitCell(cell: CellValue, maxCellBytes: number | undefined): CellValue {
+  if (typeof maxCellBytes !== 'number' || !Number.isFinite(maxCellBytes) || maxCellBytes <= 0) return cell
+  const limit = Math.floor(maxCellBytes)
+  if (cell.kind === 'text') {
+    if (Buffer.byteLength(cell.value, 'utf8') <= limit) return cell
+    return { kind: 'text', value: truncateUtf8(cell.value, limit), truncated: true }
+  }
+  if (cell.kind === 'bytes') {
+    const bytes = bytesFromBase64Cell(cell)
+    if (bytes.length <= limit) return cell
+    const cut = bytes.subarray(0, limit)
+    return { kind: 'bytes', base64: Buffer.from(cut).toString('base64'), length: cut.length, truncated: true }
+  }
+  return cell
 }
 
 const badParameter = (message: string): DriverFault => makeDriverError('data', message, { driverCode: 'DC_BAD_PARAM', retryable: false })

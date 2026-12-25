@@ -14,7 +14,7 @@ import { createSqliteRuntime } from '../../packages/driver-sqlite/src/runtime.ts
 import { isDriverError, type ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import type { ObjectDescription, ObjectInfo } from '@dsh-data-center/driver-sdk/wire'
 import type { SqliteSession } from '../../packages/driver-sqlite/src/session.ts'
-import { primaryKeyIsDescending, tableCheckConstraints, triggerHeader } from '../../packages/driver-sqlite/src/ddl.ts'
+import { indexKeyTerms, primaryKeyIsDescending, tableCheckConstraints, triggerHeader } from '../../packages/driver-sqlite/src/ddl.ts'
 
 const SIGNAL = new AbortController().signal
 
@@ -38,6 +38,9 @@ const SCHEMA = `
   CREATE INDEX idx_users_dept ON users(dept_id);
   CREATE INDEX idx_users_dept_name ON users(dept_id, name);
   CREATE UNIQUE INDEX idx_users_name ON users(name) WHERE name IS NOT NULL;
+  CREATE INDEX idx_users_dept_desc ON users(dept_id DESC);
+  CREATE INDEX idx_users_expr ON users(lower(email));
+  CREATE INDEX idx_users_mixed_expr ON users(dept_id, lower(email), name DESC);
   CREATE VIEW active_users AS SELECT id, email FROM users WHERE active = 1;
   CREATE TABLE no_pk (a TEXT, b INTEGER);
   CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;
@@ -128,6 +131,10 @@ test('objects(): shadow tables of virtual tables stay hidden, triggers and the s
     const injection = await session.catalog.search("' OR 1=1 --", ['main'], 10, {}, SIGNAL)
     assert.deepEqual(injection, [])
     assert.deepEqual((await session.catalog.search('user', ['main'], 10, { kinds: ['view'] }, SIGNAL)).map((object) => object.name), ['active_users'])
+    // LIMIT applies after the kind filter: a_view sorts before users, but asking only for tables
+    // with limit 1 must still return the matching table.
+    assert.deepEqual((await session.catalog.search('user', ['main'], 1, { kinds: ['table'] }, SIGNAL)).map((object) => object.name), ['users'])
+    assert.deepEqual((await session.catalog.search('user', ['main'], 1, { kinds: ['trigger'] }, SIGNAL)).map((object) => object.kind), ['trigger'])
 
     // Bound table-valued PRAGMA functions cover attached databases too.
     const attached = join(dir, 'attached.db')
@@ -221,16 +228,27 @@ test('describe(): identity, nullability, defaults, declared numbers, CHECK const
     assert.ok(partial)
     assert.equal(partial.kind, 'unique')
     assert.equal(partial.partial, true)
+    const descendingIndex = users.indexes.find((index) => index.name === 'idx_users_dept_desc')
+    assert.deepEqual(descendingIndex?.columns, [{ name: 'dept_id', position: 1, direction: 'desc' }])
+    const expressionIndex = users.indexes.find((index) => index.name === 'idx_users_expr')
+    assert.deepEqual(expressionIndex?.columns, [{ name: 'lower(email)', position: 1 }])
+    const mixedExpressionIndex = users.indexes.find((index) => index.name === 'idx_users_mixed_expr')
+    assert.deepEqual(mixedExpressionIndex?.columns, [
+      { name: 'dept_id', position: 1 },
+      { name: 'lower(email)', position: 2 },
+      { name: 'name', position: 3, direction: 'desc' },
+    ])
 
-    // `INTEGER PRIMARY KEY DESC` is a real key with an auto-index, never a rowid alias; the same
-    // holds for the table-level form, while `PRIMARY KEY(id ASC)` / `(id COLLATE …)` still alias.
+    // Only inline `INTEGER PRIMARY KEY DESC` is a real auto-indexed key rather than a rowid alias.
+    // A table-level `PRIMARY KEY(id DESC)` still aliases rowid in SQLite (NULL insert receives rowid).
     const descPk = await session.catalog.describe({ namespace: ['main'], name: 'desc_pk' }, SIGNAL)
     assert.equal(column(descPk, 'id').identity, false)
     assert.equal(column(descPk, 'id').nullable, true, 'a non-alias INTEGER PRIMARY KEY may hold NULL in a rowid table')
     assert.deepEqual(descPk.rowIdentity, { kind: 'primary-key', columns: ['id'] })
     assert.deepEqual(descPk.indexes.map((index) => [index.name, index.kind]), [['sqlite_autoindex_desc_pk_1', 'primary']])
     const tblDesc = await session.catalog.describe({ namespace: ['main'], name: 'tbl_pk_desc' }, SIGNAL)
-    assert.equal(column(tblDesc, 'id').identity, false)
+    assert.deepEqual([column(tblDesc, 'id').identity, column(tblDesc, 'id').nullable], [true, false])
+    assert.deepEqual(tblDesc.indexes.map((index) => [index.name, index.kind]), [['PRIMARY', 'primary']])
     assert.deepEqual(tblDesc.rowIdentity, { kind: 'primary-key', columns: ['id'] })
     const tblAsc = await session.catalog.describe({ namespace: ['main'], name: 'tbl_pk_asc' }, SIGNAL)
     assert.deepEqual([column(tblAsc, 'id').identity, column(tblAsc, 'id').nullable], [true, false])
@@ -251,7 +269,10 @@ test('describe(): identity, nullability, defaults, declared numbers, CHECK const
     // Quoted names with commas and semicolons inside: segments, strings and comments are read as SQLite wrote them.
     const quoted = await session.catalog.describe({ namespace: ['main'], name: 'quoted, name' }, SIGNAL)
     assert.deepEqual(quoted.columns.map((candidate) => candidate.name), ['a;b', 'c', 'rowid'])
-    assert.deepEqual(quoted.checkConstraints, [{ name: 'chk, c', expression: 'c IN (1, 2, 3)' }])
+    assert.deepEqual(quoted.checkConstraints, [
+      { name: 'check_1', expression: `"a;b" <> ''` },
+      { name: 'chk, c', expression: 'c IN (1, 2, 3)' },
+    ])
     assert.deepEqual(quoted.rowIdentity, { kind: 'rowid', columns: ['rowid'] })
 
     const noPk = await session.catalog.describe({ namespace: ['main'], name: 'no_pk' }, SIGNAL)
@@ -296,24 +317,32 @@ test('describe(): identity, nullability, defaults, declared numbers, CHECK const
 test('DDL readers: CHECK constraints, descending primary keys and trigger headers straight from the text', () => {
   assert.deepEqual(tableCheckConstraints('CREATE TABLE t (a INTEGER, CHECK (a > 0))'), [{ name: 'check_1', expression: 'a > 0' }])
   assert.deepEqual(tableCheckConstraints("CREATE TABLE t (a INTEGER CHECK (a > 0), b TEXT, CONSTRAINT pos CHECK (b <> 'x, y'), CHECK(a < 10))"),
-    [{ name: 'pos', expression: "b <> 'x, y'" }, { name: 'check_2', expression: 'a < 10' }])
+    [{ name: 'check_1', expression: 'a > 0' }, { name: 'pos', expression: "b <> 'x, y'" }, { name: 'check_3', expression: 'a < 10' }])
   assert.deepEqual(tableCheckConstraints("CREATE TABLE t (a TEXT DEFAULT 'CHECK (not one)', CHECK (((a) = 'y')))"), [{ name: 'check_1', expression: "((a) = 'y')" }])
-  assert.deepEqual(tableCheckConstraints("CREATE TABLE t (a TEXT, /* CHECK (commented) */ b TEXT CHECK (b <> ''), UNIQUE (a))"), [])
+  assert.deepEqual(tableCheckConstraints("CREATE TABLE t (a TEXT, /* CHECK (commented) */ b TEXT CHECK (b <> ''), UNIQUE (a))"),
+    [{ name: 'check_1', expression: "b <> ''" }])
   assert.deepEqual(tableCheckConstraints('CREATE TABLE t AS SELECT 1 AS a'), [])
   assert.deepEqual(tableCheckConstraints('CREATE VIRTUAL TABLE t USING fts5(a)'), [])
-  assert.deepEqual(tableCheckConstraints("CREATE TABLE t (a TEXT CHECK (a <> '); -- x'))"), [])
+  assert.deepEqual(tableCheckConstraints("CREATE TABLE t (a TEXT CHECK (a <> '); -- x'))"), [{ name: 'check_1', expression: "a <> '); -- x'" }])
+  assert.deepEqual(tableCheckConstraints('CREATE TABLE t (a INTEGER, b INTEGER, CONSTRAINT ck CHECK (a < b), CHECK (b > 0))'),
+    [{ name: 'ck', expression: 'a < b' }, { name: 'check_2', expression: 'b > 0' }])
 
   assert.equal(primaryKeyIsDescending('CREATE TABLE t (id INTEGER PRIMARY KEY DESC)', 'id'), true)
   assert.equal(primaryKeyIsDescending('CREATE TABLE t (id INTEGER PRIMARY KEY DESC AUTOINCREMENT)', 'id'), true)
   assert.equal(primaryKeyIsDescending('CREATE TABLE t (id INTEGER PRIMARY KEY)', 'id'), false)
   assert.equal(primaryKeyIsDescending('CREATE TABLE t (id INTEGER PRIMARY KEY ASC)', 'id'), false)
   assert.equal(primaryKeyIsDescending('CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT)', 'id'), false)
-  assert.equal(primaryKeyIsDescending('CREATE TABLE t (id INTEGER, PRIMARY KEY(id DESC))', 'id'), true)
-  assert.equal(primaryKeyIsDescending('CREATE TABLE t (id INTEGER, PRIMARY KEY("id" DESC))', 'id'), true)
+  assert.equal(primaryKeyIsDescending('CREATE TABLE t (id INTEGER, PRIMARY KEY(id DESC))', 'id'), false)
+  assert.equal(primaryKeyIsDescending('CREATE TABLE t (id INTEGER, PRIMARY KEY("id" DESC))', 'id'), false)
+  assert.equal(primaryKeyIsDescending('CREATE TABLE t (id INTEGER, v TEXT, CONSTRAINT pk PRIMARY KEY(id DESC))', 'id'), false)
   assert.equal(primaryKeyIsDescending('CREATE TABLE t (id INTEGER, PRIMARY KEY(id ASC))', 'id'), false)
   assert.equal(primaryKeyIsDescending('CREATE TABLE t (id INTEGER, PRIMARY KEY(id COLLATE BINARY))', 'id'), false)
   assert.equal(primaryKeyIsDescending('CREATE TABLE t (id INTEGER, v TEXT, PRIMARY KEY(v DESC))', 'id'), false)
   assert.equal(primaryKeyIsDescending('CREATE TABLE t (id INTEGER, v TEXT, PRIMARY KEY(v DESC, id))', 'id'), false)
+
+  assert.deepEqual(indexKeyTerms('CREATE INDEX ix ON t(a, lower(a), b DESC)'), ['a', 'lower(a)', 'b DESC'])
+  assert.deepEqual(indexKeyTerms('CREATE UNIQUE INDEX main.ix ON t(lower(a), b) WHERE b > 0'), ['lower(a)', 'b'])
+  assert.deepEqual(indexKeyTerms('CREATE TABLE t (a)'), [])
 
   assert.deepEqual(triggerHeader('CREATE TRIGGER a AFTER INSERT ON p BEGIN SELECT 1; END'), { timing: 'AFTER', event: 'INSERT' })
   assert.deepEqual(triggerHeader('CREATE TRIGGER a BEFORE DELETE ON p BEGIN SELECT 1; END'), { timing: 'BEFORE', event: 'DELETE' })

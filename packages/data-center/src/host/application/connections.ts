@@ -3,17 +3,20 @@
  * resolution (`TargetRequest` → `ResolvedConnection`), plus the external driver registry: importing
  * a `node-pack` DriverPack from a directory and unregistering it again.
  */
-import { readFile, stat } from 'node:fs/promises'
-import { isAbsolute, join, resolve, sep } from 'node:path'
+import { createHash } from 'node:crypto'
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import type { ConnectionDraft, DriverContribution, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
+import type { ConnectionDraft, DriverContribution, DriverManifest, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import { localized, type FieldSpec, type JsonObject, type ProductManifest } from '@dsh-data-center/driver-sdk/wire'
 import type {
   ConnectionExportItem, ConnectionImportSkip, ConnectionRecord, ConnectionSaveInput, ConnectionTestInput, ConnectionTestResult,
   ConnectionView, ConnectionsExport, ConnectionsImportOptions, ConnectionsImportResult, CredentialIntentRecord, DriverCatalogView,
-  SecretBinding, TargetRequest, TargetScope,
+  ExternalDriverCandidateView, LoadExternalDriverRequest, OwnerRef, SecretBinding, TargetRequest, TargetScope,
 } from '../../shared/types.ts'
 import { DomainError, errorMessage, notFound } from '../errors.ts'
+import { sameOwner } from '../ownership.ts'
 import type { ConnectionRepository } from '../storage/repositories.ts'
 import {
   credentialKeyFor, resolveSecrets, secretFingerprint, secretStatuses, setSecretRecord,
@@ -26,10 +29,15 @@ import type { RuntimeEnvironment } from '../runtime/environment.ts'
 import type { CapabilityService } from './capabilities.ts'
 import type { TerminalBarrier } from '../terminal-processor.ts'
 
-/** A `package.json`'s entry module: `exports["."]` (import → default → require condition) first, then `main`; resolved inside the pack directory. */
+function insideRoot(root: string, target: string): boolean {
+  const rel = relative(root, target)
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
+/** A `package.json`'s entry module: `exports["."]` (import → default → require condition), then `main`, then `dshDataCenter.entry`; resolved inside the pack directory. */
 function packEntryOf(pkg: unknown, root: string): string | undefined {
   if (typeof pkg !== 'object' || pkg === null) return undefined
-  const record = pkg as { main?: unknown; exports?: unknown }
+  const record = pkg as { main?: unknown; exports?: unknown; dshDataCenter?: unknown }
   const candidates: unknown[] = []
   if (typeof record.exports === 'string') candidates.push(record.exports)
   else if (typeof record.exports === 'object' && record.exports !== null) {
@@ -41,13 +49,193 @@ function packEntryOf(pkg: unknown, root: string): string | undefined {
     }
   }
   candidates.push(record.main)
+  if (typeof record.dshDataCenter === 'object' && record.dshDataCenter !== null) candidates.push((record.dshDataCenter as { entry?: unknown }).entry)
   for (const candidate of candidates) {
     if (typeof candidate !== 'string' || candidate === '') continue
     const target = resolve(root, candidate)
-    if (!target.startsWith(root + sep)) continue
+    if (!insideRoot(root, target)) continue
     return target
   }
   return undefined
+}
+
+export interface ExternalDriverPackInspection {
+  /** Canonical absolute path of the source pack directory (what the catalog records as its source). */
+  readonly root: string
+  readonly packageJson: string
+  /** Entry in the original source directory; a materialized snapshot uses the same relative path. */
+  readonly entry: string
+  readonly entryRelative: string
+  readonly packageVersion?: string
+  /** Required pure JSON manifest (`package.json#dshDataCenter.manifest`, inline or a path below the root). */
+  readonly manifest: DriverManifest
+  /** SHA-256 over every relative path and file byte in the source pack. */
+  readonly contentDigest: string
+}
+
+export interface ExternalDriverPackSnapshot {
+  readonly directory: string
+  readonly entry: string
+  readonly contentDigest: string
+}
+
+const EXTERNAL_DRIVER_SNAPSHOT_ROOT = join(tmpdir(), 'dsh-data-center-driver-packs')
+export const EXTERNAL_DRIVER_SNAPSHOT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1_000
+
+/**
+ * Removes crash leftovers that are no longer referenced by a loaded pack. Unload removes its own
+ * snapshot immediately; this bounded sweep covers failed imports and processes killed mid-load.
+ */
+export async function pruneExternalDriverSnapshots(
+  referencedDigests: Iterable<string>, now: number, maxAgeMs = EXTERNAL_DRIVER_SNAPSHOT_MAX_AGE_MS,
+): Promise<string[]> {
+  const referenced = new Set(referencedDigests)
+  const removed: string[] = []
+  let entries
+  try { entries = await readdir(EXTERNAL_DRIVER_SNAPSHOT_ROOT, { withFileTypes: true }) } catch { return removed }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !/^[0-9a-f]{64}$/.test(entry.name) || referenced.has(entry.name)) continue
+    const directory = join(EXTERNAL_DRIVER_SNAPSHOT_ROOT, entry.name)
+    try {
+      const info = await stat(directory)
+      if (now - info.mtimeMs <= maxAgeMs) continue
+      await rm(directory, { recursive: true, force: true })
+      removed.push(directory)
+    } catch { /* another process may be replacing or removing the same disposable snapshot */ }
+  }
+  return removed
+}
+
+function staticManifestOf(pkg: Record<string, unknown>): { readonly value: unknown; readonly path?: string } | undefined {
+  const dc = pkg.dshDataCenter
+  if (typeof dc !== 'object' || dc === null) return undefined
+  const record = dc as { manifest?: unknown; manifestFile?: unknown }
+  if (typeof record.manifest === 'string') return { value: undefined, path: record.manifest }
+  if (record.manifest !== undefined) return { value: record.manifest }
+  if (typeof record.manifestFile === 'string') return { value: undefined, path: record.manifestFile }
+  return undefined
+}
+
+async function hashPackDirectory(root: string): Promise<string> {
+  const hash = createHash('sha256')
+  const active = new Set<string>()
+  const visit = async (directory: string, prefix: string): Promise<void> => {
+    const real = await realpath(directory)
+    if (active.has(real)) throw new Error(`symbolic link cycle in driver pack: ${prefix || '.'}`)
+    active.add(real)
+    const entries = await readdir(directory, { withFileTypes: true })
+    entries.sort((left, right) => left.name.localeCompare(right.name))
+    for (const entry of entries) {
+      const full = join(directory, entry.name)
+      const rel = prefix === '' ? entry.name : `${prefix}/${entry.name}`
+      const info = await stat(full)
+      if (info.isDirectory()) {
+        hash.update(`D\0${rel}\0`)
+        await visit(full, rel)
+      } else if (info.isFile()) {
+        hash.update(`F\0${rel}\0`)
+        hash.update(await readFile(full))
+        hash.update('\0')
+      } else {
+        throw new Error(`unsupported file type in driver pack: ${rel}`)
+      }
+    }
+    active.delete(real)
+  }
+  await visit(root, '')
+  return hash.digest('hex')
+}
+
+/**
+ * Read-only first phase of external driver loading: canonical path, entry, pure JSON manifest and
+ * content digest, without importing any pack code. It does not validate driver-specific vocabulary;
+ * `DriverCatalog.assertManifestValid` does that before the caller imports a materialized snapshot.
+ * The returned path may be bound to a future two-step load ticket by `ConnectionService`.
+ */
+export async function inspectExternalDriverPack(path: string): Promise<ExternalDriverPackInspection> {
+  const fail = (message: string): DomainError => new DomainError('database/driver-load-failed', message, { path })
+  if (typeof path !== 'string' || !isAbsolute(path)) throw fail('The driver pack path must be absolute.')
+  const root = resolve(path)
+  try {
+    if (!(await stat(root)).isDirectory()) throw fail('The driver pack path is not a directory.')
+  } catch (error) {
+    if (error instanceof DomainError) throw error
+    throw fail(`The driver pack directory cannot be read: ${errorMessage(error)}`)
+  }
+  const packageJson = join(root, 'package.json')
+  let pkg: Record<string, unknown>
+  try {
+    const parsed: unknown = JSON.parse(await readFile(packageJson, 'utf8'))
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('package.json must contain a JSON object')
+    pkg = parsed as Record<string, unknown>
+  } catch (error) {
+    throw fail(`"${packageJson}" is missing or not valid JSON: ${errorMessage(error)}`)
+  }
+  const entry = packEntryOf(pkg, root)
+  if (entry === undefined) throw fail(`"${packageJson}" names no entry module: set "main", "exports["."]" or "dshDataCenter.entry" to the module that exports "contribution".`)
+  const manifestSource = staticManifestOf(pkg)
+  if (manifestSource === undefined) {
+    throw fail(`"${packageJson}" has no pure JSON manifest: set dshDataCenter.manifest (inline or path) or dshDataCenter.manifestFile.`)
+  }
+  let raw: unknown = manifestSource.value
+  if (manifestSource.path !== undefined) {
+    const target = resolve(root, manifestSource.path)
+    if (!insideRoot(root, target)) throw fail(`The static driver manifest path escapes the pack directory: ${manifestSource.path}`)
+    try { raw = JSON.parse(await readFile(target, 'utf8')) } catch (error) { throw fail(`"${target}" is missing or not valid JSON: ${errorMessage(error)}`) }
+  }
+  const manifest = raw as DriverManifest
+  let contentDigest: string
+  try { contentDigest = await hashPackDirectory(root) } catch (error) { throw fail(`The driver pack content cannot be hashed: ${errorMessage(error)}`) }
+  return {
+    root, packageJson, entry, entryRelative: relative(root, entry).split(sep).join('/'),
+    ...(typeof pkg.version === 'string' ? { packageVersion: pkg.version } : {}),
+    manifest, contentDigest,
+  }
+}
+
+/**
+ * Copy an inspected pack into a content-addressed directory before importing it. ESM caches by
+ * module URL, so a repaired/reloaded pack with new bytes gets a new URL through its new digest;
+ * a per-load query on the entry also forces fresh module evaluation after unload+reload.
+ */
+export async function snapshotExternalDriverPack(inspection: ExternalDriverPackInspection): Promise<ExternalDriverPackSnapshot> {
+  const fail = (message: string): DomainError => new DomainError('database/driver-load-failed', message, { path: inspection.root })
+  if (!/^[0-9a-f]{64}$/.test(inspection.contentDigest)) throw fail('The inspected driver pack has no valid content digest.')
+  const cacheRoot = EXTERNAL_DRIVER_SNAPSHOT_ROOT
+  try {
+    await mkdir(cacheRoot, { recursive: true })
+  } catch (error) {
+    throw fail(`The driver pack snapshot directory cannot be created: ${errorMessage(error)}`)
+  }
+  const target = join(cacheRoot, inspection.contentDigest)
+  const entryAt = (directory: string): string => {
+    const entry = join(directory, ...inspection.entryRelative.split('/'))
+    if (!insideRoot(directory, entry)) throw fail('The inspected driver entry escapes its snapshot directory.')
+    return entry
+  }
+  try {
+    if ((await stat(target)).isDirectory()) return { directory: target, entry: entryAt(target), contentDigest: inspection.contentDigest }
+  } catch { /* not materialized yet */ }
+  let work: string | undefined
+  try {
+    if (await hashPackDirectory(inspection.root) !== inspection.contentDigest) throw fail('The driver pack changed after it was inspected; inspect it again before loading.')
+    work = await mkdtemp(join(cacheRoot, '.tmp-'))
+    const copy = join(work, 'pack')
+    await cp(inspection.root, copy, { recursive: true, force: false, errorOnExist: true, dereference: true })
+    if (await hashPackDirectory(copy) !== inspection.contentDigest) throw fail('The driver pack changed while it was being copied; inspect it again before loading.')
+    try {
+      await rename(copy, target)
+    } catch (error) {
+      const existing = await stat(target).catch(() => undefined)
+      if (existing?.isDirectory() !== true) throw error
+    }
+    return { directory: target, entry: entryAt(target), contentDigest: inspection.contentDigest }
+  } catch (error) {
+    if (error instanceof DomainError) throw error
+    throw fail(`The driver pack could not be snapshotted: ${errorMessage(error)}`)
+  } finally {
+    if (work !== undefined) await rm(work, { recursive: true, force: true }).catch(() => undefined)
+  }
 }
 
 /**
@@ -216,6 +404,17 @@ export class ConnectionResolver {
   }
 }
 
+/** How long a read-only inspection may be loaded; the ticket is also single-use. */
+export const EXTERNAL_DRIVER_TICKET_TTL_MS = 60_000
+export const MAX_EXTERNAL_DRIVER_TICKETS = 256
+
+interface ExternalDriverTicket {
+  readonly path: string
+  readonly contentDigest: string
+  readonly expiresAt: number
+  readonly owner: OwnerRef
+}
+
 export class ConnectionService {
   readonly #records: ConnectionRepository
   readonly #credentials: CredentialStorePort
@@ -227,6 +426,12 @@ export class ConnectionService {
   readonly #environment: RuntimeEnvironment
   readonly #connectionWrites = new Map<string, Promise<void>>()
   readonly #activeCredentialIntents = new Set<string>()
+  /** Content digest of each external pack as loaded; host-internal until the ticket/source API carries it. */
+  readonly #externalDigests = new Map<string, string>()
+  /** Unconsumed inspection tickets; bounded and expired entries are removed on the next inspection. */
+  readonly #externalTickets = new Map<string, ExternalDriverTicket>()
+  /** Serialises snapshot materialization/removal and ticket consumption across concurrent RPCs. */
+  #externalQueue: Promise<void> = Promise.resolve()
 
   constructor(
     records: ConnectionRepository, credentials: CredentialStorePort, catalog: DriverCatalog, resolver: ConnectionResolver,
@@ -239,48 +444,135 @@ export class ConnectionService {
   #randomHex(size: number): string { return Buffer.from(this.#environment.random.bytes(size)).toString('hex') }
 
   catalogView(): DriverCatalogView { return this.#catalog.list() }
+  externalDriverDigest(driverId: string): string | undefined { return this.#externalDigests.get(driverId) }
+
+  async #serializeExternal<T>(work: () => Promise<T>): Promise<T> {
+    const prior = this.#externalQueue
+    let release!: () => void
+    const current = new Promise<void>((resolve) => { release = resolve })
+    this.#externalQueue = prior.then(() => current)
+    await prior
+    try { return await work() } finally { release() }
+  }
+
+  async #pruneSnapshots(): Promise<void> {
+    await pruneExternalDriverSnapshots(this.#externalDigests.values(), this.#environment.clock.now()).catch((error) => {
+      this.#logger.warn?.(`db.driver.external.snapshot-prune-failed: ${errorMessage(error)}`)
+    })
+  }
+
+  #pruneExternalTickets(now: number): void {
+    for (const [ticket, value] of this.#externalTickets) if (value.expiresAt <= now) this.#externalTickets.delete(ticket)
+    while (this.#externalTickets.size >= MAX_EXTERNAL_DRIVER_TICKETS) {
+      const oldest = this.#externalTickets.keys().next().value as string | undefined
+      if (oldest === undefined) break
+      this.#externalTickets.delete(oldest)
+    }
+  }
 
   /**
-   * Imports a `node-pack` DriverPack from an absolute directory and registers it as an external
-   * driver. The directory must hold a parseable `package.json` whose `main` (or `exports["."]`)
-   * names the entry module, and that module must export `contribution` (`{ manifest, load }`, the
-   * convention of the SDK's DriverPack guide). Everything up to the manifest is reported as
-   * `driver-load-failed`; the manifest itself is judged by `DriverCatalog.registerExternal` with
-   * the same rules as a built-in pack.
-   *
-   * Security: this only checks that the path exists and resolves the entry. `import()` runs the
-   * pack's module-level code — whether to trust that code is the owner's decision (the Client asks
-   * before calling this), and whatever the module does at import time is the pack's responsibility.
+   * Read-only preflight: a pack needs a pure JSON manifest and a valid entry; no pack code runs.
+   * The returned ticket is one-time, expires after 60 seconds and is bound to the canonical path
+   * and SHA-256 content digest that the owner is confirming.
    */
-  async loadExternalDriver(path: string): Promise<DriverCatalogView> {
-    const fail = (message: string): DomainError => new DomainError('database/driver-load-failed', message, { path })
-    if (typeof path !== 'string' || !isAbsolute(path)) throw fail('The driver pack path must be absolute.')
-    const root = resolve(path)
-    try {
-      if (!(await stat(root)).isDirectory()) throw fail('The driver pack path is not a directory.')
-    } catch (error) {
-      if (error instanceof DomainError) throw error
-      throw fail(`The driver pack directory cannot be read: ${errorMessage(error)}`)
+  inspectExternalDriver(path: string, requester: OwnerRef): Promise<ExternalDriverCandidateView> {
+    return this.#serializeExternal(() => this.#inspectExternalDriver(path, requester))
+  }
+
+  async #inspectExternalDriver(path: string, requester: OwnerRef): Promise<ExternalDriverCandidateView> {
+    await this.#pruneSnapshots()
+    const inspection = await inspectExternalDriverPack(path)
+    this.#catalog.assertManifestValid(inspection.manifest)
+    if (this.#catalog.hasRegisteredDriver(inspection.manifest.id)) {
+      throw new DomainError('database/already-exists', `Driver "${inspection.manifest.id}" is already registered.`, { driverId: inspection.manifest.id })
     }
-    const manifestPath = join(root, 'package.json')
-    let pkg: unknown
-    try {
-      pkg = JSON.parse(await readFile(manifestPath, 'utf8'))
-    } catch (error) {
-      throw fail(`"${manifestPath}" is missing or not valid JSON: ${errorMessage(error)}`)
+    const now = this.#environment.clock.now()
+    this.#pruneExternalTickets(now)
+    const expiresAt = now + EXTERNAL_DRIVER_TICKET_TTL_MS
+    const ticket = `drv_${this.#randomHex(24)}`
+    this.#externalTickets.set(ticket, { path: inspection.root, contentDigest: inspection.contentDigest, expiresAt, owner: requester })
+    return {
+      ticket, path: inspection.root, driverId: inspection.manifest.id, version: inspection.manifest.version,
+      label: inspection.manifest.label, contentDigest: inspection.contentDigest, expiresAt,
     }
-    const entry = packEntryOf(pkg, root)
-    if (entry === undefined) throw fail(`"${manifestPath}" names no entry module: set "main" (or "exports["."]") to the module that exports "contribution".`)
-    let imported: unknown
-    try {
-      imported = await import(pathToFileURL(entry).href)
-    } catch (error) {
-      throw fail(`The driver pack entry "${entry}" failed to load: ${errorMessage(error)}`)
+  }
+
+  /**
+   * Imports the already-inspected `node-pack` after the owner's trust decision. The one-time ticket
+   * is consumed before any await and must still match the canonical path, expiry and recomputed
+   * content digest. `package.json` names the entry (`exports["."]`, `main` or `dshDataCenter.entry`)
+   * and MUST carry a pure JSON manifest (`dshDataCenter.manifest` inline/path or `manifestFile`)
+   * which is validated before import and must match the contribution exported by the entry.
+   *
+   * The pack is copied to a content-addressed directory before `import()`, so repaired files and
+   * unload/reload cycles do not reuse a stale Node ESM module URL. Legacy packs without a static
+   * manifest are rejected at inspection; there is no fallback and no code execution without a ticket.
+   */
+  loadExternalDriver(request: LoadExternalDriverRequest, requester: OwnerRef): Promise<DriverCatalogView> {
+    return this.#serializeExternal(() => this.#loadExternalDriver(request, requester))
+  }
+
+  async #loadExternalDriver(request: LoadExternalDriverRequest, requester: OwnerRef): Promise<DriverCatalogView> {
+    await this.#pruneSnapshots()
+    const ticket = typeof request?.ticket === 'string' ? this.#externalTickets.get(request.ticket) : undefined
+    if (ticket === undefined) {
+      throw new DomainError('database/approval-required', 'This driver load has no unconsumed inspection ticket. Inspect the pack again.', { path: request?.path })
     }
-    const contribution = contributionOf(imported)
-    if (contribution === undefined) throw fail(`The driver pack entry "${entry}" does not export "contribution" ({ manifest, load }).`)
-    await this.#catalog.registerExternal(contribution, { kind: 'node-pack', path: root })
-    return this.#catalog.list()
+    // Consume before the first await: a ticket can never be replayed, even by a failed or mismatched load.
+    this.#externalTickets.delete(request.ticket)
+    const now = this.#environment.clock.now()
+    if (ticket.expiresAt <= now) {
+      throw new DomainError('database/approval-stale', 'The driver inspection expired; inspect the pack again.', { path: ticket.path, expiresAt: ticket.expiresAt })
+    }
+    if (!sameOwner(ticket.owner, requester)) {
+      throw new DomainError('database/permission-denied', 'This driver inspection ticket belongs to another owner.', { path: ticket.path })
+    }
+    const requestedRoot = typeof request.path === 'string' && isAbsolute(request.path) ? resolve(request.path) : undefined
+    if (requestedRoot !== ticket.path) {
+      throw new DomainError('database/approval-stale', 'The driver load path does not match its inspection ticket.', { path: request.path })
+    }
+    const inspection = await inspectExternalDriverPack(ticket.path)
+    if (inspection.contentDigest !== ticket.contentDigest) {
+      throw new DomainError('database/approval-stale', 'The driver pack content changed after inspection; inspect it again before loading.', {
+        path: ticket.path, expectedContentDigest: ticket.contentDigest, contentDigest: inspection.contentDigest,
+      })
+    }
+    const staticManifest = inspection.manifest
+    this.#catalog.assertManifestValid(staticManifest)
+    if (this.#catalog.hasRegisteredDriver(staticManifest.id)) {
+      throw new DomainError('database/already-exists', `Driver "${staticManifest.id}" is already registered.`, { driverId: staticManifest.id })
+    }
+    const fail = (message: string): DomainError => new DomainError('database/driver-load-failed', message, { path: inspection.root })
+    const snapshot = await snapshotExternalDriverPack(inspection)
+    const importUrl = pathToFileURL(snapshot.entry)
+    // A fresh per-load query also re-runs module-level initialization after unload+reload of the
+    // same bytes; the snapshot directory changes whenever the content digest changes.
+    importUrl.searchParams.set('load', this.#environment.random.uuid())
+    try {
+      let imported: unknown
+      try { imported = await import(importUrl.href) } catch (error) {
+        throw fail(`The driver pack entry "${inspection.entry}" failed to load: ${errorMessage(error)}`)
+      }
+      const raw = contributionOf(imported)
+      if (raw === undefined) throw fail(`The driver pack entry "${inspection.entry}" does not export "contribution" ({ manifest, load }).`)
+      if (canonicalJson(raw.manifest) !== canonicalJson(staticManifest)) {
+        throw new DomainError('database/driver-manifest-invalid', `Driver "${staticManifest.id}" did not load the manifest declared by its static JSON.`, {
+          driverId: staticManifest.id, issues: [{ path: 'manifest', message: 'the runtime contribution manifest differs from the static JSON manifest' }],
+        })
+      }
+      // The validated pure-JSON manifest is authoritative; do not register an object mutated by code.
+      const contribution = { ...raw, manifest: staticManifest }
+      await this.#catalog.registerExternal(contribution, { kind: 'node-pack', path: inspection.root, digest: inspection.contentDigest })
+      this.#externalDigests.set(contribution.manifest.id, inspection.contentDigest)
+      this.#logger.info?.(`db.driver.external.loaded driver=${contribution.manifest.id} digest=${inspection.contentDigest} path=${inspection.root}`)
+      return this.#catalog.list()
+    } catch (error) {
+      // The content-addressed directory is unreferenced when import/registration fails.
+      await rm(snapshot.directory, { recursive: true, force: true }).catch((removeError) => {
+        this.#logger.warn?.(`db.driver.external.snapshot-cleanup-failed digest=${inspection.contentDigest}: ${errorMessage(removeError)}`)
+      })
+      throw error
+    }
   }
 
   /**
@@ -288,9 +580,29 @@ export class ConnectionService {
    * cancels and closes every session the pack still owns before it leaves the catalog; a built-in
    * or unknown driver id is refused.
    */
-  async unloadExternalDriver(driverId: string): Promise<DriverCatalogView> {
-    if (this.#catalog.sourceOf(driverId) === undefined) throw notFound('external driver pack', driverId)
-    await this.#catalog.unregister(driverId)
+  unloadExternalDriver(driverId: string): Promise<DriverCatalogView> {
+    return this.#serializeExternal(() => this.#unloadExternalDriver(driverId))
+  }
+
+  async #unloadExternalDriver(driverId: string): Promise<DriverCatalogView> {
+    const source = this.#catalog.sourceOf(driverId)
+    if (source === undefined) throw notFound('external driver pack', driverId)
+    const digest = this.#externalDigests.get(driverId)
+    let unregisterFailure: unknown
+    try { await this.#catalog.unregister(driverId) } catch (error) { unregisterFailure = error }
+    this.#externalDigests.delete(driverId)
+    if (digest !== undefined && /^[0-9a-f]{64}$/.test(digest)) {
+      const directory = join(EXTERNAL_DRIVER_SNAPSHOT_ROOT, digest)
+      // A second driver may legitimately load the same bytes; never remove a still-referenced snapshot.
+      if (![...this.#externalDigests.values()].includes(digest)) {
+        await rm(directory, { recursive: true, force: true }).catch((error) => {
+          this.#logger.warn?.(`db.driver.external.snapshot-cleanup-failed digest=${digest}: ${errorMessage(error)}`)
+        })
+      }
+    }
+    await this.#pruneSnapshots()
+    this.#logger.info?.(`db.driver.external.unloaded driver=${driverId} digest=${digest ?? 'unknown'} path=${source.path}`)
+    if (unregisterFailure !== undefined) throw unregisterFailure
     return this.#catalog.list()
   }
 

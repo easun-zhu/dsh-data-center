@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { checkErrorSamples, checkLexicalSamples } from '@dsh-data-center/driver-sdk/contract'
 import { isDriverError, unsupportedFeature, validateManifest } from '@dsh-data-center/driver-sdk/runtime'
-import type { CellValue, ColumnMetadata, DriverError, LogicalType } from '@dsh-data-center/driver-sdk/wire'
+import type { CellValue, ColumnMetadata, DriverError, EditBuildRequest, LogicalType } from '@dsh-data-center/driver-sdk/wire'
 import { columnsOf } from '@dsh-data-center/driver-sdk/wire'
 import type { PostgresQueryResult, QueryRunner } from '../../packages/driver-postgres/src/client.ts'
 import { createSessionAdminFacet, blockedPidsOf, waitEventOf } from '../../packages/driver-postgres/src/admin.ts'
@@ -11,13 +11,13 @@ import {
   createCatalogFacet, fkAction, indexDirection, normalizeSignature, parseRoutineName, partitionKey, partitionStrategy, triggerEvent, triggerTiming,
 } from '../../packages/driver-postgres/src/catalog.ts'
 import {
-  columnFromField, columnsFromFields, decodeCell, encodeCell, logicalTypeForUdtName, parsePgArrayLiteral, pgTypeInfo, postgresQueryTypes,
+  columnFromField, columnsFromFields, decodeCell, encodeCell, limitCell, logicalTypeForUdtName, parsePgArrayLiteral, pgTypeInfo, postgresQueryTypes,
   typeInfoFromRow, typmodBounds, type PgTypeRow,
 } from '../../packages/driver-postgres/src/codec.ts'
 import {
-  cursorPlan, cursorStatement, firstKeyword, isCursorRead, literal, pgArrayLiteralFromCells, postgresComparable, postgresDialect, quoteIdentifier,
+  createPostgresDialect, cursorPlan, cursorStatement, firstKeyword, isCursorRead, literal, pgArrayLiteralFromCells, postgresComparable, postgresDialect, quoteIdentifier,
 } from '../../packages/driver-postgres/src/dialect.ts'
-import { buildEditPlan, postgresEditFacet } from '../../packages/driver-postgres/src/edit.ts'
+import { buildEditBatch, buildEditPlan, createPostgresEditFacet, postgresEditFacet } from '../../packages/driver-postgres/src/edit.ts'
 import { classifyError, classifyFault, isTlsFailure, makeDriverError } from '../../packages/driver-postgres/src/errors.ts'
 import * as plugin from '../../packages/driver-postgres/src/index.ts'
 import { manifest, postgresProduct, DRIVER_ID, DRIVER_VERSION, PRODUCT_ID } from '../../packages/driver-postgres/src/manifest.ts'
@@ -60,15 +60,16 @@ test('postgres manifest: apiVersion 3, product fields, Chinese labels and known 
     limits: { isolations: ['read-committed', 'repeatable-read', 'serializable'], savepoints: true, readOnlyBegin: true },
   })
   assert.deepEqual(product.features['session.kill'], { available: true, minServerVersion: '12', limits: { modes: ['cancel', 'terminate'] } })
+  assert.deepEqual(product.features['data.edit'], { available: true, minServerVersion: '12', limits: { batchInsert: true } })
   // Features without a limits entry declare no limits.
-  for (const id of ['query.execute', 'catalog.browse', 'catalog.routines', 'planner.estimated', 'planner.analyze', 'data.edit']) {
+  for (const id of ['query.execute', 'catalog.browse', 'catalog.routines', 'planner.estimated', 'planner.analyze']) {
     assert.equal(product.features[id]!.limits, undefined, id)
   }
   assert.deepEqual(product.namespaces, [{ key: 'schema', label: { zh: '模式', en: 'Schema' } }])
   assert.deepEqual(product.secretSlots.map((slot) => [slot.key, slot.required]), [['password', false]])
 
   const fields = new Map(product.fields.map((field) => [field.key, field]))
-  assert.deepEqual([...fields.keys()], ['host', 'port', 'user', 'database', 'ssl', 'sslCa', 'sslCert', 'sslKey'])
+  assert.deepEqual([...fields.keys()], ['host', 'port', 'user', 'database', 'schema', 'ssl', 'sslCa', 'sslCert', 'sslKey'])
   assert.equal(fields.get('host')?.kind, 'text')
   assert.equal(fields.get('host')?.default, 'localhost')
   assert.equal(fields.get('host')?.required, true)
@@ -78,15 +79,18 @@ test('postgres manifest: apiVersion 3, product fields, Chinese labels and known 
   assert.equal(fields.get('port')?.default, 5432)
   assert.equal(fields.get('user')?.required, true)
   assert.equal(fields.get('database')?.required, true)
+  assert.equal(fields.get('schema')?.kind, 'text')
+  assert.equal(fields.get('schema')?.role, 'database', 'the namespace level "schema" takes its default from this field')
+  assert.equal(fields.get('schema')?.default, 'public')
   assert.equal(fields.get('ssl')?.kind, 'enum')
   assert.equal(fields.get('ssl')?.default, 'prefer')
   assert.deepEqual(fields.get('ssl')?.options?.map((option) => option.value), ['disabled', 'prefer', 'require', 'verify-full'])
-  // The PEM files are ordinary paths (not secrets), shown for verify-full.
+  // The PEM files are ordinary paths (not secrets), usable in every TLS mode.
   for (const key of ['sslCa', 'sslCert', 'sslKey']) {
     assert.equal(fields.get(key)?.kind, 'path', key)
     assert.equal(fields.get(key)?.sensitive, false, key)
     assert.equal(fields.get(key)?.required, undefined, key)
-    assert.deepEqual(fields.get(key)?.visibleWhen, { field: 'ssl', equals: 'verify-full' }, key)
+    assert.equal(fields.get(key)?.visibleWhen, undefined, key)
   }
   assert.ok(product.fields.every((field) => typeof field.label === 'object' && typeof field.label.zh === 'string'))
 })
@@ -108,7 +112,11 @@ test('postgres manifest: authoring facts and statement categories', () => {
   assert.deepEqual(authoring.blockOpeners, ['BEGIN', 'CASE', 'LOOP', 'IF'], 'plpgsql closes with END LOOP / END CASE / END IF; no END WHILE')
   assert.equal(authoring.supportsDollarQuote, true)
   assert.deepEqual(authoring.routineObjectKeywords, ['PROCEDURE', 'FUNCTION', 'TRIGGER'])
-  assert.deepEqual(authoring.lockingReadPatterns, ['\\bFOR\\s+(?:NO\\s+KEY\\s+)?(?:UPDATE|SHARE)\\b'])
+  assert.deepEqual(authoring.lockingReadPatterns, ['\\bFOR\\s+(?:(?:NO\\s+)?KEY\\s+)?(?:UPDATE|SHARE)\\b'])
+  const locking = new RegExp(authoring.lockingReadPatterns[0]!, 'i')
+  for (const sql of ['SELECT 1 FOR UPDATE', 'SELECT 1 FOR NO KEY UPDATE', 'SELECT 1 FOR SHARE', 'SELECT 1 FOR KEY SHARE', 'SELECT 1 FOR KEY SHARE OF t NOWAIT']) {
+    assert.ok(locking.test(sql), sql)
+  }
   assert.ok(authoring.writingReadPatterns.length > 0)
   const writing = new RegExp(authoring.writingReadPatterns[0]!, 'i')
   assert.ok(writing.test('SELECT * INTO temp new_t FROM t') && writing.test('SELECT 1 INTO new_t'), 'INTO [TEMP] writes from a read')
@@ -183,7 +191,8 @@ test('postgres value codec: strict scalar decode keeps int64/decimal precision a
   assert.deepEqual(decode('\\x00ff01', 'bytea', 'bytes'), { kind: 'bytes', base64: 'AP8B', length: 3 })
   assert.deepEqual(decode('2024-02-29', 'date', 'date'), { kind: 'temporal', subtype: 'date', value: '2024-02-29' })
   assert.deepEqual(decode('2024-01-02 03:04:05.123456', 'timestamp', 'timestamp'), { kind: 'temporal', subtype: 'timestamp', value: '2024-01-02 03:04:05.123456' })
-  assert.deepEqual(decode('2024-01-02 03:04:05+08', 'timestamptz', 'timestamptz'), { kind: 'temporal', subtype: 'timestamptz', value: '2024-01-02 03:04:05+08' })
+  assert.deepEqual(decode('2024-01-02 03:04:05+08', 'timestamptz', 'timestamptz'), { kind: 'temporal', subtype: 'timestamptz', value: '2024-01-02 03:04:05+08:00' })
+  assert.deepEqual(decode('2024-01-02 03:04:05.123456+00', 'timestamptz', 'timestamptz'), { kind: 'temporal', subtype: 'timestamptz', value: '2024-01-02 03:04:05.123456+00:00' })
   assert.deepEqual(decode('03:04:05', 'time', 'time'), { kind: 'temporal', subtype: 'time', value: '03:04:05' })
   assert.deepEqual(decode('1 day 02:03:00', 'interval', 'interval'), { kind: 'temporal', subtype: 'interval', value: '1 day 02:03:00' })
   assert.deepEqual(decode('{"a":[1,true,null]}', 'json', 'json'), { kind: 'json', raw: '{"a":[1,true,null]}' })
@@ -246,7 +255,10 @@ test('postgres value codec: arrays decode recursively; user types resolved from 
   const row = (oid: number, name: string, kind: string, elementOid = 0, baseOid = 0): PgTypeRow => ({ oid, name, kind, elementOid, baseOid, schema: 'app' })
   assert.deepEqual(typeInfoFromRow(row(16390, 'mood', 'e'), lookup), { oid: 16390, name: 'mood', logicalType: 'text', schema: 'app' })
   assert.deepEqual(typeInfoFromRow(row(790, 'money', 'b'), lookup), { oid: 790, name: 'money', logicalType: 'text', schema: 'app' })
-  assert.deepEqual(typeInfoFromRow(row(16391, 'amount', 'd', 0, 1700), lookup), { oid: 16391, name: 'amount', logicalType: 'decimal', baseName: 'numeric', schema: 'app' })
+  assert.deepEqual(typeInfoFromRow(row(16391, 'amount', 'd', 0, 1700), lookup), {
+    oid: 16391, name: 'amount', logicalType: 'decimal', baseName: 'numeric', schema: 'app',
+    base: { oid: 1700, name: 'numeric', logicalType: 'decimal' },
+  })
   assert.equal(typeInfoFromRow(row(16391, 'amount', 'd', 0, 1700), () => undefined), undefined, 'a domain waits for its base type')
   assert.deepEqual(typeInfoFromRow(row(16392, 'pair', 'c'), lookup), { oid: 16392, name: 'pair', logicalType: 'unknown', unsupported: true, schema: 'app' })
   assert.deepEqual(typeInfoFromRow(row(16393, 'floatrange', 'r'), lookup), { oid: 16393, name: 'floatrange', logicalType: 'unknown', unsupported: true, schema: 'app' })
@@ -553,6 +565,15 @@ test('postgres planner: EXPLAIN JSON parse, summary and analyze prefix', async (
   const analyzed = await planner.explain('SELECT 1', { analyze: true, signal: SIGNAL })
   assert.equal(calls[1]!.sql, 'EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1')
   assert.equal(analyzed.format, 'json')
+  const bound = await planner.explain('SELECT $1::int AS n', {
+    analyze: true, verbose: true, buffers: true, costs: false, params: [{ kind: 'number', value: 7 }], signal: SIGNAL,
+  })
+  assert.equal(calls[2]!.sql, 'EXPLAIN (ANALYZE, VERBOSE, BUFFERS, COSTS FALSE, FORMAT JSON) SELECT $1::int AS n')
+  assert.deepEqual(calls[2]!.values, [7], 'bind parameters ride the same codec as execute')
+  assert.equal(bound.format, 'json')
+  const noBuffersWithoutAnalyze = await planner.explain('SELECT 1', { analyze: false, buffers: true, signal: SIGNAL })
+  assert.equal(calls[3]!.sql, 'EXPLAIN (FORMAT JSON) SELECT 1', 'BUFFERS is only valid with ANALYZE')
+  assert.equal(noBuffersWithoutAnalyze.format, 'json')
   assert.equal(summarizePostgresPlan(plan)?.totalCost, 42.5)
   assert.equal(summarizePostgresPlan({}), undefined)
 })
@@ -663,11 +684,22 @@ function catalogRunner(input: {
   return {
     async query(sql, values) {
       input.callLog?.push({ sql, values })
-      if (sql.includes('SELECT hits.name, hits.kind')) return result(input.objects ?? CATALOG_OBJECT_ROWS)
+      if (sql.includes('SELECT hits.name, hits.kind')) {
+        // Mirror the SQL: kind filter first, then LIMIT (the driver now does both in one statement).
+        const rows = input.objects ?? CATALOG_OBJECT_ROWS
+        const selected = Array.isArray(values?.[3]) ? rows.filter((row) => (values[3] as unknown[]).includes(row[1])) : rows
+        return result(typeof values?.[2] === 'number' ? selected.slice(0, values[2]) : selected)
+      }
       if (sql.includes('obj_description(c.oid')) return result(input.relation !== undefined || values?.[1] === 'people' ? (input.relation ?? [[16384, 'r', 'people table', 'public', 'people']]) : [])
       if (sql.includes('FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid')) return result(CATALOG_COLUMN_ROWS)
+      if (sql.includes('SELECT pg_get_indexdef(ix.indexrelid) FROM pg_index ix')) {
+        return result([['CREATE INDEX people_name_desc ON public.people USING btree (name DESC NULLS LAST)']])
+      }
       if (sql.includes('FROM pg_index ix')) return result(input.indexes ?? CATALOG_INDEX_ROWS)
       if (sql.includes('FROM pg_constraint con')) {
+        if (sql.includes('SELECT con.conname, pg_get_constraintdef(con.oid, true) FROM pg_constraint con WHERE con.conrelid')) {
+          return result([['people_balance_check', 'CHECK (balance >= 0)'], ['people_name_uniq', 'UNIQUE (name)']])
+        }
         if (sql.includes("con.contype = 'f'")) return result(CATALOG_FK_ROWS)
         return result([['people_balance_check', 'CHECK (balance >= 0)']])
       }
@@ -676,6 +708,10 @@ function catalogRunner(input: {
       if (sql.includes("c.relkind = 'S' LIMIT 1")) return result(values?.[1] === 'people_id_seq' ? [[16391, 'public', 'people_id_seq']] : [])
       if (sql.includes('FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE')) return result(values?.[1] === 'mood' ? [[16392, 'public', 'mood']] : [])
       if (sql.includes('FROM pg_partitioned_table pt WHERE')) return result([['r', 'RANGE (created_at)']])
+      if (sql.includes('SELECT pg_get_partkeydef($1::oid)')) return result([['RANGE (created_at)']])
+      if (sql.includes('FROM pg_foreign_table ft JOIN pg_foreign_server fs')) return result([['srv', '{table_name=remote_t}']])
+      if (sql.includes('FROM pg_inherits i JOIN pg_class pc')) return result([])
+      if (sql.includes('FROM pg_range r JOIN pg_type t ON t.oid = r.rngtypid')) return result([])
       if (sql.includes('pg_get_viewdef')) return result([['\n SELECT 1;\n']])
       if (sql.includes('pg_get_triggerdef')) return result([['CREATE TRIGGER people_log AFTER INSERT ON people FOR EACH ROW EXECUTE FUNCTION log_people()']])
       if (sql.includes('FROM pg_sequence s')) return result([['integer', '1', '1', '1', '2147483647', '1', 'f']])
@@ -855,8 +891,9 @@ test('postgres catalog: metadata queries bind every namespace/name/pattern/limit
   assert.deepEqual(calls.at(-1)!.values, [])
   assert.ok(calls.at(-1)!.sql.includes('pg_toast') && calls.at(-1)!.sql.includes('pg_temp'))
   await catalog.objects(['pub"lic'], {}, SIGNAL)
-  assert.deepEqual(calls.at(-1)!.values, ['pub"lic', null, null])
+  assert.deepEqual(calls.at(-1)!.values, ['pub"lic', null, null, null])
   assert.ok(!calls.at(-1)!.sql.includes('pub"lic'))
+  assert.ok(calls.at(-1)!.sql.includes('hits.kind = ANY($4::text[])'), 'the kind filter is part of the same LIMIT statement')
   await catalog.routines!(["o'brien"], {}, SIGNAL)
   assert.deepEqual(calls.at(-1)!.values, ["o'brien"])
   assert.ok(!calls.at(-1)!.sql.includes("o'brien"))
@@ -869,7 +906,9 @@ test('postgres catalog: metadata queries bind every namespace/name/pattern/limit
   const searchCall = calls.at(-1)!
   assert.ok(searchCall.sql.includes('hits.name ILIKE $2::text'))
   assert.ok(!searchCall.sql.includes('50%'))
-  assert.deepEqual(searchCall.values, ['pub"lic', '%50\\%\\_\\\\%', 25])
+  assert.deepEqual(searchCall.values, ['pub"lic', '%50\\%\\_\\\\%', 25, null])
+  await catalog.search!('people', ['public'], 2, { kinds: ['trigger'] }, SIGNAL)
+  assert.deepEqual(calls.at(-1)!.values, ['public', '%people%', 2, ['trigger']])
   assert.deepEqual(await catalog.search!('x', undefined, 0, {}, SIGNAL), [])
 
   // `name(signature)` picks one overload; names and modes in the identity arguments are ignored; ambiguity lists the candidates.
@@ -914,4 +953,126 @@ test('postgres catalog: metadata queries bind every namespace/name/pattern/limit
   assert.equal(triggerEvent(4 | 16), 'INSERT OR UPDATE')
   assert.equal(triggerEvent(8 | 32), 'DELETE OR TRUNCATE')
   assert.equal(triggerEvent(1), '')
+})
+
+test('postgres fixes: maxCellBytes cuts UTF-8 text/bytes only; unrenderable literals are undefined; negative scale and domain arrays decode', () => {
+  const text: CellValue = { kind: 'text', value: 'aé€' }
+  assert.deepEqual(limitCell(text, 4), { kind: 'text', value: 'aé', truncated: true }, 'never splits the 3-byte € (1 + 2 = 3 used, 4th byte falls inside the next char)')
+  assert.deepEqual(limitCell(text, 3), { kind: 'text', value: 'aé', truncated: true })
+  assert.deepEqual(limitCell(text, 6), text, 'a value within the limit is untouched (no truncated flag)')
+  const bytes: Extract<CellValue, { kind: 'bytes' }> = { kind: 'bytes', base64: Buffer.from([1, 2, 3, 4]).toString('base64'), length: 4 }
+  assert.deepEqual(limitCell(bytes, 2), { kind: 'bytes', base64: 'AQI=', length: 2, truncated: true })
+  assert.equal(limitCell(bytes, 5), bytes)
+  const json: CellValue = { kind: 'json', raw: '{"a":"ééé"}' }
+  assert.equal(limitCell(json, 1), json, 'json is not a LOB: the raw text stays parseable')
+  const opaqueArray: CellValue = { kind: 'array', value: [{ kind: 'opaque', typeName: 'pair', display: '(1,x)' }] }
+  assert.equal(limitCell(opaqueArray, 1), opaqueArray)
+
+  // A value the dialect cannot render returns undefined (the exporter writes NULL); it must not throw.
+  assert.equal(literal({ kind: 'number', value: Number.NaN }), undefined)
+  assert.equal(literal({ kind: 'number', value: Number.POSITIVE_INFINITY }), undefined)
+  assert.equal(literal(opaqueArray), undefined)
+  assert.equal(literal({ kind: 'array', value: [{ kind: 'array', value: [{ kind: 'opaque', typeName: 'pair', display: '?' }] }] }), undefined)
+  assert.equal(literal({ kind: 'array', value: [{ kind: 'opaque', typeName: 'pair', display: '?' }] }), undefined)
+
+  // standard_conforming_strings=off uses the always-backslash-escaping E'' form; on keeps plain quotes.
+  const off = createPostgresDialect(false)
+  const on = createPostgresDialect(true)
+  assert.equal(off.literal({ kind: 'text', value: "a\\b'c" }), "E'a\\\\b''c'")
+  assert.equal(on.literal({ kind: 'text', value: "a\\b'c" }), "'a\\b''c'")
+  assert.equal(off.literal({ kind: 'json', raw: '{"p":"a\\\\b"}' }), `E'{"p":"a\\\\\\\\b"}'`)
+  // A live flag makes the same object follow the session setting.
+  let standard = true
+  const live = createPostgresDialect(() => standard)
+  assert.equal(live.literal({ kind: 'text', value: 'a\\b' }), "'a\\b'")
+  standard = false
+  assert.equal(live.literal({ kind: 'text', value: 'a\\b' }), "E'a\\\\b'")
+
+  // Numeric typmod has a signed 11-bit scale since PG15: numeric(5,-2).
+  assert.deepEqual(typmodBounds('numeric', (((5 << 16) | (-2 & 0x7ff)) + 4)), { precision: 5, scale: -2 })
+  assert.deepEqual(typmodBounds('numeric', 655366), { precision: 10, scale: 2 }, 'positive scale is unchanged')
+
+  // The element type of an array of a domain carries the domain's base decoder.
+  const int4 = pgTypeInfo(23)
+  const pos = typeInfoFromRow({ oid: 16391, name: 'pos', kind: 'd', elementOid: 0, baseOid: 23, schema: 'app' }, (oid) => (oid === 23 ? int4 : undefined))
+  assert.equal(pos?.logicalType, 'integer')
+  const posArray = typeInfoFromRow({ oid: 16395, name: '_pos', kind: 'b', elementOid: 16391, baseOid: 0, schema: 'app' }, (oid) => (oid === 16391 ? pos : undefined))
+  assert.equal(posArray?.logicalType, 'array')
+  assert.deepEqual(decodeCell('{1,2}', column('pos', '_pos', 'array'), posArray), {
+    kind: 'array', elementType: 'pos', value: [{ kind: 'number', value: 1 }, { kind: 'number', value: 2 }],
+  })
+  // Opaque arrays are never bound (encoding still throws unsupported, only literal returns undefined).
+  assert.throws(() => encodeCell({ kind: 'array', value: [{ kind: 'opaque', typeName: 'pair', display: '(1,x)' }] }), (error: unknown) =>
+    isDriverError(error) && error.kind === 'unsupported')
+})
+
+test('postgres edit facet: buildBatch is the SDK multi-row INSERT with this dialect and hooks', async () => {
+  const columns = [
+    column('id', 'int4', 'integer', { ordinal: 1, nullable: false }),
+    column('name', 'varchar', 'text', { ordinal: 2 }),
+  ]
+  const table = { namespace: ['public'], name: 'people', kind: 'table' as const }
+  const request = (values: Record<string, CellValue>): EditBuildRequest => ({
+    table, columns, rowIdentity: { columns: ['id'], kind: 'primary-key' }, operation: { kind: 'insert', values },
+  })
+  const requests = [request({ id: intCell('1'), name: textCell("O'Brien") }), request({ id: intCell('2'), name: textCell('b') })]
+  const plan = buildEditBatch(requests, postgresDialect)
+  assert.equal(plan.statements.length, 1)
+  assert.equal(plan.statements[0]!.sql, 'INSERT INTO "public"."people" ("id", "name") VALUES ($1, $2), ($3, $4)')
+  assert.deepEqual(plan.statements[0]!.params.map((cell) => cell.kind), ['int64', 'text', 'int64', 'text'])
+  assert.equal(plan.statements[0]!.preview, `INSERT INTO "public"."people" ("id", "name") VALUES (1, 'O''Brien'), (2, 'b')`)
+  assert.equal(postgresEditFacet.buildBatch !== undefined, true)
+  assert.equal(createPostgresEditFacet(postgresDialect).buildBatch !== undefined, true)
+  await assert.rejects(() => postgresEditFacet.buildBatch!([requests[0]!, { ...requests[1]!, table: { ...table, name: 'other' } }]),
+    (error: unknown) => (error as DriverError).driverCode === 'DC_EDIT_BATCH_TABLE')
+})
+
+test('postgres catalog fixes: kind filter happens before LIMIT; multirange listed; DDL covers foreign tables, partitions, constraints/indexes and honours ref.kind', async () => {
+  const rows: unknown[][] = [
+    ['aaa_1', 'table', 'public', null, null, '1'],
+    ['aaa_2', 'table', 'public', null, null, '1'],
+    ['zzz_trigger', 'trigger', 'public', null, null, null],
+  ]
+  const calls: { sql: string; values?: readonly unknown[] }[] = []
+  const searchable = createCatalogFacet(catalogRunner({ objects: rows, callLog: calls }), postgresDialect)
+  const hits = await searchable.search!('x', ['public'], 2, { kinds: ['trigger'] }, SIGNAL)
+  assert.deepEqual(hits.map((hit) => hit.name), ['zzz_trigger'], 'the SQL filter runs before LIMIT, so the trigger is not cut off')
+  assert.deepEqual(calls.at(-1)!.values, ['public', '%x%', 2, ['trigger']])
+
+  const tableCatalog = createCatalogFacet(catalogRunner(), postgresDialect)
+  const tableDdl = await tableCatalog.ddl!({ namespace: ['public'], name: 'people' }, SIGNAL)
+  assert.ok(tableDdl.includes('CHECK (balance >= 0)'), 'non-primary constraints are part of the table DDL')
+  assert.ok(tableDdl.includes('CREATE INDEX people_name_desc ON public.people'), 'non-constraint indexes follow the table')
+
+  const foreign = createCatalogFacet(catalogRunner({ relation: [[16386, 'f', '', 'public', 'remote']] }), postgresDialect)
+  const foreignDdl = await foreign.ddl!({ namespace: ['public'], name: 'remote' }, SIGNAL)
+  assert.match(foreignDdl, /^CREATE FOREIGN TABLE "public"\."remote" \(/)
+  assert.ok(foreignDdl.includes(' SERVER "srv"'), 'a foreign table DDL must include SERVER')
+  assert.ok(foreignDdl.includes(`OPTIONS ("table_name" 'remote_t')`))
+
+  const partitioned = createCatalogFacet(catalogRunner({ relation: [[16385, 'p', '', 'public', 'events']] }), postgresDialect)
+  const partitionedDdl = await partitioned.ddl!({ namespace: ['public'], name: 'events' }, SIGNAL)
+  assert.ok(partitionedDdl.includes('PARTITION BY RANGE (created_at)'), 'a partitioned parent keeps its partition key')
+
+  const base = catalogRunner({ relation: [[16387, 'r', '', 'public', 'events_2024']] })
+  const child = createCatalogFacet({
+    async query(sql, values) {
+      if (sql.includes('FROM pg_inherits i JOIN pg_class pc')) return result([['public', 'events', "FOR VALUES FROM ('2024-01-01') TO ('2025-01-01')"]])
+      return base.query(sql, values)
+    },
+  }, postgresDialect)
+  const childDdl = await child.ddl!({ namespace: ['public'], name: 'events_2024' }, SIGNAL)
+  assert.equal(childDdl, `CREATE TABLE "public"."events_2024" PARTITION OF "public"."events" FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');\n`)
+
+  await assert.rejects(() => tableCatalog.ddl!({ namespace: ['public'], name: 'people', kind: 'trigger' }, SIGNAL),
+    (error: unknown) => (error as DriverError).kind === 'not-found', 'an explicit kind is not shadowed by a same-named relation')
+  assert.match(await tableCatalog.ddl!({ namespace: ['public'], name: 'people_log', kind: 'trigger' }, SIGNAL), /^CREATE TRIGGER people_log/)
+
+  const multirangeCalls: { sql: string; values?: readonly unknown[] }[] = []
+  const empty = createCatalogFacet({
+    async query(sql, values) { multirangeCalls.push({ sql, values }); return result([]) },
+  }, postgresDialect)
+  await empty.objects(['public'], { kinds: ['type'] }, SIGNAL)
+  assert.ok(multirangeCalls.at(-1)!.sql.includes("'r', 'm'"), 'multirange types participate in the object listing')
+  assert.deepEqual(multirangeCalls.at(-1)!.values, ['public', null, null, ['type']])
 })

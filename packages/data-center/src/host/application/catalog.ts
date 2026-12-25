@@ -48,10 +48,9 @@ export class CatalogService {
     this.#epochs.delete(connectionId)
   }
   invalidateDriver(driverId: string): void {
-    for (const [key, entry] of this.#cache) {
-      const match = entry.value !== null && typeof entry.value === 'object' && 'driverId' in entry.value && (entry.value as { driverId?: unknown }).driverId === driverId
-      if (match || key.includes(driverId)) this.#cache.delete(key)
-    }
+    // Cache keys are generation ids, not driver ids. Driver eviction is rare, so clearing the small
+    // bounded list cache is safer than missing an entry whose namespace objects carry no driver id.
+    this.#cache.clear()
   }
 
   /** A committed DDL statement in an autocommit run may have changed structure: drop that connection's list cache. */
@@ -106,11 +105,12 @@ export class CatalogService {
     const definition = await this.#resolver.resolve(request.target)
     const namespace = request.namespace ?? definition.scope.namespace
     const kinds = kindsOf(request.kinds)
-    const key = `${this.#connections.generationId(definition)}|objects|${JSON.stringify(namespace)}|${JSON.stringify(kinds ?? null)}`
+    const limit = Math.max(1, Math.min(request.limit ?? 5_000, 10_000))
+    const key = `${this.#connections.generationId(definition)}|objects|${JSON.stringify(namespace)}|${JSON.stringify(kinds ?? null)}|${String(limit)}`
     return this.#cached(key, definition.connectionId, async () => {
       const items = await this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.browse, (facet) => this.#timed((signal) => facet.objects(namespace, kinds === undefined ? {} : { kinds }, signal)))
-      const limit = Math.max(1, Math.min(request.limit ?? 5_000, 10_000))
-      return { items: items.slice(0, limit), ...(items.length > limit ? { truncated: true } : {}) }
+      const matching = filterKinds(items, kinds)
+      return { items: matching.slice(0, limit), ...(matching.length > limit ? { truncated: true } : {}) }
     })
   }
 
@@ -157,10 +157,18 @@ export class CatalogService {
     return this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.search, async (facet) => {
       if (typeof facet.search !== 'function') throw new DomainError('database/feature-unavailable', 'The driver does not support object search.', { featureId: FEATURE_SLICES.catalog.search, reason: 'unsupported' })
       const items = await this.#timed((signal) => facet.search!(request.text.trim(), request.namespace ?? definition.scope.namespace, limit + 1, kinds === undefined ? {} : { kinds }, signal))
-      return { items: items.slice(0, limit), maybeMore: items.length > limit }
+      const matching = filterKinds(items, kinds)
+      return { items: matching.slice(0, limit), maybeMore: matching.length > limit }
     })
   }
 
+}
+
+/** Defensive Host-side filter: drivers should filter before LIMIT, but an older/faulty facet must not leak other kinds. */
+function filterKinds<T extends { readonly kind: string }>(items: readonly T[], kinds: readonly string[] | undefined): readonly T[] {
+  if (kinds === undefined) return items
+  const wanted = new Set(kinds)
+  return items.filter((item) => wanted.has(item.kind))
 }
 
 function normalizeRef(ref: ObjectRef, fallbackNamespace: readonly string[]): ObjectRef {

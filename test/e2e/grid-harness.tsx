@@ -55,7 +55,7 @@ const result: ResultSetInfo = {
 const context = {
   stores: {
     editor: { store: createStateStore({ tabs: [], activeTabId: null, detailTabs: [], activeDetailId: undefined, detailFocus: undefined, selectedConnectionId: '', hydrated: true }) },
-    connections: { store: createStateStore({ connections: [], drivers: { apiVersion: 2, packs: [] } }) },
+    connections: { store: createStateStore({ connections: [], drivers: { apiVersion: 3, packs: [] } }) },
   },
   contextMenu: { getTriggerProps: (_target: unknown, extra?: Record<string, unknown>) => extra ?? {} },
 } as unknown as WorkbenchContextValue

@@ -33,6 +33,11 @@ export class DatabaseController extends DatabaseRemoteBase {
   }
 
   @Remote
+  inspectExternalDriver(req: Parameters<ApiFunctions['inspectExternalDriver']>[0]): ReturnType<ApiFunctions['inspectExternalDriver']> {
+    return this.unaryRoute('inspectExternalDriver', [req]) as ReturnType<ApiFunctions['inspectExternalDriver']>
+  }
+
+  @Remote
   loadExternalDriver(req: Parameters<ApiFunctions['loadExternalDriver']>[0]): ReturnType<ApiFunctions['loadExternalDriver']> {
     return this.unaryRoute('loadExternalDriver', [req]) as ReturnType<ApiFunctions['loadExternalDriver']>
   }

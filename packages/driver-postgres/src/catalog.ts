@@ -9,7 +9,7 @@ import type {
 } from '@dsh-data-center/driver-sdk/wire'
 import { columnsOf, deriveRowIdentity, groupRows } from '@dsh-data-center/driver-sdk/runtime'
 import type { QueryRunner } from './client.ts'
-import { logicalTypeForUdtName, typmodBounds } from './codec.ts'
+import { logicalTypeForUdtName, parsePgArrayLiteral, typmodBounds } from './codec.ts'
 import { makeDriverError } from './errors.ts'
 
 export interface CatalogOptions { readonly defaultNamespace?: readonly string[] }
@@ -179,19 +179,19 @@ const OBJECT_LIST_SQL = 'SELECT hits.name, hits.kind, hits.schema, hits.details,
   + `WHERE NOT t.tgisinternal AND ($1::text IS NULL OR n.nspname = $1::text) AND ${SYSTEM_SCHEMAS}`
   + ' UNION ALL '
   + "SELECT ty.typname::text, 'type'::text, n.nspname::text, "
-  + "jsonb_strip_nulls(jsonb_build_object('type', CASE ty.typtype WHEN 'e' THEN 'enum' WHEN 'd' THEN 'domain' WHEN 'c' THEN 'composite' WHEN 'r' THEN 'range' END, "
+  + "jsonb_strip_nulls(jsonb_build_object('type', CASE ty.typtype WHEN 'e' THEN 'enum' WHEN 'd' THEN 'domain' WHEN 'c' THEN 'composite' WHEN 'r' THEN 'range' WHEN 'm' THEN 'multirange' END, "
   + "'base', CASE WHEN ty.typtype = 'd' THEN format_type(ty.typbasetype, ty.typtypmod) END, "
   + "'labels', (SELECT CASE WHEN ty.typtype = 'e' THEN jsonb_agg(e.enumlabel ORDER BY e.enumsortorder) END FROM pg_enum e WHERE e.enumtypid = ty.oid)))::text, "
   + "obj_description(ty.oid, 'pg_type'), NULL::float8 "
   + 'FROM pg_type ty JOIN pg_namespace n ON n.oid = ty.typnamespace '
-  + `WHERE ty.typtype IN ('e', 'd', 'c', 'r') AND NOT EXISTS (SELECT 1 FROM pg_class rc WHERE rc.oid = ty.typrelid AND rc.relkind <> 'c') AND ($1::text IS NULL OR n.nspname = $1::text) AND ${SYSTEM_SCHEMAS}`
-  + ') AS hits WHERE ($2::text IS NULL OR hits.name ILIKE $2::text) ORDER BY hits.kind, hits.name, hits.schema LIMIT $3::int'
+  + `WHERE ty.typtype IN ('e', 'd', 'c', 'r', 'm') AND NOT EXISTS (SELECT 1 FROM pg_class rc WHERE rc.oid = ty.typrelid AND rc.relkind <> 'c') AND ($1::text IS NULL OR n.nspname = $1::text) AND ${SYSTEM_SCHEMAS}`
+  + ') AS hits WHERE ($2::text IS NULL OR hits.name ILIKE $2::text) AND ($4::text[] IS NULL OR hits.kind = ANY($4::text[])) ORDER BY hits.kind, hits.name, hits.schema LIMIT $3::int'
 
 export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, options: CatalogOptions = {}): CatalogFacet {
   const schemaOf = (namespace: readonly string[] | undefined): string | null => namespace?.[0] ?? options.defaultNamespace?.[0] ?? null
 
   const listObjects = async (schema: string | null, pattern: string | null, limit: number | null, kinds: readonly string[] | undefined, signal: AbortSignal): Promise<ObjectInfo[]> => {
-    const rows = (await run.query(OBJECT_LIST_SQL, [schema, pattern, limit], signal)).rows
+    const rows = (await run.query(OBJECT_LIST_SQL, [schema, pattern, limit, kinds === undefined ? null : [...kinds]], signal)).rows
     const wanted = kindFilter(kinds)
     const objects: ObjectInfo[] = []
     for (const row of rows) {
@@ -223,6 +223,12 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
     )
     const row = result.rows[0]
     if (row === undefined) throw notFound(`${schema !== undefined && schema !== '' ? `${schema}.` : ''}${ref.name}`)
+    const actualKind = relationKind(String(row[1] ?? ''))
+    // `ref.kind` is optional, but when supplied it must not let a same-named table shadow a trigger,
+    // sequence or type (or a view).
+    if (ref.kind !== undefined && ref.kind !== actualKind) {
+      throw notFound(`${schema !== undefined && schema !== '' ? `${schema}.` : ''}${ref.name}`)
+    }
     return {
       oid: Number(row[0]), relkind: String(row[1] ?? ''), comment: text(row[2]) ?? '',
       schema: String(row[3] ?? ''), name: String(row[4] ?? ref.name),
@@ -366,13 +372,14 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
   /** A trigger, sequence or user type by name; `kind` narrows the search when the caller knows. */
   const lookupOther = async (ref: ObjectRef, signal: AbortSignal): Promise<{ readonly kind: ObjectKind; readonly oid: number; readonly schema: string; readonly name: string } | undefined> => {
     const schema = schemaOf(ref.namespace)
-    const kinds: readonly ObjectKind[] = ref.kind === undefined ? ['trigger', 'sequence', 'type'] : [ref.kind]
+    const otherKinds: readonly ObjectKind[] = ['trigger', 'sequence', 'type']
+    const kinds: readonly ObjectKind[] = ref.kind === undefined ? otherKinds : otherKinds.includes(ref.kind) ? [ref.kind] : []
     for (const kind of kinds) {
       const sql = kind === 'trigger'
         ? 'SELECT t.oid, n.nspname, t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = COALESCE($1::text, current_schema()) AND t.tgname = $2::text AND NOT t.tgisinternal LIMIT 1'
         : kind === 'sequence'
           ? "SELECT c.oid, n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = COALESCE($1::text, current_schema()) AND c.relname = $2::text AND c.relkind = 'S' LIMIT 1"
-          : "SELECT t.oid, n.nspname, t.typname FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = COALESCE($1::text, current_schema()) AND t.typname = $2::text AND t.typtype IN ('e', 'd', 'c', 'r') AND NOT EXISTS (SELECT 1 FROM pg_class rc WHERE rc.oid = t.typrelid AND rc.relkind <> 'c') LIMIT 1"
+          : "SELECT t.oid, n.nspname, t.typname FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = COALESCE($1::text, current_schema()) AND t.typname = $2::text AND t.typtype IN ('e', 'd', 'c', 'r', 'm') AND NOT EXISTS (SELECT 1 FROM pg_class rc WHERE rc.oid = t.typrelid AND rc.relkind <> 'c') LIMIT 1"
       const row = (await run.query(sql, [schema, ref.name], signal)).rows[0]
       if (row !== undefined) return { kind, oid: Number(row[0]), schema: String(row[1] ?? ''), name: String(row[2] ?? ref.name) }
     }
@@ -433,6 +440,17 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
       if (Number(range[4]) > 0) parts.push(`subtype_diff = ${text(range[5])}`)
       return `CREATE TYPE ${qualified} AS RANGE (${parts.join(', ')});\n`
     }
+    if (typtype === 'm') {
+      // A multirange type is created implicitly with its range; return the owning range's DDL.
+      const owner = (await run.query(
+        'SELECT r.rngtypid, n.nspname, t.typname FROM pg_range r JOIN pg_type t ON t.oid = r.rngtypid '
+        + 'JOIN pg_namespace n ON n.oid = t.typnamespace WHERE r.rngmultitypid = $1::oid',
+        [oid], signal,
+      )).rows[0]
+      if (owner === undefined) throw notFound(qualified)
+      const rangeRef: ObjectRef = { namespace: [String(owner[1] ?? '')], name: String(owner[2] ?? ''), kind: 'type' }
+      return await typeDdl(Number(owner[0]), dialect.qualify(rangeRef), signal)
+    }
     if (typtype === 'd') {
       const checks = (await run.query(
         "SELECT con.conname, pg_get_constraintdef(con.oid, true) FROM pg_constraint con WHERE con.contype = 'c' AND con.contypid = $1::oid ORDER BY con.conname",
@@ -470,6 +488,19 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
       const keyword = head.relkind === 'm' ? 'CREATE MATERIALIZED VIEW' : 'CREATE OR REPLACE VIEW'
       return `${keyword} ${qualified} AS\n${definition};\n`
     }
+    // A partition child is recreated with PARTITION OF … FOR VALUES … rather than a bare table.
+    if (head.relkind === 'r') {
+      const parent = (await run.query(
+        'SELECT pn.nspname, pc.relname, pg_get_expr(c.relpartbound, c.oid) '
+        + 'FROM pg_inherits i JOIN pg_class pc ON pc.oid = i.inhparent JOIN pg_namespace pn ON pn.oid = pc.relnamespace '
+        + 'JOIN pg_class c ON c.oid = i.inhrelid WHERE i.inhrelid = $1 LIMIT 1',
+        [head.oid], signal,
+      )).rows[0]
+      if (parent !== undefined && typeof parent[2] === 'string' && parent[2] !== '') {
+        const parentRef: ObjectRef = { namespace: [String(parent[0] ?? '')], name: String(parent[1] ?? ''), kind: 'table' }
+        return `CREATE TABLE ${qualified} PARTITION OF ${dialect.qualify(parentRef)} ${parent[2]};\n`
+      }
+    }
     const description = await describe(ref, signal)
     const extras = (await run.query(
       'SELECT a.attname, a.attidentity, a.attgenerated, pg_get_expr(d.adbin, d.adrelid) AS expression '
@@ -496,10 +527,49 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
     }
     const primaryKey = description.indexes.find((index) => index.kind === 'primary')
     if (primaryKey !== undefined && primaryKey.columns.length > 0) {
-      parts.push(`PRIMARY KEY (${columnsOf(primaryKey).map((column) => dialect.quoteIdentifier(column)).join(', ')})`)
+      parts.push(`CONSTRAINT ${dialect.quoteIdentifier(primaryKey.name)} PRIMARY KEY (${columnsOf(primaryKey).map((column) => dialect.quoteIdentifier(column)).join(', ')})`)
+    }
+    if (head.relkind !== 'v' && head.relkind !== 'm') {
+      const constraints = (await run.query(
+        "SELECT con.conname, pg_get_constraintdef(con.oid, true) FROM pg_constraint con WHERE con.conrelid = $1 AND con.contype IN ('u', 'c', 'f', 'x') ORDER BY con.conname",
+        [head.oid], signal,
+      )).rows
+      for (const row of constraints) {
+        const name = text(row[0])
+        const definition = text(row[1])
+        if (name !== undefined && definition !== undefined && definition !== '') parts.push(`CONSTRAINT ${dialect.quoteIdentifier(name)} ${definition}`)
+      }
     }
     const keyword = head.relkind === 'f' ? 'CREATE FOREIGN TABLE' : 'CREATE TABLE'
-    return `${keyword} ${qualified} (\n  ${parts.join(',\n  ')}\n);\n`
+    let suffix = ''
+    if (head.relkind === 'f') {
+      const foreign = (await run.query(
+        'SELECT fs.srvname, ft.ftoptions FROM pg_foreign_table ft JOIN pg_foreign_server fs ON fs.oid = ft.ftserver WHERE ft.ftrelid = $1',
+        [head.oid], signal,
+      )).rows[0]
+      if (foreign === undefined) throw notFound(qualified)
+      suffix += ` SERVER ${dialect.quoteIdentifier(String(foreign[0] ?? ''))}`
+      const options = foreignOptions(foreign[1])
+      if (options.length > 0) {
+        suffix += ` OPTIONS (${options.map(([key, value]) => `${dialect.quoteIdentifier(key)} ${dialect.literal({ kind: 'text', value }) ?? 'NULL'}`).join(', ')})`
+      }
+    } else if (head.relkind === 'p') {
+      const definition = text((await run.query('SELECT pg_get_partkeydef($1::oid)', [head.oid], signal)).rows[0]?.[0])
+      if (definition !== undefined && definition !== '') suffix += ` PARTITION BY ${definition}`
+    }
+    let indexes = ''
+    if (head.relkind !== 'f') {
+      const indexRows = (await run.query(
+        'SELECT pg_get_indexdef(ix.indexrelid) FROM pg_index ix WHERE ix.indrelid = $1 AND ix.indisvalid '
+        + 'AND NOT EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conindid = ix.indexrelid) ORDER BY ix.indexrelid',
+        [head.oid], signal,
+      )).rows
+      for (const row of indexRows) {
+        const definition = text(row[0])
+        if (definition !== undefined && definition !== '') indexes += `${definition};\n`
+      }
+    }
+    return `${keyword} ${qualified} (\n  ${parts.join(',\n  ')}\n)${suffix};\n${indexes}`
   }
 
   const routines = async (namespace: readonly string[], options: CatalogRoutinesOptions, signal: AbortSignal): Promise<RoutineInfo[]> => {
@@ -581,6 +651,25 @@ export function createCatalogFacet(run: QueryRunner, dialect: DialectRuntime, op
     routineSource,
     search,
   }
+}
+
+/** `pg_foreign_table.ftoptions` arrives as `{key=value,...}` text or an array of `key=value` strings. */
+function foreignOptions(value: unknown): [string, string][] {
+  let items: readonly unknown[]
+  if (Array.isArray(value)) items = value
+  else if (typeof value === 'string') {
+    const parsed = parsePgArrayLiteral(value)
+    if (parsed === undefined) return []
+    items = parsed
+  } else return []
+  const options: [string, string][] = []
+  for (const item of items) {
+    if (typeof item !== 'string') continue
+    const at = item.indexOf('=')
+    if (at <= 0) continue
+    options.push([item.slice(0, at), item.slice(at + 1)])
+  }
+  return options
 }
 
 /** The `details` JSON text of the object listing as a JSON object; unreadable text yields none. */

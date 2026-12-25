@@ -7,8 +7,11 @@
  *
  * Column names that repeat (`SELECT a.id, b.id`) are made unique per file (`id`, `id_2`, …) so
  * headers and JSON keys never collapse. JSON cells are embedded as the server's own text — never
- * parsed and re-serialized, so a big integer stays exact. CSV guards against spreadsheet formula
- * injection and may spell NULL cells as a configured text.
+ * parsed and re-serialized, so a big integer stays exact. CSV guards column names, data and the
+ * configured NULL marker against spreadsheet formulas. A non-empty NULL marker is kept distinct
+ * from literal text with a reversible backslash escape: a literal that would otherwise render as
+ * the marker (or already begins with a backslash) gets one leading backslash. The empty marker is
+ * the documented unmarked mode, where NULL and empty text share the empty field.
  */
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
 import { clipboardValue, parseJsonCell } from '@dsh-data-center/driver-sdk/cells'
@@ -38,8 +41,9 @@ export interface ExportWriterOptions {
   /** Export time for the HTML caption (tests pass a fixed clock). */
   readonly now?: Date
   /**
-   * Prefix text a spreadsheet would evaluate as a formula (`=`, `+`, `-`, `@`, tab, CR) with `'`.
-   * Defaults to the deployment default (on); numbers are never touched.
+   * Prefix text a spreadsheet would evaluate as a formula (`=`, `+`, `-`, `@`, leading whitespace,
+   * tab/CR/LF and full-width heads) with `'`. Defaults to the deployment default (on); numeric
+   * cells are never touched.
    */
   readonly csvFormulaGuard?: boolean
   /** Text written for a NULL cell in CSV / Markdown; empty (the default) keeps an empty cell. */
@@ -76,7 +80,7 @@ export function createExportWriter(format: ExportFormat, source: ExportWriterDia
     case 'csv':
       return {
         format, extension: 'csv', mime: 'text/csv;charset=utf-8',
-        head: (columns) => `\uFEFF${names(columns).map(csvCell).join(',')}\r\n`,
+        head: (columns) => `\uFEFF${names(columns).map((name) => csvCell(guardFormula(name, formulaGuard))).join(',')}\r\n`,
         row: (row, columns) => `${names(columns).map((_name, index) => csvCell(csvText(cellAt(row, index), nullText, formulaGuard))).join(',')}\r\n`,
         tail: () => '',
       }
@@ -147,10 +151,12 @@ export function createExportWriter(format: ExportFormat, source: ExportWriterDia
           const dialect = d()
           const inStatement = rowIndex % rowsPerStatement
           const prefix = inStatement === 0 ? `${insertTarget} (${names(columns).map((name) => dialect.quoteIdentifier(name)).join(', ')}) VALUES\n` : ',\n'
-          const values = row.map((cell, index) => {
+          const values = columns.map((column, index) => {
+            const cell = cellAt(row, index)
             if (cell.kind === 'null') return 'NULL'
-            const rendered = dialect.literal(cell, columns[index])
-            if (rendered === undefined) {
+            let rendered: string | undefined
+            try { rendered = dialect.literal(cell, column) } catch { rendered = undefined }
+            if (typeof rendered !== 'string') {
               const name = names(columns)[index] ?? `#${String(index)}`
               unrenderable.set(name, (unrenderable.get(name) ?? 0) + 1)
               return 'NULL'
@@ -179,15 +185,16 @@ const NULL_CELL: CellValue = { kind: 'null' }
 function cellAt(row: readonly CellValue[], index: number): CellValue { return row[index] ?? NULL_CELL }
 
 /**
- * Export column names: a name that repeats gets `_2`, `_3`, … (never colliding with a later
- * column's own name), so JSON object keys, CSV / Markdown headers and INSERT column lists stay unique.
+ * Export column names: every original name is reserved before suffixes are allocated, so a repeated
+ * name gets the smallest free `_2`, `_3`, … without renaming a later column that was already unique.
  */
 export function exportColumnNames(columns: readonly ColumnMetadata[]): string[] {
+  const reserved = new Set(columns.map((column) => column.name))
   const used = new Set<string>()
   return columns.map((column) => {
     if (!used.has(column.name)) { used.add(column.name); return column.name }
     let suffix = 2
-    while (used.has(`${column.name}_${suffix}`)) suffix += 1
+    while (reserved.has(`${column.name}_${suffix}`) || used.has(`${column.name}_${suffix}`)) suffix += 1
     const name = `${column.name}_${suffix}`
     used.add(name)
     return name
@@ -235,24 +242,40 @@ function csvCell(value: string): string {
 
 const NUMERIC_CELL_KINDS: ReadonlySet<string> = new Set(['number', 'int64', 'decimal', 'float-special'])
 const PLAIN_NUMBER = /^[+-](?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
+const FORMULA_HEADS: ReadonlySet<string> = new Set(['=', '@', '+', '-', '＝', '＠', '＋', '－'])
 
 /**
- * True when a spreadsheet would evaluate `text` as a formula: it starts with `=`, `@`, a tab or a
- * carriage return, or with `+` / `-` followed by anything that is not a plain number (`-1+1`,
- * `-SUM(A1)`, `+cmd`).
+ * True when a spreadsheet would evaluate `text` as a formula. Leading whitespace is ignored by
+ * spreadsheets, so the decision is made after trimming it; a leading tab/CR/LF is always guarded.
+ * `+` / `-` are left alone only when the complete value is a plain number (`-1.5`, `+2e3`).
  */
 function formulaLike(text: string): boolean {
-  const head = text.charAt(0)
-  if (head === '=' || head === '@' || head === '\t' || head === '\r') return true
-  if (head !== '+' && head !== '-') return false
-  return !PLAIN_NUMBER.test(text)
+  const first = text.charAt(0)
+  if (first === '\t' || first === '\r' || first === '\n') return true
+  const trimmed = text.trimStart()
+  const head = trimmed.charAt(0)
+  if (!FORMULA_HEADS.has(head)) return false
+  if (head !== '+' && head !== '-') return true
+  return !PLAIN_NUMBER.test(trimmed)
 }
 
-/** The text of one CSV / Markdown cell: the configured NULL text, the cell's clipboard text, or that text guarded with a leading `'`. */
+function guardFormula(text: string, guard: boolean): string {
+  return guard && formulaLike(text) ? `'${text}` : text
+}
+
+/**
+ * The text of one CSV / Markdown cell. A non-empty NULL marker is distinct from literal text:
+ * literals equal to the rendered marker, or beginning with the escape character, receive one
+ * leading backslash (and remain reversible by stripping one leading backslash before unguarding).
+ */
 function csvText(cell: CellValue, nullText: string, guard: boolean): string {
-  if (cell.kind === 'null') return nullText
+  const marker = guardFormula(nullText, guard)
+  if (cell.kind === 'null') return marker
   const text = clipboardValue(cell)
-  return guard && !NUMERIC_CELL_KINDS.has(cell.kind) && formulaLike(text) ? `'${text}` : text
+  const cellGuard = guard && !NUMERIC_CELL_KINDS.has(cell.kind)
+  const rendered = guardFormula(text, cellGuard)
+  if (nullText !== '' && (text.startsWith('\\') || rendered === marker)) return guardFormula(`\\${text}`, cellGuard)
+  return rendered
 }
 
 function mdCell(text: string): string { return text.replaceAll('|', '\\|').replace(/\r?\n/g, '<br>') }

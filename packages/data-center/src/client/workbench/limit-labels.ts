@@ -61,6 +61,17 @@ const GROUP_LABELS: Readonly<Record<string, string>> = {
   connections: '数据库连接', query: '查询执行', browse: '数据浏览', transactions: '事务', results: '结果集', catalog: '目录缓存', tasks: '后台任务', exports: '导出',
 }
 
+/** Deployment defaults of the non-numeric settings, for the settings page's reset action. */
+export const RUNTIME_SETTING_DEFAULTS: Readonly<Record<string, boolean | string>> = Object.freeze({
+  'exports.csvFormulaGuard': true,
+  'exports.csvNullText': '',
+})
+
+/** Section title of a settings group (the same labels the numeric table uses). */
+export function limitGroupLabel(group: string): string {
+  return GROUP_LABELS[group] ?? group
+}
+
 /** `query.statementTimeoutMs` → `query`; a key without a dot is its own group. */
 const groupOf = (key: string): string => {
   const dot = key.indexOf('.')

@@ -79,8 +79,11 @@ function ObjectDetailView({ tab, target, snapshot, namespace, object, initialSec
 
   const connection = connections.find((candidate) => candidate.id === tab.connectionId)
   const manifest = connection === undefined ? undefined : manifestFor(drivers, connection.driverId, connection.productId)
-  // Sequences, triggers, synonyms and the like describe without columns: no data tab and no SQL skeleton for them.
-  const hasColumns = objectKindHasColumns(object.kind)
+  // Sequences, triggers and the like describe without columns. A synonym describes its base
+  // object (the driver resolves it), so the described kind — not the synonym ref's kind — decides
+  // whether the data tab and SQL skeleton apply.
+  const effectiveKind = described?.kind ?? object.kind
+  const hasColumns = objectKindHasColumns(effectiveKind)
   const viewData = (): void => {
     if (manifest === undefined) return
     editor.selectConnection(tab.connectionId)
@@ -109,7 +112,7 @@ function ObjectDetailView({ tab, target, snapshot, namespace, object, initialSec
       <div className="dc-header" style={{ flex: 'none' }}>
         <button type="button" className="dc-btn dc-btn-ghost" onClick={onBack} title={t('返回对象列表')} data-dc-object-back="">← {namespace === '' ? t('对象') : namespace}</button>
         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={`${ref.namespace.join('.')}.${object.name}`}>{object.name}</span>
-        <span className="dc-pill">{objectKindLabel(object.kind)}</span>
+        <span className="dc-pill">{objectKindLabel(effectiveKind)}</span>
         {fact !== undefined && <span className="dc-pill" title={fact}><span style={{ maxWidth: 320, overflow: 'hidden', textOverflow: 'ellipsis' }}>{fact}</span></span>}
         <span style={{ flex: 1 }} />
         <select className="dc-input" style={{ width: 'auto' }} aria-label={t('生成 SQL 骨架')} title={t('按当前对象描述生成 SQL 骨架并在新标签页打开（不自动执行）')} data-dc-generate-sql="" disabled={described === undefined || manifest === undefined || !hasColumns} defaultValue=""

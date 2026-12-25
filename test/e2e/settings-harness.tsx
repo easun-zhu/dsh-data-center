@@ -9,7 +9,7 @@ import * as React from 'react'
 import { createRoot } from 'react-dom/client'
 import type { Root } from 'react-dom/client'
 import { SettingsView } from '../../packages/data-center/src/client/workbench/SettingsView.tsx'
-import { LIMIT_KEYS } from '../../packages/data-center/src/client/workbench/limit-labels.ts'
+import { LIMIT_KEYS, limitMeta } from '../../packages/data-center/src/client/workbench/limit-labels.ts'
 import { createPreferencesStore } from '../../packages/data-center/src/client/store/preferencesStore.ts'
 import { ensureEnglishDictionary, registerLocale, translate, type LocaleLike } from '../../packages/data-center/src/client/i18n.ts'
 import { EN_TEXT_A } from '../../packages/data-center/src/client/i18n-text-a.ts'
@@ -29,6 +29,7 @@ interface SettingsHarnessState {
   zh?: TableSnapshot
   en?: TableSnapshot
   driverCalls?: string[]
+  settingCalls?: unknown[]
 }
 
 const state: SettingsHarnessState = { done: false, phase: 'boot', errors: [], checks: {} }
@@ -60,7 +61,12 @@ const REAL_DEFAULTS: Record<string, number> = {
 }
 const limits: Record<string, number> = {}
 const ranges: Record<string, { min: number; max: number; defaultValue: number }> = {}
-for (const key of LIMIT_KEYS) {
+const NUMERIC_KEYS = LIMIT_KEYS.filter((key) => {
+  const unit = limitMeta(key).unit
+  return unit !== 'boolean' && unit !== 'text'
+})
+const settings: Record<string, boolean | string> = { 'exports.csvFormulaGuard': true, 'exports.csvNullText': '' }
+for (const key of NUMERIC_KEYS) {
   const defaultValue = REAL_DEFAULTS[key] ?? 10
   limits[key] = defaultValue
 }
@@ -69,21 +75,30 @@ Object.assign(ranges, {
   'query.statementTimeoutMs': { min: 100, max: 3_600_000, defaultValue: 60_000 },
   'query.runTimeoutMs': { min: 1_000, max: 3_600_000, defaultValue: 300_000 },
 })
-for (const key of LIMIT_KEYS) if (ranges[key] === undefined) ranges[key] = { min: 1, max: 1_000, defaultValue: limits[key]! }
-const runtime: RuntimeLimitsView = { limits, ranges, source: 'config' }
+for (const key of NUMERIC_KEYS) if (ranges[key] === undefined) ranges[key] = { min: 1, max: 1_000, defaultValue: limits[key]! }
+let runtime: RuntimeLimitsView = { limits, ranges, settings: { values: settings, source: 'config' }, source: 'config' }
+const settingCalls: unknown[] = []
 
 // The driver registry section talks to the Host's catalog: one built-in pack, one external pack.
 // Loading appends a pack, unloading removes it; every answer is the whole catalog, as on the Host.
 type Product = DriverPackView['products'][number]
 const builtIn: DriverPackView = { id: 'sqlite', version: '1.0.0', label: 'SQLite', products: [{ manifest: { id: 'sqlite', label: { zh: 'SQLite' } } } as unknown as Product] }
-const external: DriverPackView = { id: 'custom', version: '0.1.0', label: { zh: '自定义驱动' }, products: [{ manifest: { id: 'custom-db', label: { zh: '自定义库' } } } as unknown as Product], source: { kind: 'node-pack', path: 'E:\\packs\\custom' } }
-const loaded: DriverPackView = { ...external, id: 'extra', label: 'Extra', source: { kind: 'node-pack', path: 'E:\\packs\\extra' } }
+const external: DriverPackView = { id: 'custom', version: '0.1.0', label: { zh: '自定义驱动' }, products: [{ manifest: { id: 'custom-db', label: { zh: '自定义库' } } } as unknown as Product], source: { kind: 'node-pack', path: 'E:\\packs\\custom', digest: 'a'.repeat(64) } }
+const loaded: DriverPackView = { ...external, id: 'extra', label: 'Extra', source: { kind: 'node-pack', path: 'E:\\packs\\extra', digest: 'b'.repeat(64) } }
 let catalog: DriverCatalogView = { apiVersion: 3, packs: [builtIn, external] }
 const driverCalls: string[] = []
 const api = {
   diagnostics: async () => ({ version: 'test', metrics: { at: 0, openSessions: 0, busySessions: 0, idleSessions: 0, zombieSessions: 0, activeRuns: 0, queuedRuns: 0, resultSources: 0, activeTransactions: 0, taskQueue: 0, generations: [], counters: {} }, config: runtime, drivers: catalog }),
   listDrivers: async () => catalog,
-  loadExternalDriver: async (req: { readonly path: string }) => {
+  inspectExternalDriver: async (req: { readonly path: string }) => {
+    driverCalls.push(`inspect ${req.path}`)
+    return {
+      ticket: 'ticket-extra', path: req.path, driverId: 'extra', version: '1.0.0', label: 'Extra',
+      contentDigest: 'a'.repeat(64), expiresAt: Date.now() + 60_000,
+    }
+  },
+  loadExternalDriver: async (req: { readonly path: string; readonly ticket: string }) => {
+    if (req.ticket !== 'ticket-extra') throw new Error('missing inspection ticket')
     driverCalls.push(`load ${req.path}`)
     catalog = { apiVersion: 3, packs: [...catalog.packs, loaded] }
     return catalog
@@ -96,10 +111,19 @@ const api = {
 }
 
 const unexpected = (name: string) => async (): Promise<never> => { throw new Error(`unexpected api call: ${name}`) }
+const updateRuntimeLimits = async (patch: Record<string, number | boolean | string>): Promise<RuntimeLimitsView> => {
+  settingCalls.push(patch)
+  for (const [key, value] of Object.entries(patch)) {
+    if (typeof value === 'number' && ranges[key] !== undefined) limits[key] = value
+    else if (typeof value === 'boolean' || typeof value === 'string') settings[key] = value
+  }
+  runtime = { limits: { ...limits }, ranges: { ...ranges }, settings: { values: { ...settings }, source: 'config' }, source: 'config' }
+  return runtime
+}
 const store = createPreferencesStore({
   api: {
     getPreferences: unexpected('getPreferences'), aiPolicy: unexpected('aiPolicy'), savePreferences: unexpected('savePreferences'),
-    updateAiPolicy: unexpected('updateAiPolicy'), updateRuntimeLimits: unexpected('updateRuntimeLimits'), clearHistory: unexpected('clearHistory'),
+    updateAiPolicy: unexpected('updateAiPolicy'), updateRuntimeLimits, clearHistory: unexpected('clearHistory'),
   } as unknown as Parameters<typeof createPreferencesStore>[0]['api'],
   workspace: () => ({ schemaVersion: 1, tabs: [], activeTabId: null }),
 })
@@ -170,6 +194,31 @@ async function main(): Promise<void> {
     && byKey(state.zh, 'tasks.logBytes').now === '256 KiB' && byKey(state.zh, 'tasks.artifactMaxMb').now === '1 GB' && byKey(state.zh, 'tasks.artifactTtlMs').now === '1 天'
   state.checks.zhCommonHints = state.zh.commonHints.some((line) => line.startsWith('一条 SQL 最长允许运行的时间'))
   state.checks.tableFitsPanel = table.getBoundingClientRect().width <= panel.getBoundingClientRect().width + 1
+  // The two non-numeric deployment settings are real runtime.settings rows, not numeric limits:
+  // toggle the switch, edit the NULL text, then reset both through the Host-backed preferences store.
+  const settingsInitially = byKey(state.zh, 'exports.csvFormulaGuard').now === '开'
+    && byKey(state.zh, 'exports.csvNullText').now === '（空）'
+    && document.querySelector<HTMLInputElement>('[data-dc-runtime-setting="exports.csvFormulaGuard"]')?.checked === true
+  document.querySelector<HTMLInputElement>('[data-dc-runtime-setting="exports.csvFormulaGuard"]')!.click()
+  await waitFor(() => settingCalls.some((call) => (call as Record<string, unknown>)['exports.csvFormulaGuard'] === false)
+    && document.querySelector<HTMLInputElement>('[data-dc-runtime-setting="exports.csvFormulaGuard"]')?.checked === false
+    && store.store.get().prefs?.runtime.settings.values['exports.csvFormulaGuard'] === false, 5_000, 'CSV guard saved off')
+  const nullInput = document.querySelector<HTMLInputElement>('[data-dc-runtime-setting="exports.csvNullText"]')!
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(nullInput, 'NULL')
+  nullInput.dispatchEvent(new Event('input', { bubbles: true }))
+  await wait(50)
+  nullInput.focus()
+  nullInput.dispatchEvent(new FocusEvent('focusout', { bubbles: true }))
+  await waitFor(() => settingCalls.some((call) => (call as Record<string, unknown>)['exports.csvNullText'] === 'NULL')
+    && store.store.get().prefs?.runtime.settings.values['exports.csvNullText'] === 'NULL', 5_000, 'CSV NULL text saved')
+  document.querySelector<HTMLButtonElement>('[data-dc-runtime-reset]')!.click()
+  await waitFor(() => store.store.get().prefs?.runtime.settings.values['exports.csvFormulaGuard'] === true
+    && store.store.get().prefs?.runtime.settings.values['exports.csvNullText'] === '', 5_000, 'runtime settings reset')
+  state.zh = readTable()
+  state.settingCalls = settingCalls
+  state.checks.zhReadable = state.checks.zhReadable && settingsInitially
+    && byKey(state.zh, 'exports.csvFormulaGuard').now === '开' && byKey(state.zh, 'exports.csvNullText').now === '（空）'
+    && document.querySelector<HTMLInputElement>('[data-dc-runtime-setting="exports.csvNullText"]')?.value === ''
 
   const select = document.querySelector<HTMLSelectElement>('[data-dc-ui-language]')!
   state.checks.languageSelectZh = select.value === 'zh'

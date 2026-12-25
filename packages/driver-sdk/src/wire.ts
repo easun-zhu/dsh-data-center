@@ -100,7 +100,7 @@ export interface DeclaredFeature {
 }
 export const declaredFeatureSchema: z.ZodType<DeclaredFeature> = z.object({
   available: z.boolean(), minServerVersion: z.string().optional(), limits: jsonValueSchema.optional(),
-})
+}).strict()
 
 export interface EffectiveCapabilities {
   readonly driverId: DriverId
@@ -181,11 +181,17 @@ const boolCellSchema = z.object({ kind: z.literal('bool'), value: z.boolean() })
 const numberCellSchema = z.object({ kind: z.literal('number'), value: z.number().finite() })
 const floatSpecialCellSchema = z.object({ kind: z.literal('float-special'), value: z.enum(['NaN', 'Infinity', '-Infinity']) })
 const int64CellSchema = z.object({ kind: z.literal('int64'), value: z.string().regex(/^-?\d+$/) })
-const decimalCellSchema = z.object({ kind: z.literal('decimal'), value: z.string().regex(/^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/), scale: z.number().int().nonnegative().optional() })
+const decimalCellSchema = z.object({ kind: z.literal('decimal'), value: z.string().regex(DECIMAL_TEXT_PATTERN), scale: z.number().int().nonnegative().optional() })
 const textCellSchema = z.object({ kind: z.literal('text'), value: z.string(), truncated: z.literal(true).optional() })
 const bytesCellSchema = z.object({
   kind: z.literal('bytes'), base64: z.string().regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/),
   length: z.number().int().nonnegative(), truncated: z.literal(true).optional(),
+}).superRefine((cell, context) => {
+  const padding = cell.base64.endsWith('==') ? 2 : cell.base64.endsWith('=') ? 1 : 0
+  const decodedLength = Math.floor(cell.base64.length * 3 / 4) - padding
+  if (decodedLength !== cell.length) {
+    context.addIssue({ code: 'custom', path: ['length'], message: `bytes.length ${cell.length} does not match the ${decodedLength} decoded bytes of base64` })
+  }
 })
 const temporalCellSchema = z.object({
   kind: z.literal('temporal'),
@@ -552,6 +558,13 @@ export interface SqlAuthoringProfile {
   readonly lineComments: readonly string[]
   /** `true` when a line comment needs whitespace (or end of line) after the marker, so `5--3` is `5 - (-3)` (MySQL). */
   readonly lineCommentRequiresWhitespace: boolean
+  /**
+   * Marker-level override for `lineCommentRequiresWhitespace`: when present, only these declared
+   * line-comment markers require whitespace/control after them. This is needed for products such as
+   * MySQL where `-- ` is whitespace-sensitive but `#` is not. When absent, the legacy boolean applies
+   * to every marker. These markers must be members of `lineComments`.
+   */
+  readonly lineCommentWhitespaceMarkers?: readonly string[]
   readonly blockComments: readonly BlockCommentSyntax[]
   /** Comment openers whose body the server executes (MySQL `/*!`); empty when none. The marker is stripped and the body enters the statement skeleton. */
   readonly executableComments: readonly string[]
@@ -590,7 +603,8 @@ export const sqlAuthoringProfileSchema: z.ZodType<SqlAuthoringProfile> = z.objec
   extraStringQuotes: z.array(z.string().min(1)), escapeStringPrefixes: z.array(z.string().min(1)),
   lineComments: z.array(z.string()),
   lineCommentRequiresWhitespace: z.boolean(),
-  blockComments: z.array(z.object({ start: z.string(), end: z.string(), nested: z.boolean() })),
+  lineCommentWhitespaceMarkers: z.array(z.string().min(1)).optional(),
+  blockComments: z.array(z.object({ start: z.string().min(1), end: z.string().min(1), nested: z.boolean() }).strict()),
   executableComments: z.array(z.string().min(1)),
   supportsDollarQuote: z.boolean(), batchTerminator: z.string(),
   supportsQQuote: z.boolean().optional(), anonymousBlock: z.boolean().optional(), routineObjectKeywords: z.array(z.string().min(1)).optional(),
@@ -602,16 +616,16 @@ export const sqlAuthoringProfileSchema: z.ZodType<SqlAuthoringProfile> = z.objec
   literals: z.object({
     booleanLiteral: z.enum(['keywords', 'integers']),
     bytesLiteral: z.union([
-      z.object({ kind: z.literal('hex-string') }),
-      z.object({ kind: z.literal('backslash-hex'), cast: z.string().optional() }),
-      z.object({ kind: z.literal('function'), name: z.string().min(1) }),
+      z.object({ kind: z.literal('hex-string') }).strict(),
+      z.object({ kind: z.literal('backslash-hex'), cast: z.string().optional() }).strict(),
+      z.object({ kind: z.literal('function'), name: z.string().min(1) }).strict(),
     ]),
     arrayLiteral: z.enum(['json-text', 'brace-list']),
     timestampLiteral: timestampLiteralSchema, timestamptzLiteral: timestampLiteralSchema,
     intervalLiteral: z.enum(['unit-text', 'iso-8601']),
-    jsonLiteral: z.union([z.literal('text'), z.object({ function: z.string().min(1) })]),
-  }),
-})
+    jsonLiteral: z.union([z.literal('text'), z.object({ function: z.string().min(1) }).strict()]),
+  }).strict(),
+}).strict()
 
 export type FieldKind = 'text' | 'integer' | 'boolean' | 'enum' | 'path' | 'url' | 'keyValue'
 /** Semantic hint for generic display (connection summaries, @mentions); never a authorisation or routing input. */
@@ -639,11 +653,11 @@ export const fieldSpecSchema: z.ZodType<FieldSpec> = z.object({
   key: z.string().regex(/^[a-z][a-zA-Z0-9]*$/), label: localizedTextSchema, kind: z.enum(['text', 'integer', 'boolean', 'enum', 'path', 'url', 'keyValue']),
   role: z.enum(['host', 'port', 'user', 'database', 'service', 'path', 'charset', 'timezone', 'sessionVariables']).optional(),
   required: z.boolean().optional(), sensitive: z.boolean().optional(), default: jsonValueSchema.optional(),
-  options: z.array(z.object({ value: z.string(), label: localizedTextSchema })).optional(),
+  options: z.array(z.object({ value: z.string(), label: localizedTextSchema }).strict()).optional(),
   min: z.number().optional(), max: z.number().optional(), pattern: z.string().optional(),
   placeholder: z.string().optional(), help: localizedTextSchema.optional(), section: localizedTextSchema.optional(),
-  visibleWhen: z.object({ field: z.string(), equals: jsonValueSchema }).optional(),
-}) as z.ZodType<FieldSpec>
+  visibleWhen: z.object({ field: z.string(), equals: jsonValueSchema }).strict().optional(),
+}).strict() as z.ZodType<FieldSpec>
 
 export interface NamespaceLevel {
   readonly key: string
@@ -656,10 +670,10 @@ export interface NamespaceLevel {
   readonly required?: boolean
 }
 export interface SecretSlotSpec { readonly key: string; readonly label: LocalizedText; readonly required: boolean; readonly multiline?: boolean }
-export const namespaceLevelSchema: z.ZodType<NamespaceLevel> = z.object({ key: z.string(), label: localizedTextSchema, required: z.boolean().optional() })
+export const namespaceLevelSchema: z.ZodType<NamespaceLevel> = z.object({ key: z.string(), label: localizedTextSchema, required: z.boolean().optional() }).strict()
 export const secretSlotSchema: z.ZodType<SecretSlotSpec> = z.object({
   key: z.string().regex(/^[a-z][a-zA-Z0-9]*$/), label: localizedTextSchema, required: z.boolean(), multiline: z.boolean().optional(),
-})
+}).strict()
 
 export interface ProductManifest {
   readonly id: ProductId
@@ -695,11 +709,11 @@ export const productManifestSchema = z.object({
   icon: iconSvgSchema.optional(),
   namespaces: z.array(namespaceLevelSchema), fields: z.array(fieldSpecSchema), secretSlots: z.array(secretSlotSchema),
   authoring: sqlAuthoringProfileSchema, features: z.record(z.string(), declaredFeatureSchema), defaultOptions: jsonObjectSchema.optional(),
-}) as unknown as z.ZodType<ProductManifest>
+}).strict() as unknown as z.ZodType<ProductManifest>
 export const driverManifestSchema = z.object({
   apiVersion: z.literal(3), id: z.string().min(1), version: z.string().min(1),
   label: localizedTextSchema, products: z.array(productManifestSchema),
-}) as unknown as z.ZodType<DriverManifest>
+}).strict() as unknown as z.ZodType<DriverManifest>
 
 /**
  * A product icon as a rounded badge in the product's brand colour carrying a short code: legible
@@ -741,13 +755,45 @@ export type IsolationLevel = 'read-uncommitted' | 'read-committed' | 'repeatable
 export const isolationLevelSchema = z.enum(['read-uncommitted', 'read-committed', 'repeatable-read', 'serializable', 'snapshot'])
 export interface TransactionBeginOptions { readonly isolation?: IsolationLevel; readonly readOnly?: boolean; readonly immediate?: boolean }
 /**
- * Server truth after every statement: `open` false means an implicit commit ended the transaction
- * (MySQL / Oracle DDL); `aborted` true means only ROLLBACK is accepted (PG in_failed_sql_transaction).
+ * Server truth after a transaction command or user statement. There is deliberately no pair of
+ * `open`/`aborted` booleans: when a transaction is gone, those booleans cannot say whether the
+ * server committed it, rolled it back, or lost the connection at an unknowable point.
  */
-export interface TransactionStatus { readonly open: boolean; readonly aborted: boolean; readonly isolation?: IsolationLevel }
-export const transactionStatusSchema = z.object({
-  open: z.boolean(), aborted: z.boolean(), isolation: isolationLevelSchema.optional(),
-})
+export type TransactionDisposition =
+  | 'committed'
+  | 'implicit-commit'
+  | 'rolled-back'
+  | 'error-rollback'
+  | 'unknown'
+export type TransactionStatus =
+  | { readonly state: 'none' }
+  | {
+      readonly state: 'open'
+      readonly aborted: boolean
+      readonly isolation?: IsolationLevel
+      readonly readOnly?: boolean
+    }
+  | {
+      readonly state: 'ended'
+      readonly disposition: TransactionDisposition
+      /** Required for `unknown`; explains why the driver cannot prove the outcome. */
+      readonly reason?: string
+    }
+export const transactionStatusSchema: z.ZodType<TransactionStatus> = z.discriminatedUnion('state', [
+  z.object({ state: z.literal('none') }).strict(),
+  z.object({
+    state: z.literal('open'), aborted: z.boolean(), isolation: isolationLevelSchema.optional(), readOnly: z.boolean().optional(),
+  }).strict(),
+  z.object({
+    state: z.literal('ended'),
+    disposition: z.enum(['committed', 'implicit-commit', 'rolled-back', 'error-rollback', 'unknown']),
+    reason: z.string().optional(),
+  }).strict().superRefine((value, context) => {
+    if (value.disposition === 'unknown' && (value.reason === undefined || value.reason.trim() === '')) {
+      context.addIssue({ code: 'custom', path: ['reason'], message: 'an unknown transaction outcome needs a reason' })
+    }
+  }),
+]) as z.ZodType<TransactionStatus>
 /** `limits` of `transaction.managed`. */
 export interface TransactionLimits {
   readonly isolations: readonly IsolationLevel[]
@@ -756,7 +802,7 @@ export interface TransactionLimits {
 }
 export const transactionLimitsSchema = z.object({
   isolations: z.array(isolationLevelSchema), savepoints: z.boolean(), readOnlyBegin: z.boolean(),
-})
+}).strict()
 
 export type ParamMode = 'in' | 'out' | 'inout'
 export const paramModeSchema = z.enum(['in', 'out', 'inout'])
@@ -820,6 +866,8 @@ export interface ExecuteRequest {
   readonly timeoutMs?: number
   /** Per-LOB byte limit; a longer value arrives truncated. Absent means no truncation. */
   readonly maxCellBytes?: number
+  /** Byte budget for this page. Drivers stop materialising rows before crossing it. */
+  readonly maxBytes?: number
   readonly signal: AbortSignal
 }
 
@@ -843,16 +891,19 @@ export const statementOutcomeSchema: z.ZodType<StatementOutcome> = z.object({
  * Features without an entry declare no limits.
  */
 export const FEATURE_LIMITS_SCHEMAS: Readonly<Record<string, z.ZodType<JsonValue>>> = Object.freeze({
-  'query.execute': z.object({ paramModes: z.array(paramModeSchema).optional() }) as unknown as z.ZodType<JsonValue>,
-  'query.cancel': z.object({ mode: z.enum(['protocol', 'destroy-session', 'interrupt']) }) as unknown as z.ZodType<JsonValue>,
-  'result.continue': z.object({ mode: z.enum(['cursor', 'offset']), nextResultSet: z.boolean().optional() }) as unknown as z.ZodType<JsonValue>,
+  'query.execute': z.object({ paramModes: z.array(paramModeSchema).optional() }).strict() as unknown as z.ZodType<JsonValue>,
+  'query.cancel': z.object({ mode: z.enum(['protocol', 'destroy-session', 'interrupt']) }).strict() as unknown as z.ZodType<JsonValue>,
+  'result.continue': z.object({ mode: z.enum(['cursor', 'offset']), nextResultSet: z.boolean().optional() }).strict() as unknown as z.ZodType<JsonValue>,
   'transaction.managed': transactionLimitsSchema as unknown as z.ZodType<JsonValue>,
-  'session.kill': z.object({ modes: z.array(z.enum(['cancel', 'terminate'])).min(1) }) as unknown as z.ZodType<JsonValue>,
-  'catalog.browse': z.object({ namespaces: z.boolean().optional() }) as unknown as z.ZodType<JsonValue>,
-  'catalog.routines': z.object({ kinds: z.array(routineKindSchema).optional() }) as unknown as z.ZodType<JsonValue>,
-  'data.edit': z.object({ batchInsert: z.boolean().optional(), rowidAliases: z.array(z.string()).optional() }) as unknown as z.ZodType<JsonValue>,
-  'planner.estimated': z.object({ params: z.boolean().optional() }) as unknown as z.ZodType<JsonValue>,
-  'planner.analyze': z.object({ params: z.boolean().optional() }) as unknown as z.ZodType<JsonValue>,
+  'session.kill': z.object({ modes: z.array(z.enum(['cancel', 'terminate'])).min(1) }).strict() as unknown as z.ZodType<JsonValue>,
+  'session.list': z.object({}).strict() as unknown as z.ZodType<JsonValue>,
+  'catalog.browse': z.object({ namespaces: z.boolean().optional() }).strict() as unknown as z.ZodType<JsonValue>,
+  'catalog.ddl': z.object({}).strict() as unknown as z.ZodType<JsonValue>,
+  'catalog.routines': z.object({ kinds: z.array(routineKindSchema).optional() }).strict() as unknown as z.ZodType<JsonValue>,
+  'catalog.search': z.object({}).strict() as unknown as z.ZodType<JsonValue>,
+  'data.edit': z.object({ batchInsert: z.boolean().optional(), rowidAliases: z.array(z.string().min(1)).optional() }).strict() as unknown as z.ZodType<JsonValue>,
+  'planner.estimated': z.object({ params: z.boolean().optional() }).strict() as unknown as z.ZodType<JsonValue>,
+  'planner.analyze': z.object({ params: z.boolean().optional() }).strict() as unknown as z.ZodType<JsonValue>,
 })
 
 /** Features every product of every DriverPack must declare available (the workbench cannot run without them). */
@@ -862,19 +913,23 @@ export interface ContinueRequest {
   readonly maxRows: number
   readonly fetchSize: number
   readonly maxCellBytes?: number
+  /** Byte budget for this page; every driver stops when the next row would cross it. */
+  readonly maxBytes?: number
+  /** Request-level continuation deadline. A driver may tighten an existing statement deadline, never extend it. */
+  readonly timeoutMs?: number
   readonly signal: AbortSignal
 }
 export interface RowsChunk {
   readonly rows: readonly (readonly CellValue[])[]
   readonly hasMore: boolean
-  readonly warnings?: readonly Diagnostic[]
+  readonly warnings: readonly Diagnostic[]
 }
-export const rowsChunkSchema: z.ZodType<RowsChunk> = z.object({ rows: z.array(z.array(cellValueSchema)), hasMore: z.boolean(), warnings: diagnosticsSchema.optional() })
+export const rowsChunkSchema: z.ZodType<RowsChunk> = z.object({ rows: z.array(z.array(cellValueSchema)), hasMore: z.boolean(), warnings: diagnosticsSchema })
 
 export interface ConnectionIssue { readonly path: string; readonly message: string; readonly code?: string }
 
 // The error vocabulary lives in a zod-free module so `./cells` (browser-safe) can raise DriverFaults.
-import { DRIVER_ERROR_KINDS } from './kinds.ts'
+import { DECIMAL_TEXT_PATTERN, DRIVER_ERROR_KINDS } from './kinds.ts'
 export { DRIVER_ERROR_KINDS, type DriverError, type DriverErrorKind, type DriverErrorDetails } from './kinds.ts'
 export const driverErrorSchema = z.object({
   kind: z.enum(DRIVER_ERROR_KINDS), driverCode: z.string().optional(), sqlState: z.string().optional(),

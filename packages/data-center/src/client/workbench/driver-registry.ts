@@ -12,8 +12,9 @@ import type { DriverCatalogView, DriverPackView } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
 import type { DatabaseApi } from '../generated-api.ts'
 import type { LocalizedText } from '@dsh-data-center/driver-sdk/wire'
+import { announceDriverCatalog } from '../driver-catalog-events.ts'
 
-export type DriverRegistryApi = Pick<DatabaseApi, 'listDrivers' | 'loadExternalDriver' | 'unloadExternalDriver'>
+export type DriverRegistryApi = Pick<DatabaseApi, 'listDrivers' | 'inspectExternalDriver' | 'loadExternalDriver' | 'unloadExternalDriver'>
 /** What the settings entry hands over: the full API client in production; a diagnostics-only object in tests that predate the registry. */
 export type SettingsApi = Partial<DriverRegistryApi>
 
@@ -24,7 +25,7 @@ export interface DriverRegistry {
   /** The pack id a load / unload is in flight for (loads use the typed path). */
   readonly busy: string | undefined
   readonly error: UiError | undefined
-  /** Imports a `node-pack` from an absolute directory; resolves false when the Host refused it. */
+  /** Inspects a `node-pack` read-only, then loads it with the returned one-time ticket; resolves false when refused. */
   load(path: string): Promise<boolean>
   /** Unregisters an externally loaded pack (its sessions are evicted first); resolves false on refusal. */
   unload(driverId: string): Promise<boolean>
@@ -45,8 +46,16 @@ export function driverPackLabel(pack: DriverPackView): string {
   return localised(pack.label, pack.id)
 }
 
+/** The two RPC steps are one user action: read-only inspect issues the short-lived ticket, then load consumes it. */
+export async function inspectAndLoadExternalDriver(
+  api: Pick<DatabaseApi, 'inspectExternalDriver' | 'loadExternalDriver'>, path: string,
+): Promise<DriverCatalogView> {
+  const candidate = await api.inspectExternalDriver({ path })
+  return await api.loadExternalDriver({ path: candidate.path, ticket: candidate.ticket })
+}
+
 export function useDriverRegistry(settingsApi: SettingsApi | undefined): DriverRegistry {
-  const api = settingsApi !== undefined && typeof settingsApi.listDrivers === 'function' && typeof settingsApi.loadExternalDriver === 'function' && typeof settingsApi.unloadExternalDriver === 'function'
+  const api = settingsApi !== undefined && typeof settingsApi.listDrivers === 'function' && typeof settingsApi.inspectExternalDriver === 'function' && typeof settingsApi.loadExternalDriver === 'function' && typeof settingsApi.unloadExternalDriver === 'function'
     ? settingsApi as DriverRegistryApi
     : undefined
   const [catalog, setCatalog] = useState<DriverCatalogView>()
@@ -63,11 +72,14 @@ export function useDriverRegistry(settingsApi: SettingsApi | undefined): DriverR
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
   }, [api, available])
-  const apply = (view: DriverCatalogView): void => { setCatalog(view); setError(undefined) }
+  const apply = (view: DriverCatalogView): void => { setCatalog(view); setError(undefined); announceDriverCatalog(view) }
   const load = useCallback(async (path: string): Promise<boolean> => {
     if (api === undefined) return false
     setBusy(path); setError(undefined)
-    try { apply(await api.loadExternalDriver({ path })); return true }
+    try {
+      apply(await inspectAndLoadExternalDriver(api, path))
+      return true
+    }
     catch (cause) { setError(toUiError(cause)); return false }
     finally { setBusy(undefined) }
   }, [api])

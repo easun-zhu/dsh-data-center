@@ -8,6 +8,7 @@ import { sameArray } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { connectionAddress, formatDuration, transactionErrorForTab } from './helpers.ts'
 import { statementsOf, terminalOf } from '../store/runStore.ts'
+import { ErrorCard } from './ErrorCard.tsx'
 
 function stateLabelOf(state: string): string {
   switch (state) {
@@ -52,7 +53,12 @@ export function StatusBar(): ReactNode {
       <span data-dc-status-connection="">{connection === undefined ? t('未选择连接') : `${connection.name} · ${connectionAddress(connection, drivers)}`}</span>
       {transaction !== undefined && <span data-dc-status-tx="">{t('事务：{count} 条语句', { count: transaction.statementCount })}{transaction.busy ? ' · busy' : ''}</span>}
       {transaction === undefined && manual && sqlTab !== undefined && <span className="dc-muted" data-dc-status-tx="manual">{t('手动提交')}</span>}
-      {txError?.error !== undefined && <span className="dc-error" data-dc-status-tx-error="" title={txError.error.message}>{t('事务错误：{message}', { message: txError.error.message })}</span>}
+      {txError?.error !== undefined && (
+        <span data-dc-status-tx-error="" style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+          <span className="dc-muted">{t('事务错误：')}</span>
+          <ErrorCard error={txError.error} compact />
+        </span>
+      )}
       {stateLabel !== undefined && <span data-dc-run-state={run?.state}>{stateLabel}</span>}
       {duration !== undefined && duration > 0 && <span className="dc-muted" data-dc-status-duration="">{t('耗时 {duration}', { duration: formatDuration(duration) })}</span>}
       {run !== undefined && <span className="dc-muted" data-dc-status-rows="">{expected > rows ? t('已取回 {rows} 行 / 首轮 {expected} 行', { rows, expected }) : t('已取回 {rows} 行', { rows })}</span>}

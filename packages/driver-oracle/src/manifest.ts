@@ -98,6 +98,12 @@ const sharedFields: readonly FieldSpec[] = [
     help: zh('Easy Connect 的 service name；连接串为 host:port/service。'),
   },
   {
+    // The namespace level `schema` must map to a connection field for the v3 manifest contract.
+    // Leaving it blank keeps the login user's default schema; a chosen value becomes CURRENT_SCHEMA.
+    key: 'schema', label: zh('模式'), kind: 'text', role: 'database', required: false, placeholder: '当前用户的默认模式',
+    help: zh('可选；运行时以 CURRENT_SCHEMA 切换，不改变连接用户。小写名会在服务端拒绝时按大写重试。'),
+  },
+  {
     key: 'tls', label: 'TLS', kind: 'enum', default: 'prefer',
     options: [
       { value: 'disabled', label: zh('禁用') },
@@ -127,7 +133,8 @@ const sharedFeatures: Readonly<Record<string, DeclaredFeature>> = {
   // `ALTER SYSTEM KILL SESSION … IMMEDIATE` only; statement-level `cancel()` has its own path.
   'session.kill': { available: true, limits: { modes: ['terminate'] } },
   // A heap table without a primary key locates its rows by the ROWID pseudo-column.
-  'data.edit': { available: true, limits: { rowidAliases: ['ROWID'] } },
+  // ROWID locates heap rows without a primary key; same-shape inserts become one multi-row VALUES.
+  'data.edit': { available: true, limits: { rowidAliases: ['ROWID'], batchInsert: true } },
 }
 
 /**

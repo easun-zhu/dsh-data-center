@@ -63,14 +63,18 @@ const dialect: DialectRuntime = {
 }
 class FixtureSession implements DriverSession {
   readonly dialect = dialect
+  readonly authoring = product.authoring
   readonly facets: DriverSessionFacets
   #open = false
+  #ended: 'committed' | 'rolled-back' | undefined
   constructor() {
     const transaction: TransactionFacet = {
-      begin: async () => { this.#open = true },
-      commit: async () => { this.#open = false; return { commandTag: 'COMMIT' } },
-      rollback: async () => { this.#open = false },
-      status: async (): Promise<TransactionStatus> => ({ open: this.#open, aborted: false }),
+      begin: async () => { this.#open = true; this.#ended = undefined },
+      commit: async () => { this.#open = false; this.#ended = 'committed'; return { commandTag: 'COMMIT' } },
+      rollback: async () => { this.#open = false; this.#ended = 'rolled-back' },
+      status: async (): Promise<TransactionStatus> => this.#open
+        ? { state: 'open', aborted: false }
+        : this.#ended === undefined ? { state: 'none' } : { state: 'ended', disposition: this.#ended },
     }
     this.facets = { transaction }
   }

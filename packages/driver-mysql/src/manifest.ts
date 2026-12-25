@@ -73,6 +73,8 @@ export const mysqlAuthoring: SqlAuthoringProfile = {
   lineComments: ['--', '#'],
   // `--` is a comment only when whitespace (or end of line) follows: `5--3` is `5 - (-3)`.
   lineCommentRequiresWhitespace: true,
+  // Only `--` has the whitespace rule; `#comment` is a comment without any space (MySQL).
+  lineCommentWhitespaceMarkers: ['--'],
   blockComments: [{ start: '/*', end: '*/', nested: false }],
   // `/*! … */` bodies are executed by the server (`/*!80000 … */` version comments included).
   executableComments: ['/*!'],
@@ -121,7 +123,7 @@ export function declaredFeatures(): Readonly<Record<string, DeclaredFeature>> {
     'session.list': { available: true },
     // `cancel` is `KILL QUERY <id>` (the statement stops, the session stays), `terminate` is `KILL <id>`.
     'session.kill': { available: true, limits: { modes: ['cancel', 'terminate'] } },
-    'data.edit': { available: true },
+    'data.edit': { available: true, limits: { batchInsert: true } },
   }
 }
 

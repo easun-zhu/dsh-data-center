@@ -6,7 +6,11 @@ import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { formatDuration } from './helpers.ts'
-import { ConfirmDialog, copyText, errorText, ui } from './ui.tsx'
+import { ConfirmDialog, copyText, ui } from './ui.tsx'
+import { ErrorCard } from './ErrorCard.tsx'
+import { errorKindLabel, type ErrorSource } from './error-facts.ts'
+
+function historyErrorOf(entry: HistoryRecord): ErrorSource | undefined { return entry.error }
 
 function timeOf(at: number): string {
   const date = new Date(at); const pad = (n: number): string => String(n).padStart(2, '0')
@@ -74,14 +78,17 @@ export function HistoryPanel({ onClose }: { readonly onClose?: () => void }): Re
         <button type="button" className="dc-btn dc-btn-danger" disabled={entries.length === 0} onClick={() => setConfirming(true)} data-dc-history-clear="">{t('清空历史')}</button>
       </div>
       {prefs !== undefined && !prefs.preferences.historyEnabled && <div className="dc-muted" style={{ padding: '4px 10px', flex: 'none' }} data-dc-history-disabled="">{t('执行历史已关闭（设置里可重新开启）；下面是关闭前留下的记录。')}</div>}
-      {error !== undefined && <div className="dc-error" style={{ padding: '4px 10px', flex: 'none' }} role="alert" data-dc-history-error="">{errorText(error)}</div>}
+      {error !== undefined && <ErrorCard error={error} testId="data-dc-history-error" />}
       <div style={ui.scroll}>
         {!loading && entries.length === 0 && <div className="dc-muted" style={{ padding: 10 }}>{t('还没有历史记录')}</div>}
         {entries.map((entry) => (
+          (() => {
+            const failure = historyErrorOf(entry)
+            return (
           <div key={entry.id} data-dc-history-row="" data-dc-history-state={entry.outcome} data-dc-history-key={entry.id} style={{ display: 'grid', gridTemplateColumns: 'auto auto auto 1fr auto', alignItems: 'center', gap: 8, padding: '3px 10px', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1)' }}>
             <span className="dc-muted dc-mono" style={{ whiteSpace: 'nowrap' }} title={new Date(entry.at).toISOString()}>{timeOf(entry.at)}</span>
             <span className="dc-muted" style={{ whiteSpace: 'nowrap' }}>{formatDuration(entry.durationMs)}</span>
-            <span className={outcomeClass(entry)} style={{ whiteSpace: 'nowrap' }} title={entry.errorKind}>{outcomeLabel(entry)}{entry.errorKind !== undefined ? ` · ${entry.errorKind}` : ''}</span>
+            <span className={outcomeClass(entry)} style={{ whiteSpace: 'nowrap' }} title={entry.error?.kind ?? entry.error?.code}>{outcomeLabel(entry)}{entry.error !== undefined ? ` · ${errorKindLabel(entry.error.kind ?? entry.error.code)}` : ''}</span>
             <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={`${entry.connectionName}\n${entry.sql}`}>
               <span className="dc-muted">{entry.connectionName} · </span><span className="dc-mono">{firstLineOf(entry.sql)}</span>{entry.truncated === true && <span className="dc-muted">{t('（SQL 已截断）')}</span>}
             </span>
@@ -91,7 +98,10 @@ export function HistoryPanel({ onClose }: { readonly onClose?: () => void }): Re
               <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => void copy(entry)} data-dc-history-copy="">{copied === entry.id ? t('已复制') : t('复制')}</button>
               <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={() => setDeleting(entry)} data-dc-history-delete="" title={t('只删除这一条历史记录（不影响其他记录与审计）')}>{t('删除')}</button>
             </span>
+            {failure !== undefined && <div style={{ gridColumn: '1 / -1', minWidth: 0 }}><ErrorCard error={failure} compact /></div>}
           </div>
+            )
+          })()
         ))}
         {entries.length > 0 && (
           <div style={{ padding: '6px 10px', display: 'flex', justifyContent: 'center' }}>
