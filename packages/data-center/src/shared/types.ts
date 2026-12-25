@@ -5,14 +5,14 @@
  */
 import type { ErrorCode } from './error-codes.ts'
 import type {
-  CellValue, ColumnMetadata, ConnectionId, DriverManifest, EditOperation, EffectiveCapabilities, JsonObject, JsonValue,
+  CellValue, ColumnMetadata, ConnectionId, Diagnostic, DriverManifest, EditOperation, EffectiveCapabilities, JsonObject, JsonValue,
   DriverErrorKind,
   ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, RoutineInfo, RoutineSource, RunId, ResultId,
   ServerSession, StatementCategory, TaskId, TransactionId, ArtifactId, ColumnMetadata as Column,
 } from '@dsh-data-center/driver-sdk/wire'
 
 export type {
-  ArtifactId, CellValue, ColumnMetadata, ConnectionId, DriverManifest, EditOperation, EffectiveCapabilities, JsonObject, JsonValue,
+  ArtifactId, CellValue, ColumnMetadata, ConnectionId, Diagnostic, DriverManifest, EditOperation, EffectiveCapabilities, JsonObject, JsonValue,
   ObjectDescription, ObjectInfo, ObjectKind, ObjectRef, PlanOutcome, ResultId, RoutineInfo, RoutineSource, RunId, ServerSession, StatementCategory,
   TaskId, TransactionId,
 }
@@ -237,12 +237,19 @@ export interface StatementSummary {
   readonly category: StatementCategory
   readonly risk: RiskLevel
   readonly status: StatementStatus
+  /** First result set (kept for single-result consumers); `resultIds` lists every set. */
   readonly resultId?: ResultId
+  /** Every result set of the statement in server order. */
+  readonly resultIds?: readonly ResultId[]
   readonly affectedRows?: number
   /** Rows actually changed where the product reports it separately from matched rows (MySQL). */
   readonly changedRows?: number
   /** Server command tag of the primary result (`SELECT 3`, `INSERT`, `CREATE TABLE`). */
   readonly commandTag?: string
+  /** OUT / INOUT parameters of a `CALL` or anonymous block, by the driver's names. */
+  readonly outParams?: Readonly<Record<string, CellValue>>
+  /** Server messages raised by the statement (notices, warnings), merged from every result set. */
+  readonly diagnostics?: readonly Diagnostic[]
   readonly rowCount?: number
   readonly durationMs?: number
   readonly error?: RunFailure
@@ -252,10 +259,13 @@ export interface RunEventBase { readonly seq: number; readonly runId: RunId; rea
 export interface RunQueuedEvent extends RunEventBase { readonly type: 'run/queued' }
 export interface RunStartedEvent extends RunEventBase { readonly type: 'run/started'; readonly generationId: string }
 export interface StatementStartedEvent extends RunEventBase { readonly type: 'statement/started'; readonly index: number }
-export interface ResultCreatedEvent extends RunEventBase { readonly type: 'result/created'; readonly index: number; readonly resultId: ResultId }
+export interface ResultCreatedEvent extends RunEventBase { readonly type: 'result/created'; readonly index: number; readonly resultId: ResultId; readonly resultIndex?: number }
 export interface StatementCompletedEvent extends RunEventBase {
   readonly type: 'statement/completed'; readonly index: number; readonly status: 'completed'; readonly affectedRows?: number; readonly changedRows?: number
   readonly commandTag?: string
+  readonly resultIds?: readonly ResultId[]
+  readonly outParams?: Readonly<Record<string, CellValue>>
+  readonly diagnostics?: readonly Diagnostic[]
   readonly rowCount: number; readonly hasMore: boolean; readonly truncated: readonly TruncatedReason[]
 }
 export interface StatementFailedEvent extends RunEventBase { readonly type: 'statement/failed'; readonly index: number; readonly error: RunFailure }
@@ -304,10 +314,14 @@ export interface ResultSetInfo {
   readonly resultId: ResultId
   readonly runId: RunId
   readonly statementIndex: number
+  /** Position of this set among the statement's results (0 for a single-result statement). */
+  readonly resultIndex: number
   readonly columns: readonly ColumnMetadata[]
   readonly scope: TargetScope
   readonly generationId: string
   readonly affectedRows?: number
+  /** Server command tag of the statement's primary result (`SELECT 3`, `INSERT 0 3`). */
+  readonly commandTag?: string
   readonly rowCount: number
   readonly byteCount: number
   readonly hasMore: boolean
@@ -323,6 +337,8 @@ export interface ResultPage {
   readonly result: ResultSetInfo
   readonly rows: readonly (readonly CellValue[])[]
   readonly offset: number
+  /** Server messages raised while fetching this page (notices, warnings). */
+  readonly diagnostics?: readonly Diagnostic[]
 }
 export interface ResultPageRequest { readonly resultId: ResultId; readonly offset: number; readonly limit: number }
 export interface ResultFetchRequest { readonly resultId: ResultId; readonly count?: number }

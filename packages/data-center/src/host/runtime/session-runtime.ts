@@ -421,6 +421,8 @@ export class SessionRuntime implements SessionRuntimePort {
     await this.use(lease, async (session) => { await session.continuation?.close() }, { timeoutMs })
   }
   hasContinuation(lease: Lease): boolean { return this.#state(lease).session.facets.continuation !== undefined }
+  /** True when the continuation facet can step to a further result set of the current statement. */
+  hasNext(lease: Lease): boolean { return this.#state(lease).session.facets.continuation?.next !== undefined }
   hasTransaction(lease: Lease): boolean { return this.#state(lease).session.facets.transaction !== undefined }
   dialectOf(lease: Lease): DialectRuntime { return this.#state(lease).session.dialect }
   valueCodecOf(lease: Lease) { return this.#state(lease).generation.runtime.valueCodec }

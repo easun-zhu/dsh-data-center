@@ -5,8 +5,9 @@
  * ResultStore (interactive) or streams every batch to a task-owned sink (export); the lease,
  * cancel, grace and terminal discipline are identical for both.
  */
-import { DRIVER_ERROR_KINDS, type CellValue, type DriverErrorKind, type StatementOutcome } from '@dsh-data-center/driver-sdk/wire'
-import type { DialectRuntime } from '@dsh-data-center/driver-sdk/runtime'
+import { DRIVER_ERROR_KINDS, type CellValue, type Diagnostic, type DriverErrorKind, type StatementOutcome } from '@dsh-data-center/driver-sdk/wire'
+import type { DialectRuntime, ResultSet } from '@dsh-data-center/driver-sdk/runtime'
+type RowsResultSet = Extract<ResultSet, { kind: 'rows' }>
 import type {
   CancelReason, LeaseDisposition, OwnerRef, QueryRunOptions, ResultId, RiskLevel, RunCancelResult, RunEvent,
   RunFailure, RunId, RunSnapshot, RunStart, RunState, RunStatusView, StatementCategory, StatementSummary,
@@ -22,6 +23,7 @@ import type { TerminalSink } from '../terminal-processor.ts'
 import type { FenceReason, Lease, ResolvedConnection } from './lease-table.ts'
 import type { SessionRuntime } from './session-runtime.ts'
 import type { ResultStore } from './result-store.ts'
+import { deriveMaxCellBytes } from './result-store.ts'
 import type { ResultSourceManager } from './result-sources.ts'
 import type { TransactionManager, TransactionPermit } from './transactions.ts'
 import type { WorkHandle, WorkScheduler } from './work-scheduler.ts'
@@ -72,9 +74,12 @@ interface MutableStatement {
   risk: RiskLevel
   status: StatementSummary['status']
   resultId?: ResultId
+  resultIds?: ResultId[]
   affectedRows?: number
   changedRows?: number
   commandTag?: string
+  outParams?: Readonly<Record<string, CellValue>>
+  diagnostics?: Diagnostic[]
   rowCount?: number
   durationMs?: number
   error?: RunFailure
@@ -147,6 +152,13 @@ function cancellationFailure(reason: CancelReason): { readonly state: 'failed' |
 function cursorOpen(outcome: StatementOutcome): boolean {
   const primary = outcome.results[0]
   return primary?.kind === 'rows' && primary.hasMore
+}
+
+/** Server messages of every result set of an outcome, in order. */
+function collectDiagnostics(outcome: StatementOutcome): Diagnostic[] {
+  const diagnostics: Diagnostic[] = []
+  for (const set of outcome.results) diagnostics.push(...set.warnings)
+  return diagnostics
 }
 
 function isFatalDriverFailure(failure: RunFailure | undefined): boolean {
@@ -347,7 +359,12 @@ export class ExecutionSupervisor {
             this.#sessionRuntime.execute(lease, {
               sql: planned.sql, ...(planned.params === undefined ? {} : { params: planned.params }),
               maxRows: streaming ? STREAM_FETCH : Math.min(run.plan.options.maxRows, run.plan.options.fetchSize), fetchSize: streaming ? STREAM_FETCH : run.plan.options.fetchSize, offset: 0,
-              continuable, signal: run.abort.signal,
+              continuable,
+              // The driver bounds the statement itself (server-side timeout) and cuts any single value
+              // at an eighth of the result budget; core still races its own deadline.
+              timeoutMs: run.plan.options.statementTimeoutMs,
+              ...(deriveMaxCellBytes(run.plan.options.maxBytes) === undefined ? {} : { maxCellBytes: deriveMaxCellBytes(run.plan.options.maxBytes) }),
+              signal: run.abort.signal,
             }),
             run.forceCancel.then(() => { throw new CancellationSignal() }),
           ])
@@ -360,49 +377,85 @@ export class ExecutionSupervisor {
           throw new CancellationSignal()
         }
         // One statement yields at least one result: a read's rows, a DML/DDL status, or several of
-        // either (`CALL`). The primary result drives the result buffer; a status result anywhere
-        // supplies the affected-row count.
+        // either (`CALL`, anonymous blocks). Every rows result becomes a result set of its own
+        // (same statement, increasing resultIndex); a status result anywhere supplies the affected-row
+        // count; OUT parameters and server messages go into the statement summary.
         const primary = outcome.results[0]!
         const status = outcome.results.find((set): set is Extract<typeof set, { kind: 'status' }> => set.kind === 'status')
-        const rowsResult = primary.kind === 'rows' ? primary : undefined
+        const rowsResults = outcome.results.filter((set): set is Extract<typeof set, { kind: 'rows' }> => set.kind === 'rows')
+        const rowsResult = rowsResults[0]
         const affectedRows = status?.affectedRows
         const commandTag = primary.commandTag
-        if (outcome.results.length > 1) {
-          this.#logger.warn?.(`db.result.multi-result: statement ${String(index)} returned ${String(outcome.results.length)} result sets; the extra sets are not consumed yet`)
-        }
+        const diagnostics = collectDiagnostics(outcome)
         summary.status = 'completed'
         summary.durationMs = this.#now() - started
         if (affectedRows !== undefined) summary.affectedRows = affectedRows
         if (status?.changedRows !== undefined) summary.changedRows = status.changedRows
         summary.commandTag = commandTag
+        if (outcome.outParams !== undefined) summary.outParams = outcome.outParams
+        if (diagnostics.length > 0) summary.diagnostics = diagnostics
         summary.rowCount = rowsResult?.rows.length ?? 0
+        summary.resultIds = []
+        const recordCreated = (resultId: ResultId, resultIndex: number): void => {
+          if (summary.resultIds === undefined) summary.resultIds = []
+          summary.resultIds.push(resultId)
+          if (resultIndex === 0) summary.resultId = resultId
+          run.resultIds.push(resultId)
+          this.#emit(run, { type: 'result/created', index, resultId, resultIndex })
+        }
         if (rowsResult !== undefined && streaming && isLast) {
-          summary.rowCount = await this.#stream(run, lease, rowsResult)
+          // An export streams the primary result set; later sets of a multi-result statement are
+          // not part of the file and are reported.
+          summary.rowCount = await this.#stream(run, lease, rowsResult, diagnostics)
+          if (rowsResults.length > 1) {
+            this.#logger.warn?.(`db.export.multi-result: statement ${String(index)} returned ${String(rowsResults.length)} result sets; only the first was exported`)
+          }
           // Cancellation may have been requested while batches were streaming; never report it as a completion.
           if (run.cancelReason !== undefined) throw new CancellationSignal()
         } else if (rowsResult !== undefined) {
-          const result = this.#store.create({
-            runId: run.id, owner: run.plan.owner, statementIndex: index, columns: rowsResult.columns, scope: run.target, generationId: run.generationId,
-            ...(affectedRows === undefined ? {} : { affectedRows }),
-            maxRows: run.plan.options.maxRows, maxBytes: run.plan.options.maxBytes, ttlMs: this.#config().results.ttlMs,
-            totalLimitBytes: Math.max(32 * MB, run.plan.options.maxBytes * 4), now: this.#now(),
+          const created: { resultId: ResultId; hasMore: boolean }[] = []
+          rowsResults.forEach((set, resultIndex) => {
+            const result = this.#store.create({
+              runId: run.id, owner: run.plan.owner, statementIndex: index, resultIndex, columns: set.columns, scope: run.target, generationId: run.generationId,
+              ...(affectedRows === undefined ? {} : { affectedRows }), commandTag,
+              maxRows: run.plan.options.maxRows, maxBytes: run.plan.options.maxBytes, ttlMs: this.#config().results.ttlMs,
+              totalLimitBytes: Math.max(32 * MB, run.plan.options.maxBytes * 4), now: this.#now(),
+            })
+            const resultId = result.resultId
+            recordCreated(resultId, resultIndex)
+            const appended = this.#store.append(resultId, set.rows)
+            // The store's verdict ends a set: a row that did not fit is a cut, whatever the driver says.
+            created.push({ resultId, hasMore: set.hasMore && appended.truncated.length === 0 })
           })
-          const resultId = result.resultId
-          summary.resultId = resultId
-          run.resultIds.push(resultId)
-          this.#emit(run, { type: 'result/created', index, resultId })
-          this.#store.append(resultId, rowsResult.rows)
-          let hasMore = rowsResult.hasMore
+          const pending = created.filter((entry) => entry.hasMore)
+          let hasMore = pending.length > 0
           let handedOff = false
           // `hasMore` is the only continuation switch; the facet check guards a driver that set it without a cursor.
-          const continuation = rowsResult.hasMore && this.#sessionRuntime.hasContinuation(lease)
+          const continuation = hasMore && this.#sessionRuntime.hasContinuation(lease)
           if (hasMore) {
             const feature = run.plan.definition.manifest.features[FEATURE_SLICES.result.continue]
             const limitMode = feature?.limits !== null && typeof feature?.limits === 'object' ? (feature.limits as { mode?: unknown }).mode : undefined
+            const nextResultSet = feature?.limits !== null && typeof feature?.limits === 'object' ? (feature.limits as { nextResultSet?: unknown }).nextResultSet === true : false
             const mode = limitMode === 'offset' ? 'offset' : 'cursor'
-            if (continuable && continuation && feature?.available === true && this.#store.hasRowRoom(resultId)) {
+            // The cursor sits on the first set that still has rows; later pending sets ride on it through `next()`,
+            // and a set the driver reveals only after the queue drains is created on the same statement.
+            const active = pending[0]!
+            let spawned = created.length
+            const spawn = (set: RowsResultSet): ResultId => {
+              const result = this.#store.create({
+                runId: run.id, owner: run.plan.owner, statementIndex: index, resultIndex: spawned++, columns: set.columns, scope: run.target, generationId: run.generationId,
+                commandTag: set.commandTag,
+                maxRows: run.plan.options.maxRows, maxBytes: run.plan.options.maxBytes, ttlMs: this.#config().results.ttlMs,
+                totalLimitBytes: Math.max(32 * MB, run.plan.options.maxBytes * 4), now: this.#now(),
+              })
+              this.#store.append(result.resultId, [])
+              recordCreated(result.resultId, result.resultIndex)
+              return result.resultId
+            }
+            if (continuable && continuation && feature?.available === true && this.#store.hasRowRoom(active.resultId)) {
               try {
-                this.#sources.attach(resultId, lease, mode)
+                this.#sources.attach(active.resultId, lease, mode, pending.slice(1).map((entry) => entry.resultId),
+                  this.#sessionRuntime.hasNext(lease) && nextResultSet ? spawn : undefined)
                 run.lease = undefined
                 run.handedOff = true
                 handedOff = true
@@ -411,8 +464,11 @@ export class ExecutionSupervisor {
                 throw error
               }
             } else {
-              const reason: TruncatedReason = !this.#store.hasRowRoom(resultId) ? (this.#store.limitReason(resultId) ?? 'row-limit') : 'statement-limit'
-              this.#store.addTruncated(resultId, reason)
+              for (const entry of pending) {
+                const reason: TruncatedReason = !this.#store.hasRowRoom(entry.resultId) ? (this.#store.limitReason(entry.resultId) ?? 'row-limit') : 'statement-limit'
+                this.#store.addTruncated(entry.resultId, reason)
+                this.#store.setSource(entry.resultId, { hasMore: false, sourceClosed: true, sourceState: 'closed', activeFetch: false })
+              }
               hasMore = false
             }
           }
@@ -420,18 +476,26 @@ export class ExecutionSupervisor {
             if (continuation) {
               try { await this.#sessionRuntime.closeContinuation(lease) } catch (error) { this.#logger.warn?.(`db.result.cursor-close-failed: ${errorMessage(error)}`) }
             }
-            this.#store.setSource(resultId, { hasMore: false, sourceClosed: true, sourceState: 'closed', activeFetch: false })
+            for (const entry of created) this.#store.setSource(entry.resultId, { hasMore: false, sourceClosed: true, sourceState: 'closed', activeFetch: false })
+          } else {
+            // Sets that arrived complete are closed at once; only the pending ones stay open.
+            for (const entry of created.filter((candidate) => !candidate.hasMore)) {
+              this.#store.setSource(entry.resultId, { hasMore: false, sourceClosed: true, sourceState: 'closed', activeFetch: false })
+            }
           }
-          const completedInfo = this.#store.info(resultId)
-          const truncated = [...completedInfo.truncated]
+          const truncated = created.flatMap((entry) => this.#store.info(entry.resultId).truncated)
+          const anyHasMore = created.some((entry) => this.#store.info(entry.resultId).hasMore)
           this.#emit(run, {
-            type: 'statement/completed', index, status: 'completed', rowCount: rowsResult.rows.length, hasMore: this.#store.info(resultId).hasMore,
-            commandTag, ...(affectedRows === undefined ? {} : { affectedRows }), ...(status?.changedRows === undefined ? {} : { changedRows: status.changedRows }), truncated,
+            type: 'statement/completed', index, status: 'completed', rowCount: summary.rowCount, hasMore: anyHasMore,
+            commandTag, ...(affectedRows === undefined ? {} : { affectedRows }), ...(status?.changedRows === undefined ? {} : { changedRows: status.changedRows }),
+            resultIds: created.map((entry) => entry.resultId), ...(outcome.outParams === undefined ? {} : { outParams: outcome.outParams }),
+            ...(diagnostics.length === 0 ? {} : { diagnostics }), truncated: [...new Set(truncated)],
           })
         } else {
           this.#emit(run, {
             type: 'statement/completed', index, status: 'completed', rowCount: summary.rowCount, hasMore: false, truncated: [],
             commandTag, ...(affectedRows === undefined ? {} : { affectedRows }), ...(status?.changedRows === undefined ? {} : { changedRows: status.changedRows }),
+            resultIds: [], ...(outcome.outParams === undefined ? {} : { outParams: outcome.outParams }), ...(diagnostics.length === 0 ? {} : { diagnostics }),
           })
         }
         if (run.plan.transactionId !== undefined) this.#transactions.noteStatement(run.plan.transactionId, 1)
@@ -495,7 +559,7 @@ export class ExecutionSupervisor {
   }
 
   /** Stream every remaining batch to the sink; the cursor is always closed here, never handed off. Returns the total row count. */
-  async #stream(run: RunRecord, lease: Lease, first: { readonly rows: readonly (readonly CellValue[])[]; readonly hasMore: boolean; readonly columns: readonly { readonly name: string }[] }): Promise<number> {
+  async #stream(run: RunRecord, lease: Lease, first: { readonly rows: readonly (readonly CellValue[])[]; readonly hasMore: boolean; readonly columns: readonly { readonly name: string }[] }, diagnostics: Diagnostic[] = []): Promise<number> {
     const sink = run.plan.sink
     if (sink?.kind !== 'stream') throw new DomainError('database/internal', 'Streaming run without a sink.')
     sink.bind?.({ dialect: this.#sessionRuntime.dialectOf(lease) })
@@ -503,6 +567,7 @@ export class ExecutionSupervisor {
     let more = await sink.write(first.rows, first.columns)
     let hasMore = first.hasMore
     const hasContinuation = this.#sessionRuntime.hasContinuation(lease)
+    const maxCellBytes = deriveMaxCellBytes(run.plan.options.maxBytes)
     try {
       while (more && hasMore && run.cancelReason === undefined) {
         if (!hasContinuation) throw new DomainError('database/unsupported', 'The driver did not provide a continuation source for streaming.', { featureId: FEATURE_SLICES.result.continue, reason: 'unsupported' })
@@ -510,10 +575,11 @@ export class ExecutionSupervisor {
           this.#sessionRuntime.use(lease, (session) => {
             const continuation = session.continuation
             if (continuation === undefined) throw new DomainError('database/unsupported', 'The driver did not provide a continuation source for streaming.', { featureId: FEATURE_SLICES.result.continue, reason: 'unsupported' })
-            return continuation.fetch({ maxRows: STREAM_FETCH, fetchSize: STREAM_FETCH, signal: run.abort.signal })
+            return continuation.fetch({ maxRows: STREAM_FETCH, fetchSize: STREAM_FETCH, ...(maxCellBytes === undefined ? {} : { maxCellBytes }), signal: run.abort.signal })
           }),
           run.forceCancel.then(() => { throw new CancellationSignal() }),
         ])
+        if (chunk.warnings !== undefined) diagnostics.push(...chunk.warnings)
         if (chunk.rows.length > 0) { total += chunk.rows.length; more = await sink.write(chunk.rows, first.columns) }
         hasMore = chunk.hasMore && chunk.rows.length > 0
       }

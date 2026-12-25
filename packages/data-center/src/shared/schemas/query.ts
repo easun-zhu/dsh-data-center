@@ -1,5 +1,6 @@
 /** Query slice schemas: statement runs, run events, snapshots and cancellation. */
 import { z } from 'zod'
+import { cellValueSchema, diagnosticsSchema } from '@dsh-data-center/driver-sdk/wire'
 import type * as T from '../types.ts'
 import { actorSchema, failureSchema, targetRequestSchema, targetScopeSchema, truncatedReason } from './base.ts'
 
@@ -10,8 +11,9 @@ export const queryRunRequestSchema = z.object({
 }) as unknown as z.ZodType<T.QueryRunRequest>
 const statementSummarySchema = z.object({
   index: z.number().int(), sql: z.string(), category: z.string(), risk: z.string(),
-  status: z.enum(['pending', 'running', 'completed', 'failed', 'skipped']), resultId: z.string().optional(),
+  status: z.enum(['pending', 'running', 'completed', 'failed', 'skipped']), resultId: z.string().optional(), resultIds: z.array(z.string()).optional(),
   affectedRows: z.number().optional(), changedRows: z.number().optional(), commandTag: z.string().optional(),
+  outParams: z.record(z.string(), cellValueSchema).optional(), diagnostics: diagnosticsSchema.optional(),
   rowCount: z.number().optional(), durationMs: z.number().optional(), error: failureSchema.optional(),
 }) as unknown as z.ZodType<T.StatementSummary>
 const eventBase = { seq: z.number().int().positive(), runId: z.string(), at: z.number(), traceId: z.string() }
@@ -19,8 +21,12 @@ export const runEventSchema = z.union([
   z.object({ ...eventBase, type: z.literal('run/queued') }),
   z.object({ ...eventBase, type: z.literal('run/started'), generationId: z.string() }),
   z.object({ ...eventBase, type: z.literal('statement/started'), index: z.number().int() }),
-  z.object({ ...eventBase, type: z.literal('result/created'), index: z.number().int(), resultId: z.string() }),
-  z.object({ ...eventBase, type: z.literal('statement/completed'), index: z.number().int(), status: z.literal('completed'), affectedRows: z.number().optional(), changedRows: z.number().optional(), commandTag: z.string().optional(), rowCount: z.number(), hasMore: z.boolean(), truncated: z.array(truncatedReason) }),
+  z.object({ ...eventBase, type: z.literal('result/created'), index: z.number().int(), resultId: z.string(), resultIndex: z.number().int().nonnegative().optional() }),
+  z.object({
+    ...eventBase, type: z.literal('statement/completed'), index: z.number().int(), status: z.literal('completed'), affectedRows: z.number().optional(), changedRows: z.number().optional(),
+    commandTag: z.string().optional(), resultIds: z.array(z.string()).optional(), outParams: z.record(z.string(), cellValueSchema).optional(), diagnostics: diagnosticsSchema.optional(),
+    rowCount: z.number(), hasMore: z.boolean(), truncated: z.array(truncatedReason),
+  }),
   z.object({ ...eventBase, type: z.literal('statement/failed'), index: z.number().int(), error: failureSchema }),
   z.object({ ...eventBase, type: z.literal('run/stopping'), reason: z.enum(['user', 'timeout', 'target-invalidated', 'shutdown', 'client-disconnected']) }),
   z.object({ ...eventBase, type: z.literal('run/terminal'), state: z.enum(['completed', 'failed', 'cancelled']), leaseDisposition: z.enum(['released', 'rolled-back', 'destroyed', 'held-for-result-feed']), resultIds: z.array(z.string()), error: failureSchema.optional(), statements: z.array(statementSummarySchema) }),

@@ -47,7 +47,7 @@ const columns: ColumnMetadata[] = Array.from({ length: COLUMNS }, (_unused, inde
   ({ name: `c${index}`, ordinal: index, nativeType: 'TEXT', logicalType: 'text', nullable: true, editable: false, generated: false, identity: false }))
 const rows: (readonly CellValue[])[] = Array.from({ length: ROWS }, (_unused, row) => columns.map((_column, column) => ({ kind: 'text', value: `r${row}c${column}` })))
 const result: ResultSetInfo = {
-  resultId: 'r1' as ResultSetInfo['resultId'], runId: 'run-1' as ResultSetInfo['runId'], statementIndex: 0, columns,
+  resultId: 'r1' as ResultSetInfo['resultId'], runId: 'run-1' as ResultSetInfo['runId'], statementIndex: 0, resultIndex: 0, columns,
   scope: { connectionId: 'c1', connectionRevision: 1, driverId: 'fake', productId: 'fake', driverVersion: '0', namespace: [], access: 'read-write' }, generationId: 'g1',
   rowCount: ROWS, byteCount: 0, hasMore: false, sourceClosed: true, sourceState: 'closed', truncated: [], createdAt: 0, expiresAt: 0, activeFetch: false,
 }

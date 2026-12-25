@@ -16,10 +16,12 @@ interface InternalResult {
   readonly runId: RunId
   readonly owner: OwnerRef
   readonly statementIndex: number
+  readonly resultIndex: number
   readonly columns: readonly ColumnMetadata[]
   readonly scope: TargetScope
   readonly generationId: string
   readonly affectedRows?: number
+  readonly commandTag?: string
   readonly createdAt: number
   readonly expiresAt: number
   readonly maxRows: number
@@ -39,10 +41,13 @@ export interface CreateResultInput {
   readonly runId: RunId
   readonly owner: OwnerRef
   readonly statementIndex: number
+  /** Position among the statement's results; defaults to 0. */
+  readonly resultIndex?: number
   readonly columns: readonly ColumnMetadata[]
   readonly scope: TargetScope
   readonly generationId: string
   readonly affectedRows?: number
+  readonly commandTag?: string
   readonly maxRows: number
   readonly maxBytes: number
   readonly ttlMs: number
@@ -56,6 +61,18 @@ export interface AppendOutcome {
 }
 
 const MB = 1024 * 1024
+const MIN_CELL_BYTES = 64 * 1024
+const MAX_CELL_BYTES = 16 * MB
+
+/**
+ * The per-LOB byte limit a run hands to the driver: one value may take at most an eighth of the
+ * result budget, never below 64 KiB (a row of ordinary text must not be cut) and never above 16 MiB
+ * (one column never fills the whole result). `0` means no budget was set and no limit applies.
+ */
+export function deriveMaxCellBytes(maxBytes: number): number | undefined {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0 || maxBytes >= Number.MAX_SAFE_INTEGER) return undefined
+  return Math.min(MAX_CELL_BYTES, Math.max(MIN_CELL_BYTES, Math.floor(maxBytes / 8)))
+}
 
 export class ResultStore {
   readonly #results = new Map<ResultId, InternalResult>()
@@ -72,8 +89,9 @@ export class ResultStore {
     const createdAt = input.now ?? this.#environment.clock.now()
     const id = this.#environment.ids.next('res') as ResultId
     const result: InternalResult = {
-      id, runId: input.runId, owner: input.owner, statementIndex: input.statementIndex, columns: input.columns, scope: input.scope,
+      id, runId: input.runId, owner: input.owner, statementIndex: input.statementIndex, resultIndex: input.resultIndex ?? 0, columns: input.columns, scope: input.scope,
       generationId: input.generationId, ...(input.affectedRows === undefined ? {} : { affectedRows: input.affectedRows }),
+      ...(input.commandTag === undefined ? {} : { commandTag: input.commandTag }),
       createdAt, expiresAt: createdAt + input.ttlMs, maxRows: input.maxRows, maxBytes: input.maxBytes,
       totalLimitBytes: input.totalLimitBytes, rows: [], byteCount: 0, hasMore: false, sourceClosed: true,
       sourceState: 'detached', truncated: [], activeFetch: false,
@@ -98,8 +116,9 @@ export class ResultStore {
 
   #info(result: InternalResult): ResultSetInfo {
     return {
-      resultId: result.id, runId: result.runId, statementIndex: result.statementIndex, columns: result.columns,
+      resultId: result.id, runId: result.runId, statementIndex: result.statementIndex, resultIndex: result.resultIndex, columns: result.columns,
       scope: result.scope, generationId: result.generationId, ...(result.affectedRows === undefined ? {} : { affectedRows: result.affectedRows }),
+      ...(result.commandTag === undefined ? {} : { commandTag: result.commandTag }),
       rowCount: result.rows.length, byteCount: result.byteCount, hasMore: result.hasMore, sourceClosed: result.sourceClosed,
       sourceState: result.sourceState, truncated: [...result.truncated], createdAt: result.createdAt, expiresAt: result.expiresAt,
       ...(result.continuationMode === undefined ? {} : { continuationMode: result.continuationMode }), activeFetch: result.activeFetch,

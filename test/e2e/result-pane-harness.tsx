@@ -69,7 +69,7 @@ const runs = createRunStore({
 })
 const column: ColumnMetadata = { name: 'n', ordinal: 0, nativeType: 'INT', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false }
 const info: ResultSetInfo = {
-  resultId: 'res-1' as ResultSetInfo['resultId'], runId: RUN as ResultSetInfo['runId'], statementIndex: 0, columns: [column],
+  resultId: 'res-1' as ResultSetInfo['resultId'], runId: RUN as ResultSetInfo['runId'], statementIndex: 0, resultIndex: 0, columns: [column],
   scope: { connectionId: 'c1', connectionRevision: 1, driverId: 'fake', productId: 'fake', driverVersion: '0', namespace: [], access: 'read-write' }, generationId: 'g1',
   rowCount: 2, byteCount: 0, hasMore: false, sourceClosed: true, sourceState: 'closed', truncated: [], createdAt: 0, expiresAt: 0, activeFetch: false,
 }

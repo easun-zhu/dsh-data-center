@@ -7,7 +7,7 @@ import { buildSimpleEdit } from '@dsh-data-center/driver-sdk/runtime'
 import type {
   CatalogFacet, ConnectionDraft, ConnectRequest, ContinueRequest, DialectRuntime, DriverContribution, DriverError,
   DriverManifest, DriverSession, DriverSessionFacets, EditBuildRequest, EditPlan, ExecuteRequest, PlanOutcome, ProbeResult, ProductRuntime,
-  RowsChunk, ServerSession, SessionAdminFacet, StatementOutcome, TransactionFacet, ValueCodec,
+  RowsChunk, ResultSet, ServerSession, SessionAdminFacet, StatementOutcome, TransactionFacet, ValueCodec,
 } from '@dsh-data-center/driver-sdk/runtime'
 import type { CellValue, ColumnMetadata, IndexInfo, ObjectDescription, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
 
@@ -44,6 +44,12 @@ export interface FakeBehavior {
   readonly plan?: PlanOutcome
   /** UPDATE/DELETE report zero affected rows: the located row no longer matches (optimistic conflict). */
   readonly editAffectsZero?: boolean
+  /** `CALL MULTI` yields two rows results (the second continuable through `next()`) plus OUT parameters and a notice. */
+  readonly multiResult?: boolean
+  /** Every chunk the continuation returns carries a warning. */
+  readonly chunkWarnings?: boolean
+  /** `fetch()` fails on the `failOnFetchCall`-th call. */
+  readonly failOnFetchCall?: number
 }
 
 const AUTHORING = {
@@ -83,7 +89,7 @@ export function createFakeDriver(productId = 'fake', behavior: FakeBehavior = {}
       secretSlots: [{ key: 'password', label: 'Password', required: false }], authoring: AUTHORING,
       features: {
         'query.execute': { available: true }, 'query.cancel': { available: true, limits: { mode: 'protocol' } },
-        'result.continue': { available: true, limits: { mode: 'cursor' } },
+        'result.continue': { available: true, limits: { mode: 'cursor', nextResultSet: true } },
         'transaction.managed': { available: true, limits: { isolations: ['read-committed'], savepoints: false, readOnlyBegin: false } },
         'catalog.browse': { available: true }, 'catalog.ddl': { available: true }, 'catalog.search': { available: true },
         'planner.estimated': { available: true }, 'planner.analyze': { available: true }, 'data.edit': { available: true },
@@ -175,6 +181,9 @@ export class FakeSession implements DriverSession {
   inTransaction = false
   aborted = false
   #cursor: { readonly total: number; columns: readonly ColumnMetadata[]; offset: number } | undefined
+  #chain: ResultSet[] = []
+  fetchCalls = 0
+  nextCalls = 0
   #cancelRejectors: ((error?: unknown) => void)[] = []
   readonly continuation
   readonly transaction: TransactionFacet
@@ -216,6 +225,8 @@ export class FakeSession implements DriverSession {
     }
     this.continuation = {
       fetch: async (req: ContinueRequest): Promise<RowsChunk> => {
+        this.fetchCalls += 1
+        if (this.behavior.failOnFetchCall === this.fetchCalls) throw Object.assign(new Error('fake fetch failed'), { code: '08006' })
         const cursor = this.#cursor
         if (cursor === undefined) throw Object.assign(new Error('The cursor is closed.'), { code: 'DC_CURSOR_CLOSED' })
         if (this.behavior.invalidChunk === true) return { rows: null, hasMore: true } as unknown as RowsChunk
@@ -224,11 +235,20 @@ export class FakeSession implements DriverSession {
         const rows = Array.from({ length: end - cursor.offset }, (_, index) => [this.value(cursor.offset + index)])
         cursor.offset = end
         if (end >= cursor.total) this.#cursor = undefined
-        return { rows, hasMore: end < cursor.total }
+        return { rows, hasMore: end < cursor.total, ...(this.behavior.chunkWarnings === true ? { warnings: [{ level: 'warning' as const, message: 'fake chunk warning' }] } : {}) }
+      },
+      // Later sets of a multi-result statement that `execute` did not reveal come out here.
+      next: async () => {
+        this.nextCalls += 1
+        const set = this.#chain.shift()
+        if (set === undefined) return undefined
+        if (set.kind === 'rows' && set.hasMore) this.#cursor = { total: 3, columns: set.columns, offset: set.rows.length }
+        return set
       },
       close: async () => {
         if (this.behavior.cursorCloseHangs === true) return await new Promise<void>(() => undefined)
         this.#cursor = undefined
+          this.#chain = []
       },
     }
     this.planner = {
@@ -259,7 +279,7 @@ export class FakeSession implements DriverSession {
     if (this.behavior.probeHangs === true) return await new Promise<ProbeResult>(() => undefined)
     const features = {
       'query.execute': { state: 'supported' as const }, 'query.cancel': { state: 'supported' as const, limits: { mode: 'protocol' } },
-      'result.continue': { state: 'supported' as const, limits: { mode: 'cursor' } },
+      'result.continue': { state: 'supported' as const, limits: { mode: 'cursor', nextResultSet: true } },
       'transaction.managed': { state: 'supported' as const, limits: { isolations: ['read-committed'], savepoints: false, readOnlyBegin: false } },
       'catalog.browse': { state: 'supported' as const }, 'catalog.ddl': { state: 'supported' as const }, 'catalog.search': { state: 'supported' as const },
       'planner.estimated': { state: 'supported' as const }, 'planner.analyze': { state: 'supported' as const }, 'data.edit': { state: 'supported' as const },
@@ -287,6 +307,32 @@ export class FakeSession implements DriverSession {
       }
     }
     const upper = sql.toUpperCase()
+    if (upper.startsWith('CALL MULTI')) {
+      // Two result sets from one statement, both revealed by `execute`: the first is complete, the
+      // cursor sits on the second and continues through plain `fetch()`.
+      const columns: ColumnMetadata[] = [{ name: 'a', ordinal: 0, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false }]
+      const second: ColumnMetadata[] = [{ name: 'm', ordinal: 0, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false }]
+      this.#chain = []
+      this.#cursor = request.continuable ? { total: 3, columns: second, offset: 1 } : undefined
+      return {
+        results: [
+          { kind: 'rows', columns, rows: [[this.value(1)], [this.value(2)]], hasMore: false, commandTag: 'CALL', warnings: [{ level: 'notice', message: 'first result set' }] },
+          { kind: 'rows', columns: second, rows: [[this.value(0)]], hasMore: request.continuable, commandTag: 'SELECT 2', warnings: [] },
+        ],
+        outParams: { p1: { kind: 'int64', value: '7' } },
+      }
+    }
+    if (upper.startsWith('CALL CHAIN')) {
+      // Only the first set is revealed by `execute`; a status result and two more sets come through `next()`.
+      const columns: ColumnMetadata[] = [{ name: 'c', ordinal: 0, nativeType: 'INTEGER', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false }]
+      this.#chain = request.continuable ? [
+        { kind: 'status', commandTag: 'INSERT 0 1', affectedRows: 1, warnings: [{ level: 'warning', message: 'routine warning' }] },
+        { kind: 'rows', columns, rows: [[this.value(10)]], hasMore: false, commandTag: 'SELECT 2', warnings: [] },
+      ] : []
+      // hasMore is a data fact: the cursor sits on the first set and yields its remaining row.
+      this.#cursor = request.continuable ? { total: 2, columns, offset: 1 } : undefined
+      return { results: [{ kind: 'rows', columns, rows: [[this.value(0)]], hasMore: request.continuable, commandTag: 'CALL', warnings: [] }] }
+    }
     if (upper.startsWith('SELECT')) {
       if (sql.includes('LONGCELL')) {
         const columns: ColumnMetadata[] = [{ name: 'body', ordinal: 0, nativeType: 'TEXT', logicalType: 'text', nullable: true, editable: false, generated: false, identity: false }]
