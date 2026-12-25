@@ -1,22 +1,33 @@
-> **历史文档（v1 / 0.2.0-m4）**：仅记录当时的架构、功能与验证，不是 v2 的规范或接口依据。现行能力矩阵见 [支持矩阵 v2](./数据库管理插件-支持矩阵-v2.md)；v2 以 README.md 与 [架构改造方案](./dsh-data-center-架构改造方案.md) 为准。
-
 # 数据库（dsh-data-center）
 
-DSH 的数据库工作台：管理连接、在 SQL 编辑器里执行并查看结果（驱动在服务器端止读，首批 200 行、可「下一页」，整表可流式导出），右侧 AI 面板嵌入完整 DSH 会话（DBA 预设，M2 起提供 `db_inspect / db_read / db_explain / db_execute` 四个工具）。
+DSH 的数据库工作台：管理连接、在 SQL 编辑器里执行并查看结果（驱动端止读，首批 200 行、可「下一页」，整表可流式导出），右侧 AI 面板嵌入完整 DSH 会话（DBA 预设，提供 `db_inspect / db_read / db_explain / db_execute` 四个工具）。
 
 ## 这个包做什么
 
-- **M0**：MySQL / OceanBase-MySQL 一条读路径——连接管理（密码存 DSH 凭据存储，连接记录不含密钥）→ 编辑器 → 切分/分类 → 逐条执行 → 有界结果仓（M0 为 1000 行 / 8 MB；M4 起见下）→ 表格；取消、超时、结果过期；AI 危险操作开关（设置页）。
-- **M1**：MySQL 与 PostgreSQL 两种产品（表单里切换，端口默认值随产品变）；CodeMirror SQL 编辑器（高亮、表 / 列名补全、`Ctrl+Enter` 运行）；连接列表右键菜单（连接 / 断开 / 打开 / 编辑 / 删除，删除要确认并顺带清凭据）、连接导入 / 导出（JSON，不含密码）；双击连接打开详情 tab——库 → 表（PostgreSQL 显示 `schema.表`）→ 点表看 列 / 索引 / 外键 / DDL（可复制），「查看数据」把前 200 行送到结果 tab；会话列表（只读）；结果网格虚拟滚动。
-- **M2（进行中）**：AI 闭环——右侧 **AI 面板**嵌入完整 DSH 会话（Chat 视图），跟当前连接走：首建会话用 `database-dba` 预设并先绑定连接，可「新对话」「在主会话中打开」，宽度可拖、可折叠；预设挂 DBA 人设与四个工具：`db_inspect`（版本 / 能力 / 当前开关、库、表、列 / 索引 / 外键、DDL、会话）、`db_read`（只接受普通读，1..N 条，≤ 500 行）、`db_explain`（估计计划；`analyze` 真执行、只收普通读；附精简树）、`db_execute`（写与锁读：开关判定 → 一行摘要的审批卡 → 批准后复核清单摘要再执行，逐条报告类别 / 状态 / 影响行数）；`db_read / db_execute / db_explain` 有表格工具卡；```sql 代码块可「在工作台打开」。一个会话只绑定一个连接：`/db <连接名>`，工具不接受模型指定连接；会话审批策略为 `never` 时需要确认的运行直接报 `approval-policy-never`，不会被误读成用户拒绝。
-- **M3（进行中）**：**表数据编辑**——表详情的「数据」分区是可编辑网格（前 200 行）：双击改格子、标记删除、插入行，「预览更改」列出将要执行的参数化语句，「应用」只跑预览过的那些并在**一个事务**里提交；行按主键定位，没有主键的表要先确认一个非空唯一键，什么都没有的表只读；UPDATE / DELETE 带原行全部列做乐观匹配，有行在预览后被改动就整批回滚。**库作用域**：工具栏与 AI 面板都有库下拉，SQL 标签的运行目标 = 当前连接 + 标签自己的库。**主连接 + 只读对比连接**：`@` 选连接与库，对比连接在驱动层强制只读。
-- **M4**：**结果集止读与续取**——四个引擎都在服务器端止读（PostgreSQL / Oracle / SQLite 走真游标，MySQL 包 `LIMIT n+1`），千万行的表只读首批；首批「每次取回」200 行（设置页「结果集」可调），单结果最多 10 万行 / 64 MB；结果集的游标留在那次运行的连接上，「下一页」追加一批、滚到底自动追加、「查看全部」循环追加到结束或预算（可停止），闲置 5 分钟自动释放；MySQL 按偏移重查并提示无 ORDER BY 时顺序不保证。**流式导出**：CSV / JSON / INSERT 由 Host 从游标直接写文件、浏览器拼成 Blob 下载，不受单结果上限限制。**编辑器与网格**：运行当前语句 / 全部（`Ctrl+Enter`）、格式化、生成 SQL、发给 AI、网格排序 / 过滤 / 列、值查看器、HTML / XML / XLSX 导出、执行历史、对象搜索、可连接搜索、AI 面板工作区选择、连接侧栏可拖可收。
-- **不做什么**：不兼容低于下限的版本（SQL 执行照常，版本敏感能力关闭并提示）；不存事务、结果或运行中的凭据；手动执行不写 DSH 会话日志。
+- **Host（`packages/data-center/src/host`）**：连接与凭据、能力探测、SQL 切分 / 分类 / 门禁、`ExecutionSupervisor`（运行、取消、超时）、结果仓与游标续取、事务管理、导出任务、目录 / 会话、外置驱动注册表；持久化四个域（control / workspace / history / tasks）；生成式 Remote RPC 是 Client 唯一入口。
+- **Client（`packages/data-center/src/client`）**：工作台（连接侧栏、工具栏、SQL 标签、结果区、状态栏、AI 面板）、设置页、AI 工具卡与 SQL 代码围栏；按入口拆成 shell / workbench / editor / i18n-en 四个 chunk。
+- **Driver SDK（`packages/driver-sdk`，apiVersion 3）**：`DriverPack` 契约——manifest、能力声明与 limits、`ProductRuntime`、`DriverSession` facets、规范值 `CellValue`、词法 / 错误样本表与合约套件、sidecar 与编辑构造器。
+- **四个驱动包**：`driver-mysql`（MySQL / OceanBase-MySQL）、`driver-postgres`、`driver-sqlite`（sidecar runner）、`driver-oracle`（Oracle Thin / OceanBase-Oracle）。核心不认识任何具体产品，产品事实全部来自 manifest。
+
+v3 的能力矩阵、limits、Config、RPC、真库矩阵见 [支持矩阵 v3](./数据库管理插件-支持矩阵-v3.md)；接入新驱动见 [DriverPack 接入指南](../packages/driver-sdk/docs/DRIVER-PACK-GUIDE.md)。
 
 ## 入口
 
-侧栏「数据库」→ 工作台主页；设置 → 「数据库 · AI 策略」。工作台的 AI 面板随工具栏的连接切换会话（创建时自动绑定主连接）。**没有命令要记**：在任何对话的输入框里键入 `@` 就能选连接，Tab 进入该连接的库——会话还没有连接时它成为主连接（普通会话选了「Database workbench」预设也能这样绑定），否则成为**只读的对比连接**（例如 `@uat` 对比 `@sit`：同一张表为什么一边快一边慢）；AI 用 `target` 指向它，写操作只能落在主连接上。普通会话看不到任何 `db_*` 工具；只有选用「Database workbench」预设的会话才有。
+- **侧栏「数据库」→ 工作台**（`main` 槽位 `database`）：连接侧栏 / 工具栏 / SQL 标签 / 结果区 / 状态栏 / 右侧 AI 面板。结果区标签：结果集（`结果 1`、`结果 2`…，多语句 `语句 S · 结果 N`）· 命令标签卡（DML 无结果集时）· 执行计划 · 消息（多语句总览）· 输出 · 历史 · 任务。
+- **设置 → 数据库 · AI 策略**（`settings.section` 槽位）：AI 策略开关、工作台偏好、结果集、执行历史、驱动包（本地 node-pack 加载 / 卸载）、运行限制（部署配置）、运行状态（诊断）。
+- **AI 对话里的 SQL 代码围栏**（`conversation.chat.markdown.fence`）：```sql 块「在工作台打开」。
+- **AI 工具卡**（`tool.call.toolview`）：`db_inspect / db_read / db_explain / db_execute` 的卡片（命令标签、影响行数、OUT 参数、输出消息、计划树）。
+- **`@` 连接提及**：会话输入框键入 `@` 选连接（第一个为主连接，其余为只读对比连接），`@连接/库名` 收窄命名空间。
 
 ## 快捷键
 
-`Ctrl+Enter`（Web 运行时 `Alt+Enter`）运行当前编辑器标签。
+| 键 | 作用 |
+|---|---|
+| `Ctrl/Cmd+Enter` · `Alt+Enter` | 执行选中或光标所在语句 |
+| `Ctrl/Cmd+S` | 保存当前 SQL 标签到脚本文件夹 |
+| `↑` `↓` · `Home` / `End` | 连接列表、对象搜索等列表导航 |
+| `Enter` | 结果网格：打开单元格的值查看器；编辑单元格时确认 |
+| `Ctrl/Cmd+C` | 结果网格：复制当前单元格 |
+| `Escape` | 关闭弹窗 / 取消当前内联编辑 |
+| 拖列头右边缘 / 双击 | 调整列宽 / 自适应宽度 |
+| `Shift+点击列头` | 追加排序 |

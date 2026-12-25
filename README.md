@@ -21,7 +21,7 @@
 - **🤖 AI DBA 工具** — `database-dba` 预设挂载 `db_inspect / db_read / db_explain / db_execute` 四个工具。模型只能用用户 `@` 绑定到当前会话的连接；写语句逐条过策略开关，再经 DSH 标准审批卡；审批时冻结清单，SQL / 目标 / 策略有任何漂移都拒绝执行。
 - **🌐 中英双语** — 界面默认跟随 DSH 语言，也可在设置页切换 中文 / English。
 
-核心只认 Driver SDK 的 manifest、能力与运行时 facet，不认识任何具体数据库产品。更深的契约与默认值：[支持矩阵](<docs/数据库管理插件-支持矩阵-v2.md>)（产品 × 能力、Client 能力、Config、RPC、AI 工具）· [DETAIL.md](./docs/DETAIL.md)。
+核心只认 Driver SDK 的 manifest、能力与运行时 facet，不认识任何具体数据库产品。更深的契约与默认值：[支持矩阵](<docs/数据库管理插件-支持矩阵-v3.md>)（产品 × 能力、Client 能力、Config、RPC、AI 工具）· [DETAIL.md](./docs/DETAIL.md)。
 
 ## 🖼️ 截图
 
@@ -107,7 +107,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 
 1. **新建连接** — 侧栏「新建」：产品下拉列出已安装驱动，表单字段（主机 / 端口 / 用户 / 库 / TLS…）由该驱动的 manifest 渲染，默认值不写死在界面里。可填「环境」标签（prod / uat / dev，会出现在审批卡第一行）和颜色，可勾「只读」。密码进 DSH credentials。「测试连接」只探测，不保存。
 2. **打开 SQL 标签** — 选中连接后新建 SQL 标签。标签持有**显式目标**（连接 + 库 + 连接版本），之后切连接选择器不影响它；连接被改名 / 改凭据 / 卸载驱动后，标签保留文本并提示「目标已变更」，由你显式重绑。MySQL 连接的 `database` 可留空，此时在工具栏的库下拉选一个库才能执行。
-3. **执行与查看** — `Ctrl/Cmd+Enter`（或 `Alt+Enter`）执行选中 / 光标所在语句，「执行全部」按分号逐条跑。结果首批 200 行，底部「下一页」续取（或「查看全部」取到预算上限）；网格右键有排序 / 过滤 / 列显隐 / 固定列，双击单元格打开值查看器，双击列头自适应宽度。
+3. **执行与查看** — `Ctrl/Cmd+Enter`（或 `Alt+Enter`）执行选中 / 光标所在语句，「执行全部」按分号逐条跑。结果首批 200 行，底部「下一页」续取（或「查看全部」取到预算上限）；一条语句多个结果集时各有标签，DML / DDL 显示命令标签卡片，`CALL` 的 OUT 参数在摘要里；结果区还有「输出」面板收拢所有服务器消息（NOTICE / 警告）。网格右键有排序 / 过滤 / 列显隐 / 固定列，双击单元格打开值查看器，双击列头自适应宽度。
 4. **导出** — 结果区「导出」下拉选格式，创建 Host 后台任务流式重跑 SQL，整表落成文件，可离开页面，在「任务」标签下载。
 5. **问 AI** — 右侧 AI 面板是绑定到当前连接的完整 dsh 对话（`database-dba` 预设）。让它「看看 orders 表为什么慢」，它会 `db_inspect` → `db_explain` → 给建议；要改数据时会先弹审批卡。
 
@@ -116,9 +116,9 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 | 区域 | 内容 |
 |---|---|
 | **连接侧栏**（左） | 「搜索连接与对象」框（输入 ≥ 2 个字符搜当前连接的对象，命中直达）；连接列表（键盘 ↑↓ / Home / End / 菜单键，右键：连接 / 断开 / 刷新 / 打开对象浏览 / 新建 SQL 标签 / 编辑 / 删除）、「导出 / 导入」连接文件；下方 **SQL 脚本树**：选一个文件夹，里面的 `.sql` 按树展示，点开即进 SQL 标签，`Ctrl+S` 或标签栏按钮保存 |
-| **工具栏**（两行） | 第一行：连接选择器（决定**新建**标签继承谁）· 库下拉 · ▶ 执行当前 · ▶ 执行全部 · ■ 停止 · 「遇错继续」· 运行状态；第二行：执行计划 · 格式化 · ⤴ 发给 AI · 自动提交 / 手动提交 · 提交 · 回滚 · 事务状态 |
-| **编辑区**（中） | SQL 标签与对象浏览标签共用一条标签栏；标签栏右侧有「历史」「任务」按钮。CodeMirror 6：语法高亮、关键字 / 表名补全、当前语句高亮、括号匹配、搜索 |
-| **结果区**（下） | 标签条：结果 · 执行计划 · 消息 · 历史 · 任务，每个都带 × 可关；历史 / 任务关掉后由标签栏右侧同名按钮重新列出并选中 |
+| **工具栏**（两行 + 事务条） | 第一行：连接选择器（决定**新建**标签继承谁）· 库下拉 · ▶ 执行当前 · ▶ 执行全部 · ■ 停止 · 「遇错继续」· 运行状态；第二行：执行计划 · 格式化 · ⤴ 发给 AI · 自动提交 / 手动提交 · 提交 · 回滚 · 事务状态；手动提交时下方多一条**事务条**（隔离级别 / 只读 / 保存点 / 中止标记） |
+| **编辑区**（中） | SQL 标签与对象浏览标签共用一条标签栏；标签栏右侧有「输出」「历史」「任务」按钮。CodeMirror 6：语法高亮、关键字 / 表名补全、当前语句高亮、括号匹配、搜索 |
+| **结果区**（下） | 标签条：结果 1 / 结果 2 …（多结果集按语句编号）· 命令标签卡（DML / DDL）· 执行计划 · 消息 · 输出 · 历史 · 任务，每个都带 × 可关；输出 / 历史 / 任务关掉后由标签栏右侧同名按钮重新列出并选中 |
 | **状态栏** | 当前连接与地址 · 事务状态 / 错误 · 运行状态 · 耗时 · 已取回行数 · 截断提示 |
 | **AI 面板**（右） | 「新对话」· 加入哪个 Workspace · 主连接命名空间下拉 · 只读对比连接芯片 · 可拖宽 / 折叠 · 「在主会话中打开」 |
 
@@ -145,6 +145,10 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 
 - **流式结果**：首批 `fetchSize`（默认 200）行，底部「下一页」续取或「查看全部」一次取到单结果预算上限（PostgreSQL 用 `pg-cursor` 命名 portal，不重查、不依赖 `ORDER BY`；MySQL 按 offset；Oracle / SQLite 用游标）。
 - **网格**：只按可视窗口渲染；列头三态排序（Shift 追加）、行 / 列过滤、列显示 / 隐藏 / 拖宽（持久化）、双击列头自适应、列头右键**固定列**（冻结到当前列及其左侧）；值查看器有文本（行号 / 换行）、JSON 树 + 路径复制、十六进制、图片预览。
+- **v3 显示**：结果区按语句顺序列出多结果集标签（单语句 `结果 1`、`结果 2`，多语句 `语句 2 · 结果 1`）；DML / DDL 的 `status` 结果不再是空表格，而是命令标签卡（`INSERT 0 3`、`CREATE TABLE`）和「影响 / 实际变更」行数；网格上方摘要行显示命令标签、OUT 参数和服务器消息链接。（`CALL` 的 OUT 参数在卡片与摘要行里。）
+- **单元格**：JSON 单元格保留服务器原文（淡色，双击在查看器里看 JSON 树，大整数不丢精度）；`NaN / Infinity` 按文本显示；被截断的大值带 ✂ 与「已截断（原长 N）」提示；单元格显示文本裁到 512 字符，复制 / 查看器仍是完整值。
+- **列头提示**：悬停列头显示注释、默认值、精度 / 小数位 / 长度 / 无符号、来源表列。
+- **「输出」面板**：与历史 / 任务并列的固定标签，收集所有 SQL 标签的服务器消息（info / notice / warning）——PostgreSQL NOTICE、MySQL warnings、PL/SQL 编译警告；按级别过滤、复制、清空；warning 数在标签上以 ⚠ 徽标显示。
 - **规范值**：结果统一用 `CellValue` 判别联合——二进制、精度整数、decimal、时间、JSON、数组、opaque 不靠字符串前缀猜。
 - **复制**：列 `tsv / csv / json`；行 `tsv / csv / json / insert / markdown`。
 - **导出**（结果区一个「导出」下拉，全部走 Host 后台任务）：
@@ -160,9 +164,13 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 
   导出独立租约从头流式重跑 SQL，不受已取回行数与结果预算限制；先写临时文件，成功后原子改名登记为产物；取消 / 失败不留半成品；重启把非终态任务标 `interrupted` 而不重放 SQL。
 
+  导出菜单的悬停提示显示当前「CSV 公式注入防护」与「NULL 标记」设置（设置页「导出」分组可改）。INSERT 导出遇到方言无法渲染的值（opaque 类型、截断的 LOB、特殊浮点）会写成 NULL：任务日志里逐列告警计数，任务消息与任务卡「⚠ N 条警告」也会显示。
+
 ## 🔒 事务
 
 事务由 Host 持有，绑定到 SQL 标签。工具栏切「手动提交」后，下一次运行开启事务，「提交」/「回滚」结束。同一事务租约是 FIFO 互斥队列，忙时返回 `database/tx-busy`；空闲默认 5 分钟自动回滚；取消、超时或断连导致状态不明时事务进入 `lost`，不会继续宣称可提交。关闭事务标签前有提交 / 回滚确认。`watchTransactions` 以带 seq 的事件流推送状态，刷新页面可从 `afterSeq` 重放对账。
+
+**事务条**（手动提交模式下出现在工具栏下方）：没有活动事务时设置**下一次 BEGIN** 的隔离级别与只读（按驱动声明的 `transaction.managed` limits 显示可选值）；事务进行中显示服务器回报的隔离级别、只读、语句数和保存点列表——「+ 保存点」建立、点保存点回滚到它；`aborted` 事务（PostgreSQL 失败语句后）红标提示「只能回滚」，此时点「提交」会先确认「提交实际会回滚」；DDL 隐式提交后事务如实结束并提示。
 
 ## 🌲 执行计划
 
@@ -173,14 +181,17 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 ## 🧭 对象浏览与数据编辑
 
 - **层级**：库 / schema → 表 / 视图 / 例程 → 对象详情标签：**列 · 索引 · 外键 · DDL · 数据**；连接详情另有「过程」（驱动声明 `catalog.routines` 时）和「会话」（声明 `session.kill` 时）。
+- **对象类型**：表 · 视图 · 物化视图 · 外部表 · 序列 · 触发器 · 类型 · 同义词 · 存储过程 · 函数 · 包 · 包体 · 其他；对象列表按类型 chip 过滤，「说明」列显示序列参数 / 触发器时间 + 事件 + 表 / 同义词目标；点同义词跳到底表（跨数据库链路只提示）。例程带签名，重载可分辨。
 - **元数据**：对象列表带注释和估算行数（MySQL `TABLE_COMMENT / TABLE_ROWS`、PG `obj_description / reltuples`、Oracle `ALL_TAB_COMMENTS / NUM_ROWS`）；侧栏对象搜索（`catalog.search`）命中直达。
-- **服务器会话**：按权限列出其它会话，可结束（拒绝结束当前工作台自己的会话）。
+- **列**：注释与默认值列、列名悬停提示（注释 / 默认值 / 精度）；无列类型的对象（序列、触发器等）不显示「数据 / 生成 SQL」。
+- **服务器会话**：按权限列出其它会话，显示等待事件和「被谁阻塞」；两个动作**取消查询**（只停正在执行的语句）与**断开会话**（结束会话）按驱动声明的 `session.kill` modes 显示；拒绝操作当前工作台自己的会话。
 - **数据编辑**（「数据」标签）：读前 200 行，双击改值、新增行、标记删除；多个修改合并为一次 `previewEditBatch` 预览（生成的 DML + 影响行数），确认后由 `applyEdit` 在**同一个 Host 事务**中原子执行。**乐观并发**：每条 UPDATE / DELETE 把原行可比列加进 WHERE，零影响行报 `database/edit-conflict` 并整体回滚。无主键表必须显式选一个唯一键，提交前 Host 重核。
 
 ## 🕘 历史与任务
 
 - **历史**：手动执行的 SQL 进本机历史（默认开、设置里可关），按连接过滤、分页，每条显示时间 / 耗时 / 结果；可「放到新标签」/「重新运行」/ 复制 / 删单条 / 清空。AI 工具运行不记历史。
 - **任务**：导出任务的面板——状态、事件日志（默认 256 KiB）、产物列表；可取消、重新下载、删除；重开页面按 task id 继续看。产物默认保留 24 h，单个 1 GiB、总量 5 GiB。
+- **输出**：所有 SQL 标签的服务器消息（info / notice / warning，如 PG NOTICE、MySQL warning、PL/SQL 编译警告）都进「输出」面板，可按级别过滤、复制、清空；有 warning 时标签显示 ⚠ 计数。
 
 ## 🤖 AI DBA 工具（`database-dba` 预设）
 
@@ -236,10 +247,11 @@ dsh **设置 → 数据库工作台** 分六块：
 | **工作台偏好** | 界面语言（中文 / English，与 dsh 语言设置共用，切换后整个客户端生效）、「格式化」样式（关键字大小写、缩进） |
 | **结果集** | 每次取回行数 `fetchSize`、单结果行数上限（1,000–1,000,000）、单结果大小上限 MB（8–4096）；存在 workspace 域，Host 按部署硬上限 clamp |
 | **执行历史** | 开 / 关、清空 |
-| **运行限制（部署配置）** | 26 项 `Config.runtime` 限制，按数据库连接 / 查询执行 / 数据浏览 / 事务 / 结果集 / 目录缓存 / 后台任务分组，每项有中英文名称、一句说明和单位，毫秒 / MB 同时以「15 秒」「1 GB」显示，原始键小字保留以便对照 `cordis.patch.yml`；热字段在下一次操作边界生效 |
+| **驱动包** | 列出 Host 已装的驱动目录（标签 / id / 版本 / 产品 / 来源）；外置驱动包可卸载；输入本地目录绝对路径加载 `node-pack` 驱动包（先确认：驱动包是任意 Node 代码，以插件权限在 Host 进程运行） |
+| **运行限制（部署配置）** | 26 项数值限制 + 2 项导出设置（CSV 公式防护、NULL 标记），按数据库连接 / 查询执行 / 数据浏览 / 事务 / 结果集 / 目录缓存 / 后台任务 / 导出分组，每项有中英文名称、一句说明和单位，毫秒 / MB 同时以「15 秒」「1 GB」显示，原始键小字保留以便对照 `cordis.patch.yml`；热字段在下一次操作边界生效 |
 | **运行状态（诊断）** | 运行时指标快照（会话 / 活跃与排队 run / 结果源 / 事务 / 任务队列 / zombie 会话 / 各计数器）、生效 Config 与来源、驱动目录与版本 |
 
-主要默认值（完整范围见 [支持矩阵 §5](<docs/数据库管理插件-支持矩阵-v2.md>)）：
+主要默认值（完整范围见 [支持矩阵 §5](<docs/数据库管理插件-支持矩阵-v3.md>)）：
 
 | 项 | 默认 |
 |---|---:|
@@ -259,7 +271,7 @@ dsh **设置 → 数据库工作台** 分六块：
 
 ## 🗄️ 支持的数据库
 
-✅ 可用 · 🔍 可用但按版本 / 权限 / 只读模式探测门禁 · ❌ 不支持。完整说明见 [支持矩阵 §1](<docs/数据库管理插件-支持矩阵-v2.md>)。
+✅ 可用 · 🔍 可用但按版本 / 权限 / 只读模式探测门禁 · ❌ 不支持。完整说明见 [支持矩阵 §1](<docs/数据库管理插件-支持矩阵-v3.md>)。
 
 | 能力 | MySQL / OB-MySQL | PostgreSQL ≥ 12 | SQLite | Oracle ≥ 12c / OB-Oracle |
 |---|---|---|---|---|
@@ -272,8 +284,10 @@ dsh **设置 → 数据库工作台** 分六块：
 | 服务器会话列表 / 结束 | ✅ | ✅ | ❌ | 🔍 需 `V$SESSION` / `ALTER SYSTEM` |
 | 表数据编辑 | ✅ | ✅（json / xml 不参与比对） | ✅（`rowid`） | ✅（仅 text / bool 参与比对） |
 | 会话级只读强制 | ✅ | ✅ | ✅ | 策略层 |
+| 手动事务 limits | 4 档隔离 / 保存点 / 只读 | 3 档隔离 / 保存点 / 只读 | `serializable`，无保存点 | 2 档隔离 / 保存点 / 只读 / ROWID 编辑 |
+| 会话取消 / 断开 | 两者 | 两者 | — | 仅断开（需 `ALTER SYSTEM` 权限） |
 
-连接字段：MySQL `host · port(3306) · user · database · tls`；PostgreSQL `host · port(5432) · user · database(必填) · ssl`；SQLite `path`（`:memory:` 或文件）；Oracle `host · port(1521) · user · service(必填) · tls`（OB-Oracle 的 user 可填 `user@tenant#cluster`）。密码都是可选秘密槽。
+连接字段：MySQL `host · port(3306) · user · database · tls`（5 档，含 `verify-ca` / `verify-full`）；PostgreSQL `host · port(5432) · user · database(必填) · ssl`（`disabled / prefer / require / verify-full`）；SQLite `path`（`:memory:` 或文件）· `busyTimeoutMs`；Oracle `host · port(1521) · user · service(必填) · tls`（`disabled / prefer / require`；OB-Oracle 的 user 可填 `user@tenant#cluster`）。TLS 语义统一 libpq：`require` 只加密不校验证书，`verify-full` 校验证书链与主机名。密码都是可选秘密槽。
 
 ## 🧱 架构概览
 
@@ -287,7 +301,7 @@ ExecutionSupervisor（查询与导出任务的 stream run）─ ResultStore / Re
 SessionRuntime / GenerationReaper ─ LeaseTable（唯一租约账本）/ RuntimeScheduler（所有定时器）/ 容量 / 目标失效
    │
 DriverCatalog ── DriverContribution.manifest + 懒加载 ProductRuntime
-   │  Driver SDK apiVersion 2
+   │  Driver SDK apiVersion 3
 driver-{mysql,postgres,sqlite,oracle}（独立 bundle）
 ```
 
@@ -299,7 +313,7 @@ driver-{mysql,postgres,sqlite,oracle}（独立 bundle）
 - **持久化**：`dsh_data_center_control` / `_workspace` / `_history` / `_tasks` 四个域，每条记录带 `schemaVersion`；控制面 / 工作区聚合与 outbox 原子写（revision + CAS），终态先入 outbox 再由可重试 handler 落盘。
 - **可观测**：每次 RPC 生成 `traceId` 经 `AsyncLocalStorage` 透传到 run / task / 事务事件、历史、审计、日志（`trace=<id>`）和返回 Client 的错误 `details.traceId`。审计 append-only JSONL（64 MiB 轮转），Remote 层统一记录声明了 `audit` 的安全相关路由。
 - **Remote 只接受 owner**：Agent 走 `db_*` 工具与审批门，不能直接调 Remote。
-- **i18n**：约 930 处 `t()`、762 条英文词条；语言默认跟随 dsh，缺词条回退中文源句。
+- **i18n**：约 930 处 `t()`，全部源 key 有英文词条（有覆盖测试）；语言默认跟随 dsh，缺词条回退中文源句。
 
 ## 🛠️ 开发
 
@@ -312,7 +326,7 @@ npm install
 npm run generate      # 从 packages/data-center/src/shared/api.ts 生成 Host/Client RPC 绑定
 npm run build         # SDK → 四个驱动 → 核心 Host/Client/tools（报告写入 build-report.json）
 npm run typecheck     # 全工作区 strict TypeScript
-npm test              # SDK / Host 运行时 / 假驱动故障注入 / 驱动单元测试（400+ 个；6 个真库用例未设环境变量时 skip）
+npm test              # SDK / Host 运行时 / 假驱动故障注入 / 驱动单元测试（600+ 个；38 个真库用例未设环境变量时 skip）
 npm run check         # 架构规则 R1–R20 + manifest / loader 契约 / 体积预算
 npm run stage         # 可安装 folder：stage/dsh-data-center 及四个驱动
 npm run verify        # build + typecheck + test + check
