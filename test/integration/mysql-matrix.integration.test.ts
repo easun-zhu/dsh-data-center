@@ -131,7 +131,8 @@ async function setup(): Promise<MysqlSession> {
 }
 
 mysqlTest('connect, probe and capability facts: version, TLS, string escapes, every declared feature, Aurora absent', async () => {
-  const session = await connect()
+  // The probe runs on dc_s4 like every other case; setup() creates the database when the server is fresh or a prior run dropped it.
+  const session = await setup()
   try {
     const probe = await session.probe(new AbortController().signal)
     assert.match(probe.serverVersion, /^\d+\.\d+\.\d+/)

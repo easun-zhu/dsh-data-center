@@ -104,6 +104,10 @@ const PARAMETERS = {
 /** Clips one cell for the model: text-like values are cut at the cap, bulk values become a sized summary. */
 export function clipCellForTool(cell: CellValue): { readonly cell: CellValue; readonly clipped: boolean } {
   switch (cell.kind) {
+    case 'number':
+      // JSON has no negative zero (`JSON.stringify(-0)` reads `0`) and the DSH tool pipeline rejects a whole
+      // tool value that carries one as "not lossless JSON"; a DOUBLE / float8 column can still hand one over.
+      return Object.is(cell.value, -0) ? { cell: { kind: 'number', value: 0 }, clipped: false } : { cell, clipped: false }
     case 'text':
       return cell.value.length <= TOOL_MAX_CELL_CHARS ? { cell, clipped: false } : { cell: { kind: 'text', value: `${cell.value.slice(0, TOOL_MAX_CELL_CHARS)}…` }, clipped: true }
     case 'bytes': {
@@ -337,7 +341,10 @@ export class AgentToolSet {
       results.push({
         resultId, columns: page.result.columns, rows, rowCount: info.rowCount,
         // `hasMore` tells the model the set is incomplete: rows left on the server, or cut by a budget.
-        hasMore: info.hasMore || info.rowCount > rows.length || info.truncated.length > 0, truncated: info.truncated, cellsClipped, affectedRows: info.affectedRows,
+        hasMore: info.hasMore || info.rowCount > rows.length || info.truncated.length > 0, truncated: info.truncated, cellsClipped,
+        // Only a status-like set carries affectedRows. An explicit `undefined` key is not lossless JSON and
+        // makes the DSH tool pipeline reject the whole value ("value is not lossless JSON"), so omit it.
+        ...(info.affectedRows === undefined ? {} : { affectedRows: info.affectedRows }),
       })
     }
     const connection = connectionMetaFor(kernel, manifest)
@@ -387,12 +394,18 @@ export class AgentToolSet {
     const objects = await kernel.catalogService.listObjects({ target: manifest.target, namespace, limit: 2_000 }).catch(() => ({ items: [] }))
     let object: unknown
     if (objectName !== undefined) {
+      // The server's spelling wins; otherwise fold case, because Oracle's dictionary is upper-case and
+      // unquoted PostgreSQL identifiers are lower-case, while the model spells names as it wrote them.
+      const folded = objectName.toLowerCase()
       const found = objects.items.find((item) => item.name === objectName)
+        ?? objects.items.find((item) => item.name.toLowerCase() === folded)
       if (found === undefined) throw new DomainError('database/not-found', `Object "${objectName}" was not found in the selected namespace.`)
       const ref = { namespace: found.schema === undefined ? namespace : [found.schema], name: found.name, kind: found.kind }
       const description = await kernel.catalogService.describeObject({ target: manifest.target, object: ref })
       const ddl = description.ddlAvailable ? await kernel.catalogService.getDdl({ target: manifest.target, object: ref }).catch(() => undefined) : undefined
-      object = { ...description, ...(ddl === undefined ? {} : { ddl: ddl.ddl }) }
+      // The description's fields sit directly under `object` (columns, indexes, …): the model reads
+      // `object.columns`, not `object.object.columns`; `ddlAvailable` says whether `ddl` may be absent.
+      object = { ...description.object, ddlAvailable: description.ddlAvailable, ...(ddl === undefined ? {} : { ddl: ddl.ddl }) }
     }
     return {
       binding: { role: manifest.binding.role, namespace: manifest.definition.scope.namespace },

@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { PreToolDecision } from '@deepseek-ai/dsh-tools'
-import { AgentToolSet, type ToolExecLike } from '../packages/data-center/src/host/agent-tools.ts'
+import { isJsonValue } from '@deepseek-ai/dsh-util-values'
+import { AgentToolSet, clipCellForTool, type ToolExecLike } from '../packages/data-center/src/host/agent-tools.ts'
 import type { TestKernel } from './helpers/kernel.ts'
 import { activeCredentialKey } from './helpers/credential-util.ts'
 
@@ -90,6 +91,40 @@ test('db_read results carry the statement facts the card shows: command tag, OUT
     assert.deepEqual(meta.statements[0]?.outParams, { p1: '7' })
     assert.deepEqual(meta.statements[0]?.diagnostics, [{ level: 'notice', message: 'first result set' }])
   } finally { await env.close() }
+})
+
+test('db_read / db_execute values pass the DSH lossless-JSON snapshot: a rows set omits affectedRows instead of carrying undefined', async () => {
+  const { env, tools, exec, definition } = await setup()
+  try {
+    // The DSH tool pipeline snapshots every tool value with the same rule as `isJsonValue`; one explicit
+    // `undefined` key (a SELECT set has no affectedRows) rejected the whole result as "value is not lossless JSON".
+    for (const [name, sql] of [['db_read', 'SELECT 1'], ['db_execute', 'DELETE FROM t WHERE id = 1']] as const) {
+      const call = exec(name, { sql }, `lossless-${name}`)
+      assert.notEqual((await tools.preExecute(call, pass)).kind, 'deny', name)
+      const value = await definition(name).execute(call.arguments, call as never) as { results: Record<string, unknown>[] }
+      assert.equal(isJsonValue(value), true, `${name}: the tool value must be lossless JSON`)
+      for (const [index, set] of value.results.entries()) {
+        assert.equal(Object.hasOwn(set, 'affectedRows') && set.affectedRows === undefined, false, `${name} results[${index}]: affectedRows must be omitted, not undefined`)
+      }
+    }
+    // A write still reports its affected rows: the key is only dropped when there is nothing to report.
+    const write = exec('db_execute', { sql: 'DELETE FROM t WHERE id = 1' }, 'lossless-write')
+    await tools.preExecute(write, pass)
+    const written = await definition('db_execute').execute(write.arguments, write as never) as { statements: { affectedRows?: number }[] }
+    assert.equal(typeof written.statements[0]?.affectedRows, 'number')
+  } finally { await env.close() }
+})
+
+test('clipCellForTool rewrites a negative zero to 0, so a DOUBLE / float8 -0 never fails the lossless-JSON snapshot', () => {
+  const out = clipCellForTool({ kind: 'number', value: -0 })
+  assert.ok(out.cell.kind === 'number')
+  assert.equal(Object.is(out.cell.value, -0), false, 'the model must not receive -0')
+  assert.equal(out.cell.value, 0)
+  assert.equal(out.clipped, false, 'a normalized zero is not a clipped cell')
+  assert.equal(isJsonValue(out.cell), true)
+  const finite = clipCellForTool({ kind: 'number', value: 1.5 })
+  assert.deepEqual(finite.cell, { kind: 'number', value: 1.5 })
+  assert.deepEqual(clipCellForTool({ kind: 'float-special', value: 'NaN' }).cell, { kind: 'float-special', value: 'NaN' }, 'IEEE specials keep their float-special cell')
 })
 
 test('a write asks once, the body consumes the manifest once, and a replay is approval-required', async () => {

@@ -449,6 +449,8 @@ pg17Test('WITH … SELECT and DML … RETURNING continue through one portal; com
 pg17Test('time precision, IEEE specials, raw JSON and user types survive the wire', async () => {
   const { session } = await pg17Setup()
   try {
+    // timestamptz text is rendered in the session's zone: pin it, so the expected offset does not depend on the server's TimeZone.
+    await pgExec(session, "SET TimeZone = 'UTC'")
     const times = pgRowsOf(await pgExec(session, "SELECT '2024-01-02 03:04:05.123456'::timestamp AS ts, '2024-01-02 03:04:05.123456+08'::timestamptz AS tstz, "
       + "'01:02:03.456789'::time AS t, '1 day 02:03:04'::interval AS i, '2024-02-29'::date AS d"))
     assert.deepEqual(times.rows[0], [
