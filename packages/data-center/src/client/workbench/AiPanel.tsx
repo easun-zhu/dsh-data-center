@@ -7,6 +7,7 @@ import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { targetFromConnection } from './helpers.ts'
 import { useNamespaces } from './catalog-hooks.ts'
+import { DBA_PRESET, settleSessionPreset, watchSessionPreset, type SessionPresetView } from './ai-preset.ts'
 import { EnvTag, Splitter, SPLITTER_STEP } from './ui.tsx'
 import { ErrorCard } from './ErrorCard.tsx'
 
@@ -26,6 +27,14 @@ export interface AiSessionServices {
     retain(sessionId: string, options: { source: string; facets: Readonly<Record<string, true>> }): SessionReferenceLike
     scope?(sessionId: string): { get(name: string): unknown } | undefined
   }
+  /** The listed preset projection of a session; undefined while the list does not carry it. */
+  presetOf?(sessionId: string): SessionPresetView | undefined
+  /** Follow the Host session list; the panel keeps its conversation under the DBA preset through it. */
+  subscribeSessions?(listener: () => void): () => void
+  /** Switch a still-selectable session to a preset; rejects when the Host refuses or the remote is absent. */
+  selectPreset?(sessionId: string, agentPreset: string): Promise<void>
+  /** Re-read a session's projections from its log before the panel judges its preset. */
+  refreshProjections?(sessionId: string): Promise<void>
   readonly uiWorkspace?: { openSession(sessionId: string): void }
   readonly workspaces?: WorkspaceSourceLike
   preferredWorkspaceId(pinned?: string): string | undefined
@@ -45,7 +54,6 @@ export interface AiPanelBridge {
 const EMPTY_WORKSPACES: readonly WorkspaceItem[] = []
 const noSubscription = (): (() => void) => () => undefined
 const RETAIN = Object.freeze({ source: 'database', facets: Object.freeze({ conversation: true as const }) })
-const DBA_PRESET = 'database-dba'
 const AI_WIDTH = { min: 320, default: 420, max: 880 } as const
 
 function widthOf(raw: string | undefined): number { const n = Number(raw); return raw !== undefined && raw !== '' && Number.isFinite(n) ? Math.min(AI_WIDTH.max, Math.max(AI_WIDTH.min, Math.round(n))) : AI_WIDTH.default }
@@ -119,12 +127,16 @@ function Conversation({ bridge, services, connectionId, connectionName }: { read
           if (existing.some((binding) => binding.connectionId === connectionId)) sessionId = hint
         } catch { /* stale hint: create a new bound session below */ }
       }
+      // A remembered conversation serves only under the DBA preset: switched back while still blank, replaced once a turn fixed another preset.
+      if (sessionId !== undefined) sessionId = await settleSessionPreset(services, sessionId)
+      if (!alive) return
       if (sessionId === undefined) {
         const workspaceId = services.preferredWorkspaceId(pinnedWorkspace)
         sessionId = await services.sessions.create({ ...(workspaceId === undefined ? {} : { workspaceId }), agentPreset: DBA_PRESET })
         await commands.bindings.bind({ sessionId, connectionId, role: 'primary' })
         bridgeRef.current.rememberSession(connectionId, sessionId)
       }
+      if (!alive) return
       const retained = services.sessions.retain(sessionId, RETAIN)
       held = retained
       if (!alive) { retained.release(); return }
@@ -135,6 +147,12 @@ function Conversation({ bridge, services, connectionId, connectionName }: { read
     void open().then(() => { if (alive) setConnecting(false) }, (cause: unknown) => { if (alive) { setFailure(toUiError(cause)); setConnecting(false) } })
     return () => { alive = false; held?.release() }
   }, [connectionId, generation, commands, services])
+
+  // The main view's preset chip may switch a blank session this panel also shows; switch it back while the Host still allows it.
+  useEffect(() => {
+    if (reference === null || services.subscribeSessions === undefined) return
+    return watchSessionPreset(services, reference.sessionId, services.subscribeSessions, (message) => bridgeRef.current.report(message))
+  }, [reference, services])
 
   const connection = connectionList.find((candidate) => candidate.id === connectionId)
   const target = useMemo(() => (connection === undefined ? undefined : targetFromConnection(connection, drivers)), [connection, drivers])

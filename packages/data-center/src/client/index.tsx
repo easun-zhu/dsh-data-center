@@ -11,6 +11,7 @@ import { useUiLocaleRevision } from './i18n-react.ts'
 import { useChunk } from './use-chunk.ts'
 import { createShellBindings, type ShellBindings } from './shell-bindings.ts'
 import { EmbeddedConversationEntry, type AiSessionServices, type RenderConversationSlot, type SessionProviderLike, type WorkspaceItem } from './workbench/AiPanel.tsx'
+import type { SessionPresetView } from './workbench/ai-preset.ts'
 import type { ContextMenusLike, UseContextMenuLike } from './workbench/context-menu.ts'
 import type { ShellLocale } from './workbench/Workbench.tsx'
 import { SqlFenceLayer } from './workbench/SqlFenceLayer.tsx'
@@ -34,6 +35,9 @@ interface RemoteAccessLike { whenAccess(action: string, install: () => Iterator<
 interface DirectoryPickerRemote { pick(signal: AbortSignal): Promise<unknown> }
 /** What a Remote method returns before a generated client unwraps it. */
 interface RemoteEnvelope { readonly ok?: boolean; readonly value?: unknown; readonly error?: { readonly message?: string } }
+/** DSH's own `agentPresets` namespace on the `remote` service: the Host answer to a preset switch. */
+interface AgentPresetsRemote { select(sessionId: string, agentPreset: string): Promise<unknown> }
+interface PresetSelectEnvelope { readonly ok?: boolean; readonly value?: unknown; readonly error?: { readonly message?: string; readonly details?: { readonly reason?: unknown } } }
 
 const CONVERSATION_SLOT = 'database.ai.conversation'
 const EMPTY_WORKSPACE = { schemaVersion: 1 as const, tabs: [], activeTabId: null }
@@ -54,7 +58,11 @@ function unwrapPick(result: unknown): string | null {
 /** DSH session / workspace services, when mounted: the embedded AI pane needs sessions, uiWorkspace and the Workspace list. */
 function sessionServicesOf(ctx: Context): AiSessionServices | undefined {
   const sessions = ctx.get('sessions') as (AiSessionServices['sessions'] & {
-    list?: { getSnapshot(): { byId?: Record<string, { id: string; retainedBy?: Record<string, number> }> } }
+    refreshProjections?(sessionId: string): Promise<void>
+    list?: {
+      getSnapshot(): { byId?: Record<string, { id: string; retainedBy?: Record<string, number>; projectionValues?: { agentPreset?: string | null; agentPresetSelectable?: boolean } }> }
+      subscribe?(listener: () => void): () => void
+    }
   }) | undefined
   const uiWorkspace = ctx.get('uiWorkspace') as AiSessionServices['uiWorkspace'] | undefined
   const workspaces = ctx.get('workspaces') as {
@@ -76,6 +84,27 @@ function sessionServicesOf(ctx: Context): AiSessionServices | undefined {
     sessions,
     uiWorkspace,
     ...(workspaces?.list === undefined ? {} : { workspaces: { getSnapshot: workspaceItems, subscribe: (listener: () => void) => workspaces.list!.subscribe?.(listener) ?? (() => undefined) } }),
+    ...(sessions.list?.subscribe === undefined ? {} : {
+      subscribeSessions: (listener: () => void): (() => void) => sessions.list!.subscribe!(listener),
+    }),
+    ...(sessions.refreshProjections === undefined ? {} : { refreshProjections: (sessionId: string): Promise<void> => sessions.refreshProjections!(sessionId) }),
+    /** The preset projection the list carries for a session; a stale hint that is not listed reads as undefined. */
+    presetOf: (sessionId: string): SessionPresetView | undefined => {
+      const row = sessions.list?.getSnapshot().byId?.[sessionId]
+      if (row === undefined) return undefined
+      return { agentPreset: row.projectionValues?.agentPreset ?? null, selectable: row.projectionValues?.agentPresetSelectable === true }
+    },
+    /** Switch a still-selectable session's preset through DSH's own remote; the answer must name the requested preset. */
+    selectPreset: async (sessionId: string, agentPreset: string): Promise<void> => {
+      const agentPresets = (ctx.get('remote') as { agentPresets?: AgentPresetsRemote } | undefined)?.agentPresets
+      if (agentPresets === undefined) throw new Error('remote.agentPresets is not mounted')
+      const result = await agentPresets.select(sessionId, agentPreset) as PresetSelectEnvelope
+      if (result.ok !== true) {
+        const reason = result.error?.details?.reason
+        throw new Error(typeof reason === 'string' ? reason : result.error?.message ?? `agent preset ${agentPreset} refused`)
+      }
+      if (result.value !== agentPreset) throw new Error(`agent preset selection applied ${String(result.value)} instead of ${agentPreset}`)
+    },
     preferredWorkspaceId: (pinned?: string) => {
       const items = workspaces?.list?.getSnapshot().items ?? []
       if (items.length === 0) return undefined

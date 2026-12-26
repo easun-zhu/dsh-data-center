@@ -1,6 +1,7 @@
 /** Settings section in the old card-less layout: live AI policy first, then workbench preferences, results and runtime diagnostics. */
 import { Fragment, useEffect, useState, type CSSProperties, type ReactNode } from 'react'
-import type { AiPolicySettings, FormatPreferences } from '../../shared/types.ts'
+import type { AiPolicySettings, FormatPreferences, PresetCapabilities } from '../../shared/types.ts'
+import { PRESET_CAPABILITIES_DEFAULTS } from '../../shared/preset-capabilities.ts'
 import { currentUiLocale, setUiLocale, t } from '../i18n.ts'
 import { useUiLocaleRevision } from '../i18n-react.ts'
 import { useStoreSelector } from '../store/react.ts'
@@ -14,7 +15,9 @@ import { ErrorCard } from './ErrorCard.tsx'
 import { formatClock } from './helpers.ts'
 import { formatLimitMs, formatLimitValue, groupLimits, LIMIT_KEYS, limitGroupLabel, limitMeta, RUNTIME_SETTING_DEFAULTS, type LimitMeta } from './limit-labels.ts'
 
-function policySwitches(): readonly { readonly key: keyof AiPolicySettings; readonly label: string }[] {
+/** The SQL-category switches; `presetCapabilities` is a group of its own below, never one checkbox. */
+type PolicySwitchKey = Exclude<keyof AiPolicySettings, 'presetCapabilities'>
+function policySwitches(): readonly { readonly key: PolicySwitchKey; readonly label: string }[] {
   return [
     { key: 'allowInsert', label: t('允许 AI 执行 INSERT') }, { key: 'allowUpdate', label: t('允许 AI 执行 UPDATE') }, { key: 'allowDelete', label: t('允许 AI 执行 DELETE') },
     { key: 'allowCreate', label: t('允许 AI 执行 CREATE') }, { key: 'allowAlter', label: t('允许 AI 执行 ALTER') }, { key: 'allowDrop', label: t('允许 AI 执行 DROP / TRUNCATE') },
@@ -23,6 +26,16 @@ function policySwitches(): readonly { readonly key: keyof AiPolicySettings; read
   ]
 }
 const FETCH_SIZES: readonly number[] = [50, 100, 200, 500, 1000, 2000, 5000]
+/** The Standard-mode groups the workbench preset mounts, in catalog order; each is one checkbox bound to `presetCapabilities`. */
+function capabilitySwitches(): readonly { readonly key: keyof PresetCapabilities; readonly label: string }[] {
+  return [
+    { key: 'shell', label: t('Shell（pwsh / bash）') }, { key: 'files', label: t('文件读写与搜索') }, { key: 'skills', label: t('Skills') },
+    { key: 'web', label: t('联网搜索 / 抓取') }, { key: 'subagents', label: t('子代理与工作流') }, { key: 'planMode', label: t('Plan mode') },
+    { key: 'compaction', label: t('上下文自动压缩') }, { key: 'automation', label: t('目标 / 后台任务 / 定时任务') },
+    { key: 'agentContext', label: t('仓库指令（AGENTS.md 等）与时间上下文') }, { key: 'interaction', label: t('向用户提问与待办清单') },
+    { key: 'extras', label: t('cordis 检查、present、文档工具与插件管理') },
+  ]
+}
 /** The limits a workbench user most often needs; the full table below keeps every deployment limit editable. */
 const COMMON_LIMITS: readonly string[] = ['query.statementTimeoutMs', 'query.runTimeoutMs']
 /** "范围 100 毫秒–1 小时，默认 60 秒。" — every number in the readable form of its own unit. */
@@ -154,6 +167,8 @@ export function SettingsView({ preferences, api }: SettingsViewProps): ReactNode
   const clear = async (): Promise<void> => { setConfirmingClear(false); setHistoryError(undefined); try { await preferences.clearHistory() } catch (cause) { setHistoryError(toUiError(cause)) } }
   if (prefs === undefined || policy === undefined) return <section data-dc-settings="" className="dc-panel dc-muted" style={{ padding: 12 }}>{t('正在读取设置…')}</section>
   const runtime = prefs.runtime
+  // The Host fills the defaults before handing a policy out; the guard only keeps an older Host answer renderable.
+  const capabilities: PresetCapabilities = policy.presetCapabilities ?? PRESET_CAPABILITIES_DEFAULTS
   const limitRows = Object.entries(runtime.limits).filter(([key]) => runtime.ranges[key] !== undefined)
   const limitGroups = groupLimits(Object.fromEntries(limitRows))
   const settingValues = runtime.settings.values
@@ -189,6 +204,15 @@ export function SettingsView({ preferences, api }: SettingsViewProps): ReactNode
       {policySwitches().map(({ key, label }) => (
         <label key={key} style={ui.row}>
           <input type="checkbox" checked={policy[key]} disabled={saving} onChange={(event) => { void preferences.savePolicy({ [key]: event.target.checked }) }} />
+          <span>{label}</span>
+        </label>
+      ))}
+      <h4 className="dc-header" style={{ paddingLeft: 0, paddingTop: 10 }} data-dc-settings-preset="">{t('工作台预设能力')}</h4>
+      <p className="dc-muted" style={{ margin: 0 }}>{t('控制 Database workbench 预设给 AI 对话挂载哪些 Standard 模式能力；DBA 人设与 db_* 工具始终开启。修改后对新对话立即生效，已打开的对话重新打开后生效，不需要重启。')}</p>
+      {capabilitySwitches().map(({ key, label }) => (
+        <label key={key} style={ui.row}>
+          <input type="checkbox" checked={capabilities[key]} disabled={saving} data-dc-preset-capability={key}
+            onChange={(event) => { void preferences.savePolicy({ presetCapabilities: { ...capabilities, [key]: event.target.checked } }) }} />
           <span>{label}</span>
         </label>
       ))}

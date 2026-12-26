@@ -3,7 +3,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto'
 import type {
-  AiPolicy, AiPolicySettings, ConnectionRecord, ControlOutboxEvent, ControlOutboxRecord, ControlStateRecord, CredentialIntentRecord,
+  AiPolicy, AiPolicySettings, ConnectionRecord, ControlOutboxEvent, ControlOutboxRecord, ControlStateRecord, CredentialIntentRecord, PresetCapabilities,
   HistoryRecord, PersistedTaskRecord, SessionBindingRecord, SessionBindingSetRecord, WorkspaceDocument,
   WorkspaceOutboxRecord, WorkspacePreferences, WorkspaceStateRecord,
 } from '../../shared/types.ts'
@@ -11,6 +11,7 @@ import {
   aiPolicySchema, connectionRecordSchema, controlStateSchema, historyRecordSchema, sessionBindingRecordSchema,
   sessionBindingSetRecordSchema, workspaceDocumentSchema, workspacePreferencesSchema, workspaceStateSchema,
 } from '../../shared/schemas.ts'
+import { PRESET_CAPABILITIES_DEFAULTS, PRESET_CAPABILITY_KEYS } from '../../shared/preset-capabilities.ts'
 import {
   defaultWorkspaceDocument, defaultWorkspacePreferences, typedTable, type DataCenterStores,
 } from './spec.ts'
@@ -24,7 +25,18 @@ export const HISTORY_SQL_MAX_BYTES = 200_000
 export const DEFAULT_AI_POLICY: AiPolicySettings = Object.freeze({
   allowInsert: true, allowUpdate: true, allowDelete: true, allowCreate: true, allowAlter: true, allowDrop: false,
   allowGrant: false, allowCall: true, allowMaintain: false, allowOther: false, confirmBeforeRun: true, confirmNoWhere: true,
+  presetCapabilities: PRESET_CAPABILITIES_DEFAULTS,
 })
+
+/**
+ * A policy every reader can treat as complete: a record persisted before the preset switches existed carries
+ * no `presetCapabilities`, and a partially written one fills the missing switches with their defaults.
+ */
+export function normalizeAiPolicy(policy: AiPolicy): AiPolicy {
+  const stored = (policy as { readonly presetCapabilities?: Partial<PresetCapabilities> }).presetCapabilities
+  if (stored === undefined) return { ...policy, presetCapabilities: PRESET_CAPABILITIES_DEFAULTS }
+  return PRESET_CAPABILITY_KEYS.every((key) => typeof stored[key] === 'boolean') ? policy : { ...policy, presetCapabilities: { ...PRESET_CAPABILITIES_DEFAULTS, ...stored } }
+}
 
 function initialControlState(): ControlStateRecord {
   return {
@@ -200,11 +212,11 @@ export class PolicyRepository {
     this.#uow = uow
     this.#now = now
   }
-  current(): AiPolicy { return this.#uow.read().policy }
+  current(): AiPolicy { return normalizeAiPolicy(this.#uow.read().policy) }
   async get(): Promise<AiPolicy> { return this.current() }
   async update(patch: Partial<AiPolicySettings>, expectedRevision: number, now = this.#now()): Promise<AiPolicy> {
     return this.#uow.transact((state) => {
-      const current = state.policy
+      const current = normalizeAiPolicy(state.policy)
       if (current.revision !== expectedRevision) throw revisionConflict('policy', 'default', expectedRevision, current.revision)
       const next = aiPolicySchema.parse({
         ...current, ...Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)),
@@ -212,7 +224,7 @@ export class PolicyRepository {
       })
       return {
         state: appendControlEvents({ ...state, policy: next }, [{ type: 'policy.changed', revision: next.revision }], now),
-        result: next,
+        result: normalizeAiPolicy(next),
       }
     })
   }

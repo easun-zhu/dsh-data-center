@@ -631,6 +631,34 @@ export type RuntimeLimitsPatch = Readonly<Record<string, number | boolean | stri
 /* --------------------------------- policy -------------------------------- */
 
 export type RiskLevel = 'read' | 'write' | 'danger' | 'maintain' | 'unknown'
+/**
+ * Which Standard-mode capability groups the `database-dba` preset mounts. The DBA persona and the db_* tools
+ * are never switched; a group that is off removes its Standard rows from the next composition.
+ */
+export interface PresetCapabilities {
+  /** pwsh / bash. */
+  readonly shell: boolean
+  /** File read, write, edit, glob and grep. */
+  readonly files: boolean
+  /** The skill filesystem and the skill tool. */
+  readonly skills: boolean
+  /** Web search and fetch. */
+  readonly web: boolean
+  /** Subagents (spawn, fork) and the workflow engine. */
+  readonly subagents: boolean
+  /** Plan mode. */
+  readonly planMode: boolean
+  /** Context compaction. */
+  readonly compaction: boolean
+  /** Goals, background jobs and schedules. */
+  readonly automation: boolean
+  /** Repository instructions (AGENTS.md and friends) and the time context. */
+  readonly agentContext: boolean
+  /** ask_user_question and todo_write. */
+  readonly interaction: boolean
+  /** cordis_inspect, present, the document tool and the plugin manager tools. */
+  readonly extras: boolean
+}
 export interface AiPolicySettings {
   readonly allowInsert: boolean
   readonly allowUpdate: boolean
@@ -644,6 +672,8 @@ export interface AiPolicySettings {
   readonly allowOther: boolean
   readonly confirmBeforeRun: boolean
   readonly confirmNoWhere: boolean
+  /** Standard-mode capabilities the workbench preset mounts; a change applies to the next conversation at once. */
+  readonly presetCapabilities: PresetCapabilities
 }
 export interface AiPolicy extends AiPolicySettings {
   readonly schemaVersion: 1

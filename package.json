@@ -12,6 +12,7 @@
     "typecheck": "node --max-old-space-size=8192 node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
     "test": "node --no-warnings --test --experimental-strip-types --test-timeout=30000 \"test/**/*.test.ts\"",
     "check": "node scripts/check-architecture.mjs && node scripts/check-manifest.mjs",
+    "check:preset-drift": "node scripts/check-preset-drift.mjs",
     "stage": "node scripts/build.mjs && node scripts/stage.mjs",
     "verify": "npm run build && npm run typecheck && npm test && npm run check",
     "check:release-env": "node scripts/check-release-env.mjs",

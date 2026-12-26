@@ -45,17 +45,24 @@ export const runtimeLimitsViewSchemaTyped = runtimeLimitsViewSchema as unknown a
 export const preferencesViewSchema = z.object({ workspace: workspaceDocumentSchema, preferences: workspacePreferencesSchema, runtime: runtimeLimitsViewSchema }) as unknown as z.ZodType<T.PreferencesView>
 
 /* policy */
+export const presetCapabilitiesSchema = z.object({
+  shell: z.boolean(), files: z.boolean(), skills: z.boolean(), web: z.boolean(), subagents: z.boolean(), planMode: z.boolean(),
+  compaction: z.boolean(), automation: z.boolean(), agentContext: z.boolean(), interaction: z.boolean(), extras: z.boolean(),
+}) as unknown as z.ZodType<T.PresetCapabilities>
 export const aiPolicySchema = z.object({
   schemaVersion: z.literal(1), revision: z.number().int().nonnegative(), updatedAt: z.number(),
   allowInsert: z.boolean(), allowUpdate: z.boolean(), allowDelete: z.boolean(), allowCreate: z.boolean(), allowAlter: z.boolean(),
   allowDrop: z.boolean(), allowGrant: z.boolean(), allowCall: z.boolean(), allowMaintain: z.boolean(), allowOther: z.boolean(),
   confirmBeforeRun: z.boolean(), confirmNoWhere: z.boolean(),
+  // Records persisted before the preset switches existed carry none; the Host fills the defaults when it reads one.
+  presetCapabilities: presetCapabilitiesSchema.optional(),
 }) as unknown as z.ZodType<T.AiPolicy>
 export const aiPolicyPatchSchema = z.object({
   allowInsert: z.boolean().optional(), allowUpdate: z.boolean().optional(), allowDelete: z.boolean().optional(),
   allowCreate: z.boolean().optional(), allowAlter: z.boolean().optional(), allowDrop: z.boolean().optional(),
   allowGrant: z.boolean().optional(), allowCall: z.boolean().optional(), allowMaintain: z.boolean().optional(),
   allowOther: z.boolean().optional(), confirmBeforeRun: z.boolean().optional(), confirmNoWhere: z.boolean().optional(),
+  presetCapabilities: presetCapabilitiesSchema.optional(),
 }) as unknown as z.ZodType<Partial<T.AiPolicySettings>>
 
 /* bindings */

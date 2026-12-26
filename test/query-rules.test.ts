@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { assertReadOnlyAllowed, classifySql, lexicalSkeleton, policyDecision, splitSql, sqlAuthoringForCapabilities } from '../packages/data-center/src/host/application/query-rules.ts'
 import { mysqlAuthoring } from '../packages/driver-mysql/src/manifest.ts'
 import { manifest as postgresManifest } from '../packages/driver-postgres/src/manifest.ts'
+import { PRESET_CAPABILITIES_DEFAULTS } from '../packages/data-center/src/shared/preset-capabilities.ts'
 
 // Build the profile without reaching into private manifest storage: read it from the contribution.
 const authoring = (await (async () => { const { createFakeDriver } = await import('./helpers/fake-driver.ts'); return createFakeDriver().contribution.manifest.products[0]!.authoring })())
@@ -111,6 +112,7 @@ test('policy is data-driven and never allows an unknown/ungranted category silen
   const base = {
     allowInsert: true, allowUpdate: true, allowDelete: true, allowCreate: false, allowAlter: false, allowDrop: false,
     allowGrant: false, allowCall: false, allowMaintain: false, allowOther: false, confirmBeforeRun: false, confirmNoWhere: true,
+    presetCapabilities: PRESET_CAPABILITIES_DEFAULTS,
   }
   assert.equal(policyDecision(splitSql('SELECT 1', authoring), base).allowed, true)
   assert.equal(policyDecision(splitSql('DELETE FROM t', authoring), base).allowed, true)
@@ -148,6 +150,7 @@ test('locking reads and missing WHERE are judged outside literals and comments',
   const policy = {
     allowInsert: true, allowUpdate: true, allowDelete: true, allowCreate: true, allowAlter: true, allowDrop: true,
     allowGrant: false, allowCall: true, allowMaintain: false, allowOther: false, confirmBeforeRun: false, confirmNoWhere: true,
+    presetCapabilities: PRESET_CAPABILITIES_DEFAULTS,
   }
   assert.equal(policyDecision(splitSql("UPDATE t SET note = 'where'", authoring), policy).needsConfirmation, true)
   assert.equal(policyDecision(splitSql('UPDATE t SET a = 1 WHERE id = 2', authoring), policy).needsConfirmation, false)
@@ -208,6 +211,7 @@ test('locking reads, writing reads and read-lock are profile facts; the core kee
   assert.equal(lock.risk, 'write')
   assert.throws(() => assertReadOnlyAllowed(splitSql('LOCK TABLE t', readLock)), (error: { code?: string; details?: { category?: string } }) => error.code === 'database/permission-denied' && error.details?.category === 'read-lock')
   const everything = {
+    presetCapabilities: PRESET_CAPABILITIES_DEFAULTS,
     allowInsert: true, allowUpdate: true, allowDelete: true, allowCreate: true, allowAlter: true, allowDrop: true,
     allowGrant: true, allowCall: true, allowMaintain: true, allowOther: true, confirmBeforeRun: false, confirmNoWhere: false,
   }
@@ -261,6 +265,7 @@ test('WITH checks every DML category and judges WHERE on each DML clause', () =>
   const policy = {
     allowInsert: true, allowUpdate: true, allowDelete: true, allowCreate: false, allowAlter: false, allowDrop: false,
     allowGrant: false, allowCall: false, allowMaintain: false, allowOther: false, confirmBeforeRun: false, confirmNoWhere: true,
+    presetCapabilities: PRESET_CAPABILITIES_DEFAULTS,
   }
   const mixed = splitSql('WITH d AS (DELETE FROM t RETURNING *) INSERT INTO log SELECT * FROM d', authoring)
   assert.deepEqual(mixed[0]!.categories, ['delete', 'insert'])
@@ -302,6 +307,7 @@ test('WITH statement heads are structural: column names and CYCLE clauses neithe
   const policy = {
     allowInsert: true, allowUpdate: true, allowDelete: true, allowCreate: false, allowAlter: false, allowDrop: false,
     allowGrant: false, allowCall: false, allowMaintain: false, allowOther: false, confirmBeforeRun: false, confirmNoWhere: true,
+    presetCapabilities: PRESET_CAPABILITIES_DEFAULTS,
   }
   // `merge` is a column here (twice), not a MERGE statement head: no update category, no bogus noWhere.
   const columnNamedMerge = splitSql('WITH d AS (DELETE FROM t WHERE id=1 RETURNING id) SELECT d.id, merge FROM d,(SELECT 1 AS merge) q', authoring)[0]!
