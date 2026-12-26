@@ -9,6 +9,9 @@ import type { ResultSetInfo, RunEvent, StatementSummary } from '../../shared/typ
 import { t } from '../i18n.ts'
 import { logToArray, type EventLog } from './event-log.ts'
 
+/** Messages shown inline before the list folds; a chatty PL/SQL block or trigger keeps the result area usable. */
+export const INLINE_DIAGNOSTICS_LIMIT = 10
+
 /** What the server reported about one finished statement, whichever source it was read from. */
 export interface StatementFact {
   readonly index: number
@@ -19,6 +22,45 @@ export interface StatementFact {
   readonly outParams: Readonly<Record<string, CellValue>> | undefined
   readonly diagnostics: readonly Diagnostic[] | undefined
   readonly durationMs: number | undefined
+}
+
+export type DiagnosticMessage = Pick<Diagnostic, 'level' | 'message'> & { readonly code?: string; readonly sqlState?: string; readonly eventId?: string }
+
+/**
+   * Server messages of one result tab in display order: the statement's own first, then the ones
+   * raised while its pages were fetched. A message the Host stamped with an event identity appears
+   * once however many pages carried it (a sibling page replays the statement's messages); messages
+   * without one are kept as they are. Returns the first list itself when the second adds nothing,
+   * so a re-applied page leaves the result view untouched.
+   */
+export function mergeDiagnostics<T extends DiagnosticMessage>(base: readonly T[] | undefined, added: readonly T[] | undefined): readonly T[] | undefined {
+  if (added === undefined || added.length === 0) return base
+  if (base === undefined || base.length === 0) return added
+  const seen = new Set(base.map((item) => item.eventId).filter((id): id is string => id !== undefined))
+  const fresh = added.filter((item) => item.eventId === undefined || !seen.has(item.eventId))
+  if (fresh.length === 0) return base
+  return [...base, ...fresh]
+}
+
+/** The level as the result area spells it; warnings carry their ⚠ in the label. */
+export function diagnosticLevelLabel(level: Diagnostic['level']): string {
+  switch (level) {
+    case 'info': return t('信息')
+    case 'notice': return t('提示')
+    case 'warning': return t('警告')
+    default: return level
+  }
+}
+
+/** Vendor code and SQLSTATE of a message, space separated; empty when the server gave neither. */
+export function diagnosticCodeText(diagnostic: Pick<Diagnostic, 'code' | 'sqlState'>): string {
+  return [diagnostic.code, diagnostic.sqlState].filter((part): part is string => part !== undefined && part !== '').join(' ')
+}
+
+/** One message as plain text, the way it is copied: `[LEVEL code state] message`. */
+export function diagnosticText(diagnostic: Pick<DiagnosticMessage, 'level' | 'message' | 'code' | 'sqlState'>): string {
+  const head = [diagnosticLevelLabel(diagnostic.level), diagnosticCodeText(diagnostic)].filter((part) => part !== '')
+  return `[${head.join(' ')}] ${diagnostic.message}`
 }
 
 function factOfSummary(statement: StatementSummary): StatementFact {

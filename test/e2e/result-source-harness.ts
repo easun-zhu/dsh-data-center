@@ -1,10 +1,10 @@
 /**
- * Browser-level result-source scenario: mounts no UI, but bundles the REAL Client result/output
- * stores and drives Host-shaped ResultPage deltas. It proves that continuation.next()-style sibling
- * discovery, pagination of both sets, and diagnostic idempotency survive in the shipped browser code.
+ * Browser-level result-source scenario: mounts no UI, but bundles the REAL Client result store and
+ * drives Host-shaped ResultPage deltas. It proves that continuation.next()-style sibling discovery,
+ * pagination of both sets, and the idempotent inline diagnostics of a result view survive in the
+ * shipped browser code.
  */
 import { createResultStore } from '../../packages/data-center/src/client/store/resultStore.ts'
-import { createOutputStore } from '../../packages/data-center/src/client/store/outputStore.ts'
 import type { ColumnMetadata, ResultPage, ResultSetInfo } from '../../packages/data-center/src/shared/types.ts'
 
 interface ResultSourceHarnessState {
@@ -14,11 +14,12 @@ interface ResultSourceHarnessState {
   checks: Record<string, boolean>
   finalRows: Record<string, string[]>
   visibleIds: string[]
-  outputIds: string[]
+  /** Event ids of the inline diagnostics of each result view. */
+  diagnosticIds: Record<string, string[]>
 }
 
 const state: ResultSourceHarnessState = {
-  done: false, phase: 'boot', errors: [], checks: {}, finalRows: {}, visibleIds: [], outputIds: [],
+  done: false, phase: 'boot', errors: [], checks: {}, finalRows: {}, visibleIds: [], diagnosticIds: {},
 }
 ;(window as unknown as { __dcResultSourceE2e: ResultSourceHarnessState }).__dcResultSourceE2e = state
 window.addEventListener('error', (event) => { state.errors.push(event.message) })
@@ -71,14 +72,13 @@ const api = {
 
 async function main(): Promise<void> {
   const results = createResultStore({ api: api as never, fetchSize: () => 1 })
-  const output = createOutputStore({ describe: (source) => `${String(source.resultIndex)}` })
-  results.onDiagnostics.listen((event) => { output.record(event, event.diagnostics) })
   await results.loadRun('run-1', ['r1'])
   await results.fetchMore('run-1', 'r1')
   const afterDiscovery = results.resultsOfRun('run-1')
   state.checks.dynamicSiblingRegistered = afterDiscovery.map((result) => result.info.resultId).join(',') === 'r1,r2'
   state.checks.firstSiblingStillOpen = results.resultOf('r2')?.info.hasMore === true
-  state.checks.sharedDiagnosticDeduplicated = output.store.get().entries.length === 1
+  // The same Host event rode on the requested page and on the sibling's page: each result view carries it once.
+  state.checks.sharedDiagnosticOnEachView = results.resultOf('r1')?.diagnostics?.length === 1 && results.resultOf('r2')?.diagnostics?.length === 1
 
   await results.fetchMore('run-1', 'r2')
   const final = results.resultsOfRun('run-1')
@@ -89,10 +89,10 @@ async function main(): Promise<void> {
     })
   }
   state.visibleIds = final.map((result) => result.info.resultId)
-  state.outputIds = output.store.get().entries.map((entry) => entry.eventId)
   state.checks.siblingPagedToEnd = final.find((result) => result.info.resultId === 'r2')?.info.hasMore === false
     && state.finalRows.r2?.join(',') === '10,11'
-  state.checks.noDuplicateOutput = output.store.get().entries.length === 1 && state.outputIds[0] === 'run-1:s0:d0'
+  for (const result of final) state.diagnosticIds[result.info.resultId] = (result.diagnostics ?? []).map((item) => item.eventId)
+  state.checks.noDuplicateDiagnostics = state.diagnosticIds.r1?.join(',') === 'run-1:s0:d0' && state.diagnosticIds.r2?.join(',') === 'run-1:s0:d0'
   state.checks.noFetchStuck = results.isFetching('r1') === false && results.isFetching('r2') === false
   state.checks.expectedCalls = fetchCalls === 2
   state.phase = 'done'

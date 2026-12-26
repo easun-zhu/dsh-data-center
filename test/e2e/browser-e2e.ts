@@ -102,7 +102,7 @@ interface ResultSourceHarnessState {
   checks: Record<string, boolean>
   finalRows: Record<string, string[]>
   visibleIds: string[]
-  outputIds: string[]
+  diagnosticIds: Record<string, string[]>
 }
 
 interface PageState {
@@ -364,7 +364,7 @@ test('browser E2E: the settings limits table describes every deployment limit in
     }
   })
 
-test('browser E2E: the result pane selects a delivered plan tab and lists output / history / tasks as tabs of the same strip',
+test('browser E2E: the result pane selects a delivered plan tab and lists history / tasks as tabs of the same strip',
   { skip: SKIP },
   async () => {
     assert.ok(existsSync(SHELL), 'run npm run build (or npm run test:e2e:browser) before the browser E2E')
@@ -373,35 +373,35 @@ test('browser E2E: the result pane selects a delivered plan tab and lists output
     assert.equal(snapshot.phase, 'done')
     assert.ok(requests.includes('/harness.js'))
     const expected = ['closeDropsPlan', 'firstPlanSelected', 'headerButtonCollapses', 'headerButtonRelistsClosedTab', 'headerToggleCloses', 'headerToggleOpensHiddenArea',
-      'historyCloseHidesTab', 'historyTabShowsPanel', 'outputTabShowsPanel', 'planAfterCloseSelected', 'resultSelectedInitially', 'resultTabReturns', 'secondPlanSelected', 'stripListsFixedTabs',
+      'historyCloseHidesTab', 'historyTabShowsPanel', 'planAfterCloseSelected', 'resultSelectedInitially', 'resultTabReturns', 'secondPlanSelected', 'stripListsFixedTabs',
       'tasksCloseHidesTab', 'tasksTabShowsPanel', 'userPickKept']
     assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every result-pane check ran')
     for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify(snapshot.steps)}`)
   })
 
-test('browser E2E: real result/output stores adopt a dynamic next() sibling, page both sets and dedupe diagnostics',
+test('browser E2E: the real result store adopts a dynamic next() sibling, pages both sets and keeps a shared Host message once per result view',
   { skip: SKIP },
   async () => {
     const { snapshot, requests } = await runInBrowser<ResultSourceHarnessState>(RESULT_SOURCE_HARNESS, '__dcResultSourceE2e', () => undefined)
     assert.deepEqual(snapshot.errors, [], `page errors: ${snapshot.errors.join(' | ')}`)
     assert.equal(snapshot.phase, 'done')
     assert.ok(requests.includes('/harness.js'))
-    const expected = ['dynamicSiblingRegistered', 'expectedCalls', 'firstSiblingStillOpen', 'noDuplicateOutput', 'noFetchStuck', 'sharedDiagnosticDeduplicated', 'siblingPagedToEnd']
+    const expected = ['dynamicSiblingRegistered', 'expectedCalls', 'firstSiblingStillOpen', 'noDuplicateDiagnostics', 'noFetchStuck', 'sharedDiagnosticOnEachView', 'siblingPagedToEnd']
     assert.deepEqual(Object.keys(snapshot.checks).sort(), expected)
     for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify(snapshot)}`)
     assert.deepEqual(snapshot.visibleIds, ['r1', 'r2'])
     assert.deepEqual(snapshot.finalRows, { r1: ['1', '2'], r2: ['10', '11'] })
-    assert.deepEqual(snapshot.outputIds, ['run-1:s0:d0'])
+    assert.deepEqual(snapshot.diagnosticIds, { r1: ['run-1:s0:d0'], r2: ['run-1:s0:d0'] })
   })
 
-test('browser E2E: the v3 result area shows per-statement result tabs, a command-tag card, summary lines, the overview and structured error cards; the transaction bar drives begin options and savepoints',
+test('browser E2E: the v3 result area shows per-statement result tabs, a command-tag card, summary lines, inline server messages (folded when long), the overview and structured error cards; the transaction bar drives begin options and savepoints',
   { skip: SKIP },
   async () => {
     assert.ok(existsSync(SHELL), 'run npm run build (or npm run test:e2e:browser) before the browser E2E')
     const { snapshot } = await runInBrowser<PartsHarnessState>(PARTS_HARNESS, '__dcPartsE2e', () => undefined)
     assert.deepEqual(snapshot.errors, [], `page errors: ${snapshot.errors.join(' | ')}`)
     assert.equal(snapshot.phase, 'done')
-    const expected = ['errorCard', 'messageLinkOpensOutput', 'multiResultTabs', 'outputClears', 'secondSetSummaryHasOutParams', 'statementOverview', 'statusCard', 'summaryLine',
+    const expected = ['diagnosticsExpand', 'diagnosticsFold', 'errorCard', 'inlineDiagnostics', 'multiResultTabs', 'secondSetSummaryHasOutParams', 'statementOverview', 'statusCard', 'summaryLine',
       'txBarAborted', 'txBarBeginOptions', 'txBarBeginOptionsStored', 'txBarOpenFacts', 'txBarSavepoint']
     assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every workbench-parts check ran')
     for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}`)

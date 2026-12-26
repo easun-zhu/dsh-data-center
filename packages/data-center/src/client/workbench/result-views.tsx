@@ -6,21 +6,23 @@
  *
  * Statement facts (command tag, affected / changed rows, OUT parameters, server messages) come
  * from `statement-facts.ts`: the terminal summaries once the run settled, else the
- * `statement/completed` events already in the log.
+ * `statement/completed` events already in the log. Server messages show inline (`DiagnosticsCard`)
+ * where the statement shows its result, like errors — there is no separate message log.
  */
 import { useState, type ReactNode } from 'react'
 import type { CellValue, Diagnostic } from '@dsh-data-center/driver-sdk/wire'
 import { displayValue } from '@dsh-data-center/driver-sdk/cells'
 import { t } from '../i18n.ts'
+import { DiagnosticsCard, DiagnosticsLines } from './DiagnosticsCard.tsx'
 import { formatDuration } from './helpers.ts'
 import { PlanTreeTable } from './PlanTreeTable.tsx'
 import { useWorkbench } from './bridge.ts'
 import { planQuoteText } from './helpers.ts'
-import { outParamText, type StatementFact, statementCountOf, statementFacts, type StatementFactsSource, statusFactsOf, resultTabLabel, showsStatementOverview } from './statement-facts.ts'
+import { mergeDiagnostics, outParamText, type StatementFact, statementCountOf, statementFacts, type StatementFactsSource, statusFactsOf, resultTabLabel, showsStatementOverview } from './statement-facts.ts'
 import { ResultGrid } from './ResultGrid.tsx'
 import { StatementErrorCell } from './ErrorCard.tsx'
 import { type ResultViewContribution, type ResultViewContext, type ResultViewItem } from './resultViewRegistry.ts'
-import type { PlanView } from './view-model.ts'
+import type { PlanView, ResultView } from './view-model.ts'
 
 function truncatedWarn(info: { readonly truncated: readonly string[] }): ReactNode {
   return info.truncated.length > 0 ? <span className="dc-warn" title={t('结果达到预算上限')}> ⚠</span> : null
@@ -33,17 +35,9 @@ function factsSource(ctx: ResultViewContext): StatementFactsSource {
 
 /* --------------------------- shared summary pieces --------------------------- */
 
-/** The statement's server messages as one link into the 输出 tab; warnings are counted in the label. */
-function DiagnosticsLine({ diagnostics }: { readonly diagnostics: readonly Diagnostic[] | undefined }): ReactNode {
-  const { stores } = useWorkbench()
-  if (diagnostics === undefined || diagnostics.length === 0) return null
-  const warnings = diagnostics.filter((diagnostic) => diagnostic.level === 'warning').length
-  return (
-    <button type="button" className={warnings > 0 ? 'dc-btn dc-btn-ghost dc-warn' : 'dc-btn dc-btn-ghost'} style={{ padding: '0 6px' }}
-      onClick={() => stores.ui.setOverlay('output')} title={t('在「输出」面板查看本次会话的全部服务器消息')} data-dc-diagnostics-link="">
-      {warnings > 0 ? `⚠ ${String(warnings)} · ` : ''}{t('{count} 条服务器消息', { count: diagnostics.length })} → {t('输出')}
-    </button>
-  )
+/** The messages of the result's statement plus the ones raised while its pages were fetched. */
+function resultDiagnostics(view: ResultView, fact: StatementFact | undefined): readonly Diagnostic[] | undefined {
+  return mergeDiagnostics(fact?.diagnostics, view.diagnostics)
 }
 
 function AffectedFacts({ fact }: { readonly fact: StatementFact }): ReactNode {
@@ -77,15 +71,14 @@ function OutParams({ outParams, compact }: { readonly outParams: Readonly<Record
   )
 }
 
-/** One line above a result grid: the statement's command tag, row counts, OUT parameters and message link. */
+/** One line above a result grid: the statement's command tag, row counts and OUT parameters (its messages follow as a card). */
 function ResultSummary({ fact }: { readonly fact: StatementFact | undefined }): ReactNode {
-  if (fact === undefined || (fact.commandTag === undefined && fact.affectedRows === undefined && fact.outParams === undefined && (fact.diagnostics === undefined || fact.diagnostics.length === 0))) return null
+  if (fact === undefined || (fact.commandTag === undefined && fact.affectedRows === undefined && fact.outParams === undefined)) return null
   return (
     <div className="dc-grid-toolbar" data-dc-result-summary="">
       {fact.commandTag !== undefined && <span className="dc-mono" data-dc-summary-tag="">{fact.commandTag}</span>}
       <AffectedFacts fact={fact} />
       <OutParams outParams={fact.outParams} compact />
-      <DiagnosticsLine diagnostics={fact.diagnostics} />
       <span style={{ flex: 1 }} />
       {fact.durationMs !== undefined && <span className="dc-muted">{formatDuration(fact.durationMs)}</span>}
     </div>
@@ -100,9 +93,8 @@ function StatementCard({ fact }: { readonly fact: StatementFact }): ReactNode {
         <span className="dc-mono" style={{ fontSize: '1.05em', fontWeight: 600 }} data-dc-status-tag="">{fact.commandTag ?? t('语句 {index}', { index: fact.index + 1 })}</span>
         <AffectedFacts fact={fact} />
         {fact.durationMs !== undefined && <span className="dc-muted">{formatDuration(fact.durationMs)}</span>}
-        <span style={{ flex: 1 }} />
-        <DiagnosticsLine diagnostics={fact.diagnostics} />
       </div>
+      <DiagnosticsCard diagnostics={fact.diagnostics} />
       <OutParams outParams={fact.outParams} compact={false} />
       {fact.sql !== undefined && (
         <details data-dc-status-sql=""><summary className="dc-muted">{t('SQL')}</summary><pre className="dc-ddl">{fact.sql}</pre></details>
@@ -133,9 +125,11 @@ const resultTable: ResultViewContribution = {
   render: (item, ctx) => {
     const view = ctx.results.find((candidate) => candidate.info.resultId === item.key)
     if (view === undefined) return null
+    const fact = statementFacts(factsSource(ctx)).find((candidate) => candidate.index === view.info.statementIndex)
     return (
       <div key={view.info.resultId} style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-        <ResultSummary fact={statementFacts(factsSource(ctx)).find((fact) => fact.index === view.info.statementIndex)} />
+        <ResultSummary fact={fact} />
+        <DiagnosticsCard diagnostics={resultDiagnostics(view, fact)} />
         <ResultGrid result={view.info} rows={view.rows} error={view.error} busy={ctx.running} fetching={ctx.fetching[item.key] === true} tabKey={ctx.tabId}
           onFetchMore={() => ctx.actions.fetchMore(item.key)} onFetchAll={() => ctx.actions.fetchAll(item.key)} />
       </div>
@@ -237,7 +231,6 @@ function MessagesPanel({ ctx }: { readonly ctx: ResultViewContext }): ReactNode 
           const error = statement.error
           const out = statement.outParams === undefined ? [] : Object.entries(statement.outParams)
           const diagnostics = statement.diagnostics ?? []
-          const warnings = diagnostics.filter((diagnostic) => diagnostic.level === 'warning').length
           return <tr key={statement.index}>
             <td className="dc-td">{statement.index + 1}</td><td className={statement.status === 'failed' ? 'dc-error dc-td' : 'dc-td'}>{statementStatusLabel(statement.status)}</td>
             <td className="dc-td dc-mono" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', minWidth: 220 }}><code>{statement.sql}</code></td>
@@ -245,7 +238,7 @@ function MessagesPanel({ ctx }: { readonly ctx: ResultViewContext }): ReactNode 
             <td className="dc-td">{statement.rowCount !== undefined ? t('{count}{truncated}', { count: statement.rowCount, truncated: resultInfo?.truncated.length ? t('（已截断：{reasons}）', { reasons: resultInfo.truncated.join(' / ') }) : '' }) : '—'}</td>
             <td className="dc-td dc-mono" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
               {out.map(([name, value]) => <div key={name}>{name} = {outParamText(value)}</div>)}
-              {diagnostics.length > 0 && <div className={warnings > 0 ? 'dc-warn' : 'dc-muted'}>{warnings > 0 ? `⚠ ${String(warnings)} · ` : ''}{t('{count} 条服务器消息', { count: diagnostics.length })}</div>}
+              <DiagnosticsLines diagnostics={diagnostics} />
               {out.length === 0 && diagnostics.length === 0 ? '—' : null}
             </td>
             <td className="dc-td dc-muted">{formatDuration(statement.durationMs)}</td>

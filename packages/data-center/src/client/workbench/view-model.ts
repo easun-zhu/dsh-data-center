@@ -1,12 +1,12 @@
 /** View-model shapes shared by the stores and the workbench components. Pure types plus one accessor. */
 import type { CellValue, ObjectInfo, PlanTree } from '@dsh-data-center/driver-sdk/wire'
-import type { ResultSetInfo, RunEvent, RunId, RunSnapshot, RunState, TaskStatusView } from '../../shared/types.ts'
+import type { ObservedDiagnostic, ResultSetInfo, RunEvent, RunId, RunSnapshot, RunState, TaskStatusView } from '../../shared/types.ts'
 import type { UiError } from '../api.ts'
 import { logToArray, type EventLog } from './event-log.ts'
 
 export type WorkbenchMode = 'workbench' | 'settings'
 export type RunScopeMode = 'current' | 'all'
-export type ResultOverlay = 'output' | 'history' | 'tasks' | undefined
+export type ResultOverlay = 'history' | 'tasks' | undefined
 export type RunTerminalEvent = Extract<RunEvent, { type: 'run/terminal' }>
 
 export interface ResultView {
@@ -14,6 +14,11 @@ export interface ResultView {
   readonly rows: readonly (readonly CellValue[])[]
   /** Last page / continuation failure for this result; the pane shows it above the grid. */
   readonly error?: UiError
+  /**
+   * Server messages raised while this result's continuation pages were fetched (Host event
+   * identity on each); the result tab shows them inline next to the statement's own messages.
+   */
+  readonly diagnostics?: readonly ObservedDiagnostic[]
 }
 
 /** One SQL tab's current run. Events live in a chunked log; `terminal` is kept for direct access. */

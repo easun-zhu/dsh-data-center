@@ -1,61 +1,49 @@
 /**
- * Result area v3, part 1: the 输出 log (server messages from statement completions and
- * continuation pages, deduplicated across stream resyncs) and the pure statement-fact model the
- * result tabs, command-tag cards and the overview are built from.
+ * Result area: the pure statement-fact model the result tabs, command-tag cards and the overview
+ * are built from, the inline server messages shown on them, and the two producers that keep the
+ * messages where they happened (the run's statement summaries and the result view of a
+ * continuation page).
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { RunEvent, StatementSummary } from '../packages/data-center/src/shared/types.ts'
-import { createOutputStore } from '../packages/data-center/src/client/store/outputStore.ts'
 import { createResultStore } from '../packages/data-center/src/client/store/resultStore.ts'
-import { createRunStore } from '../packages/data-center/src/client/store/runStore.ts'
+import { createRunStore, statementsOf } from '../packages/data-center/src/client/store/runStore.ts'
 import { EMPTY_DRIVERS } from '../packages/data-center/src/client/store/connectionsStore.ts'
 import { appendLog, emptyLog } from '../packages/data-center/src/client/workbench/event-log.ts'
-import { isStatusFact, outParamText, resultTabLabel, showsStatementOverview, statementCountOf, statementFacts, statusFactsOf } from '../packages/data-center/src/client/workbench/statement-facts.ts'
+import { diagnosticCodeText, diagnosticLevelLabel, diagnosticText, isStatusFact, mergeDiagnostics, outParamText, resultTabLabel, showsStatementOverview, statementCountOf, statementFacts, statusFactsOf } from '../packages/data-center/src/client/workbench/statement-facts.ts'
 import type { EditorTabRecord } from '../packages/data-center/src/shared/types.ts'
 
 const notice = (message: string, level: 'info' | 'notice' | 'warning' = 'notice', eventId = message) => ({
   eventId, level, message, ...(level === 'warning' ? { code: 'W1', sqlState: '01000' } : {}),
 })
 
-test('output store: entries carry level, code and source label; statement completions replayed after a resync are recorded once', () => {
-  let clock = 1000
-  const output = createOutputStore({ describe: (source) => `db · SQL 1 · 语句 ${String(source.statementIndex + 1)}`, now: () => (clock += 5) })
-  assert.equal(output.record({ runId: 'run-1', statementIndex: 0 }, []), 0)
-  assert.equal(output.record({ runId: 'run-1', statementIndex: 0 }, undefined), 0)
-  assert.equal(output.record({ runId: 'run-1', statementIndex: 0 }, [notice('relation does not exist, creating'), notice('index created', 'info'), notice('deprecated syntax', 'warning')]), 3)
-  // The Host replays `statement/completed` when the stream resyncs: the same statement is not logged twice.
-  assert.equal(output.record({ runId: 'run-1', statementIndex: 0 }, [notice('relation does not exist, creating')]), 0)
-  assert.equal(output.record({ runId: 'run-1', statementIndex: 1 }, [notice('second statement')]), 1)
-  // Continuation pages get distinct event ids from the Host; replaying the same id is ignored.
-  assert.equal(output.record({ runId: 'run-1', statementIndex: 0, resultIndex: 0 }, [notice('page one')]), 1)
-  assert.equal(output.record({ runId: 'run-1', statementIndex: 0, resultIndex: 0 }, [notice('page two')]), 1)
-  assert.equal(output.record({ runId: 'run-1', statementIndex: 0, resultIndex: 0 }, [notice('page two')]), 0)
-  const entries = output.store.get().entries
-  assert.deepEqual(entries.map((entry) => [entry.id, entry.level, entry.message, entry.source]), [
-    [1, 'notice', 'relation does not exist, creating', 'db · SQL 1 · 语句 1'],
-    [2, 'info', 'index created', 'db · SQL 1 · 语句 1'],
-    [3, 'warning', 'deprecated syntax', 'db · SQL 1 · 语句 1'],
-    [4, 'notice', 'second statement', 'db · SQL 1 · 语句 2'],
-    [5, 'notice', 'page one', 'db · SQL 1 · 语句 1'],
-    [6, 'notice', 'page two', 'db · SQL 1 · 语句 1'],
-  ])
-  assert.deepEqual([entries[2]!.code, entries[2]!.sqlState, entries[2]!.at], ['W1', '01000', 1005], 'one batch shares one timestamp')
-  assert.equal(entries[0]!.code, undefined)
-  output.clear()
-  assert.deepEqual(output.store.get().entries, [])
-  // Clearing forgets the dedup keys too: a rerun of the same statement number logs again.
-  assert.equal(output.record({ runId: 'run-2', statementIndex: 0 }, [notice('again')]), 1)
+test('inline messages: a result tab shows the statement\'s messages plus its pages\', each Host event once; an unchanged page leaves the list alone', () => {
+  const statement = [notice('relation does not exist, creating'), notice('deprecated syntax', 'warning')]
+  const none: readonly never[] = []
+  assert.equal(mergeDiagnostics(undefined, undefined), undefined)
+  assert.equal(mergeDiagnostics(none, undefined), none)
+  assert.equal(mergeDiagnostics(statement, undefined), statement, 'a page without messages keeps the statement\'s list object')
+  const page = [notice('page one', 'notice', 'run-1:s0:d10'), notice('page two', 'notice', 'run-1:s0:d11')]
+  const merged = mergeDiagnostics(statement, page)!
+  assert.deepEqual(merged.map((item) => item.message), ['relation does not exist, creating', 'deprecated syntax', 'page one', 'page two'])
+  // A sibling page replays an event the view already has: nothing is added and the list is the same object.
+  assert.equal(mergeDiagnostics(merged, [page[0]!]), merged)
+  assert.equal(mergeDiagnostics(merged, [notice('page three', 'info', 'run-1:s0:d12')])!.length, 5)
+  // Without an event identity a message cannot be recognised as a replay; it is kept as it is.
+  const plain = [{ level: 'notice' as const, message: 'plain' }]
+  assert.equal(mergeDiagnostics(plain, plain)!.length, 2)
 })
 
-test('output store: the log is capped, dropping the oldest entries first', () => {
-  const output = createOutputStore({ describe: () => undefined })
-  for (let index = 0; index < 1200; index += 1) output.record({ runId: 'run', statementIndex: index }, [notice(`m${String(index)}`)])
-  const entries = output.store.get().entries
-  assert.equal(entries.length, 1000)
-  assert.equal(entries[0]!.message, 'm200')
-  assert.equal(entries[999]!.message, 'm1199')
-  assert.equal(entries[0]!.source, undefined, 'an undescribed source leaves no label')
+test('inline messages: level label, code text and the copied line', () => {
+  assert.equal(diagnosticLevelLabel('info'), '信息')
+  assert.equal(diagnosticLevelLabel('notice'), '提示')
+  assert.equal(diagnosticLevelLabel('warning'), '警告')
+  assert.equal(diagnosticCodeText({ code: '1365' }), '1365')
+  assert.equal(diagnosticCodeText({ code: 'PLW-05018', sqlState: '01000' }), 'PLW-05018 01000')
+  assert.equal(diagnosticCodeText({ sqlState: '' }), '')
+  assert.equal(diagnosticText(notice('deprecated syntax', 'warning')), '[警告 W1 01000] deprecated syntax')
+  assert.equal(diagnosticText(notice('skipping')), '[提示] skipping')
 })
 
 /* ------------------------------ producers ---------------------------------- */
@@ -66,7 +54,7 @@ const resultInfo = { resultId: 'r1' as never, runId: 'run-1' as never, statement
 const base = { runId: 'run-1' as never, at: 0, traceId: 'tr_test_trace_0001' }
 const settle = async (rounds = 8): Promise<void> => { for (let index = 0; index < rounds; index += 1) await new Promise((resolve) => setTimeout(resolve, 0)) }
 
-test('run store: a completed statement emits its server messages; a statement without messages emits nothing', async () => {
+test('run store: a completed statement keeps its server messages on the statement summary the result cards read', async () => {
   const events: RunEvent[] = [
     { type: 'statement/completed', seq: 1, ...base, index: 0, status: 'completed', rowCount: 0, hasMore: false, truncated: [], commandTag: 'INSERT', affectedRows: 3, diagnostics: [notice('row truncated', 'warning', 'run-1:s0:d0')] },
     { type: 'statement/completed', seq: 2, ...base, index: 1, status: 'completed', rowCount: 0, hasMore: false, truncated: [], commandTag: 'INSERT 0 1', affectedRows: 1 },
@@ -87,16 +75,17 @@ test('run store: a completed statement emits its server messages; a statement wi
     transactions: { ensureManualTransaction: async (...args: unknown[]) => { begun.push(args); return undefined }, beginOptionsFor: () => ({ isolation: 'serializable', readOnly: true }) }, runOptions: () => ({}),
     ui: { notify: () => undefined, dismissNotice: () => undefined, setOverlay: () => undefined },
   })
-  const emitted: { runId: string; statementIndex: number; diagnostics: readonly unknown[] }[] = []
-  runs.onDiagnostics.listen((event) => emitted.push({ runId: event.runId, statementIndex: event.statementIndex, diagnostics: event.diagnostics }))
   await runs.execute(tab.id, 'all')
   await settle()
   assert.equal(runs.runOf(tab.id)?.state, 'completed')
-  assert.deepEqual(emitted, [{ runId: 'run-1', statementIndex: 0, diagnostics: [notice('row truncated', 'warning', 'run-1:s0:d0')] }])
+  // While streaming the completed events stand in; the inline card reads whichever source is current.
+  const run = runs.runOf(tab.id)!
+  assert.deepEqual(statementFacts({ statements: statementsOf(run), log: run.log, settled: true }).map((fact) => [fact.index, fact.diagnostics]),
+    [[0, [notice('row truncated', 'warning', 'run-1:s0:d0')]], [1, undefined]])
   assert.deepEqual(begun, [[tab.id, tab.targetRef, tab.title, { isolation: 'serializable', readOnly: true }]], 'the tab\'s begin options reach the manual BEGIN')
 })
 
-test('result store: a continuation page emits the messages raised while fetching; a page of a replaced run emits nothing', async () => {
+test('result store: a continuation page keeps the messages raised while fetching on the result view; a page of a replaced run is dropped', async () => {
   let calls = 0
   const api = {
     resultPage: async () => ({ result: resultInfo, rows: [[{ kind: 'null' }]], offset: 0 }),
@@ -104,18 +93,17 @@ test('result store: a continuation page emits the messages raised while fetching
     releaseResult: async () => undefined, releaseRunResults: async () => undefined,
   }
   const results = createResultStore({ api: api as never, fetchSize: () => undefined })
-  const emitted: { runId: string; statementIndex: number; resultIndex: number | undefined; diagnostics: readonly unknown[] }[] = []
-  results.onDiagnostics.listen((event) => emitted.push({ runId: event.runId, statementIndex: event.statementIndex, resultIndex: event.resultIndex, diagnostics: event.diagnostics }))
   await results.loadRun('run-1', ['r1'])
+  assert.equal(results.resultOf('r1')?.diagnostics, undefined, 'the first page carries no messages')
   await results.fetchMore('run-1', 'r1')
-  assert.deepEqual(emitted, [{ runId: 'run-1', statementIndex: 0, resultIndex: 0, diagnostics: [notice('cursor switched to next set')] }])
-  // The tab re-ran: the late page of the old run is dropped before it reaches the log.
+  assert.deepEqual(results.resultOf('r1')?.diagnostics, [notice('cursor switched to next set')])
+  // The tab re-ran: the late page of the old run is dropped before it reaches a result view.
   results.releaseRun('run-1')
   await results.loadRun('run-2', ['r1'])
   results.releaseRun('run-2')
   await results.fetchMore('run-2', 'r1')
   assert.equal(calls, 1, 'a released run never reaches the Host')
-  assert.equal(emitted.length, 1)
+  assert.equal(results.resultOf('r1'), undefined)
 })
 
 /* ----------------------------- statement facts ------------------------------ */

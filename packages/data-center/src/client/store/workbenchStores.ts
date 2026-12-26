@@ -6,15 +6,12 @@
  * closes the watch and aborts runs.
  */
 import type { DatabaseApi } from '../generated-api.ts'
-import { t } from '../i18n.ts'
 import { subscribeDriverCatalog } from '../driver-catalog-events.ts'
 import type { ControlInvalidationEvent } from '../../shared/types.ts'
 import { targetFromConnection } from '../workbench/helpers.ts'
 import { createCatalogStore, type CatalogStore } from './catalogStore.ts'
 import { createConnectionsStore, type ConnectionsStore } from './connectionsStore.ts'
 import { createEditorStore, type EditorStore } from './editorStore.ts'
-import { createOutputStore, type OutputStore } from './outputStore.ts'
-import type { OutputSource } from './outputStore.ts'
 import { createPreferencesStore, type PreferencesStore } from './preferencesStore.ts'
 import { createResultStore, type ResultStore } from './resultStore.ts'
 import { createRunStore, type RunStore } from './runStore.ts'
@@ -41,8 +38,6 @@ export interface WorkbenchStores {
   readonly catalog: CatalogStore
   readonly results: ResultStore
   readonly runs: RunStore
-  /** The result area's "输出" tab: server messages from every tab's runs. */
-  readonly output: OutputStore
   readonly transactions: TransactionStore
   readonly tasks: TaskStore
   /** SQL script files: tree of the configured folder, open into a tab, save a tab back. */
@@ -95,21 +90,6 @@ export function createWorkbenchStores(deps: WorkbenchStoreDependencies): Workben
   hooks.persist = () => { if (editor.store.get().hydrated) preferences.scheduleWorkspaceSave() }
   const catalog = createCatalogStore({ api })
   const results = createResultStore({ api, fetchSize: () => preferences.store.get().prefs?.preferences.results.fetchSize })
-  // The output log is fed by both producers; the label names the tab and connection the run
-  // belonged to, looked up while the run is still listed (a cleared tab degrades to "语句 N").
-  const output = createOutputStore({
-    describe: (source: OutputSource): string => {
-      const runsState = runs.store.get().runs
-      const tabId = Object.keys(runsState).find((id) => runsState[id]?.runId === source.runId)
-      const tab = tabId === undefined ? undefined : editor.tabOf(tabId)
-      const connectionName = connections.store.get().connections.find((candidate) => candidate.id === tab?.targetRef?.connectionId)?.name
-      const parts = [connectionName, tab?.title].filter((part): part is string => part !== undefined && part !== '')
-      parts.push(t('语句 {index}', { index: source.statementIndex + 1 }))
-      if (source.resultIndex !== undefined) parts.push(t('结果 {index}', { index: source.resultIndex + 1 }))
-      return parts.join(' · ')
-    },
-  })
-  results.onDiagnostics.listen((event) => { output.record(event, event.diagnostics) })
   const transactions = createTransactionStore({ api, ui, onError: (tabId, error) => runs.setTabError(tabId, error) })
   const runs = createRunStore({
     api, editor, results, ui,
@@ -126,7 +106,6 @@ export function createWorkbenchStores(deps: WorkbenchStoreDependencies): Workben
       if (target !== undefined) void catalog.ensureSnapshot(target, { refresh: true }).catch(() => undefined)
     },
   })
-  runs.onDiagnostics.listen((event) => { output.record(event, event.diagnostics) })
   const tasks = createTaskStore({
     api, ui, fileSink,
     exportTarget: (tabId) => { const tab = editor.tabOf(tabId); return tab?.targetRef === undefined ? undefined : { target: tab.targetRef, sql: tab.text } },
@@ -210,7 +189,7 @@ export function createWorkbenchStores(deps: WorkbenchStoreDependencies): Workben
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('pagehide', pageHide)
   }
   return {
-    api, ui, preferences, connections, editor, catalog, results, runs, output, transactions, tasks, scripts, commands,
+    api, ui, preferences, connections, editor, catalog, results, runs, transactions, tasks, scripts, commands,
     refreshConnection: async (connectionId) => {
       const connection = connections.connectionOf(connectionId)
       if (connection === undefined) return

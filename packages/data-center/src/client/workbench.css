@@ -878,12 +878,12 @@ select.dc-input:focus-visible,
   user-select: text;
 }
 
-/* Output rows: the message is the content; everything else is context in muted monospace. */
-.dc-output-row > span:last-child {
+/* Inline server messages: the message is the content (selectable); level and codes are context in monospace. */
+.dc-diagnostic-text {
   user-select: text;
 }
 
-[data-dc-output-entry][data-dc-output-level='warning'] > span:nth-child(2) {
+[data-dc-diagnostic='warning'] > span:first-child {
   font-weight: 600;
 }
 

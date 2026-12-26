@@ -5,8 +5,9 @@
  * messages; an `INSERT` without a result set; a single-result `SELECT` — and records on
  * `window.__dcPartsE2e` what the v3 result area and the transaction bar show:
  *   - tabs per result set, named by statement once several statements ran; a command-tag card
- *     for the INSERT; the summary line (tag, OUT params, message link) above a grid; the
- *     statement overview; the message link opening the 输出 tab; the error card's structure;
+ *     for the INSERT; the summary line (tag, OUT params) above a grid; the statement's server
+ *     messages inline under it (and the fold behind "显示全部 N 条" for a long list); the
+ *     statement overview listing the messages; the error card's structure;
  *   - the transaction bar: next-BEGIN options (isolation, read-only) reaching the store, an open
  *     transaction's facts, savepoint creation through the API, and the aborted flag.
  */
@@ -24,7 +25,6 @@ import { targetKey } from '../../packages/data-center/src/client/workbench/helpe
 import { createStateStore } from '../../packages/data-center/src/client/store/store.ts'
 import { createRunStore } from '../../packages/data-center/src/client/store/runStore.ts'
 import { createTransactionStore } from '../../packages/data-center/src/client/store/transactionStore.ts'
-import { createOutputStore } from '../../packages/data-center/src/client/store/outputStore.ts'
 import { createUiStore } from '../../packages/data-center/src/client/store/uiStore.ts'
 import css from '../../packages/data-center/src/client/workbench.css'
 import type { ColumnMetadata, ResultSetInfo, RunEvent, StatementSummary, TargetScope, TargetSnapshot, TransactionView } from '../../packages/data-center/src/shared/types.ts'
@@ -54,7 +54,6 @@ const scope: TargetScope = { connectionId: 'c1', connectionRevision: 1, driverId
 const target = { connectionId: 'c1', expectedRevision: 1 }
 const tab = { id: TAB, title: 'SQL 1', text: 'CALL MULTI()', targetRef: target, createdAt: 0 }
 const ui = createUiStore()
-const output = createOutputStore({ describe: (source) => `db · SQL 1 · 语句 ${String(source.statementIndex + 1)}` })
 const editor = {
   store: createStateStore({ tabs: [tab], activeTabId: TAB, detailTabs: [], activeDetailId: undefined, detailFocus: undefined, selectedConnectionId: 'c1', hydrated: true }),
   tabOf: () => tab, selectionOf: () => ({ from: 0, to: 0 }), openSqlInTab: () => undefined,
@@ -107,15 +106,16 @@ const diagnostics = [
   { eventId: 'run:s0:d0', level: 'notice' as const, message: 'notice one' },
   { eventId: 'run:s0:d1', level: 'warning' as const, code: 'W1', sqlState: '01000', message: 'warning one' },
 ]
+/** More than the inline limit: the INSERT card folds them behind "显示全部 N 条". */
+const manyDiagnostics = Array.from({ length: 12 }, (_, index) => ({ eventId: `run:s1:d${String(index)}`, level: 'info' as const, message: `bulk load row ${String(index)}` }))
 const statements: readonly StatementSummary[] = [
   { index: 0, sql: 'CALL MULTI()', category: 'call', risk: 'write', status: 'completed', resultId: 'r1' as never, resultIds: ['r1', 'r2'] as never, commandTag: 'CALL',
     outParams: { p_total: { kind: 'int64', value: '120' }, p_name: { kind: 'text', value: 'x' } }, diagnostics, rowCount: 2, durationMs: 5 },
-  { index: 1, sql: 'INSERT INTO t VALUES (1),(2),(3)', category: 'insert', risk: 'write', status: 'completed', commandTag: 'INSERT 0 3', affectedRows: 3, changedRows: 2, rowCount: 0, durationMs: 3 },
+  { index: 1, sql: 'INSERT INTO t VALUES (1),(2),(3)', category: 'insert', risk: 'write', status: 'completed', commandTag: 'INSERT 0 3', affectedRows: 3, changedRows: 2, rowCount: 0, durationMs: 3, diagnostics: manyDiagnostics },
   { index: 2, sql: 'SELECT 1 AS n', category: 'read', risk: 'read', status: 'completed', resultId: 'r3' as never, resultIds: ['r3'] as never, commandTag: 'SELECT 1', rowCount: 1, durationMs: 1 },
 ]
 const terminal: RunEvent = { type: 'run/terminal', seq: 10, runId: RUN as never, at: 0, traceId: 'tr_test_trace_0001', state: 'completed', leaseDisposition: 'released', resultIds: ['r1', 'r2', 'r3'] as never, statements }
 runs.store.set({ runs: { [TAB]: { runId: RUN as never, state: 'completed', log: appendLog(emptyLog<RunEvent>(), terminal), terminal: terminal as Extract<RunEvent, { type: 'run/terminal' }>, error: undefined } }, errors: {}, plans: {}, historyTick: 0, stopOnError: true })
-output.record({ runId: RUN, statementIndex: 0 }, diagnostics)
 
 const capabilities = {
   driverId: 'fake', productId: 'fake', productLabel: { zh: 'Fake' }, driverVersion: '0', serverVersion: '1', versionSupported: true,
@@ -136,7 +136,7 @@ const resultViews = createResultViewRegistry()
 registerBuiltinResultViews(resultViews)
 const context = {
   stores: {
-    editor, runs, results, ui, output, transactions, connections, catalog,
+    editor, runs, results, ui, transactions, connections, catalog,
     preferences: { store: createStateStore({ layout: { resultsShare: '0.45' }, layoutReady: true, prefs: undefined }), setLayoutValue: () => undefined },
     tasks: {
       store: createStateStore<{ tasks: readonly unknown[]; error: string | undefined }>({ tasks: [], error: undefined }),
@@ -180,14 +180,20 @@ async function main(): Promise<void> {
     React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
       React.createElement('div', { style: { display: 'flex', flexDirection: 'column', height: 360, width: 900 } }, React.createElement(ResultPane)),
       React.createElement('div', { style: { display: 'flex', flexDirection: 'column', width: 900 } }, React.createElement(TransactionBar, { tabId: TAB })))))
-  await waitFor(() => tabs().length === 8, 10_000, 'result tabs')
+  await waitFor(() => tabs().length === 7, 10_000, 'result tabs')
   const kinds = tabs().map(kindOf).join(',')
   const labels = tabs().slice(0, 4).map((element) => element.querySelector('[data-dc-result-kind]')?.textContent ?? '')
   // Tabs follow statement order: the INSERT card sits between the CALL's sets and the SELECT.
-  state.checks.multiResultTabs = kinds === 'data,data,status,data,messages,output,history,tasks'
+  state.checks.multiResultTabs = kinds === 'data,data,status,data,messages,history,tasks'
     && labels[0] === '语句 1 · 结果 1' && labels[1] === '语句 1 · 结果 2' && labels[2] === 'INSERT 0 3' && labels[3] === '语句 3'
   state.checks.summaryLine = selected() === 'data' && text('[data-dc-result-summary]').includes('CALL') && text('[data-dc-result-summary]').includes('p_total = 120')
-    && text('[data-dc-result-summary]').includes('2 条服务器消息') && document.querySelector('[data-dc-grid-virtual]') !== null
+    && document.querySelector('[data-dc-grid-virtual]') !== null
+  // The statement's server messages show inline under the summary, before the grid; no tab to switch to.
+  const inline = document.querySelector('[data-dc-result-panel] [data-dc-diagnostics]')
+  state.checks.inlineDiagnostics = inline !== null && inline.getAttribute('data-dc-diagnostics-count') === '2' && inline.getAttribute('data-dc-diagnostics-warnings') === '1'
+    && text('[data-dc-diagnostics-head]').includes('⚠ 1 · 2 条服务器消息')
+    && [...document.querySelectorAll('[data-dc-result-panel] [data-dc-diagnostic]')].map((row) => `${row.getAttribute('data-dc-diagnostic')}:${row.textContent ?? ''}`).join('|') === 'notice:提示notice one|warning:⚠ 警告W1 01000warning one'
+    && document.querySelector('[data-dc-diagnostics-link]') === null && document.querySelector('[data-dc-diagnostics-toggle]') === null
   state.phase = 'tabs'
 
   clickKind('status')
@@ -195,6 +201,13 @@ async function main(): Promise<void> {
   const card = text('[data-dc-status-card]')
   state.checks.statusCard = text('[data-dc-status-tag]') === 'INSERT 0 3' && card.includes('影响 3 行') && card.includes('实际变更 2 行') && document.querySelector('[data-dc-status-sql]') !== null
     && document.querySelector('[data-dc-out-params]') === null
+  // A long list folds: the first ten messages, the rest behind "显示全部 N 条"; the toggle expands and collapses in place.
+  const statusDiagnostics = (): HTMLElement[] => [...document.querySelectorAll<HTMLElement>('[data-dc-status-card] [data-dc-diagnostic]')]
+  state.checks.diagnosticsFold = statusDiagnostics().length === 10 && text('[data-dc-status-card] [data-dc-diagnostics-toggle]') === '显示全部 12 条'
+    && text('[data-dc-status-card]').includes('bulk load row 9') && !text('[data-dc-status-card]').includes('bulk load row 10')
+  document.querySelector<HTMLButtonElement>('[data-dc-status-card] [data-dc-diagnostics-toggle]')!.click()
+  await waitFor(() => statusDiagnostics().length === 12, 2_000, 'folded messages expanded')
+  state.checks.diagnosticsExpand = statusDiagnostics().length === 12 && text('[data-dc-status-card]').includes('bulk load row 11') && text('[data-dc-status-card] [data-dc-diagnostics-toggle]') === '收起'
 
   clickKind('data', 1)
   await waitFor(() => document.querySelector('[data-dc-result="r2"]') !== null, 5_000, 'second result set grid')
@@ -204,18 +217,12 @@ async function main(): Promise<void> {
   await waitFor(() => document.querySelector('[data-dc-messages]') !== null, 5_000, 'statement overview')
   const overviewRows = document.querySelectorAll('[data-dc-messages] tbody tr').length
   const overview = text('[data-dc-messages]')
-  state.checks.statementOverview = overviewRows === 3 && overview.includes('命令标签') && overview.includes('OUT 参数 / 消息') && overview.includes('INSERT 0 3') && overview.includes('p_total = 120') && overview.includes('⚠ 1 · 2 条服务器消息')
+  state.checks.statementOverview = overviewRows === 3 && overview.includes('命令标签') && overview.includes('OUT 参数 / 消息') && overview.includes('INSERT 0 3') && overview.includes('p_total = 120')
+    && document.querySelectorAll('[data-dc-messages] [data-dc-diagnostic]').length === 14
+    && overview.includes('⚠ 警告: warning one') && overview.includes('提示: notice one') && overview.includes('信息: bulk load row 11')
 
   clickKind('data', 0)
-  await waitFor(() => document.querySelector('[data-dc-diagnostics-link]') !== null, 5_000, 'message link')
-  document.querySelector<HTMLButtonElement>('[data-dc-diagnostics-link]')!.click()
-  await waitFor(() => document.querySelector('[data-dc-results] [data-dc-output]') !== null, 5_000, 'output panel')
-  state.checks.messageLinkOpensOutput = selected() === 'output' && document.querySelectorAll('[data-dc-output-entry]').length === 2 && text('[data-dc-output]').includes('warning one')
-    && (document.querySelector('[data-dc-output-badge]')?.textContent ?? '').includes('1')
-  document.querySelector<HTMLButtonElement>('[data-dc-output-clear]')!.click()
-  await waitFor(() => document.querySelectorAll('[data-dc-output-entry]').length === 0, 2_000, 'output cleared')
-  state.checks.outputClears = document.querySelector('[data-dc-output-badge]') === null
-  clickKind('data', 0)
+  await waitFor(() => document.querySelector('[data-dc-result-panel] [data-dc-diagnostics]') !== null, 5_000, 'inline messages back on the first result')
   state.phase = 'error'
 
   runs.setTabError(TAB, { code: 'database/driver', message: 'duplicate key value violates unique constraint "orders_pkey"', kind: 'constraint', driverCode: '23505', sqlState: '23505',
