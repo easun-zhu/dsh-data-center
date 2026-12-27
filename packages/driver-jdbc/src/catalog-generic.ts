@@ -28,6 +28,7 @@ const KIND_TYPES: Readonly<Record<string, string>> = {
 }
 const TYPE_KINDS: Readonly<Record<string, ObjectKind>> = {
   TABLE: 'table', 'SYSTEM TABLE': 'table', 'LOCAL TEMPORARY': 'table', 'GLOBAL TEMPORARY': 'table', VIEW: 'view', 'SYSTEM VIEW': 'view',
+  'BASE TABLE': 'table', 'TABLE LINK': 'foreign-table', 'EXTERNAL': 'foreign-table',
   'MATERIALIZED VIEW': 'materialized-view', 'FOREIGN TABLE': 'foreign-table', SEQUENCE: 'sequence', SYNONYM: 'synonym', ALIAS: 'synonym',
 }
 

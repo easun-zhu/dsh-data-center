@@ -87,6 +87,18 @@ interface ReplyShape {
 }
 
 const TIMEOUT_CLASSES = new Set(['SQLTimeoutException', 'MySQLTimeoutException', 'SQLTransactionRollbackException'])
+/** SQLSTATEs beyond the shared table that every non-PostgreSQL server agrees on (H2, MySQL, SQLite-JDBC, …). */
+const JDBC_SQLSTATE: Readonly<Record<string, DriverErrorKind>> = {
+  '42S02': 'not-found', // base table or view not found
+  '42S03': 'not-found', // index not found
+  '42S22': 'not-found', // column not found
+  '42S21': 'not-found', // column already exists (an ALTER that names a missing shape)
+  '23000': 'constraint', // integrity constraint violation (generic spelling)
+  '23505': 'constraint',
+  '23503': 'constraint',
+  '08000': 'disconnect', '08003': 'disconnect', '08006': 'disconnect', '08001': 'disconnect', '08S01': 'disconnect',
+  '40001': 'transient', 'HYT00': 'timeout', 'HYT01': 'timeout', '70100': 'cancelled',
+}
 const CLASS_KINDS: Readonly<Record<string, DriverErrorKind>> = {
   cancelled: 'cancelled',
   SQLSyntaxErrorException: 'syntax',
@@ -169,7 +181,7 @@ export function classifyJdbcError(error: unknown, preset: JdbcPresetId = 'generi
     const vendorTable = preset === 'mysql' ? MYSQL_ERRNO : preset === 'oracle' ? ORACLE_CODES : undefined
     const byVendor = vendorCode !== undefined && vendorTable !== undefined ? vendorTable[vendorCode] : undefined
     if (byVendor !== undefined) return result(byVendor, message, String(vendorCode), sqlState, detailsOf(message, preset))
-    const byState = classifyBySqlState(sqlState, undefined, 'unknown')
+    const byState = classifyBySqlState(sqlState, JDBC_SQLSTATE, 'unknown')
     if (byState !== 'unknown') return result(byState, message, vendorCode === undefined ? className : `${className}:${vendorCode}`, sqlState, detailsOf(message, preset))
     const byClass = CLASS_KINDS[className.replace(/^jdbc\./, '')] ?? (className.startsWith('SQL') && className.endsWith('Exception') ? 'unknown' : CLASS_KINDS[className])
     return result(byClass ?? 'unknown', message, vendorCode === undefined ? className : `${className}:${vendorCode}`, sqlState, detailsOf(message, preset))

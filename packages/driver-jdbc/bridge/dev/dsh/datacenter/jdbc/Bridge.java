@@ -378,6 +378,7 @@ public final class Bridge {
       List<Object> params = list(request, "params");
       List<String> modes = listOfStrings(request, "paramModes");
       Limits limits = Limits.of(request);
+      boolean continuable = Boolean.TRUE.equals(request.get("continuable"));
       cancelRequested.set(false);
       // A plain Statement only when there is nothing to bind; PreparedStatement / CallableStatement otherwise.
       PreparedStatement prepared = call ? connection.prepareCall(sql) : params.isEmpty() ? null : connection.prepareStatement(sql);
@@ -397,7 +398,7 @@ public final class Bridge {
         Map<String, Object> body = new LinkedHashMap<>();
         boolean keep = call;
         if (has) {
-          RowsOutcome outcome = rows(statement, statement.getResultSet(), limits, true);
+          RowsOutcome outcome = rows(statement, statement.getResultSet(), limits, continuable);
           body.putAll(outcome.body);
           keep = call || outcome.cursorKept;
         } else {
@@ -412,7 +413,7 @@ public final class Bridge {
             keep = false;
           }
         }
-        attachWarnings(body, statement, null);
+        if (!has) attachWarnings(body, statement, null);
         if (keep) {
           int statementId = nextId++;
           statements.put(statementId, statement);
@@ -439,16 +440,19 @@ public final class Bridge {
       boolean more = false;
       while (limits.maxRows <= 0 || rows.size() <= limits.maxRows) {
         if (!rs.next()) { more = false; break; }
-        if (limits.maxRows > 0 && rows.size() == limits.maxRows) { more = true; break; }
         List<Object> row = new ArrayList<>(meta.getColumnCount());
         for (int column = 1; column <= meta.getColumnCount(); column++) row.add(cell(rs, column, meta, limits.cellLimit()));
         if (!budget.add(row)) { more = true; break; }
         rows.add(row);
       }
+      // Up to maxRows + 1 rows travel: the lookahead row proves `hasMore` and is kept (JDBC cannot peek).
+      if (limits.maxRows > 0 && rows.size() > limits.maxRows) more = true;
       Map<String, Object> result = Json.obj("kind", "rows", "columns", columns(meta), "rows", rows);
       Map<String, Object> body = new LinkedHashMap<>();
       body.put("result", result);
       body.put("hasMore", more);
+      // Warnings are read while the result set is still open: H2 refuses getWarnings() on a closed statement.
+      attachWarnings(body, statement, rs);
       boolean kept = false;
       if (more && continuable) {
         int cursorId = nextId++;
@@ -477,20 +481,22 @@ public final class Bridge {
         boolean more = false;
         while (limits.maxRows <= 0 || rows.size() <= limits.maxRows) {
           if (!cursor.rs.next()) { more = false; break; }
-          if (limits.maxRows > 0 && rows.size() == limits.maxRows) { more = true; break; }
           List<Object> row = new ArrayList<>(cursor.meta.getColumnCount());
           for (int column = 1; column <= cursor.meta.getColumnCount(); column++) row.add(cell(cursor.rs, column, cursor.meta, limits.cellLimit()));
           if (!budget.add(row)) { more = true; break; }
           rows.add(row);
         }
+        // The page carries up to maxRows + 1 rows: the extra row is the lookahead that proves `hasMore`
+        // without being lost (JDBC cannot peek); the core expects and labels the overflow row.
+        if (limits.maxRows > 0 && rows.size() > limits.maxRows) more = true;
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("rows", rows);
         body.put("hasMore", more);
+        attachWarnings(body, cursor.statement, cursor.rs);
         if (!more) {
           cursor.close(false);
           cursors.remove(cursorId);
         }
-        attachWarnings(body, cursor.statement, cursor.rs);
         reply(id, body);
       } catch (SQLException e) {
         noteAbort(e);
@@ -529,7 +535,7 @@ public final class Bridge {
             statements.remove(statementId);
           }
         }
-        attachWarnings(body, statement, null);
+        if (!has) attachWarnings(body, statement, null);
         reply(id, body);
       } catch (SQLException e) {
         noteAbort(e);
@@ -605,12 +611,8 @@ public final class Bridge {
       if ("namespaces".equals(op)) {
         List<Object> catalogs = new ArrayList<>();
         try (ResultSet rs = meta.getCatalogs()) { while (rs.next()) catalogs.add(rs.getString(1)); }
-        List<Object> schemas = new ArrayList<>();
-        try (ResultSet rs = meta.getSchemas()) {
-          while (rs.next()) schemas.add(Json.obj("schema", rs.getString("TABLE_SCHEM"), "catalog", rs.getString("TABLE_CATALOG")));
-        }
         body.put("catalogs", catalogs);
-        body.put("schemas", schemas);
+        body.put("schemas", rowsOf(meta.getSchemas(), "TABLE_SCHEM", "TABLE_CATALOG"));
       } else if ("objects".equals(op)) {
         List<Object> kinds = list(request, "kinds");
         String[] types = kinds.isEmpty() ? null : kinds.stream().map(String::valueOf).toArray(String[]::new);
@@ -1044,7 +1046,11 @@ public final class Bridge {
     try { statement.close(); } catch (SQLException ignored) { /* already closed */ }
   }
 
-  /** Rows of a metadata result set by column position, as plain JSON values (numbers as Long / Double, bytes base64). */
+  /**
+   * Rows of a metadata result set, as plain JSON values (numbers as Long / Double, bytes base64).
+   * Values are read by column name: every driver orders DatabaseMetaData columns differently
+   * (H2 lists TABLE_CATALOG before TABLE_SCHEM, the standard the reverse), position would mix them up.
+   */
   private static Map<String, Object> rowsOf(ResultSet rs, String... columns) throws SQLException {
     List<Object> names = new ArrayList<>();
     List<Object> rows = new ArrayList<>();
@@ -1052,8 +1058,9 @@ public final class Bridge {
       for (String column : columns) names.add(column);
       while (set.next()) {
         List<Object> row = new ArrayList<>(columns.length);
-        for (int index = 1; index <= columns.length; index++) {
-          Object value = set.getObject(index);
+        for (String column : columns) {
+          Object value;
+          try { value = set.getObject(column); } catch (SQLException e) { value = null; }
           if (value == null || value instanceof Boolean || value instanceof String) row.add(value);
           else if (value instanceof BigDecimal) row.add(((BigDecimal) value).toPlainString());
           else if (value instanceof Double || value instanceof Float) row.add(((Number) value).doubleValue());

@@ -132,23 +132,35 @@ function missing(javaHome: string | undefined, problem: 'not-found' | 'too-old' 
   return { source: 'none', ...(javaHome === undefined ? {} : { javaHome }), ...(version === undefined ? {} : { version }), ok: false, problem }
 }
 
-async function probe(javaHome: string, source: JavaRuntimeView['source'], deps: JavaDetectDeps): Promise<JavaRuntimeView> {
-  const platform = deps.platform ?? process.platform
-  const executable = javaExecutableOf(javaHome, platform, deps.exists)
-  if (executable === undefined) return { source, javaHome, ok: false, problem: 'no-java-binary' }
+/** `java.home = C:\…` from `-XshowSettings:properties -version`: the real JDK behind a shim such as Oracle's `javapath` or a Homebrew symlink. */
+export function parseJavaHome(text: string): string | undefined {
+  const match = /java\.home\s*=\s*(.+?)(?:\r?\n|$)/.exec(text)
+  const home = match === null ? '' : match[1]!.trim().replace(/^"|"$/g, '')
+  return home === '' ? undefined : home
+}
+
+async function probe(executable: string | undefined, nominalHome: string, source: JavaRuntimeView['source'], deps: JavaDetectDeps): Promise<JavaRuntimeView> {
+  if (executable === undefined) return { source, javaHome: nominalHome, ok: false, problem: 'no-java-binary' }
   const run = deps.run ?? defaultRun
   let output: JavaVersionOutput
   try {
     output = await run(executable, ['-version'], VERSION_TIMEOUT_MS)
   } catch {
-    return { source, javaHome, ok: false, problem: 'no-java-binary' }
+    return { source, javaHome: nominalHome, ok: false, problem: 'no-java-binary' }
   }
   const banner = `${output.stdout}\n${output.stderr}`
   const parsed = parseJavaVersion(banner)
-  if (parsed === undefined) return { source, javaHome, ok: false, problem: 'no-java-binary' }
+  if (parsed === undefined) return { source, javaHome: nominalHome, ok: false, problem: 'no-java-binary' }
+  // The real JDK home, when the executable is a launcher shim; the nominal directory otherwise.
+  const shown = await run(executable, ['-XshowSettings:properties', '-version'], VERSION_TIMEOUT_MS).catch(() => undefined)
+  const javaHome = (shown === undefined ? undefined : parseJavaHome(`${shown.stdout}\n${shown.stderr}`)) ?? nominalHome
   if (parsed.major < MIN_JAVA_MAJOR) return missing(javaHome, 'too-old', parsed.version)
   const vendor = parseJavaVendor(banner)
   return { source, javaHome, version: parsed.version, ...(vendor === undefined ? {} : { vendor }), ok: true }
+}
+
+async function probeHome(javaHome: string, source: JavaRuntimeView['source'], deps: JavaDetectDeps): Promise<JavaRuntimeView> {
+  return probe(javaExecutableOf(javaHome, deps.platform ?? process.platform, deps.exists), javaHome, source, deps)
 }
 
 /** The runtime the given settings resolve to; `auto` walks JAVA_HOME → PATH → common directories. */
@@ -156,21 +168,22 @@ export async function detectJava(settings: JavaSettings, deps: JavaDetectDeps = 
   if (settings.mode === 'manual') {
     const directory = (settings.javaHome ?? '').trim()
     if (directory === '') return missing(undefined, 'not-found')
-    return probe(directory, 'setting', deps)
+    return probeHome(directory, 'setting', deps)
   }
   const env = deps.env ?? process.env
   const fromHome = env['JAVA_HOME']
   if (fromHome !== undefined && fromHome !== '') {
-    const found = await probe(fromHome, 'JAVA_HOME', deps)
+    const found = await probeHome(fromHome, 'JAVA_HOME', deps)
     if (found.ok) return found
   }
+  // The `java` on PATH is used as it is (a shim need not live under a JDK-shaped directory); its real home is read back.
   const onPath = javaOnPath(deps)
   if (onPath !== undefined) {
-    const found = await probe(dirname(dirname(onPath)), 'PATH', deps)
+    const found = await probe(onPath, dirname(dirname(onPath)), 'PATH', deps)
     if (found.ok) return found
   }
   for (const home of commonJavaHomes(deps)) {
-    const found = await probe(home, 'common-dir', deps)
+    const found = await probeHome(home, 'common-dir', deps)
     if (found.ok) return found
   }
   return missing(undefined, 'not-found')
