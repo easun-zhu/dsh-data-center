@@ -25,7 +25,12 @@ export function EnvTag({ environment, color, variant = 'pill' }: { readonly envi
   return <span className={cx(base, color !== 'neutral' && `${base}-${color}`)} data-dc-env={environment} data-dc-env-color={color} title={environment}>{variant === 'pill' ? environment : ''}</span>
 }
 
-export function Modal({ title, onClose, children, wide = false }: { readonly title: string; readonly onClose: () => void; readonly children: ReactNode; readonly wide?: boolean }): ReactNode {
+/**
+ * `wide` is the shared 600 px card; `width` names an explicit card width for dialogs that show
+ * wide tables (clamped to the viewport by `.dc-modal-card { max-width: 100% }`). `testId` marks
+ * the overlay (`data-dc-modal`) so a test can tell nested dialogs apart.
+ */
+export function Modal({ title, onClose, children, wide = false, width, testId }: { readonly title: string; readonly onClose: () => void; readonly children: ReactNode; readonly wide?: boolean; readonly width?: number; readonly testId?: string }): ReactNode {
   const card = useRef<HTMLDivElement>(null)
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
@@ -56,8 +61,8 @@ export function Modal({ title, onClose, children, wide = false }: { readonly tit
     return () => { window.removeEventListener('keydown', key); previous?.focus?.() }
   }, [])
   return createPortal(
-    <div data-dc-modal="" className="dc-modal" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
-      <div ref={card} role="dialog" aria-modal="true" aria-label={title} tabIndex={-1} className="dc-modal-card" data-shortcut-modal="" data-dc-modal-card="" style={wide ? { width: 600 } : undefined}>
+    <div data-dc-modal={testId ?? ''} className="dc-modal" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
+      <div ref={card} role="dialog" aria-modal="true" aria-label={title} tabIndex={-1} className="dc-modal-card" data-shortcut-modal="" data-dc-modal-card="" style={width !== undefined ? { width } : wide ? { width: 600 } : undefined}>
         <div className="dc-modal-title">{title}</div>
         {children}
       </div>

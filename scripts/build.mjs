@@ -36,6 +36,7 @@ const clientCommon = {
 }
 const CLIENT_CHUNKS = {
   workbench: `${CORE}/src/client/workbench/Workbench.tsx`,
+  settings: `${CORE}/src/client/workbench/settings/SettingsDialogs.tsx`,
   editor: `${CORE}/src/client/workbench/SqlEditor.tsx`,
   'i18n-en': `${CORE}/src/client/chunks/i18n-en.ts`,
 }

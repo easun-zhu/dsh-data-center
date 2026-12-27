@@ -1,5 +1,5 @@
 /**
- * Headless controller behind the settings page's 驱动包 section: lists the Host's driver
+ * Headless controller behind the 驱动 settings dialog's 驱动包 group: lists the Host's driver
  * catalog, loads a local `node-pack` DriverPack from an absolute directory through the Host's
  * external registry (`validateManifest` runs there; the pack's module-level code is the user's
  * responsibility, which is why the view asks for a trust confirmation first) and unloads a pack
@@ -15,7 +15,7 @@ import type { LocalizedText } from '@dsh-data-center/driver-sdk/wire'
 import { announceDriverCatalog } from '../driver-catalog-events.ts'
 
 export type DriverRegistryApi = Pick<DatabaseApi, 'listDrivers' | 'inspectExternalDriver' | 'loadExternalDriver' | 'unloadExternalDriver'>
-/** What the settings entry hands over: the full API client in production; a diagnostics-only object in tests that predate the registry. */
+/** What the dialog host hands over: the full API client in production; a diagnostics-only object in tests that predate the registry. */
 export type SettingsApi = Partial<DriverRegistryApi>
 
 export interface DriverRegistry {
@@ -37,7 +37,7 @@ export function externalPacks(packs: readonly DriverPackView[]): readonly Driver
   return packs.filter((pack) => pack.source !== undefined)
 }
 
-/** A manifest's localised text in the Chinese-first order the settings page shows (no dependency on the workbench helpers: this module also loads in the shell). */
+/** A manifest's localised text in the Chinese-first order the settings dialog shows (no dependency on the workbench helpers). */
 export function localised(text: LocalizedText | undefined, fallback: string): string {
   return typeof text === 'string' ? text : text?.zh ?? text?.en ?? fallback
 }

@@ -1,9 +1,9 @@
 /**
- * Settings page diagnostics: the `diagnostics()` poller (one immutable snapshot, Sequence-guarded
- * writes, visibility-aware) and its pure row model, kept in a `.ts` module so the model is testable
- * without a JSX transform. It is bundled with the shell (SettingsView imports it) and therefore must
- * not import the chunk-owned context-menu registries: every chunk is bundled on its own, so a module
- * shared by the shell and a chunk would exist twice with separate state.
+ * Diagnostics for the workbench's 诊断 settings dialog: the `diagnostics()` poller (one immutable
+ * snapshot, Sequence-guarded writes, visibility-aware) and its pure row model, kept in a `.ts`
+ * module so the model is testable without a JSX transform. It is bundled with the `settings` chunk
+ * (the dialog host imports it) and must not import the chunk-owned context-menu registries: every
+ * chunk is bundled on its own, so a module shared by two chunks would exist twice with separate state.
  */
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react'
 import type { DiagnosticsView, DriverCatalogView, MetricsSnapshot } from '../../shared/types.ts'
@@ -16,8 +16,8 @@ import { localized } from './helpers.ts'
 
 /* --------------------------------- diagnostics ---------------------------------
  *
- * The settings page polls `api.diagnostics()` while its "运行状态（诊断）" section is open and the
- * tab is visible. Like the feature stores, the poller owns one immutable snapshot, keeps the last
+ * The 诊断 dialog polls `api.diagnostics()` while it is open and the tab is visible. Like the
+ * feature stores, the poller owns one immutable snapshot, keeps the last
  * good one across failures, and guards every write with a `Sequence` token so a response that lands
  * after `stop()` (or after a newer poll) is dropped instead of overwriting newer state.
  */
@@ -156,7 +156,7 @@ export interface DriverRow {
   readonly products: string
 }
 
-/** Row model of the "运行状态（诊断）" section; the view only maps these to table cells. */
+/** Row model of the 诊断 dialog; the view only maps these to table cells. */
 export interface DiagnosticsRows {
   /** `metrics.at`: when the Host took the snapshot. */
   readonly sampledAt: number

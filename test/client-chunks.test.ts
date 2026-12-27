@@ -31,7 +31,7 @@ test('loadChunk delegates package-local chunk loading to the scoped DSH require.
 })
 
 test('built client entry and package-local chunks register through DSH ModuleLoader', () => {
-  const names = ['workbench', 'editor', 'i18n-en'] as const
+  const names = ['workbench', 'settings', 'editor', 'i18n-en'] as const
   const shell = 'packages/data-center/lib/client.js'
   assert.ok(existsSync(shell), 'npm run build must run before the chunk build test')
   const registrations: { id: string; chunk?: string; factory: unknown }[] = []

@@ -19,10 +19,13 @@
  * the frozen-column geometry after scrolling: the row-number column and the columns up to the
  * freeze boundary keep their places while everything right of it scrolls.
  *
- * The settings test bundles the real `SettingsView` from source with the production stylesheet and
- * checks that "全部限制项" describes every deployment limit in Chinese and, after the language
- * switch, in English: readable names and hints, grouped rows, the config key in small print and
- * durations / sizes in a readable form.
+ * The settings test bundles the real `WorkbenchHeader` and `SettingsDialogs` from source with the
+ * production stylesheet and drives the dialogs the way a user does: the header entries open one
+ * dialog each (Escape and the entry itself close it), "全部限制项" in 高级 describes every deployment
+ * limit in Chinese and, after the language switch in 常规, in English (readable names and hints,
+ * grouped rows, the config key in small print, durations / sizes in a readable form), the AI dialog
+ * groups its twelve switches and saves one, the driver dialog loads and unloads a pack through
+ * nested confirmations, and the diagnostics dialog polls while open.
  *
  * The result-pane test bundles the real `ResultPane` (with the builtin result views and a real run
  * store) and checks that a plan delivered for the active tab selects the plan tab: on the first
@@ -306,9 +309,11 @@ test('browser E2E: built shell loads versioned lazy chunks and the control watch
     assert.deepEqual(snapshot.watchCursors.slice(0, 2), [0, 4])
     assert.equal(snapshot.checks.remountKeptTab, true, 'a panel switch unmounts the workbench; the shell-held bundle must bring the SQL tab back')
     assert.equal(snapshot.checks.remountSkippedBootstrap, true, 'a remount must reuse the open bundle instead of bootstrapping the Host again')
+    assert.equal(snapshot.checks.settingsDialogOpened, true, 'a header entry should load the settings chunk and open its dialog')
+    assert.equal(snapshot.checks.settingsDialogClosed, true, 'Escape should close the settings dialog')
 
     assert.ok(requests.includes(SHELL_URL), `the versioned shell URL should be requested: ${requests.join(', ')}`)
-    for (const name of ['i18n-en', 'workbench', 'editor']) {
+    for (const name of ['i18n-en', 'workbench', 'editor', 'settings']) {
       assert.ok(requests.includes(`/plugins/dsh-data-center/client.${name}.js?rev=e2e-package`),
         `${name} should load through DSH's package-local chunk route: ${requests.join(', ')}`)
     }
@@ -342,7 +347,7 @@ test('browser E2E: frozen result-grid columns stay put while the columns right o
     for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify(snapshot.geometry)}`)
   })
 
-test('browser E2E: the settings limits table describes every deployment limit in Chinese and English',
+test('browser E2E: the workbench header opens the five settings dialogs; the limits table describes every deployment limit in Chinese and English',
   { skip: SKIP },
   async () => {
     assert.ok(existsSync(SHELL), 'run npm run build (or npm run test:e2e:browser) before the browser E2E')
@@ -350,7 +355,9 @@ test('browser E2E: the settings limits table describes every deployment limit in
     assert.deepEqual(snapshot.errors, [], `page errors: ${snapshot.errors.join(' | ')}`)
     assert.equal(snapshot.phase, 'done')
     assert.ok(requests.includes('/harness.js'))
-    const expected = ['driverRegistryListed', 'driverRegistryLoad', 'driverRegistryUnload', 'enCommonHints', 'enGroups', 'enHint', 'enReadable', 'enRowsDescribed', 'languageSelectZh', 'tableFitsPanel', 'zhCommonHints', 'zhGroups', 'zhReadable', 'zhRowsDescribed']
+    const expected = ['advancedOpens', 'aiPolicyGroups', 'aiPolicySaves', 'diagnosticsPolls', 'dialogRetitlesOnSwitch', 'driverRegistryListed', 'driverRegistryLoad', 'driverRegistryUnload',
+      'enCommonHints', 'enGroups', 'enHint', 'enReadable', 'enRowsDescribed', 'entryTogglesClosed', 'escapeCloses', 'headerEntries', 'headerRetitlesOnSwitch', 'languageSelectZh',
+      'nestedConfirmOnTop', 'noDialogBeforePress', 'tableFitsDialog', 'zhCommonHints', 'zhGroups', 'zhReadable', 'zhRowsDescribed']
     assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every settings check ran')
     for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify({ zh: snapshot.zh?.groups, en: snapshot.en?.groups })}`)
     assert.deepEqual(snapshot.driverCalls, ['inspect E:\\packs\\extra', 'load E:\\packs\\extra', 'unload extra'], 'the registry section inspects, then loads with the one-time ticket and unloads through the Host')

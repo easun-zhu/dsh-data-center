@@ -127,6 +127,7 @@ const handlers: Record<string, (...args: never[]) => unknown> = {
   listConnectionSessions: () => { count('listConnectionSessions'); return ok([]) },
   listTransactions: () => { count('listTransactions'); return ok([]) },
   listTasks: () => { count('listTasks'); return ok({ tasks: [] }) },
+  diagnostics: () => { count('diagnostics'); return ok(bootstrapView.diagnostics) },
   watchControl: (afterSeq: number, signal: AbortSignal) => watchControlStream(afterSeq, signal),
   watchTransactions: (afterSeq: number, signal: AbortSignal) => watchTransactionsStream(afterSeq, signal),
 } as unknown as Record<string, (...args: never[]) => unknown>
@@ -260,6 +261,19 @@ async function main(): Promise<void> {
   await waitFor(() => document.querySelector('.cm-editor') !== null, 20_000, 'CodeMirror editor chunk')
   state.checks.editorRendered = true
   state.phase = 'editor'
+
+  // The header's settings entries open dialogs from a lazy chunk of their own: pressing 诊断 loads
+  // client.settings.js through the package-local route and mounts the dialog; Escape closes it.
+  const diagnosticsEntry = document.querySelector<HTMLButtonElement>('[data-dc-settings-open="diagnostics"]')
+  if (diagnosticsEntry === null) throw new Error('the workbench header has no 诊断 entry')
+  diagnosticsEntry.click()
+  await waitFor(() => document.querySelector('[data-dc-modal="settings-diagnostics"]') !== null, 20_000, 'settings dialog chunk')
+  state.checks.settingsDialogOpened = document.querySelectorAll('[data-dc-settings-open]').length === 5
+    && document.querySelector('[data-dc-settings-open="diagnostics"]')?.getAttribute('aria-pressed') === 'true'
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+  await waitFor(() => document.querySelector('[data-dc-modal-card]') === null, 5_000, 'settings dialog closed')
+  state.checks.settingsDialogClosed = true
+  state.phase = 'settings'
 
   // The result area exists only once a tab has something to show: hidden on a fresh tab, with the
   // history / tasks toggles in the editor header. Ctrl+Enter attempts a run; the refusal (the tab

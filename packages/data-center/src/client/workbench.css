@@ -51,6 +51,52 @@
   border-top: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
 }
 
+/*
+ * Workbench header (WorkbenchHeader): the settings entries, right-aligned. On macOS desktop the
+ * row occupies the window's top strip — `--dsh-frame-top-clearance` is its height and the row's
+ * `data-window-drag` mark makes its blank part drag the window (DSH's layout contract; controls
+ * inside the row stay clickable). `--dsh-frame-leading-clearance` is published only while the
+ * root `shell.leading` seat holds the strip's left. Windows reserves the caption above the columns
+ * itself, and a plain browser document publishes neither variable, so there the row is only its
+ * own height — the page no longer pads a second empty caption row.
+ */
+.dc-wb-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  height: 36px;
+  padding: 0 10px 0 calc(10px + var(--dsh-frame-leading-clearance, 0px));
+}
+
+[data-platform='darwin'] .dc-wb-head {
+  height: var(--dsh-frame-top-clearance, 48px);
+}
+
+.dc-wb-head-btn {
+  height: 26px;
+  padding: 0 8px;
+}
+
+.dc-wb-head-btn-active {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+/* Settings dialog groups (the `settings` chunk): titled blocks separated by a hairline. */
+.dc-settings-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dc-settings-group + .dc-settings-group {
+  margin-top: 4px;
+  padding-top: 2px;
+  border-top: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+}
+
 .dc-workarea {
   border-right: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
   border-bottom: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);

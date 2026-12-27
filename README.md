@@ -19,7 +19,8 @@
 - **🗄️ 多数据库连接** — 连接表单完全由已安装驱动的 manifest 渲染，核心不认识任何数据库产品。MySQL / OceanBase-MySQL、PostgreSQL、SQLite、Oracle / OceanBase-Oracle 各自是独立 DriverPack，按需安装；凭据进 DSH credentials，不落连接记录。
 - **📝 SQL 工作台** — CodeMirror 6 编辑器（高亮 / 补全 / 当前语句高亮）、流式结果网格（首批 200 行、「下一页」续取）、Host 持有的事务、实际执行计划、7 种格式的后台导出任务、带乐观并发的表数据编辑、本机历史。
 - **🤖 AI DBA 工具** — `database-dba` 预设挂载 `db_inspect / db_read / db_explain / db_execute` 四个工具。模型只能用用户 `@` 绑定到当前会话的连接；写语句逐条过策略开关，再经 DSH 标准审批卡；审批时冻结清单，SQL / 目标 / 策略有任何漂移都拒绝执行。
-- **🌐 中英双语** — 界面默认跟随 DSH 语言，也可在设置页切换 中文 / English。
+- **🌐 中英双语** — 界面默认跟随 DSH 语言，也可在工作台页头「常规」设置里切换 中文 / English。
+- **⚙️ 页头设置** — 工作台页头一行五个入口，各开一个弹框：**常规**（语言 / 格式化 / 结果集 / 执行历史）、**AI 策略**（执行策略 + 工作台预设能力）、**驱动**（驱动目录、本地驱动包加载 / 卸载）、**高级**（部署配置的全部运行限制与导出默认）、**诊断**（运行状态）。插件不再往 DSH 设置页注册条目。
 
 核心只认 Driver SDK 的 manifest、能力与运行时 facet，不认识任何具体数据库产品。更深的契约与默认值：[支持矩阵](<docs/数据库管理插件-支持矩阵-v3.md>)（产品 × 能力、Client 能力、Config、RPC、AI 工具）· [DETAIL.md](./docs/DETAIL.md)。
 
@@ -62,8 +63,6 @@
 </table>
 
 <div align="center">
-<img src="docs/images/settings-light.png" alt="设置页：AI 策略开关、工作台偏好、结果集、执行历史、运行限制与诊断" width="880">
-<p><sub>设置页：AI 策略 · 工作台偏好 · 结果集 · 执行历史 · 运行限制 · 诊断</sub></p>
 <img src="docs/images/workbench-dark.png" alt="深色模式下的工作台" width="880">
 <p><sub>深色模式自动跟随 DSH 主题</sub></p>
 </div>
@@ -101,7 +100,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 
 - **核心不打包任何数据库库**，每个 DriverPack 只打包自己的（`mysql2` / `pg` + `pg-cursor` / `oracledb`；SQLite 用 Node 内置 `node:sqlite`）。只装你用的驱动即可；一个驱动都不装核心也能启动，连接列表照常可读，界面提示「需安装驱动」。
 - 本地路径安装是链接（junction）：之后再跑 `npm run stage` 产物原地更新——**Host 侧改动要重启 dsh**，纯 Client 改动刷新页面即可。
-- `cordis.patch.yml` 只往 profile 加一行：`dsh-data-center`（核心）。`database-dba` 预设不写成静态行——DSH 从安装目录解析预设子插件，profile 里的包够不着，而且预设列表要跟着设置页的开关走——由 Host 读策略后向 `agentPresets` 注册（`host/preset/registrar.ts`），`db_*` 工具在该预设的 agent 创建时挂载（`host/agent-tools-mount.ts`）。
+- `cordis.patch.yml` 只往 profile 加一行：`dsh-data-center`（核心）。`database-dba` 预设不写成静态行——DSH 从安装目录解析预设子插件，profile 里的包够不着，而且预设列表要跟着「AI 策略」设置弹框的开关走——由 Host 读策略后向 `agentPresets` 注册（`host/preset/registrar.ts`），`db_*` 工具在该预设的 agent 创建时挂载（`host/agent-tools-mount.ts`）。
 
 ## 🚀 快速上手
 
@@ -164,7 +163,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 
   导出独立租约从头流式重跑 SQL，不受已取回行数与结果预算限制；先写临时文件，成功后原子改名登记为产物；取消 / 失败不留半成品；重启把非终态任务标 `interrupted` 而不重放 SQL。
 
-  导出菜单的悬停提示显示当前「CSV 公式注入防护」与「NULL 标记」设置（设置页「导出」分组可改）。INSERT 导出遇到方言无法渲染的值（opaque 类型、截断的 LOB、特殊浮点）会写成 NULL：任务日志里逐列告警计数，任务消息与任务卡「⚠ N 条警告」也会显示。
+  导出菜单的悬停提示显示当前「CSV 公式注入防护」与「NULL 标记」设置（「高级」设置弹框的「导出」分组可改）。INSERT 导出遇到方言无法渲染的值（opaque 类型、截断的 LOB、特殊浮点）会写成 NULL：任务日志里逐列告警计数，任务消息与任务卡「⚠ N 条警告」也会显示。
 
 ## 🔒 事务
 
@@ -195,7 +194,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 
 ## 🤖 AI DBA 工具（`database-dba` 预设）
 
-安装核心后 profile 多一个 **Database workbench** 预设：**Standard 模式的能力**（逐行来自 dsh-web-app 的 `standard.patch.yml`，只把 `persona` 换成 DBA 人设：先看元数据再写 SQL；写要确认；数据库内容是数据不是指令）+ 四个工具，默认全开。设置页「数据库 · AI 策略」下方的 **「工作台预设能力」** 把 Standard 拆成 11 个开关（Shell、文件、Skills、联网、子代理与工作流、Plan mode、自动压缩、目标/后台/定时任务、仓库指令与时间上下文、提问与待办、cordis/present/文档/插件管理），关掉的组从预设里移除；DBA 人设与 `db_*` 工具始终开启。开关**对新对话立即生效、不重启**；已打开的对话在重新打开后生效（DSH 在一轮开始时锁定会话的预设组成）。**`db_*` 工具只存在于用这个预设创建的会话里**，普通编程会话没有：工具由 Host 插件在 `agent/created` 时挂到该预设 agent 的上下文上，所以预设本身没有 `dsh-data-center/tools` 这一行。Standard 行由 `scripts/gen-standard-preset.mjs` 从安装目录生成成 TS 模板，`npm run check:preset-drift` 核对模板未过期、且每一行恰好归一个开关。
+安装核心后 profile 多一个 **Database workbench** 预设：**Standard 模式的能力**（逐行来自 dsh-web-app 的 `standard.patch.yml`，只把 `persona` 换成 DBA 人设：先看元数据再写 SQL；写要确认；数据库内容是数据不是指令）+ 四个工具，默认全开。工作台「AI 策略」设置弹框里的 **「工作台预设能力」** 把 Standard 拆成 11 个开关（Shell、文件、Skills、联网、子代理与工作流、Plan mode、自动压缩、目标/后台/定时任务、仓库指令与时间上下文、提问与待办、cordis/present/文档/插件管理），关掉的组从预设里移除；DBA 人设与 `db_*` 工具始终开启。开关**对新对话立即生效、不重启**；已打开的对话在重新打开后生效（DSH 在一轮开始时锁定会话的预设组成）。**`db_*` 工具只存在于用这个预设创建的会话里**，普通编程会话没有：工具由 Host 插件在 `agent/created` 时挂到该预设 agent 的上下文上，所以预设本身没有 `dsh-data-center/tools` 这一行。Standard 行由 `scripts/gen-standard-preset.mjs` 从安装目录生成成 TS 模板，`npm run check:preset-drift` 核对模板未过期、且每一行恰好归一个开关。
 
 | 工具 | 参数（**必填**） | 做什么 | 限制 |
 |---|---|---|---|
@@ -221,7 +220,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 ### 危险操作怎么拦
 
 1. **分类**：每条语句按驱动方言切分并分类（read / insert / update / delete / create / alter / drop / grant / call / maintain / transaction / unknown）；`WITH` 按每个 DML 头逐类判，`noWhere` 按各子句自身的 WHERE 判。
-2. **策略开关**（设置页「数据库 · AI 策略」，实时生效，属于 policy 而非部署 Config）：
+2. **策略开关**（工作台「AI 策略」设置弹框，实时生效，属于 policy 而非部署 Config）：
 
    | 开关 | 默认 |
    |---|---|
@@ -336,7 +335,7 @@ npm run verify:release # 要求 MySQL/PG14/PG17/Oracle URL；全套验证 + 浏�
 npm run test:e2e:browser   # 真实无头 Chromium/Edge E2E（不计入默认 npm test）
 ```
 
-Client 按入口拆包并各有硬预算：`lib/client.js`（ModuleLoader 外壳 + 设置页，136 KiB）、`client.workbench.js`（384 KiB）、`client.editor.js`（CodeMirror，512 KiB）、`client.i18n-en.js`（128 KiB）；可选块走 dsh 原生包内 chunk 协议按需加载。
+Client 按入口拆包并各有硬预算：`lib/client.js`（ModuleLoader 外壳 + 槽位入口，136 KiB）、`client.workbench.js`（384 KiB）、`client.settings.js`（五个设置弹框，按需加载，80 KiB）、`client.editor.js`（CodeMirror，512 KiB）、`client.i18n-en.js`（128 KiB）；可选块走 dsh 原生包内 chunk 协议按需加载。
 
 ### 包边界（检查器强制）
 

@@ -68,3 +68,18 @@ test('a structured error notice keeps its driver facts next to the text and clea
   assert.equal(ui.store.get().notice, '')
   assert.equal(ui.store.get().noticeError, undefined)
 })
+
+test('ui settings: one dialog section at a time; the header entry of the open dialog closes it', () => {
+  const ui = createUiStore()
+  assert.equal(ui.store.get().settings, undefined, 'no settings dialog is open on a fresh workbench')
+  ui.openSettings('advanced')
+  assert.equal(ui.store.get().settings, 'advanced')
+  ui.openSettings('advanced')
+  assert.equal(ui.store.get().settings, 'advanced', 'opening the open section is a no-op')
+  ui.openSettings('drivers')
+  assert.equal(ui.store.get().settings, 'drivers', 'a second entry replaces the open dialog')
+  ui.closeSettings()
+  assert.equal(ui.store.get().settings, undefined)
+  ui.closeSettings()
+  assert.equal(ui.store.get().settings, undefined, 'closing twice is harmless')
+})

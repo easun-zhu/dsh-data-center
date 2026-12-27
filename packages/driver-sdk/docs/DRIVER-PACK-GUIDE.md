@@ -142,7 +142,7 @@ export default { name, inject, apply }
 |---|---|
 | `apiVersion` | 固定 `3`；其它值注册时直接拒绝（zod `z.literal(3)`，`validateManifest` 另报 `Unsupported driver API version …`） |
 | `id` | `^[a-z][a-z0-9-]*$`，全局唯一；重复 → `database/already-exists` |
-| `version` | 字符串，显示在设置页「运行状态（诊断）」的驱动目录里 |
+| `version` | 字符串，显示在工作台「诊断」设置弹框的驱动目录里 |
 | `label` | `LocalizedText`：`'文本'` 或 `{ zh, en }` |
 | `products` | 至少 1 个 `ProductManifest`，`id` 不可重复 |
 
@@ -626,7 +626,7 @@ dsh plugin --profile desktop add /absolute/path/to/stage/dsh-data-center-driver-
 - 测试时 `runContractSuite` 的 `knownFeatureIds` 要显式传 13 个 id（缺省只含你 manifest 声明的）。
 - `apiVersion` 必须与已安装核心一致（当前 3），`engines.dsh` 写清最低版本。
 - 再强调一次：DriverPack 是进程内可信代码，和 Host 同权限。
-- 通过设置页的「驱动包」从本地目录加载 `node-pack` 时，`package.json` 必须声明纯 JSON manifest：`dshDataCenter.manifest` 可以是内联对象或包内相对路径（也可用 `dshDataCenter.manifestFile`），入口由 `exports["."]` / `main` / `dshDataCenter.entry` 指向并导出 `contribution`，且 `contribution.manifest` 必须与静态 JSON 完全一致。Host 先只读 `inspectExternalDriver({ path })` 校验 manifest 并签发 60 秒一次性 ticket（绑定规范化路径与内容 SHA-256），确认后才 `loadExternalDriver({ path, ticket })` 复制到按摘要命名的快照并 import；检查后文件改动、ticket 重用或缺少静态 manifest 都会在 import 前被拒绝。
+- 通过工作台「驱动」设置弹框的「驱动包」从本地目录加载 `node-pack` 时，`package.json` 必须声明纯 JSON manifest：`dshDataCenter.manifest` 可以是内联对象或包内相对路径（也可用 `dshDataCenter.manifestFile`），入口由 `exports["."]` / `main` / `dshDataCenter.entry` 指向并导出 `contribution`，且 `contribution.manifest` 必须与静态 JSON 完全一致。Host 先只读 `inspectExternalDriver({ path })` 校验 manifest 并签发 60 秒一次性 ticket（绑定规范化路径与内容 SHA-256），确认后才 `loadExternalDriver({ path, ticket })` 复制到按摘要命名的快照并 import；检查后文件改动、ticket 重用或缺少静态 manifest 都会在 import 前被拒绝。
 
 ## 12. 接入检查清单
 

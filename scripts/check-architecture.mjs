@@ -144,7 +144,7 @@ for (const file of files(core)) {
 
 // ---- R16: workbench views never call the generated API client directly ---------------------------
 // Views dispatch through WorkbenchContext.commands (or a store command). The diagnostics poller, the
-// settings page's driver registry and the input-trigger mention source are headless controllers
+// settings dialog's driver registry and the input-trigger mention source are headless controllers
 // outside the view layer.
 const VIEW_API_EXCEPTIONS = new Set([`${core}/client/workbench/workbench-hooks.ts`, `${core}/client/workbench/diagnostics.ts`, `${core}/client/workbench/driver-registry.ts`, `${core}/client/workbench/mentions.ts`, `${core}/client/workbench/bridge.ts`])
 for (const file of files(`${core}/client/workbench`)) {
@@ -234,7 +234,7 @@ for (const file of files(`${core}/host`)) {
 // with separate state. A module with top-level mutable state must therefore belong to exactly one
 // bundle; the shell reaches the chunk's copy through client/shell-bindings.ts, never by importing it.
 const SHELL_ENTRY = `${core}/client/index.tsx`
-const CHUNK_ENTRIES = [`${core}/client/workbench/Workbench.tsx`, `${core}/client/workbench/SqlEditor.tsx`, `${core}/client/chunks/i18n-en.ts`]
+const CHUNK_ENTRIES = [`${core}/client/workbench/Workbench.tsx`, `${core}/client/workbench/settings/SettingsDialogs.tsx`, `${core}/client/workbench/SqlEditor.tsx`, `${core}/client/chunks/i18n-en.ts`]
 const BRIDGED_STATE_MODULES = new Map([[`${core}/client/i18n.ts`, 'the shell hands its bound translator to chunks through installLocale()']])
 function resolveImport(fromFile, spec) {
   if (!spec.startsWith('.')) return undefined

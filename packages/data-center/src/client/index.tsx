@@ -1,11 +1,14 @@
-/** Browser half entry: generated v2 Remote descriptors, the restored workbench, settings and embedded AI slot. */
-import { createElement, useEffect, useMemo, type ReactNode } from 'react'
+/**
+ * Browser half entry: generated v2 Remote descriptors, the restored workbench and the embedded AI
+ * slot. The plugin registers no DSH settings section: its settings are dialogs the workbench header
+ * opens (see WorkbenchHeader and the `settings` chunk), so the preferences store has exactly one
+ * writer — the mounted Workbench.
+ */
+import { createElement, type ReactNode } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import { createDatabaseApi, databaseContribution, type DatabaseApi, type RemoteLike } from './generated-api.ts'
-import { createPreferencesStore } from './store/preferencesStore.ts'
 import { WORKBENCH_STYLES, WORKBENCH_STYLE_ID } from './styles.ts'
 import { ErrorBoundary } from './workbench/ErrorBoundary.tsx'
-import { SettingsView } from './workbench/SettingsView.tsx'
 import { ensureEnglishDictionary, registerLocale, t, type LocaleLike } from './i18n.ts'
 import { useUiLocaleRevision } from './i18n-react.ts'
 import { useChunk } from './use-chunk.ts'
@@ -40,7 +43,6 @@ interface AgentPresetsRemote { select(sessionId: string, agentPreset: string): P
 interface PresetSelectEnvelope { readonly ok?: boolean; readonly value?: unknown; readonly error?: { readonly message?: string; readonly details?: { readonly reason?: unknown } } }
 
 const CONVERSATION_SLOT = 'database.ai.conversation'
-const EMPTY_WORKSPACE = { schemaVersion: 1 as const, tabs: [], activeTabId: null }
 
 /**
  * Unwraps the directory picker's answer: the Desktop preload bridge resolves the path directly, a
@@ -153,21 +155,6 @@ function MainEntry(props: EntryProps): ReactNode {
     shell: props.shell, locale: props.locale,
   }))
 }
-/**
- * The settings section mounts only the preferences writer (`load()`): no workbench bootstrap, no
- * session poll and no workspace auto-save, so there is exactly one writer implementation and no
- * second one running behind the settings page.
- */
-function SettingsEntry(props: EntryProps): ReactNode {
-  useUiLocaleRevision()
-  const api = props.api
-  const preferences = useMemo(() => {
-    const store = createPreferencesStore({ api, workspace: () => store.store.get().prefs?.workspace ?? EMPTY_WORKSPACE })
-    return store
-  }, [api])
-  useEffect(() => { void preferences.load() }, [preferences])
-  return createElement(ErrorBoundary, { report: props.report }, createElement(SettingsView, { preferences, api }))
-}
 function ConversationEntry(props: Parameters<typeof EmbeddedConversationEntry>[0]): ReactNode {
   useUiLocaleRevision()
   return createElement(ErrorBoundary, { report: props.report }, createElement(EmbeddedConversationEntry, props))
@@ -275,9 +262,6 @@ export async function apply(ctx: Context): Promise<void> {
         }),
       }, SqlFenceLayer as (props: never) => ReactNode))
     }) as unknown as Iterator<unknown>, 'database: sql fence slot')
-    child.effect(() => remoteAccess.whenAccess('database/getPreferences', function* () {
-      yield slots.inject('settings.section', () => slots.register({ name: 'settings.section', id: 'database', order: 80, locale: NS, label: () => t('ui.slot.settings'), inject: entry }, SettingsEntry as (props: never) => ReactNode))
-    }) as unknown as Iterator<unknown>, 'database: settings slot')
     child.effect(() => remoteAccess.whenAccess('database/listConnections', function* () {
       yield slots.inject('main', () => slots.register({ name: 'main', key: 'database', locale: NS, inject: entry, children: { [CONVERSATION_SLOT]: { kind: 'single', scope: 'session' } } }, MainEntry as (props: never) => ReactNode))
       yield slots.inject('sidebar.panellist', () => slots.register({ name: 'sidebar.panellist', id: 'database', order: 1, locale: NS, label: () => t('ui.slot.sidebar') }, PanelIcon))

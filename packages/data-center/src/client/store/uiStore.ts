@@ -1,7 +1,8 @@
 /**
  * Workbench-level UI state: the transient notice line, the result-area overlay (history / tasks),
  * the fixed history / tasks tabs the user closed (the editor header's buttons list them again),
- * the connection sidebar's filter and the shared confirm dialog host. A notice fades on its own after a few seconds so success
+ * the connection sidebar's filter, the shared confirm dialog host and the settings dialog the
+ * header opens. A notice fades on its own after a few seconds so success
  * confirmations do not pile up; failures opt out with `sticky` and stay until dismissed. Every
  * destructive action asks through `confirm()` so the UI shows one consistent `ConfirmDialog`
  * instead of blocking `window.confirm` prompts.
@@ -12,6 +13,12 @@ import { createStateStore, type StateStore } from './store.ts'
 
 /** The two fixed tabs of the result area (the non-undefined overlays). */
 export type FixedView = Exclude<ResultOverlay, undefined>
+
+/**
+ * The settings dialogs the workbench header opens, one at a time. The ids are stable (data
+ * attributes in tests, deep links later); labels live in `workbench/settings-sections.ts`.
+ */
+export type SettingsSection = 'general' | 'ai' | 'drivers' | 'advanced' | 'diagnostics'
 
 /** How long a non-sticky notice stays up before it fades. */
 export const NOTICE_TTL_MS = 6000
@@ -44,6 +51,8 @@ export interface UiState {
   readonly confirm: ConfirmDialogState | undefined
   /** The connection sidebar's filter; kept here so a panel switch (which unmounts the views) does not clear it. */
   readonly sidebarQuery: string
+  /** The settings dialog that is open; undefined when none is. */
+  readonly settings: SettingsSection | undefined
 }
 
 export interface UiStore {
@@ -62,9 +71,12 @@ export interface UiStore {
   /** Resolves true when the user confirms; a superseded request resolves false. */
   confirm(request: ConfirmRequest): Promise<boolean>
   settle(id: number, accepted: boolean): void
+  /** Opens one settings dialog (replacing an open one); the dialog host mounts the section. */
+  openSettings(section: SettingsSection): void
+  closeSettings(): void
 }
 
-const INITIAL: UiState = { notice: '', overlay: undefined, closedViews: [], confirm: undefined, sidebarQuery: '' }
+const INITIAL: UiState = { notice: '', overlay: undefined, closedViews: [], confirm: undefined, sidebarQuery: '', settings: undefined }
 
 export function createUiStore(): UiStore {
   const state = createStateStore<UiState>(INITIAL)
@@ -116,5 +128,7 @@ export function createUiStore(): UiStore {
       })
     },
     settle,
+    openSettings: (section) => { state.update((current) => (current.settings === section ? current : { ...current, settings: section })) },
+    closeSettings: () => { state.update((current) => (current.settings === undefined ? current : { ...current, settings: undefined })) },
   }
 }

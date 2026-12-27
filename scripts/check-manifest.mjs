@@ -48,7 +48,7 @@ for (const locale of ['zh', 'en']) {
 if (!existsSync('packages/data-center/docs/DETAIL.md')) problems.push('missing packages/data-center/docs/DETAIL.md')
 
 const clientFile = 'packages/data-center/lib/client.js'
-const CHUNK_NAMES = ['workbench', 'editor', 'i18n-en']
+const CHUNK_NAMES = ['workbench', 'settings', 'editor', 'i18n-en']
 if (!existsSync(clientFile)) problems.push('missing core Client bundle (packages/data-center/lib/client.js)')
 else {
   const text = readFileSync(clientFile, 'utf8')
@@ -71,11 +71,14 @@ for (const file of ['packages/data-center/lib/index.js', 'packages/data-center/l
 // Core budgets live here; each DriverPack declares its own under package.json "dshDataCenter".budgetBytes.
 const budgets = [
   // Client entry budgets: the shell stays tiny; each lazy chunk has its own hard cap.
-  // Re-baselined after the v3 audit: the actual minified shell is 123,094 bytes (settings, error cards,
-  // driver registry). Seat the warning at 124 KiB and keep the 136 KiB hard cap.
+  // The settings dialogs moved out of the shell into the `settings` chunk (2026-12-26), so the shell
+  // is the ModuleLoader shell, the slot entries and the tool/fence cards only.
   ['packages/data-center/lib/client.js', kib(136), kib(124)],
-  // v3 result area / transaction bar / settings grew the lazy chunks; the caps leave room for the Client steps.
+  // v3 result area / transaction bar grew the lazy chunks; the caps leave room for the Client steps.
   ['packages/data-center/lib/client.workbench.js', kib(384), kib(360)],
+  // Settings dialogs (AI policy, limits table, driver registry, diagnostics): compact tables, no grids.
+  // First build after the move: 62,994 bytes.
+  ['packages/data-center/lib/client.settings.js', kib(80), kib(72)],
   ['packages/data-center/lib/client.editor.js', kib(512), kib(480)],
   ['packages/data-center/lib/client.i18n-en.js', kib(128), kib(120)],
   ['packages/data-center/lib/index.js', kib(3_200), kib(3_000)],

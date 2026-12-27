@@ -1,15 +1,17 @@
 /**
- * Settings · 驱动包: the Host's driver catalog with the externally loaded packs marked, a form
- * to load a local `node-pack` directory (behind a trust confirmation: a pack is arbitrary Node
- * code running with the plugin's privileges) and an unload action per external pack (behind a
- * confirmation too: its sessions are evicted first). Pure view over `useDriverRegistry`.
+ * 驱动管理: the Host's driver catalog with the externally loaded packs marked, a form to load a
+ * local `node-pack` directory (behind a trust confirmation: a pack is arbitrary Node code running
+ * with the plugin's privileges) and an unload action per external pack (behind a confirmation too:
+ * its sessions are evicted first). Pure view over `useDriverRegistry`. JDBC drivers and the Java
+ * runtime will be further groups of this dialog once they ship; nothing here promises them yet.
  */
 import { useState, type ReactNode } from 'react'
-import type { DriverPackView } from '../../shared/types.ts'
-import { t } from '../i18n.ts'
-import { ErrorCard } from './ErrorCard.tsx'
-import { driverPackLabel, externalPacks, localised, type DriverRegistry } from './driver-registry.ts'
-import { ConfirmDialog } from './ui.tsx'
+import type { DriverPackView } from '../../../shared/types.ts'
+import { t } from '../../i18n.ts'
+import { ErrorCard } from '../ErrorCard.tsx'
+import { driverPackLabel, externalPacks, localised, useDriverRegistry, type DriverRegistry, type SettingsApi } from '../driver-registry.ts'
+import { ConfirmDialog } from '../ui.tsx'
+import { SettingsGroup } from './controls.tsx'
 
 type Pending = { readonly kind: 'load'; readonly path: string } | { readonly kind: 'unload'; readonly pack: DriverPackView }
 
@@ -23,7 +25,7 @@ function ProductList({ pack }: { readonly pack: DriverPackView }): ReactNode {
   )
 }
 
-export function DriverRegistryPanel({ registry }: { readonly registry: DriverRegistry }): ReactNode {
+function RegistryGroup({ registry }: { readonly registry: DriverRegistry }): ReactNode {
   const [path, setPath] = useState('')
   const [pending, setPending] = useState<Pending>()
   const [notice, setNotice] = useState('')
@@ -43,9 +45,7 @@ export function DriverRegistryPanel({ registry }: { readonly registry: DriverReg
     if (current.kind === 'load') setPath('')
   }
   return (
-    <div data-dc-driver-registry="">
-      <h4 className="dc-header" style={{ paddingLeft: 0, paddingTop: 10 }}>{t('驱动包')}</h4>
-      <p className="dc-muted" style={{ margin: 0 }}>{t('内置驱动随插件安装；也可以从本地目录加载驱动包（node-pack）。驱动包是任意 Node 代码，会以插件权限运行：只加载你信任的来源。加载后立即出现在连接表单的产品列表里。')}</p>
+    <SettingsGroup title={t('驱动包')} note={t('内置驱动随插件安装；也可以从本地目录加载驱动包（node-pack）。驱动包是任意 Node 代码，会以插件权限运行：只加载你信任的来源。加载后立即出现在连接表单的产品列表里。')}>
       <table className="dc-table" data-dc-driver-packs=""><thead><tr><th className="dc-th">{t('驱动')}</th><th className="dc-th">{t('版本')}</th><th className="dc-th">{t('产品')}</th><th className="dc-th">{t('来源')}</th><th className="dc-th" /></tr></thead><tbody>
         {registry.packs.length === 0 && <tr><td className="dc-td dc-muted" colSpan={5}>{registry.loading ? t('正在读取…') : t('没有已安装的驱动')}</td></tr>}
         {registry.packs.map((pack) => (
@@ -65,7 +65,7 @@ export function DriverRegistryPanel({ registry }: { readonly registry: DriverReg
         ))}
       </tbody></table>
       <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 6 }} data-dc-driver-load="">
-        <input className="dc-input" style={{ flex: 1 }} value={path} placeholder={t('本地驱动包目录的绝对路径（package.json 的 dshDataCenter.manifest 提供纯 JSON manifest，入口导出 contribution）')} aria-label={t('驱动包目录')} onChange={(event) => setPath(event.target.value)}
+        <input className="dc-input" style={{ flex: 1, minWidth: 0 }} value={path} placeholder={t('本地驱动包目录的绝对路径（package.json 的 dshDataCenter.manifest 提供纯 JSON manifest，入口导出 contribution）')} aria-label={t('驱动包目录')} onChange={(event) => setPath(event.target.value)}
           onKeyDown={(event) => { if (event.key === 'Enter') submit() }} data-dc-driver-path="" />
         <button type="button" className="dc-btn" disabled={path.trim() === '' || registry.busy !== undefined} onClick={submit} data-dc-driver-load-submit="">{registry.busy === path.trim() && registry.busy !== '' ? t('加载中…') : t('加载')}</button>
         <button type="button" className="dc-btn dc-btn-ghost" onClick={() => void registry.reload()} disabled={registry.loading || registry.busy !== undefined} data-dc-driver-reload="">{t('刷新')}</button>
@@ -83,9 +83,19 @@ export function DriverRegistryPanel({ registry }: { readonly registry: DriverReg
             </>
             : <>
               <div>{t('{name} 的会话会先被断开；使用它的连接在重新加载前无法连接。', { name: driverPackLabel(pending.pack) })}</div>
-            </>}
+            </>
+          }
         </ConfirmDialog>
       )}
+    </SettingsGroup>
+  )
+}
+
+export function DriverSettings({ api }: { readonly api: SettingsApi | undefined }): ReactNode {
+  const registry = useDriverRegistry(api)
+  return (
+    <div data-dc-settings="drivers" className="dc-settings-body">
+      <div data-dc-driver-registry=""><RegistryGroup registry={registry} /></div>
     </div>
   )
 }

@@ -10,12 +10,14 @@ import { useEffect, useMemo, useRef, type ReactNode } from 'react'
 import type { DatabaseApi } from '../generated-api.ts'
 import { t } from '../i18n.ts'
 import { installLocale, type BoundTranslator, type LocaleLike } from '../i18n.ts'
+import { useChunk } from '../use-chunk.ts'
 import { useStoreSelector } from '../store/react.ts'
 import type { ShellBindings } from '../shell-bindings.ts'
 import { createWorkbenchStores, type WorkbenchStores } from '../store/workbenchStores.ts'
 import { WorkbenchContext, type WorkbenchContextValue } from './bridge.ts'
 import { createAiIntegration } from './ai-integration.ts'
 import { ConnectionSidebar } from './ConnectionSidebar.tsx'
+import { WorkbenchHeader } from './WorkbenchHeader.tsx'
 import { Toolbar } from './Toolbar.tsx'
 import { EditorArea } from './EditorArea.tsx'
 import { ResultPane } from './ResultPane.tsx'
@@ -24,7 +26,7 @@ import { RefAiPanel, type AiPanelBridge, type RenderConversationSlot, type Sessi
 import { ErrorBoundary } from './ErrorBoundary.tsx'
 import { ErrorCard } from './ErrorCard.tsx'
 import { fallbackContextMenu, type OpenContextMenu, type UseContextMenuLike } from './context-menu.ts'
-import { ConfirmDialog } from './ui.tsx'
+import { ConfirmDialog, Modal } from './ui.tsx'
 import { useConnectionMenu, useWorkbenchRuntime } from './workbench-hooks.ts'
 import { createResultViewRegistry, type ResultViewRegistry } from './resultViewRegistry.ts'
 import { registerBuiltinResultViews } from './result-views.tsx'
@@ -69,7 +71,10 @@ export function Workbench(props: WorkbenchProps): ReactNode {
   const notice = useStoreSelector(stores.ui.store, (state) => state.notice)
   const noticeError = useStoreSelector(stores.ui.store, (state) => state.noticeError)
   const confirm = useStoreSelector(stores.ui.store, (state) => state.confirm)
+  const settingsOpen = useStoreSelector(stores.ui.store, (state) => state.settings !== undefined)
   const configError = useStoreSelector(stores.preferences.store, (state) => state.configError)
+  // The settings dialogs are a lazy chunk of their own: nothing of them loads before a header entry is pressed.
+  const settingsChunk = useChunk('settings', settingsOpen)
   // The slot kit's `useContextMenu` bindings win; the shell bridge's live opener serves the fallback.
   const contextMenu = useContextMenu?.() ?? fallbackContextMenu(openContextMenu ?? shell?.contextMenus.open)
   // The result-view registry belongs to this workbench instance: contributions are registered
@@ -108,7 +113,8 @@ export function Workbench(props: WorkbenchProps): ReactNode {
   const panel = ai.panel
   return (
     <WorkbenchContext.Provider value={context}>
-      <div data-dc-page="" className="dc-panel" style={{ flex: 1, paddingTop: 'var(--dsh-frame-top-clearance, 0px)' }}>
+      <div data-dc-page="" className="dc-panel" style={{ flex: 1 }}>
+        <WorkbenchHeader />
         <div className="dc-page-row" style={{ display: 'flex', flex: 1, minHeight: 0 }}>
           <ConnectionSidebar />
           <div className="dc-panel dc-workarea" data-dc-workarea="" style={{ flex: 1, minWidth: 0 }}>
@@ -129,6 +135,20 @@ export function Workbench(props: WorkbenchProps): ReactNode {
           {panel !== undefined && <ErrorBoundary report={report}><RefAiPanel bridge={panel} /></ErrorBoundary>}
         </div>
       </div>
+      {settingsOpen && settingsChunk.module !== undefined && (
+        <ErrorBoundary report={report}>
+          <settingsChunk.module.SettingsDialogs ui={stores.ui} preferences={stores.preferences} locale={props.locale} api={api} />
+        </ErrorBoundary>
+      )}
+      {settingsOpen && settingsChunk.module === undefined && settingsChunk.error !== undefined && (
+        <Modal title={t('设置')} onClose={() => stores.ui.closeSettings()} testId="settings-error">
+          <div className="dc-error" role="alert">{t('设置面板加载失败：{message}', { message: settingsChunk.error })}</div>
+          <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+            <button type="button" className="dc-btn" onClick={() => stores.ui.closeSettings()}>{t('关闭')}</button>
+            <button type="button" className="dc-btn dc-btn-primary" onClick={settingsChunk.retry} data-dc-modal-autofocus="">{t('重试')}</button>
+          </div>
+        </Modal>
+      )}
       {confirm !== undefined && (
         <ConfirmDialog title={confirm.title} confirmLabel={confirm.confirmLabel} cancelLabel={confirm.cancelLabel ?? t('取消')} danger={confirm.danger}
           onConfirm={() => stores.ui.settle(confirm.id, true)} onCancel={() => stores.ui.settle(confirm.id, false)}>
