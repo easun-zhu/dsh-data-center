@@ -10,7 +10,7 @@ import type {
   ContinuationFacet, ContinueRequest, Diagnostic, DialectRuntime, DriverSession, DriverSessionFacets, ExecuteRequest, IsolationLevel, ProbeResult,
   RowsChunk, StatementOutcome, TransactionBeginOptions, TransactionFacet, TransactionStatus, ValueCodec,
 } from '@dsh-data-center/driver-sdk/runtime'
-import { deriveFeatureStates } from '@dsh-data-center/driver-sdk/runtime'
+import { deriveFeatureStates, SidecarReplyError } from '@dsh-data-center/driver-sdk/runtime'
 import type { CellValue, ColumnMetadata, DriverManifest, ResultSet, SqlAuthoringProfile, TransactionDisposition } from '@dsh-data-center/driver-sdk/wire'
 import type { JdbcDriverConfig } from '@dsh-data-center/driver-sdk/wire'
 import type {
@@ -20,7 +20,7 @@ import { jdbcValueCodec, columnMetadataOf } from './values.ts'
 import {
   cancellationError, classifyJdbcError, disconnectedError, noCursorError, protocolError, sessionClosedError, timeoutError, unsupportedTransactionOption,
 } from './errors.ts'
-import { authoringOf, dialectFor, leadingKeywordOf, toJdbcSql } from './dialect.ts'
+import { authoringOf, bindJdbcSql, dialectFor, leadingKeywordOf } from './dialect.ts'
 import { createEditFacet } from './edit.ts'
 import type { JdbcPreset } from './presets.ts'
 import type { JvmGroup } from './jvm.ts'
@@ -201,6 +201,13 @@ export class JdbcSession implements DriverSession {
       const reply = await this.#group.client.request({ ...payload, sessionId: this.#sessionId }, { signal: controller.signal })
       return reply as T
     } catch (error) {
+      if (error instanceof SidecarReplyError && (error.reply as { connectionClosed?: unknown }).connectionClosed === true && this.#state === 'open') {
+        // The statement error itself keeps its classification (cancelled / constraint / …), but the
+        // driver has told us the connection did not survive it: never send another statement on it.
+        this.#state = 'broken'
+        this.#invalidError = disconnectedError('The JDBC connection was closed by its driver after the statement failed; reconnect to continue.', 'DC_JDBC_CONNECTION_CLOSED')
+        this.#clearActiveCursor()
+      }
       if (controller.signal.aborted) throw timedOut ? timeoutError('The JDBC statement timed out.') : cancellationError(isTimeoutReason(signal?.reason) ? 'timeout' : 'user')
       throw error
     } finally {
@@ -211,13 +218,17 @@ export class JdbcSession implements DriverSession {
     }
   }
 
-  /** Waits for the bridge to be idle for this session: the ping queues behind whatever still runs. */
-  async #awaitIdle(timeoutMs: number): Promise<boolean> {
+  /**
+   * Waits for the bridge to be idle for this session: the ping queues behind whatever still runs.
+   * `dead` means the ping was answered and the connection is no longer valid (Oracle's driver
+   * closes it on Statement.cancel), `timeout` means the bridge never answered in time.
+   */
+  async #awaitIdle(timeoutMs: number): Promise<'idle' | 'dead' | 'timeout'> {
     try {
       const reply = await this.#group.client.request({ kind: 'ping', sessionId: this.#sessionId, timeoutMs: Math.max(1, timeoutMs) }, { timeoutMs: timeoutMs + 1_000 }) as unknown as PingReply
-      return reply.valid === true
-    } catch {
-      return false
+      return reply.valid === true ? 'idle' : 'dead'
+    } catch (error) {
+      return error instanceof SidecarReplyError ? 'dead' : 'timeout'
     }
   }
 
@@ -243,11 +254,17 @@ export class JdbcSession implements DriverSession {
     const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs
     this.#statementDeadline = deadline
     const paramModes = request.paramModes
+    const bound = bindJdbcSql(request.sql, params, this.#preset)
+    const boundModes = paramModes === undefined
+      ? undefined
+      : this.#preset.placeholders === '$n' && paramModes.length === params.length
+        ? bound.order.map((source) => paramModes[source] ?? 'in')
+        : paramModes
     const call = /^\s*CALL\b/i.test(request.sql) || (paramModes !== undefined && paramModes.some((mode) => mode !== 'in'))
     let reply: ExecuteReply
     try {
       reply = await this.#request<ExecuteReply>({
-        kind: 'execute', sql: toJdbcSql(request.sql, this.#preset), params, ...(paramModes === undefined ? {} : { paramModes }), call,
+        kind: 'execute', sql: bound.sql, params: bound.params, ...(boundModes === undefined ? {} : { paramModes: boundModes }), call,
         ...(timeoutMs === undefined ? {} : { timeoutMs }), maxRows, fetchSize, continuable: request.continuable === true,
         ...(positiveLimit(request.maxCellBytes) === undefined ? {} : { maxCellBytes: positiveLimit(request.maxCellBytes) }),
         ...(maxBytes === undefined ? {} : { maxBytes }),
@@ -433,11 +450,20 @@ export class JdbcSession implements DriverSession {
     if (inflight === undefined) return
     inflight.controller.abort(reason === 'timeout' ? new DOMException('The JDBC statement timed out.', 'TimeoutError') : new DOMException(`The JDBC statement was cancelled (${reason}).`, 'AbortError'))
     await new Promise<void>((resolve) => setTimeout(resolve, 0))
-    if (!(await this.#awaitIdle(CANCEL_GRACE_MS))) {
+    const settled = await this.#awaitIdle(CANCEL_GRACE_MS)
+    this.#clearActiveCursor()
+    if (settled === 'idle') return
+    if (settled === 'dead') {
+      // Oracle's JDBC driver closes the connection on Statement.cancel(): the statement did stop,
+      // and the honest result for the session is a disconnect (never a fake cancel-confirmed).
       this.#state = 'broken'
-      this.#invalidError = disconnectedError(`The JDBC statement did not stop after cancel (${reason}); its JVM was killed.`, 'DC_JDBC_CANCEL_UNCONFIRMED')
-      this.#clearActiveCursor()
+      this.#invalidError = disconnectedError('The JDBC connection was closed by its driver while cancelling the statement; reconnect to continue.', 'DC_JDBC_CANCEL_CLOSED_CONNECTION')
+      return
     }
+    const failure = disconnectedError(`The JDBC statement did not stop after cancel (${reason}); its JVM was killed.`, 'DC_JDBC_CANCEL_UNCONFIRMED')
+    this.#state = 'broken'
+    this.#invalidError = failure
+    await this.#group.kill(failure).catch(() => undefined)
   }
 
   close(): Promise<void> {
@@ -450,7 +476,7 @@ export class JdbcSession implements DriverSession {
       this.#state = 'closed'
       this.#invalidError ??= sessionClosedError()
       try {
-        if (prior === 'open') {
+        if (prior !== 'closed') {
           try {
             if (cursor !== undefined) await this.#group.client.request({ kind: 'cursorClose', sessionId: this.#sessionId, cursorId: cursor.cursorId, cancelFirst: this.#preset.streaming === 'mysql-cursor' }, { timeoutMs: 2_000 })
             if (statement !== undefined) await this.#group.client.request({ kind: 'statementClose', sessionId: this.#sessionId, stmtId: statement.stmtId }, { timeoutMs: 2_000 })

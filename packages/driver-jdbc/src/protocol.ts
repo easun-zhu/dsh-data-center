@@ -60,6 +60,8 @@ export interface BridgeError {
   readonly className?: string
   readonly sqlState?: string | null
   readonly vendorCode?: number
+  /** The driver reports its connection no longer usable after this statement error (cancel on some drivers). */
+  readonly connectionClosed?: boolean
   readonly chain?: readonly { readonly className: string; readonly sqlState?: string | null; readonly vendorCode: number; readonly message: string }[]
 }
 
@@ -116,6 +118,8 @@ export interface QueryRequest extends SessionRequest {
   readonly maxRows?: number
   readonly timeoutMs?: number
   readonly maxCellBytes?: number
+  /** Run the statement with execute() instead of executeQuery() (a KILL, which has no result set). */
+  readonly command?: boolean
 }
 export type MetadataOp = 'namespaces' | 'objects' | 'describe' | 'indexes' | 'routines'
 export interface MetadataRequest extends SessionRequest {

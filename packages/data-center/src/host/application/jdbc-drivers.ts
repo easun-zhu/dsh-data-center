@@ -8,6 +8,7 @@
  * DriverPack). Without that bundle the view still renders, with `providerInstalled: false`.
  */
 import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { copyFile, mkdir, readdir, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { JdbcProvider, JdbcProviderContext } from '@dsh-data-center/driver-sdk/wire'
@@ -95,6 +96,9 @@ export class JdbcRegistry {
   attach(provider: JdbcProvider): () => void {
     this.#provider = provider
     this.#logger.info?.('db.jdbc.provider.attached')
+    // A bundle loaded after the kernel opened still has to pick up the saved configurations; the
+    // replay is serialized and idempotent, so the kernel's own startup replay may follow harmlessly.
+    void this.replay().catch((error: unknown) => { this.#logger.warn?.(`db.jdbc.replay-on-attach-failed: ${errorMessage(error)}`) })
     return () => { if (this.#provider === provider) this.#provider = undefined }
   }
 
@@ -272,7 +276,10 @@ export class JdbcRegistry {
     if (contribution.manifest.id !== config.id) {
       throw new DomainError('database/driver-manifest-invalid', `The JDBC provider built driver "${contribution.manifest.id}" for configuration "${config.id}".`, { driverId: config.id })
     }
-    if (this.#catalog.hasRegisteredDriver(config.id)) await this.#catalog.unregister(config.id)
+    if (this.#catalog.hasRegisteredDriver(config.id)) {
+      await this.#catalog.unregister(config.id)
+      await provider.driverRemoved?.(config.id)
+    }
     const state = this.#repo.current()
     const others = state.jdbc.filter((candidate) => candidate.id !== config.id)
     await this.#repo.update((drivers) => ({ ...drivers, jdbc: [...drivers.jdbc.filter((candidate) => candidate.id !== config.id), config] }))
@@ -296,6 +303,7 @@ export class JdbcRegistry {
     const state = this.#repo.current()
     if (!state.jdbc.some((config) => config.id === driverId)) throw notFound('JDBC driver', driverId)
     if (this.#catalog.hasRegisteredDriver(driverId)) await this.#catalog.unregister(driverId)
+    await this.#provider?.driverRemoved?.(driverId)
     this.#stale.delete(driverId)
     await this.#repo.update((drivers) => ({ ...drivers, jdbc: drivers.jdbc.filter((config) => config.id !== driverId) }))
     await this.#pruneSnapshots()
@@ -324,7 +332,11 @@ export class JdbcRegistry {
    * Re-registers every saved driver after a restart. JARs are read again (never loaded): a changed
    * or missing JAR keeps its driver unregistered with `needs-confirm`; nothing starts a JVM here.
    */
-  async replay(): Promise<void> {
+  replay(): Promise<void> {
+    return this.#serialize(() => this.#replay())
+  }
+
+  async #replay(): Promise<void> {
     const provider = this.#provider
     const state = this.#repo.current()
     if (state.jdbc.length === 0) return
@@ -337,13 +349,20 @@ export class JdbcRegistry {
       let config = stored
       if (!config.enabled || this.#catalog.hasRegisteredDriver(config.id)) continue
       try {
-        const inspection = await provider.inspectJars(config.jars.map((jar) => jar.path), config.presetId)
+        // The trusted copy is what a JVM runs and what replay re-reads; the user's original path may
+        // be replaced or deleted after the save without invalidating the trusted bytes. A missing
+        // copy (an older record, or a cleaned data directory) falls back to the original path and
+        // is written again below.
+        const inspection = await provider.inspectJars(
+          config.jars.map((jar) => (jar.snapshot !== undefined && existsSync(jar.snapshot) ? jar.snapshot : jar.path)),
+          config.presetId,
+        )
         if (inspection.digest !== jdbcPackDigest(config.jars) || inspection.candidate.driverClass !== config.driverClass) {
           this.#stale.add(config.id)
           this.#logger.warn?.(`db.jdbc.replay.stale driver=${config.id}`)
           continue
         }
-        if (this.#root !== '' && config.jars.some((jar) => jar.snapshot === undefined)) {
+        if (this.#root !== '' && config.jars.some((jar) => jar.snapshot === undefined || !existsSync(jar.snapshot))) {
           config = { ...config, jars: await this.#snapshotsOf(config.jars.map((jar) => ({ ...jar, snapshot: undefined }))) }
           await this.#repo.update((drivers) => ({ ...drivers, jdbc: drivers.jdbc.map((candidate) => candidate.id === config.id ? config : candidate) }))
         }

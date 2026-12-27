@@ -15,11 +15,13 @@ import { jdbcValueCodec } from './values.ts'
 import { createGenericCatalogFacet } from './catalog-generic.ts'
 import { metadata } from './facets-shared.ts'
 import { query } from './facets-shared.ts'
-import { oracleFacets, oracleSelfSid, postgresFacets, postgresCurrentPid, type QueryPort } from './adapters.ts'
+import {
+  mysqlCurrentConnectionId, mysqlFacets, oracleFacets, oracleSelfSid, postgresFacets, postgresCurrentPid, type QueryPort,
+} from './adapters.ts'
 import type { JdbcPreset } from './presets.ts'
 import { reuseOf } from './presets.ts'
 import type { JvmGroup, JvmManager } from './jvm.ts'
-import { toJdbcSql } from './dialect.ts'
+import { bindJdbcSql } from './dialect.ts'
 import type { DriverSessionFacets } from '@dsh-data-center/driver-sdk/runtime'
 
 export interface JdbcRuntimeDeps {
@@ -110,7 +112,12 @@ export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, 
       try {
         const defaultSchema = text(request.options, 'schema') || text(request.options, 'database') || user || undefined
         const port: QueryPort = {
-          query: (sql, params, options) => query(group.client, sessionId, toJdbcSql(sql, preset), params, { maxRows: options?.maxRows, signal: options?.signal }),
+          query: (sql, params, options) => {
+            const bound = bindJdbcSql(sql, params, preset)
+            return query(group.client, sessionId, bound.sql, bound.params, {
+              maxRows: options?.maxRows, signal: options?.signal, ...(options?.command === true ? { command: true } : {}),
+            })
+          },
         }
         return new JdbcSession({
           group, sessionId, config, preset, manifest: deps.manifest, open, access: request.access,
@@ -143,6 +150,14 @@ async function facetsFor(preset: JdbcPreset, port: QueryPort, client: JvmGroup['
       const currentPid = await postgresCurrentPid(port)
       const native = postgresFacets(port, { defaultNamespace: namespace, currentPid })
       return { catalog: native.catalog, planner: native.planner, sessions: native.sessions }
+    }
+    if (preset.id === 'mysql') {
+      const selfId = await mysqlCurrentConnectionId(port)
+      const native = mysqlFacets(port, {
+        ...(defaultSchema === undefined ? {} : { defaultDatabase: defaultSchema }),
+        ...(selfId === undefined ? {} : { selfId }),
+      })
+      return { catalog: native.catalog, planner: native.planner, sessions: native.sessions, edit: native.edit ?? undefined }
     }
     const selfSid = await oracleSelfSid(port)
     const native = oracleFacets(port, { defaultSchema: defaultSchema ?? '', selfSid })

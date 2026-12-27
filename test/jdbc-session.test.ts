@@ -7,7 +7,7 @@ import { DriverCatalog } from '../packages/data-center/src/host/catalog.ts'
 import { createFeatureRegistry } from '../packages/data-center/src/host/features/index.ts'
 import { manifestFor } from '../packages/driver-jdbc/src/manifest.ts'
 import { JDBC_FAMILIES, JDBC_PRESETS } from '../packages/driver-jdbc/src/presets.ts'
-import { toJdbcSql, renderJdbcUrl, dialectFor, leadingKeywordOf } from '../packages/driver-jdbc/src/dialect.ts'
+import { bindJdbcSql, toJdbcSql, renderJdbcUrl, dialectFor, leadingKeywordOf } from '../packages/driver-jdbc/src/dialect.ts'
 import { classifyJdbcError, jdbcError } from '../packages/driver-jdbc/src/errors.ts'
 import { jdbcValueCodec } from '../packages/driver-jdbc/src/values.ts'
 import { createJdbcProvider } from '../packages/driver-jdbc/src/provider.ts'
@@ -75,7 +75,7 @@ test('createContribution builds one product per configuration and load() returns
   assert.deepEqual(provider.jvms(), [])
 })
 
-test('every preset yields a manifest the Host accepts, with the generic feature set until the native-pack adapters exist', () => {
+test('every preset yields a manifest the Host accepts; MySQL, PostgreSQL and Oracle reuse their native-pack depth', () => {
   const catalog = new DriverCatalog(createFeatureRegistry())
   for (const [id, preset] of Object.entries(JDBC_PRESETS)) {
     const familyId = JDBC_FAMILIES.find((family) => family.presetId === id)?.id ?? id
@@ -84,8 +84,8 @@ test('every preset yields a manifest the Host accepts, with the generic feature 
     assert.deepEqual(catalog.registrationIssues(manifest), [], `${id}: ${JSON.stringify(catalog.registrationIssues(manifest))}`)
     const product = manifest.products[0]!
     assert.equal(product.id, familyId, 'the family id matches the native product id so the connection form can group them')
-    // PostgreSQL and Oracle reuse their native pack's knowledge; generic and MySQL stop at the generic depth for now.
-    const deep = id === 'postgresql' || id === 'oracle'
+    // MySQL, PostgreSQL and Oracle reuse their native pack's knowledge; generic stops at the generic depth.
+    const deep = id === 'mysql' || id === 'postgresql' || id === 'oracle'
     assert.equal(product.features['catalog.ddl'] !== undefined, deep, `${id}: ddl follows the native-pack reuse`)
     assert.equal(product.features['planner.estimated'] !== undefined, deep)
     assert.equal(product.features['session.kill'] !== undefined, deep)
@@ -111,6 +111,17 @@ test('PostgreSQL placeholders become JDBC `?` outside strings, comments, quoted 
   assert.equal(toJdbcSql('SELECT $1$', pg), 'SELECT $1$', 'a `$` glued to a parameter is part of a longer word, as in PostgreSQL')
   assert.equal(toJdbcSql("SELECT E'\\$1', $1", pg), "SELECT E'\\$1', ?", 'an E-string is still a string')
   assert.equal(toJdbcSql('SELECT $1', JDBC_PRESETS.mysql), 'SELECT $1', 'other presets are untouched')
+  const repeated = bindJdbcSql('SELECT $1::int AS a, $2::text AS b, $1::int AS again', [7, 'x'], pg)
+  assert.equal(repeated.sql, 'SELECT ?::int AS a, ?::text AS b, ?::int AS again')
+  assert.deepEqual(repeated.params, [7, 'x', 7], 'a repeated $1 is bound twice')
+  assert.deepEqual(repeated.order, [0, 1, 0])
+  const swapped = bindJdbcSql('SELECT $2::text AS s, $1::int AS n', [7, 'x'], pg)
+  assert.deepEqual(swapped.params, ['x', 7], 'parameters follow the placeholder appearance order')
+  assert.throws(() => bindJdbcSql('SELECT $2::int', [7], pg), /\$2/)
+  const untouched = bindJdbcSql('SELECT ?', [7], JDBC_PRESETS.mysql)
+  assert.equal(untouched.sql, 'SELECT ?')
+  assert.deepEqual(untouched.params, [7])
+  assert.deepEqual(untouched.order, [0])
   assert.equal(leadingKeywordOf('  /* c */ WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x'), 'WITH')
   assert.equal(leadingKeywordOf('select 1'), 'SELECT')
   assert.equal(leadingKeywordOf('-- nothing'), '')
@@ -126,8 +137,8 @@ test('dialects: quoting, placeholders the user writes, literals per product, URL
   const my = dialectFor(JDBC_PRESETS.mysql)
   assert.equal(my.quoteIdentifier('a`b'), '`a``b`')
   assert.equal(my.placeholder(1), '?')
-  assert.equal(my.literal({ kind: 'bool', value: true }), '1')
-  assert.equal(my.literal({ kind: 'text', value: "it's" }), "'it\\'s'")
+  assert.equal(my.literal({ kind: 'bool', value: true }), 'TRUE', 'the native MySQL dialect spells booleans as SQL keywords')
+  assert.equal(my.literal({ kind: 'text', value: "it's" }), "'it''s'")
   assert.equal(my.literal({ kind: 'bytes', base64: 'AQI=', length: 2 }), "X'0102'")
   const ora = dialectFor(JDBC_PRESETS.oracle)
   assert.equal(ora.placeholder(1), ':1', 'the native Oracle dialect spells positional binds :n')

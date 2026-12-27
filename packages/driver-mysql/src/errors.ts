@@ -311,6 +311,33 @@ export function classifyMysqlError(error: unknown): DriverError {
   }
 }
 
+/**
+ * The kind of a MySQL server errno for callers that have the vendor code but no mysql2 error
+ * object (the JDBC bridge reports `SQLException.getErrorCode()`): the product table first, then
+ * the shared SQLSTATE rule, then the message, then `data` (a server that answered with a code
+ * never means `unknown`). `undefined` only when neither a code nor a SQLSTATE/message says anything.
+ */
+export function kindForMysqlError(errno: number | undefined, sqlState?: string, message = ''): DriverErrorKind | undefined {
+  const normalized = errno === undefined ? undefined : normalizedErrno(errno)
+  if (obKillInTransaction(normalized, message)) return 'permission'
+  if (normalized !== undefined) {
+    let kind = ERRNO_KIND.get(normalized)
+    if (kind === undefined && normalized < 0 && normalized >= OB_RANGE[0] && normalized <= OB_RANGE[1]) {
+      const ob = OB_CODES[normalized]
+      if (ob !== undefined) kind = ob[0]
+    }
+    if (kind !== undefined) return kind
+  }
+  if (sqlState !== undefined && sqlState !== '') {
+    const byState = classifyBySqlState(sqlState, SQLSTATE_OVERRIDES)
+    if (byState !== 'unknown') return byState
+  }
+  const byMessage = kindByMessage(message)
+  if (byMessage !== undefined) return byMessage
+  if (normalized !== undefined) return normalized >= 2000 && normalized < 3000 ? 'disconnect' : 'data'
+  return undefined
+}
+
 /** A code-less mysql2 / Node error: only transport evidence is read; everything else stays `unknown`. */
 function kindOfClientMessage(message: string): DriverErrorKind | undefined {
   const lower = message.toLowerCase()
@@ -376,7 +403,9 @@ export function isConnectionFatal(error: unknown): boolean {
 /** Error codes that mean an OceanBase / older server lacks an information_schema view or column. */
 export function isIntrospectionUnavailable(error: unknown): boolean {
   const code = errorCode(error) ?? ''
-  return ['ER_BAD_TABLE_ERROR', 'ER_NO_SUCH_TABLE', 'ER_UNKNOWN_TABLE', 'ER_BAD_FIELD_ERROR', 'ER_NOT_SUPPORTED_YET', 'ER_SPECIFIC_ACCESS_DENIED_ERROR', 'ER_TABLEACCESS_DENIED_ERROR', 'ER_DBACCESS_DENIED_ERROR', 'ER_PARSE_ERROR', 'ER_SYNTAX_ERROR'].includes(code)
+  if (['ER_BAD_TABLE_ERROR', 'ER_NO_SUCH_TABLE', 'ER_UNKNOWN_TABLE', 'ER_BAD_FIELD_ERROR', 'ER_NOT_SUPPORTED_YET', 'ER_SPECIFIC_ACCESS_DENIED_ERROR', 'ER_TABLEACCESS_DENIED_ERROR', 'ER_DBACCESS_DENIED_ERROR', 'ER_PARSE_ERROR', 'ER_SYNTAX_ERROR'].includes(code)) return true
+  const errno = errorErrno(error)
+  return errno !== undefined && [1051, 1146, 1109, 1054, 1235, 1227, 1142, 1044, 1064, 1149].includes(normalizedErrno(errno))
 }
 
 /** True when the failure is a TLS handshake problem, so a `prefer` connection may retry in plaintext. */

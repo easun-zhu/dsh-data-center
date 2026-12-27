@@ -1,6 +1,6 @@
 # Database workbench v3
 
-This bundle is the core of the DeepSeek Harness database workbench. It contains no database driver itself. Install one or more DriverPacks (`@dsh-data-center/driver-mysql`, `driver-postgres`, `driver-sqlite`, `driver-oracle`) to see their products and manifest-driven connection forms. To add another database, follow the Driver SDK's integration guide (`@dsh-data-center/driver-sdk/docs/DRIVER-PACK-GUIDE.md`, in Chinese) and start from its compiling example `examples/minimal-driver.ts`.
+This bundle is the core of the DeepSeek Harness database workbench. It contains no database driver itself. Install one or more DriverPacks (`@dsh-data-center/driver-mysql`, `driver-postgres`, `driver-sqlite`, `driver-oracle`) to see their products and manifest-driven connection forms. `@dsh-data-center/driver-jdbc` adds JDBC: local driver JARs configured in the workbench's 驱动 dialog run in a Java sidecar (one JVM per driver group) and every saved driver becomes an ordinary pack through the Host's `JdbcRegistry` (the core never imports a DriverPack; the bundle hands its provider over the `dataCenterJdbc` cordis slot). To add another database, follow the Driver SDK's integration guide (`@dsh-data-center/driver-sdk/docs/DRIVER-PACK-GUIDE.md`, in Chinese) and start from its compiling example `examples/minimal-driver.ts`.
 
 ## Features
 

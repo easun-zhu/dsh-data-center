@@ -258,6 +258,7 @@ public final class Bridge {
         try {
           handle(id, request);
         } catch (Throwable t) {
+          if (DEBUG) t.printStackTrace(System.err);
           replyError(id, failure(t, this));
         }
       });
@@ -389,31 +390,60 @@ public final class Bridge {
         if (limits.timeoutMs > 0) statement.setQueryTimeout(Math.max(1, (limits.timeoutMs + 999) / 1000));
         if (call && prepared instanceof CallableStatement) {
           CallableStatement callable = (CallableStatement) statement;
+          ParameterMetaData parameterMeta = null;
+          try { parameterMeta = callable.getParameterMetaData(); } catch (SQLException | AbstractMethodError ignored) { /* no metadata: fall back to OTHER */ }
           for (int index = 0; index < modes.size(); index++) {
-            if (!"in".equals(modes.get(index))) callable.registerOutParameter(index + 1, Types.OTHER);
+            if ("in".equals(modes.get(index))) continue;
+            int type = Types.OTHER;
+            if (parameterMeta != null) {
+              try {
+                int declared = parameterMeta.getParameterType(index + 1);
+                if (declared != 0 && declared != Types.OTHER && declared != Types.NULL) type = declared;
+              } catch (SQLException | AbstractMethodError ignored) { /* keep OTHER */ }
+            }
+            try {
+              callable.registerOutParameter(index + 1, type);
+            } catch (SQLException unsupportedType) {
+              // Oracle's PL/SQL CallableStatement does not expose parameter types and refuses
+              // Types.OTHER (ORA-17004). For an OUT scalar VARCHAR accepts whatever the driver can
+              // convert to text; an INOUT parameter must match its input type (ORA-17012), so a
+              // numeric input registers NUMERIC (the input keeps its number).
+              if (type != Types.OTHER) throw unsupportedType;
+              int fallback = Types.VARCHAR;
+              if ("inout".equals(modes.get(index)) && index < params.size() && isNumericParam(params.get(index))) fallback = Types.NUMERIC;
+              callable.registerOutParameter(index + 1, fallback);
+            }
           }
         }
-        if (prepared != null) bind(connection, prepared, params);
+        if (prepared != null) bind(connection, prepared, params, modes);
         boolean has = prepared != null ? prepared.execute() : statement.execute(sql);
+        // Some drivers (Connector/J on an interrupted SLEEP) return from execute() normally after
+        // Statement.cancel() instead of throwing. The cancellation was requested: never read the
+        // result as a success, report it as cancelled and close the statement.
+        if (cancelRequested.get()) throw new SQLException("The JDBC statement was cancelled.", "57014");
         Map<String, Object> body = new LinkedHashMap<>();
         boolean keep = call;
         if (has) {
           RowsOutcome outcome = rows(statement, statement.getResultSet(), limits, continuable);
           body.putAll(outcome.body);
+          if (call) body.put("outParams", outParams((CallableStatement) statement, modes));
           keep = call || outcome.cursorKept;
         } else {
           int count = statement.getUpdateCount();
           if (count >= 0) {
             body.put("result", Json.obj("kind", "status", "affectedRows", (long) count));
+            if (call) body.put("outParams", outParams((CallableStatement) statement, modes));
             keep = true;
           } else {
             body.put("result", null);
-            if (call) body.put("outParams", outParams((CallableStatement) statement));
+            if (call) body.put("outParams", outParams((CallableStatement) statement, modes));
+            // Warnings must be read before the close: pgjdbc refuses getWarnings on a closed statement.
+            attachWarnings(body, statement, null);
             statement.close();
             keep = false;
           }
         }
-        if (!has) attachWarnings(body, statement, null);
+        if (!has && keep) attachWarnings(body, statement, null);
         if (keep) {
           int statementId = nextId++;
           statements.put(statementId, statement);
@@ -447,6 +477,7 @@ public final class Bridge {
       }
       // Up to maxRows + 1 rows travel: the lookahead row proves `hasMore` and is kept (JDBC cannot peek).
       if (limits.maxRows > 0 && rows.size() > limits.maxRows) more = true;
+      if (cancelRequested.get()) throw new SQLException("The JDBC statement was cancelled.", "57014");
       Map<String, Object> result = Json.obj("kind", "rows", "columns", columns(meta), "rows", rows);
       Map<String, Object> body = new LinkedHashMap<>();
       body.put("result", result);
@@ -489,6 +520,7 @@ public final class Bridge {
         // The page carries up to maxRows + 1 rows: the extra row is the lookahead that proves `hasMore`
         // without being lost (JDBC cannot peek); the core expects and labels the overflow row.
         if (limits.maxRows > 0 && rows.size() > limits.maxRows) more = true;
+        if (cancelRequested.get()) throw new SQLException("The JDBC statement was cancelled.", "57014");
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("rows", rows);
         body.put("hasMore", more);
@@ -531,11 +563,13 @@ public final class Bridge {
           } else {
             body.put("result", null);
             if (statement instanceof CallableStatement) body.put("outParams", outParams((CallableStatement) statement));
+            // Warnings must be read before the close: pgjdbc refuses getWarnings on a closed statement.
+            attachWarnings(body, statement, null);
             statement.close();
             statements.remove(statementId);
           }
         }
-        if (!has) attachWarnings(body, statement, null);
+        if (!has && keep) attachWarnings(body, statement, null);
         reply(id, body);
       } catch (SQLException e) {
         noteAbort(e);
@@ -577,6 +611,15 @@ public final class Bridge {
         statement.setFetchSize(Math.min(maxRows, 1000));
         if (limits.timeoutMs > 0) statement.setQueryTimeout(Math.max(1, (limits.timeoutMs + 999) / 1000));
         bind(connection, statement, params);
+        if (Boolean.TRUE.equals(request.get("command"))) {
+          // A facet statement without a result set (KILL QUERY / KILL for session administration).
+          statement.execute();
+          Map<String, Object> body = new LinkedHashMap<>();
+          body.put("columns", new ArrayList<>());
+          body.put("rows", new ArrayList<>());
+          reply(id, body);
+          return;
+        }
         try (ResultSet rs = statement.executeQuery()) {
           ResultSetMetaData meta = rs.getMetaData();
           List<Object> columns = new ArrayList<>();
@@ -703,12 +746,28 @@ public final class Bridge {
   // ---- values --------------------------------------------------------------------------------------------
 
   private static void bind(Connection connection, PreparedStatement statement, List<Object> params) throws SQLException {
-    for (int index = 0; index < params.size(); index++) statement.setObject(index + 1, sqlValue(connection, params.get(index)));
+    bind(connection, statement, params, null);
+  }
+
+  private static void bind(Connection connection, PreparedStatement statement, List<Object> params, List<String> modes) throws SQLException {
+    for (int index = 0; index < params.size(); index++) {
+      // A pure OUT parameter has no input value; setting one after registerOutParameter is refused
+      // by some drivers (Oracle: invalid column type). INOUT keeps its input and is set as usual.
+      if (modes != null && index < modes.size() && "out".equals(modes.get(index))) continue;
+      statement.setObject(index + 1, sqlValue(connection, params.get(index)));
+    }
   }
 
   private static Object sqlValue(Connection connection, Object encoded) throws SQLException {
     if (encoded == null || encoded instanceof String || encoded instanceof Boolean) return encoded;
     if (encoded instanceof Double && !Double.isFinite((Double) encoded)) throw failure("data", "NaN and infinity need a typed parameter");
+    // JSON integers arrive as Long; a value that fits int4 is bound as an Integer so functions and
+    // operators that take int4 (pg_cancel_backend(integer), …) accept it without an explicit cast.
+    if (encoded instanceof Long) {
+      long value = (Long) encoded;
+      if (value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE) return (int) value;
+      return encoded;
+    }
     if (encoded instanceof Number) return encoded;
     if (encoded instanceof Map) {
       Map<?, ?> tag = (Map<?, ?>) encoded;
@@ -739,6 +798,16 @@ public final class Bridge {
       throw failure("data", "unsupported parameter shape " + tag.keySet());
     }
     throw failure("data", "unsupported parameter " + encoded.getClass().getSimpleName());
+  }
+
+  /** Whether an encoded input is numeric (what an Oracle INOUT fallback needs to register as). */
+  private static boolean isNumericParam(Object encoded) {
+    if (encoded instanceof Number) return true;
+    if (encoded instanceof Map) {
+      Map<?, ?> tag = (Map<?, ?>) encoded;
+      return tag.containsKey("$int64") || tag.containsKey("$decimal");
+    }
+    return false;
   }
 
   private static List<Object> columns(ResultSetMetaData meta) throws SQLException {
@@ -1022,6 +1091,23 @@ public final class Bridge {
     return out;
   }
 
+  /**
+   * OUT / INOUT parameters as the caller declared them (`paramModes`). Preferred over driver
+   * metadata: Oracle's PL/SQL CallableStatement does not expose parameter modes, and pgjdbc
+   * reports an INOUT call parameter as IN there. A value keeps its number, anything else is text.
+   */
+  private static Map<String, Object> outParams(CallableStatement statement, List<String> modes) throws SQLException {
+    if (modes == null || modes.isEmpty()) return outParams(statement);
+    Map<String, Object> out = new LinkedHashMap<>();
+    for (int index = 0; index < modes.size(); index++) {
+      if ("in".equals(modes.get(index))) continue;
+      Object value;
+      try { value = statement.getObject(index + 1); } catch (SQLException e) { value = null; }
+      out.put(Integer.toString(index + 1), value == null ? null : value instanceof Number ? value : value.toString());
+    }
+    return out;
+  }
+
   private static void attachWarnings(Map<String, Object> body, Statement statement, ResultSet rs) throws SQLException {
     List<Object> warnings = new ArrayList<>();
     SQLWarning warning = statement.getWarnings();
@@ -1133,14 +1219,44 @@ public final class Bridge {
         chain.add(Json.obj("className", next.getClass().getSimpleName(), "sqlState", next.getSQLState(), "vendorCode", (long) next.getErrorCode(), "message", next.getMessage()));
         next = next.getNextException();
       }
-      return Json.obj(
+      Map<String, Object> error = Json.obj(
           "message", e.getMessage() == null ? className : e.getMessage(),
           "className", className,
           "sqlState", e.getSQLState(),
           "vendorCode", (long) e.getErrorCode(),
           "chain", chain.isEmpty() ? null : chain);
+      // Some drivers (Connector/J with a server-side fetch cursor) invalidate the connection on
+      // cancel / KILL QUERY without throwing a connection exception now. Ask the driver, after the
+      // statement error, whether the connection survived: a false answer is a fact the TS session
+      // turns into a disconnect instead of letting a later statement hit a driver bug.
+      if (session != null) {
+        try {
+          if (session.connection.isClosed() || !session.connection.isValid(2)) error.put("connectionClosed", Boolean.TRUE);
+        } catch (Throwable invalid) {
+          error.put("connectionClosed", Boolean.TRUE);
+        }
+      }
+      return error;
     }
     String message = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+    // Some drivers throw a RuntimeException instead of a SQLException after the connection was
+    // closed by Statement.cancel() / KILL QUERY (Connector/J: IndexOutOfBoundsException). If the
+    // connection is no longer usable, report the honest disconnect rather than an unknown fault.
+    if (session != null && !t.getClass().getName().startsWith("dev.dsh.datacenter.jdbc.")) {
+      boolean dead = true;
+      try {
+        dead = session.connection.isClosed() || !session.connection.isValid(2);
+      } catch (Throwable ignored) {
+        dead = true;
+      }
+      if (dead) {
+        return Json.obj(
+            "message", message + " (the JDBC connection is no longer usable)",
+            "className", "SQLNonTransientConnectionException",
+            "sqlState", "08003",
+            "vendorCode", 0L);
+      }
+    }
     return Json.obj("message", message, "className", t.getClass().getSimpleName());
   }
 

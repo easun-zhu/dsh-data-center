@@ -70,6 +70,7 @@ export function createJdbcProvider(deps: JdbcProviderDeps = {}): JdbcProvider {
     },
     jvms: () => manager.processes(),
     async javaChanged() { await manager.closeAll() },
+    async driverRemoved(driverId) { await manager.forget(driverId) },
     async shutdown() { await manager.closeAll() },
   }
 }

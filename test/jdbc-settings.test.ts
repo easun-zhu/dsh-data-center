@@ -33,12 +33,13 @@ test.after(() => rmSync(JARS_DIR, { recursive: true, force: true }))
 test.after(() => rmSync(JARS_DIR, { recursive: true, force: true }))
 const refOf = (path: string): JdbcJarRef => ({ path, digest: digestOf(path), size: readFileSync(path).length, name: path.split(/[\\/]/).pop() ?? path })
 
-function fakeProvider(options: { readonly digestOf?: (path: string) => string; readonly javaOk?: boolean } = {}): JdbcProvider & { testLoads: JdbcDriverConfig[]; javaChanges: JavaSettings[] } {
+function fakeProvider(options: { readonly digestOf?: (path: string) => string; readonly javaOk?: boolean } = {}): JdbcProvider & { testLoads: JdbcDriverConfig[]; javaChanges: JavaSettings[]; driverRemovals: string[] } {
   const testLoads: JdbcDriverConfig[] = []
   const javaChanges: JavaSettings[] = []
+  const driverRemovals: string[] = []
   const jars = (paths: readonly string[]): JdbcJarRef[] => paths.map((path) => ({ ...refOf(path), digest: (options.digestOf ?? digestOf)(path) }))
   return {
-    testLoads, javaChanges,
+    testLoads, javaChanges, driverRemovals,
     families: [{
       id: 'fake-family', label: { zh: '测试库', en: 'Fake DB' }, builtIn: true, presetId: 'generic',
       badge: { code: 'FK', color: '#123456' }, urlTemplate: 'jdbc:fake://{host}:{port}/{database}', defaultPort: 1234,
@@ -61,6 +62,7 @@ function fakeProvider(options: { readonly digestOf?: (path: string) => string; r
     },
     jvms: () => [],
     async javaChanged(settings) { javaChanges.push(settings) },
+    async driverRemoved(driverId) { driverRemovals.push(driverId) },
   }
 }
 
@@ -151,6 +153,7 @@ test('save persists the configuration, registers a jdbc pack and consumes the ti
     assert.equal(again.view.drivers[0]?.jvmOptions.join(), '-Duser.timezone=UTC')
     assert.equal(env.kernel.jdbcRepo.current().jdbc.length, 1, 'a re-save replaces the configuration')
     assert.equal(env.kernel.connectionService.catalogView().packs.filter((entry) => entry.id === id).length, 1)
+    assert.deepEqual(provider.driverRemovals, [id], 'editing a driver tells the provider to release its old JVM group')
     // A JDBC pack is not a node-pack: the external registry refuses to unload it.
     await assert.rejects(() => env.kernel.connectionService.unloadExternalDriver(id), (error: { code?: string }) => error.code === 'database/not-found')
     // The provider is told about the Java settings change.
@@ -161,6 +164,7 @@ test('save persists the configuration, registers a jdbc pack and consumes the ti
     assert.deepEqual(unloaded.drivers, [])
     assert.equal(env.catalog.hasRegisteredDriver(id), false)
     assert.deepEqual(env.kernel.jdbcRepo.current().jdbc, [])
+    assert.deepEqual(provider.driverRemovals, [id, id], 'unloading a driver tells the provider to release its JVM group')
     await assert.rejects(() => env.kernel.jdbc.unload(id), (error: { code?: string }) => error.code === 'database/not-found')
     await assert.rejects(() => env.kernel.jdbc.unload('fake'), (error: { code?: string }) => error.code === 'database/not-found')
   } finally { await env.close() }
@@ -197,6 +201,14 @@ test('a saved driver survives a restart: replay re-registers it, and changed JAR
     assert.equal(third.catalog.hasRegisteredDriver(ID), false)
     assert.equal(third.kernel.jdbcRepo.current().jdbc.length, 1, 'the configuration is kept for the re-confirmation')
   } finally { await third.close() }
+  // A bundle that attaches after the kernel opened still replays the saved configurations by itself.
+  const fourth = await createTestKernel({ storage })
+  try {
+    fourth.kernel.jdbc.attach(fakeProvider())
+    for (let attempt = 0; attempt < 100 && !fourth.catalog.hasRegisteredDriver(ID); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5))
+    assert.equal(fourth.catalog.hasRegisteredDriver(ID), true, 'attach triggers the idempotent replay without an explicit call')
+    assert.equal((await fourth.kernel.jdbc.settings()).drivers[0]?.status, 'ready')
+  } finally { await fourth.close() }
 })
 
 test('the catalog refuses a malformed jdbc source and accepts a well-formed one', () => {
@@ -257,6 +269,14 @@ test('saving snapshots the JARs under the data directory: JVMs run the trusted c
     const replayed = env.kernel.jdbcRepo.current().jdbc[0]?.jars[0]
     assert.ok(replayed?.snapshot !== undefined && existsSync(replayed.snapshot), 'replay restored the copy')
     assert.equal(env.catalog.hasRegisteredDriver(ID), true)
+    // Once a trusted copy exists, replacing the user's original JAR does not invalidate it:
+    // replay re-reads the snapshot and registers the driver again.
+    await env.catalog.unregister(ID)
+    writeFileSync(a, Buffer.from('the user replaced this file after saving'))
+    await env.kernel.jdbc.replay()
+    assert.equal(env.catalog.hasRegisteredDriver(ID), true, 'replay uses the trusted snapshot, not the replaced original')
+    assert.equal((await env.kernel.jdbc.settings()).drivers[0]?.status, 'ready')
+    assert.ok(readFileSync(replayed!.snapshot!).equals(bytes.a), 'the snapshot still holds the trusted bytes')
   } finally {
     await env.close()
     rmSync(jarsDir, { recursive: true, force: true })

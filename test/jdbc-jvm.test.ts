@@ -70,14 +70,14 @@ test('launch arguments and the group key: everything JVM-relevant is in the key,
 
 test('one JVM per driver group: same key shares, a differing key starts another, the last driver out closes it', async () => {
   let spawned = 0
-  const manager = newManager({ detect: async () => JAVA_OK, spawnFor: fakeSpawn({ onSpawn: () => { spawned += 1 } }) })
+  const manager = newManager({ detect: async () => JAVA_OK, spawnFor: fakeSpawn({ onSpawn: () => { spawned += 1 } }), rssFor: () => 64 })
   const first = await manager.acquire(config(), SETTINGS)
   assert.equal(first.hello.driverClass, 'org.postgresql.Driver')
   assert.equal(first.hello.bridgeVersion, '1')
   assert.ok(first.hello.pid > 0)
   assert.equal(spawned, 1)
   assert.equal(manager.size, 1)
-  assert.deepEqual(manager.processes(), [{ key: first.key, driverIds: [], state: 'running', pid: first.hello.pid }], 'a group lists the drivers with open sessions')
+  assert.deepEqual(manager.processes(), [{ key: first.key, driverIds: [], state: 'running', pid: first.hello.pid, rssMb: 64 }], 'a group lists the drivers with open sessions and its resident memory')
   manager.sessionOpened(first, 'jdbc-postgresql-42-7-4')
   // A second driver with the same key joins the running JVM.
   const joins = await manager.acquire(config({ id: 'jdbc-postgresql-other' }), SETTINGS)
@@ -100,6 +100,41 @@ test('one JVM per driver group: same key shares, a differing key starts another,
   assert.equal(manager.size, 0)
   assert.equal(own.client.dead, true)
   await manager.closeAll()
+})
+
+test('removing a configured driver closes its JVM at once when nobody else shares it; killing a group tells its sessions', async () => {
+  const manager = newManager({ detect: async () => JAVA_OK, spawnFor: fakeSpawn() })
+  const firstConfig = config()
+  const secondConfig = config({ id: 'jdbc-postgresql-other' })
+  const first = await manager.acquire(firstConfig, SETTINGS)
+  const shared = await manager.acquire(secondConfig, SETTINGS)
+  assert.equal(shared.client, first.client, 'the two configurations share one JVM')
+  manager.sessionOpened(first, firstConfig.id)
+  manager.sessionOpened(shared, secondConfig.id)
+  await manager.sessionClosed(first, firstConfig.id)
+  await manager.forget(firstConfig.id)
+  assert.equal(manager.size, 1, 'another configured driver still owns the shared JVM')
+  await manager.sessionClosed(shared, secondConfig.id)
+  await manager.forget(secondConfig.id)
+  assert.equal(manager.size, 0, 'no configured driver is left: the idle timer is not waited for')
+  assert.equal(first.client.dead, true)
+
+  const doomed = await manager.acquire(firstConfig, SETTINGS)
+  const reasons: unknown[] = []
+  doomed.onExit((error) => { reasons.push(error) })
+  manager.sessionOpened(doomed, firstConfig.id)
+  const reason = new DriverFault('disconnect', 'the statement did not answer cancel', { driverCode: 'DC_JDBC_CANCEL_UNCONFIRMED' })
+  await doomed.kill(reason)
+  assert.deepEqual(reasons, [reason], 'SidecarClient.kill is an expected exit, so the manager tells the group listeners itself')
+  assert.equal(manager.size, 0)
+  assert.equal(doomed.client.dead, true)
+
+  const closed = await manager.acquire(firstConfig, SETTINGS)
+  const closedReasons: DriverFault[] = []
+  closed.onExit((error) => { closedReasons.push(error) })
+  await manager.closeAll()
+  assert.equal(closedReasons[0]?.kind, 'disconnect')
+  assert.equal(closedReasons[0]?.driverCode, 'DC_JDBC_RUNTIME_CLOSED')
 })
 
 test('no Java, a dead bridge and a protocol mismatch are refused before any session exists', async () => {

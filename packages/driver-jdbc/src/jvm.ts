@@ -11,7 +11,8 @@
  * alive and keeps the process table the 驱动 dialog shows. The Java runtime is resolved per group
  * through `java-detect` (the driver's own `javaHome` override wins over the global settings).
  */
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { DriverFault, SidecarClient, SidecarReplyError, type SidecarSpawn } from '@dsh-data-center/driver-sdk/runtime'
@@ -33,6 +34,8 @@ export interface JvmManagerDeps {
   readonly now?: () => number
   /** Schedules the idle exit; defaults to `setTimeout`, tests inject a controllable clock. */
   readonly schedule?: (callback: () => void, delayMs: number) => () => void
+  /** Reads a process's resident memory in MB (tests inject a value; the default asks the OS). */
+  readonly rssFor?: (pid: number) => number | undefined
 }
 
 /** One JVM and what keeps it alive. */
@@ -43,6 +46,8 @@ export interface JvmGroup {
   readonly java: JavaRuntimeView
   /** Registers a listener for the JVM's unexpected exit (sessions turn it into `disconnect`). */
   onExit(listener: (error: DriverFault) => void): () => void
+  /** Kills this group's JVM (a cancel that never answered); every session on it learns through its exit listener. */
+  kill(reason: DriverFault): Promise<void>
   readonly startedAt: number
   /** The drivers with at least one open session on this JVM. */
   driverIds(): string[]
@@ -91,6 +96,8 @@ interface GroupRecord {
   starting: Promise<JvmGroup> | undefined
   readonly listeners: Set<(error: DriverFault) => void>
   readonly sessions: Map<string, number>
+  /** The configured drivers that have used this group (so an unload can close it without waiting for the idle timer). */
+  readonly members: Set<string>
   idleTimer: (() => void) | undefined
   idleMinutes: number
 }
@@ -101,6 +108,7 @@ export class JvmManager {
   readonly #detect: typeof detectJava
   readonly #now: () => number
   readonly #schedule: (callback: () => void, delayMs: number) => () => void
+  readonly #rssCache = new Map<number, { readonly at: number; readonly value: number | undefined }>()
 
   constructor(deps: JvmManagerDeps = {}) {
     this.#deps = deps
@@ -114,12 +122,13 @@ export class JvmManager {
     const key = jvmGroupKey(config, configuredJavaHome(config, settings))
     const existing = this.#groups.get(key)
     if (existing !== undefined) {
+      existing.members.add(config.id)
       if (existing.starting !== undefined) return existing.starting
       const running = existing.group
       if (running !== undefined && !running.client.dead && running.client.started) return running
       this.#groups.delete(key)
     }
-    const record: GroupRecord = { group: undefined, listeners: new Set(), starting: undefined, sessions: new Map(), idleTimer: undefined, idleMinutes: settings.idleMinutes }
+    const record: GroupRecord = { group: undefined, listeners: new Set(), starting: undefined, sessions: new Map(), members: new Set([config.id]), idleTimer: undefined, idleMinutes: settings.idleMinutes }
     this.#groups.set(key, record)
     record.starting = this.#start(config, settings, key, record).then((group) => {
       record.group = group
@@ -163,6 +172,7 @@ export class JvmManager {
       const group: JvmGroup = {
         key, client, hello, java, startedAt: this.#now(),
         onExit(listener) { record.listeners.add(listener); return () => { record.listeners.delete(listener) } },
+        kill: async (reason) => { await this.#killGroup(key, record, reason) },
         driverIds: () => [...record.sessions.entries()].filter(([, count]) => count > 0).map(([driverId]) => driverId),
         sessionsOf: (driverId) => record.sessions.get(driverId) ?? 0,
       }
@@ -232,10 +242,36 @@ export class JvmManager {
   async kill(driverId: string, reason: DriverFault): Promise<void> {
     for (const [key, record] of [...this.#groups]) {
       if (record.group === undefined || !record.group.driverIds().includes(driverId)) continue
+      await this.#killGroup(key, record, reason)
+      return
+    }
+  }
+
+  async #killGroup(key: string, record: GroupRecord, reason: DriverFault): Promise<void> {
+    if (this.#groups.get(key) !== record) return
+    this.#groups.delete(key)
+    this.#disarmIdle(record)
+    // SidecarClient.kill is an expected exit and does not call onUnexpectedExit, so tell the
+    // sessions here: a killed JVM leaves every session on it disconnected.
+    for (const listener of [...record.listeners]) listener(reason)
+    await record.group?.client.kill(reason).catch(() => undefined)
+  }
+
+  /**
+   * A configured driver was removed (unload, or replaced by an edit): forget it as a member of its
+   * group. When no configured driver shares the group and no session is left on it, the JVM exits
+   * at once instead of waiting for the idle timer (Windows then releases the driver JAR handles).
+   */
+  async forget(driverId: string): Promise<void> {
+    for (const [key, record] of [...this.#groups]) {
+      if (!record.members.delete(driverId)) continue
+      if (record.members.size > 0) continue
+      if (record.starting !== undefined) await record.starting.catch(() => undefined)
+      if (this.#groups.get(key) !== record) continue
+      if ([...record.sessions.values()].some((count) => count > 0)) continue
       this.#groups.delete(key)
       this.#disarmIdle(record)
-      await record.group.client.kill(reason).catch(() => undefined)
-      return
+      await record.group?.client.close(5_000).catch(() => undefined)
     }
   }
 
@@ -243,8 +279,10 @@ export class JvmManager {
   async closeAll(): Promise<void> {
     const records = [...this.#groups.values()]
     this.#groups.clear()
+    const closed = new DriverFault('disconnect', 'The JDBC runtime was closed; the next operation starts a new JVM.', { driverCode: 'DC_JDBC_RUNTIME_CLOSED' })
     await Promise.all(records.map(async (record) => {
       this.#disarmIdle(record)
+      for (const listener of [...record.listeners]) listener(closed)
       if (record.starting !== undefined) await record.starting.catch(() => undefined)
       await record.group?.client.close(5_000).catch(() => undefined)
     }))
@@ -253,14 +291,61 @@ export class JvmManager {
   /** The processes the 驱动 dialog lists, one per driver group. */
   processes(): JvmProcessView[] {
     const views: JvmProcessView[] = []
+    const now = this.#now()
     for (const record of this.#groups.values()) {
       if (record.group === undefined || record.group.client.dead) continue
-      views.push({ key: record.group.key, driverIds: record.group.driverIds(), state: 'running', pid: record.group.hello.pid })
+      const pid = record.group.hello.pid
+      const rssMb = this.#rssMb(pid, now)
+      views.push({ key: record.group.key, driverIds: record.group.driverIds(), state: 'running', pid, ...(rssMb === undefined ? {} : { rssMb }) })
     }
     return views
   }
 
+  /** The dialog reads this while it is open: cache briefly so a poll does not spawn `tasklist` every time. */
+  #rssMb(pid: number, now: number): number | undefined {
+    if (!Number.isSafeInteger(pid) || pid <= 0) return undefined
+    const cached = this.#rssCache.get(pid)
+    if (cached !== undefined && now - cached.at >= 0 && now - cached.at < 2_000) return cached.value
+    let value: number | undefined
+    try {
+      value = this.#deps.rssFor !== undefined ? this.#deps.rssFor(pid) : processRssMb(pid)
+    } catch {
+      value = undefined
+    }
+    this.#rssCache.set(pid, { at: now, value })
+    if (this.#rssCache.size > 32) { const oldest = this.#rssCache.keys().next().value; if (oldest !== undefined) this.#rssCache.delete(oldest) }
+    return value
+  }
+
   get size(): number { return [...this.#groups.values()].filter((record) => record.group !== undefined && !record.group.client.dead).length }
+}
+
+/** Resident memory of a process in MB: `tasklist` on Windows, `/proc` on Linux, `ps` elsewhere. Best effort. */
+export function processRssMb(pid: number): number | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined
+  try {
+    if (process.platform === 'win32') {
+      const output = execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], {
+        encoding: 'utf8', windowsHide: true, timeout: 1_500, stdio: ['ignore', 'pipe', 'ignore'],
+      })
+      const line = output.split(/\r?\n/).find((candidate) => candidate.includes(`"${pid}"`))
+      if (line === undefined) return undefined
+      const fields = line.split('","').map((field) => field.replace(/^"|"$/g, ''))
+      const digits = (fields[fields.length - 1] ?? '').replace(/[^\d]/g, '')
+      if (digits === '') return undefined
+      const kb = Number(digits)
+      return Number.isFinite(kb) && kb > 0 ? Math.max(1, Math.round(kb / 1024)) : undefined
+    }
+    if (process.platform === 'linux') {
+      const pages = Number(readFileSync(`/proc/${pid}/statm`, 'utf8').trim().split(/\s+/)[1])
+      return Number.isFinite(pages) && pages > 0 ? Math.max(1, Math.round(pages * 4096 / 1024 / 1024)) : undefined
+    }
+    const output = execFileSync('ps', ['-o', 'rss=', '-p', String(pid)], { encoding: 'utf8', timeout: 1_500, stdio: ['ignore', 'pipe', 'ignore'] })
+    const kb = Number(output.trim())
+    return Number.isFinite(kb) && kb > 0 ? Math.max(1, Math.round(kb / 1024)) : undefined
+  } catch {
+    return undefined
+  }
 }
 
 function javaProblemText(java: JavaRuntimeView): string {

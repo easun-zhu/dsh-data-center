@@ -7,24 +7,27 @@
  * `Connection.createArrayOf`). The dialects, lexical profiles and error tables are the packs'
  * own, so a JDBC connection classifies, quotes and lexes exactly like the native one.
  */
-import type { CatalogFacet, DialectRuntime, PlannerFacet, SessionAdminFacet } from '@dsh-data-center/driver-sdk/runtime'
-import type { DriverErrorDetails, SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
+import { DriverFault, SidecarReplyError, type CatalogFacet, type DialectRuntime, type PlannerFacet, type SessionAdminFacet } from '@dsh-data-center/driver-sdk/runtime'
+import type { SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
 import {
   createCatalogFacet as postgresCatalog, createPlannerFacet as postgresPlanner, createSessionAdminFacet as postgresSessions,
-  postgresDialect, postgresAuthoring, kindForSqlState as pgKindForSqlState, pgErrorDetails, type QueryRunner,
+  postgresDialect, postgresAuthoring, type QueryRunner,
 } from '@dsh-data-center/driver-postgres/knowledge'
 import {
   createCatalogFacet as oracleCatalog, createSessionsFacet as oracleSessions, createPlannerFacet as oraclePlanner,
-  oracleDialect, oracleEditFacet, oracleAuthoring, ORACLE_PROFILES, kindForOracleNumber, oracleErrorDetails,
-  type OracleQuery, type OracleQueryContext,
+  oracleDialect, oracleEditFacet, oracleAuthoring, ORACLE_PROFILES, type OracleQuery, type OracleQueryContext,
 } from '@dsh-data-center/driver-oracle/knowledge'
+import {
+  createCatalogFacet as mysqlCatalog, createPlannerFacet as mysqlPlanner, createSessionAdminFacet as mysqlSessions,
+  mysqlDialect, mysqlAuthoring, type MysqlQueryRunner,
+} from '@dsh-data-center/driver-mysql/knowledge'
 import type { EditFacet } from '@dsh-data-center/driver-sdk/runtime'
 import type { EncodedParam, PlainValue, QueryReply } from './protocol.ts'
-import type { JdbcPreset } from './presets.ts'
+import { classifyJdbcError } from './errors.ts'
 
 export interface QueryPort {
   /** Runs one read-only query through the bridge and answers its plain rows. */
-  query(sql: string, params: readonly EncodedParam[], options?: { readonly maxRows?: number; readonly signal?: AbortSignal }): Promise<QueryReply>
+  query(sql: string, params: readonly EncodedParam[], options?: { readonly maxRows?: number; readonly signal?: AbortSignal; readonly command?: boolean }): Promise<QueryReply>
 }
 
 /** A native facet's bind value as the bridge takes it: scalars as themselves, a JS array as a text array. */
@@ -76,7 +79,11 @@ function plainValue(value: PlainValue): unknown {
 
 function oracleQuery(port: QueryPort): OracleQuery {
   return async (sql: string, binds: readonly unknown[] = [], signal?: AbortSignal, maxRows?: number) => {
-    const reply = await port.query(sql, binds.map(encodedParamOf), { signal, maxRows })
+    // Oracle's `oracledb` spells "unlimited" as maxRows = 0; the bridge reads 0 as one row, so only
+    // a positive limit is sent (the bridge's own default caps the read).
+    const reply = await port.query(sql, binds.map(encodedParamOf), {
+      signal, ...(maxRows !== undefined && maxRows > 0 ? { maxRows: Math.max(1, Math.floor(maxRows)) } : {}),
+    })
     return reply.rows.map((row) => Object.fromEntries(reply.columns.map((column, index) => [column, row[index]])))
   }
 }
@@ -132,17 +139,100 @@ export async function oracleSelfSid(port: QueryPort): Promise<number | undefined
   return Number.isFinite(sid) ? sid : undefined
 }
 
-/** The error details / kind refinements of the native tables for a bridge reply. */
-export function nativeErrorRefinement(presetId: JdbcPreset['id'], reply: { readonly sqlState?: string | null; readonly vendorCode?: number; readonly message: string }): { readonly kind?: import('@dsh-data-center/driver-sdk/wire').DriverErrorKind; readonly details?: DriverErrorDetails } {
-  const position = /at character (\d+)/i.exec(reply.message)
-  if (presetId === 'postgresql' && typeof reply.sqlState === 'string') {
-    return {
-      kind: pgKindForSqlState(reply.sqlState, reply.message),
-      details: pgErrorDetails({ code: reply.sqlState, message: reply.message, ...(position === null ? {} : { position: Number(position[1]) }) }) ?? undefined,
+/**
+ * A mysql2-encoded bind as the bridge takes it: Buffers become `$bytes`, everything else goes
+ * through the same conversion the native adapters use for CellValues and primitives.
+ */
+function encodedMysqlParam(value: unknown): EncodedParam {
+  if (value === undefined || value === null) return null
+  if (value instanceof Uint8Array) return { $bytes: Buffer.from(value).toString('base64') }
+  if (value instanceof Date) return { $temporal: 'timestamp', value: value.toISOString() }
+  if (typeof value === 'bigint') return { $int64: value.toString() }
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value
+  return encodedParamOf(value)
+}
+
+/** A bridge `query` plain value as mysql2 would hand it to a facet: numbers stay numbers, bytes become Buffers. */
+function mysqlPlainValue(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value
+  const tagged = value as Record<string, unknown>
+  if (typeof tagged.$int64 === 'string') return Number(tagged.$int64)
+  if (tagged.$float === 'NaN') return Number.NaN
+  if (tagged.$float === 'Infinity') return Number.POSITIVE_INFINITY
+  if (tagged.$float === '-Infinity') return Number.NEGATIVE_INFINITY
+  if (typeof tagged.$bytes === 'string') return Buffer.from(tagged.$bytes, 'base64')
+  if (typeof tagged.$decimal === 'string') return tagged.$decimal
+  if (typeof tagged.$temporal === 'string' && 'value' in tagged) return tagged.value
+  if (typeof tagged.$json === 'string') return tagged.$json
+  if (typeof tagged.$text === 'string') return tagged.$text
+  if (typeof tagged.$opaque === 'string') return tagged.display
+  return value
+}
+
+/**
+ * A facet query failure as a normal DriverError carrying the server's errno: the extracted MySQL
+ * facets test errnos (like mysql2 error objects do) for their older-server fallbacks. The bridge
+ * reply is classified through the preset's real table, never guessed from the message alone.
+ */
+function mysqlFault(error: unknown): unknown {
+  if (!(error instanceof SidecarReplyError)) return error
+  const classified = classifyJdbcError(error, 'mysql')
+  const fault = new DriverFault(classified.kind, classified.message, {
+    ...(classified.driverCode === undefined ? {} : { driverCode: classified.driverCode }),
+    ...(classified.sqlState === undefined ? {} : { sqlState: classified.sqlState }),
+    ...(classified.retryable ? { retryable: true } : {}),
+    ...(classified.details === undefined ? {} : { details: classified.details }),
+    cause: error,
+  })
+  const vendorCode = (error.reply as { vendorCode?: unknown }).vendorCode
+  if (typeof vendorCode === 'number' && vendorCode !== 0) Object.assign(fault, { errno: vendorCode })
+  return fault
+}
+
+/** The bridge's one-shot `query` frame as the extracted MySQL facet factory's `run(sql, values, signal)`. */
+export function mysqlQueryRunner(port: QueryPort): MysqlQueryRunner {
+  return async (sql, values, signal) => {
+    let reply: QueryReply
+    try {
+      reply = await port.query(sql, (values ?? []).map(encodedMysqlParam), signal === undefined ? undefined : { signal })
+    } catch (error) {
+      throw mysqlFault(error)
     }
+    return reply.rows.map((row) => {
+      const object: Record<string, unknown> = {}
+      reply.columns.forEach((column, index) => { object[column] = mysqlPlainValue(row[index]) })
+      return object
+    })
   }
-  if (presetId === 'oracle' && typeof reply.vendorCode === 'number') {
-    return { kind: kindForOracleNumber(reply.vendorCode), details: oracleErrorDetails(reply.vendorCode, reply.message, undefined) ?? undefined }
+}
+
+/** MySQL through JDBC: the native catalog / planner / session facets over the bridge's query frame. */
+export function mysqlFacets(port: QueryPort, deps: { readonly defaultDatabase?: string; readonly selfId?: number }): NativeFacets {
+  const run = mysqlQueryRunner(port)
+  return {
+    catalog: mysqlCatalog(run, deps.defaultDatabase === undefined ? {} : { defaultDatabase: deps.defaultDatabase }),
+    planner: mysqlPlanner(run),
+    sessions: mysqlSessions(run, {
+      ...(deps.selfId === undefined ? {} : { selfId: deps.selfId }),
+      // KILL [QUERY] <id> is a command without a result set: the bridge's query frame supports that
+      // through execute() when `command` is set. The same connection is fine (the target is another id).
+      kill: async (id, mode, signal) => {
+        await port.query(mode === 'cancel' ? `KILL QUERY ${id}` : `KILL ${id}`, [], { signal, command: true })
+      },
+    }),
+    dialect: mysqlDialect,
+    authoring: mysqlAuthoring,
   }
-  return {}
+}
+
+/** The connection's own MySQL thread id (`CONNECTION_ID()`), for the sessions facet's `self` marker. */
+export async function mysqlCurrentConnectionId(port: QueryPort): Promise<number | undefined> {
+  try {
+    const reply = await port.query('SELECT CONNECTION_ID() AS id', [])
+    const value = reply.rows[0]?.[0]
+    const id = typeof value === 'number' ? value : Number(value)
+    return Number.isSafeInteger(id) && id > 0 ? id : undefined
+  } catch {
+    return undefined
+  }
 }

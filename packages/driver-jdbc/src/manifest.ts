@@ -82,7 +82,11 @@ export function featuresFor(preset: JdbcPreset, reuse: { readonly catalogDdl: bo
     'data.edit': { available: true, limits: { batchInsert: preset.features.editBatch === true } },
     ...(reuse.catalogDdl ? { 'catalog.ddl': { available: true } } : {}),
     ...(reuse.planner ? { 'planner.estimated': { available: true, limits: { params: true } }, 'planner.analyze': { available: true, limits: { params: true } } } : {}),
-    ...(reuse.sessions ? { 'session.list': { available: true }, 'session.kill': { available: true, limits: { modes: ['cancel', 'terminate'] } } } : {}),
+    ...(reuse.sessions ? {
+      'session.list': { available: true },
+      // Oracle's native sessions facet only terminates (ALTER SYSTEM KILL SESSION); MySQL and PostgreSQL also cancel the running statement.
+      'session.kill': { available: true, limits: { modes: preset.id === 'oracle' ? ['terminate'] : ['cancel', 'terminate'] } },
+    } : {}),
   }
 }
 

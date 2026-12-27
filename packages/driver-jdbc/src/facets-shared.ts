@@ -25,9 +25,10 @@ export function tableOf(reply: MetadataReply, key?: string): { readonly columns:
 }
 
 /** One read-only query for catalog / planner / session SQL: reads up to maxRows and closes. */
-export async function query(client: SidecarClient, sessionId: string, sql: string, params: readonly EncodedParam[], options: { readonly maxRows?: number; readonly timeoutMs?: number; readonly signal?: AbortSignal }): Promise<QueryReply> {
+export async function query(client: SidecarClient, sessionId: string, sql: string, params: readonly EncodedParam[], options: { readonly maxRows?: number; readonly timeoutMs?: number; readonly signal?: AbortSignal; readonly command?: boolean }): Promise<QueryReply> {
   const reply = await client.request({
     kind: 'query', sessionId, sql, params, ...(options.maxRows === undefined ? {} : { maxRows: options.maxRows }), ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    ...(options.command === true ? { command: true } : {}),
   } as unknown as JsonObject, { signal: options.signal, timeoutMs: (options.timeoutMs ?? METADATA_TIMEOUT_MS) + 5_000 })
   return reply as unknown as QueryReply
 }

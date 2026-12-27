@@ -14,7 +14,7 @@ import { asDriverError, classifyBySqlState, DriverFault, SidecarReplyError, type
 import type { DriverErrorDetails } from '@dsh-data-center/driver-sdk/wire'
 import type { JdbcPresetId } from './presets.ts'
 import type { BridgeError } from './protocol.ts'
-import { nativeErrorRefinement } from './adapters.ts'
+import { nativeErrorRefinement } from './native-errors.ts'
 
 export type JdbcErrorCode = 'database/bad-request' | 'database/unsupported' | 'database/driver-load-failed' | 'database/not-found'
 

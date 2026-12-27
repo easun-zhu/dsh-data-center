@@ -9,9 +9,10 @@ import type { DialectRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import { quoteIdentifier as sdkQuoteIdentifier, skipLeadingTrivia } from '@dsh-data-center/driver-sdk/runtime'
 import type { CellValue, ObjectRef, SqlAuthoringProfile, StatementCategory } from '@dsh-data-center/driver-sdk/wire'
 import { dataError } from './errors.ts'
-import { reuseOf, type JdbcPreset } from './presets.ts'
+import type { JdbcPreset } from './presets.ts'
 import { postgresDialect, postgresAuthoring } from '@dsh-data-center/driver-postgres/knowledge'
 import { oracleDialect, oracleAuthoring } from '@dsh-data-center/driver-oracle/knowledge'
+import { mysqlDialect, mysqlAuthoring } from '@dsh-data-center/driver-mysql/knowledge'
 
 const CATEGORIES: Readonly<Record<string, StatementCategory>> = {
   SELECT: 'read', VALUES: 'read', TABLE: 'read', SHOW: 'read', DESCRIBE: 'read', DESC: 'read', WITH: 'read', EXPLAIN: 'explain',
@@ -56,74 +57,14 @@ const ANSI: SqlAuthoringProfile = {
   },
 }
 
-/** MySQL / TiDB / OceanBase: backslash escapes, back-tick identifiers, `#` comments, DDL that commits. */
-const MYSQL: SqlAuthoringProfile = {
-  ...ANSI,
-  editorLanguageId: 'mysql',
-  identifierQuote: '`',
-  extraStringQuotes: ['"'],
-  stringEscape: 'backslash',
-  lineComments: ['--', '#'],
-  lineCommentRequiresWhitespace: true,
-  lineCommentWhitespaceMarkers: ['--'],
-  executableComments: ['/*!'],
-  routineObjectKeywords: ['PROCEDURE', 'FUNCTION', 'TRIGGER', 'EVENT'],
-  blockOpeners: ['BEGIN', 'CASE', 'LOOP', 'REPEAT', 'WHILE'],
-  lockingReadPatterns: ['\\bFOR\\s+UPDATE\\b', '\\bLOCK\\s+IN\\s+SHARE\\s+MODE\\b', '\\bFOR\\s+SHARE\\b'],
-  writingReadPatterns: ['\\bINTO\\s+(OUTFILE|DUMPFILE)\\b', '\\bINTO\\s+@\\w+\\b'],
-  implicitCommitKeywords: ['ALTER', 'CREATE', 'DROP', 'RENAME', 'TRUNCATE', 'COMMENT', 'GRANT', 'REVOKE', 'SET', 'LOCK', 'UNLOCK', 'ANALYZE', 'OPTIMIZE', 'REPAIR', 'FLUSH', 'RESET', 'START', 'BEGIN', 'USE', 'LOAD'],
-  keywords: [...KEYWORDS, 'AUTO_INCREMENT', 'ENGINE', 'INNODB', 'CHARSET', 'COLLATE', 'DUPLICATE', 'IGNORE', 'LIMIT', 'ON', 'REGEXP', 'RLIKE', 'SIGNED', 'UNSIGNED', 'ZEROFILL'],
-  literals: {
-    booleanLiteral: 'integers', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text',
-    timestampLiteral: 'bare', timestamptzLiteral: 'bare', intervalLiteral: 'unit-text', jsonLiteral: 'text',
-  },
-}
-
-/** PostgreSQL / Kingbase / openGauss: dollar quotes, `E'…'` strings, DDL that does not commit. */
-const POSTGRES: SqlAuthoringProfile = {
-  ...ANSI,
-  editorLanguageId: 'pgsql',
-  escapeStringPrefixes: ['E'],
-  supportsDollarQuote: true,
-  routineObjectKeywords: ['FUNCTION', 'PROCEDURE', 'DO'],
-  blockOpeners: ['BEGIN', 'CASE', 'LOOP'],
-  lockingReadPatterns: ['\\bFOR\\s+(UPDATE|SHARE|NO\\s+KEY\\s+UPDATE|KEY\\s+SHARE)\\b'],
-  keywords: [...KEYWORDS, 'RETURNING', 'ILIKE', 'SIMILAR', 'SERIAL', 'OFFSET', 'FETCH', 'ONLY', 'VACUUM', 'ANALYZE', 'CONFLICT'],
-  literals: {
-    booleanLiteral: 'keywords', bytesLiteral: { kind: 'backslash-hex', cast: 'bytea' }, arrayLiteral: 'brace-list',
-    timestampLiteral: 'bare', timestamptzLiteral: 'bare', intervalLiteral: 'unit-text', jsonLiteral: 'text',
-  },
-}
-
-/** Oracle: `q'[…]'` literals, PL/SQL blocks, DDL that commits, `/` as a batch terminator. */
-const ORACLE: SqlAuthoringProfile = {
-  ...ANSI,
-  editorLanguageId: 'plsql',
-  supportsQQuote: true,
-  anonymousBlock: true,
-  batchTerminator: '/',
-  routineObjectKeywords: ['PROCEDURE', 'FUNCTION', 'PACKAGE', 'PACKAGE BODY', 'TRIGGER', 'TYPE'],
-  blockOpeners: ['BEGIN', 'CASE', 'LOOP', 'IF'],
-  lockingReadPatterns: ['\\bFOR\\s+UPDATE\\b'],
-  implicitCommitKeywords: ['ALTER', 'CREATE', 'DROP', 'RENAME', 'TRUNCATE', 'COMMENT', 'GRANT', 'REVOKE', 'COMMIT', 'ROLLBACK', 'SAVEPOINT', 'AUDIT', 'NOAUDIT', 'ANALYZE'],
-  keywords: [...KEYWORDS, 'CONNECT', 'DUAL', 'FETCH', 'MINUS', 'NVL', 'ROWNUM', 'SEQUENCE', 'SYSDATE', 'NEXTVAL', 'CURRVAL', 'START'],
-  literals: {
-    booleanLiteral: 'integers', bytesLiteral: { kind: 'function', name: 'HEXTORAW' }, arrayLiteral: 'json-text',
-    timestampLiteral: { function: 'TIMESTAMP' }, timestamptzLiteral: { function: 'TIMESTAMP' }, intervalLiteral: 'unit-text', jsonLiteral: 'text',
-  },
-}
-
 /** The lexical profile of a preset; `generic` is ANSI. */
 export function authoringOf(preset: JdbcPreset): SqlAuthoringProfile {
   // A preset that reuses a native pack takes that pack's profile verbatim, so the editor lexes
   // a JDBC connection exactly like the native one.
-  if (reuseOf(preset)) return preset.id === 'postgresql' ? postgresAuthoring : oracleAuthoring
-  switch (preset.id) {
-    case 'mysql': return MYSQL
-    case 'postgresql': return POSTGRES
-    case 'oracle': return ORACLE
-    default: return ANSI
-  }
+  if (preset.reuse === 'postgres') return postgresAuthoring
+  if (preset.reuse === 'oracle') return oracleAuthoring
+  if (preset.reuse === 'mysql') return mysqlAuthoring
+  return ANSI
 }
 
 function literalString(text: string, preset: JdbcPreset): string {
@@ -135,8 +76,10 @@ function hexOf(base64: string): string { return Buffer.from(base64, 'base64').to
 
 /** The dialect the session exposes: the preset's quoting and placeholders, with literals spelled the product's way. */
 export function dialectFor(preset: JdbcPreset): DialectRuntime {
-  if (reuseOf(preset)) return preset.id === 'postgresql' ? postgresDialect : oracleDialect
-  const quote = preset.id === 'mysql' ? '`' : '"'
+  if (preset.reuse === 'postgres') return postgresDialect
+  if (preset.reuse === 'oracle') return oracleDialect
+  if (preset.reuse === 'mysql') return mysqlDialect
+  const quote = '"'
   return {
     quoteIdentifier: (name) => sdkQuoteIdentifier(name, quote),
     qualify: (ref: ObjectRef) => [...ref.namespace, ref.name].map((part) => sdkQuoteIdentifier(part, quote)).join('.'),
@@ -166,16 +109,12 @@ export function leadingKeywordOf(sql: string): string {
   return match === null ? '' : match[1]!.toUpperCase()
 }
 
-/**
- * What reaches JDBC: pgjdbc takes `?` only, so `$1`, `$2`… outside strings, comments, quoted
- * identifiers and dollar-quoted bodies become `?` in order of appearance (the Host supplies the
- * parameters in that order). `:name` is ojdbc's own syntax and stays; `?` products are untouched.
- */
-export function toJdbcSql(sql: string, preset: JdbcPreset): string {
-  if (preset.placeholders !== '$n') return sql
+/** One PostgreSQL `$n` placeholder → `?` rewrite: the text plus the parameter numbers in appearance order. */
+function rewritePlaceholders(sql: string): { readonly sql: string; readonly order: readonly number[] } {
   let out = ''
   let index = 0
   const n = sql.length
+  const order: number[] = []
   const dollarTag = (): string | undefined => {
     const match = /^\$[A-Za-z_]*\$/.exec(sql.slice(index))
     return match === null ? undefined : match[0]
@@ -223,13 +162,52 @@ export function toJdbcSql(sql: string, preset: JdbcPreset): string {
     const parameter = /^\$(\d+)/.exec(sql.slice(index))
     if (parameter !== null && !/[A-Za-z_0-9$]/.test(sql[index + parameter[0].length] ?? '')) {
       out += '?'
+      order.push(Number(parameter[1]))
       index += parameter[0].length
       continue
     }
     out += ch
     index += 1
   }
-  return out
+  return { sql: out, order }
+}
+
+/**
+ * What reaches JDBC: pgjdbc takes `?` only, so `$1`, `$2`… outside strings, comments, quoted
+ * identifiers and dollar-quoted bodies become `?`. `:name` is ojdbc's own syntax and stays; `?`
+ * products are untouched. Kept for callers that only need the rewritten text; use
+ * `bindJdbcSql` when parameters are present (a `$n` may repeat or appear out of numeric order).
+ */
+export function toJdbcSql(sql: string, preset: JdbcPreset): string {
+  if (preset.placeholders !== '$n') return sql
+  return rewritePlaceholders(sql).sql
+}
+
+export interface JdbcSqlBinding<T> {
+  readonly sql: string
+  /** One entry per `?`, in appearance order (`params[source - 1]`), so repeated `$1` occurrences are bound twice. */
+  readonly params: readonly T[]
+  /** Zero-based source parameter index for each `?`. */
+  readonly order: readonly number[]
+}
+
+/**
+ * Rewrites a PostgreSQL statement's `$n` placeholders to the positional `?` pgjdbc expects and
+ * reorders the supplied parameters to match: `$1 … $1` binds the first value twice, `$2 … $1`
+ * swaps them. The Host still gives parameters in `$n` order; only what reaches JDBC changes.
+ */
+export function bindJdbcSql<T>(sql: string, params: readonly T[], preset: JdbcPreset): JdbcSqlBinding<T> {
+  if (preset.placeholders !== '$n') {
+    return { sql, params: [...params], order: params.map((_value, index) => index) }
+  }
+  const rewritten = rewritePlaceholders(sql)
+  const ordered = rewritten.order.map((source) => {
+    if (!Number.isSafeInteger(source) || source < 1 || source > params.length) {
+      throw dataError(`The SQL references parameter $${source}, but ${params.length} parameter${params.length === 1 ? ' was' : 's were'} supplied.`, 'DC_PARAM_COUNT')
+    }
+    return params[source - 1]!
+  })
+  return { sql: rewritten.sql, params: ordered, order: rewritten.order.map((source) => source - 1) }
 }
 
 /** `{host} {port} {database} {service} {user}` from the connection options; a missing optional piece renders empty, a missing `{host}` is a data error (validation catches both earlier). */
