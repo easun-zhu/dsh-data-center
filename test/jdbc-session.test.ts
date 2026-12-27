@@ -34,8 +34,11 @@ const CONTEXT: JdbcProviderContext = { javaSettings: () => SETTINGS }
 const managers: JvmManager[] = []
 after(async () => { await Promise.all(managers.map((manager) => manager.closeAll())) })
 
-function fakeSpawn(mode?: string) {
-  return (_java: string, _args: readonly string[]) => ({ command: process.execPath, args: ['--no-warnings', '--experimental-strip-types', FAKE_BRIDGE], env: { ...process.env, ...(mode ? { FAKE_BRIDGE_MODE: mode } : {}) } })
+function fakeSpawn(mode?: string, extraEnv: Readonly<Record<string, string>> = {}) {
+  return (_java: string, _args: readonly string[]) => ({
+    command: process.execPath, args: ['--no-warnings', '--experimental-strip-types', FAKE_BRIDGE],
+    env: { ...process.env, ...(mode ? { FAKE_BRIDGE_MODE: mode } : {}), ...extraEnv },
+  })
 }
 
 export function jdbcConfig(overrides: Partial<JdbcDriverConfig> = {}): JdbcDriverConfig {
@@ -46,10 +49,10 @@ export function jdbcConfig(overrides: Partial<JdbcDriverConfig> = {}): JdbcDrive
   }
 }
 
-async function connectFake(options: { readonly presetId?: string; readonly mode?: string; readonly access?: 'read-write' | 'read-only'; readonly options?: Record<string, unknown>; readonly namespace?: readonly string[]; readonly config?: Partial<JdbcDriverConfig> } = {}) {
+async function connectFake(options: { readonly presetId?: string; readonly mode?: string; readonly access?: 'read-write' | 'read-only'; readonly options?: Record<string, unknown>; readonly namespace?: readonly string[]; readonly config?: Partial<JdbcDriverConfig>; readonly env?: Readonly<Record<string, string>> } = {}) {
   const presetId = options.presetId ?? 'generic'
   const config = jdbcConfig({ presetId, familyId: presetId, ...(options.config ?? {}) })
-  const manager = new JvmManager({ detect: async () => ({ source: 'setting', javaHome: 'C:\\jdk-17', version: '17.0.13', vendor: 'Temurin', ok: true }), spawnFor: fakeSpawn(options.mode) })
+  const manager = new JvmManager({ detect: async () => ({ source: 'setting', javaHome: 'C:\\jdk-17', version: '17.0.13', vendor: 'Temurin', ok: true }), spawnFor: fakeSpawn(options.mode, options.env) })
   managers.push(manager)
   const preset = jdbcPreset(config.presetId)
   const runtime = createJdbcRuntime(config, preset, { manager, context: CONTEXT, manifest: manifestFor(config, preset) })
@@ -110,6 +113,34 @@ test('a JDBC session removes its JVM exit listener exactly once when closed', as
   assert.equal(unsubscribed, 1, 'idempotent close unsubscribes once')
   assert.equal(listener, undefined)
   assert.equal(released, 1)
+})
+
+test('concurrent opens for one connection use distinct bridge session ids and close only their own session', async () => {
+  const log = join(tmpdir(), `dc-jdbc-open-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.log`)
+  rmSync(log, { force: true })
+  try {
+    const { runtime, config, session: first } = await connectFake({ env: { FAKE_BRIDGE_LOG: log } })
+    const request = {
+      connectionId: 'c1', revision: 1, driverId: config.id as never, productId: config.familyId as never,
+      options: { host: 'db.example', port: 5433, database: 'app', user: 'alice', schema: 'public' },
+      secrets: { password: 'secret' }, namespace: [], access: 'read-write' as const,
+      timeouts: { connectMs: 5_000, statementMs: 0 }, signal: new AbortController().signal,
+    }
+    const second = await runtime.connect(request)
+    const frames = readFileSync(log, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line) as { kind: string; sessionId?: string })
+    const opened = frames.filter((frame) => frame.kind === 'open').map((frame) => frame.sessionId)
+    assert.equal(opened.length, 2)
+    assert.equal(new Set(opened).size, 2, 'the Host leases share connectionId but must never share a sidecar session')
+    await first.close()
+    const afterClose = readFileSync(log, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line) as { kind: string; sessionId?: string })
+    assert.deepEqual(afterClose.filter((frame) => frame.kind === 'close').map((frame) => frame.sessionId), [opened[0]])
+    await second.probe(new AbortController().signal)
+    await second.close()
+    const final = readFileSync(log, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line) as { kind: string; sessionId?: string })
+    assert.deepEqual(final.filter((frame) => frame.kind === 'close').map((frame) => frame.sessionId), opened)
+  } finally {
+    rmSync(log, { force: true })
+  }
 })
 
 test('every preset yields a manifest the Host accepts; MySQL, PostgreSQL and Oracle reuse their native-pack depth', () => {

@@ -2,9 +2,13 @@
 import type { PresetRow } from './rows.ts'
 
 /** The installed preset this template mirrors; `npm run check:preset-drift` regenerates and compares. */
-export const STANDARD_TEMPLATE_SOURCE = "dsh-web-app@0.3.0-rc.5 presets/standard.patch.yml"
+export const STANDARD_TEMPLATE_SOURCE = "dsh-web-app@0.4.0-rc.1 presets/standard.patch.yml"
 /** Standard mode's plugin rows verbatim (`persona` removed: the DBA persona replaces it); `!!js` scalars keep their Loader form. */
 export const STANDARD_ROWS: readonly PresetRow[] = [
+  {
+    "id": "progress-updates",
+    "name": "@deepseek-ai/dsh-progress-updates"
+  },
   {
     "id": "agent-instructions",
     "name": "@deepseek-ai/dsh-agent-instructions",
@@ -118,50 +122,29 @@ export const STANDARD_ROWS: readonly PresetRow[] = [
     ]
   },
   {
-    "id": "delegation",
-    "name": "cordis:group",
-    "group": true,
-    "isolate": {
-      "workflowEngine": true
-    },
-    "config": [
-      {
-        "id": "tool-subagent-control",
-        "name": "@deepseek-ai/dsh-tool-subagent-control",
-        "config": {
-          "interrupt": false
-        }
-      },
-      {
-        "id": "tool-subagent",
-        "name": "@deepseek-ai/dsh-tool-subagent",
-        "config": {
-          "provider": "spawn",
-          "toolName": "subagent",
-          "modelSelection": true,
-          "modelDiscovery": true
-        }
-      },
-      {
-        "id": "tool-subagent-fork",
-        "name": "@deepseek-ai/dsh-tool-subagent",
-        "config": {
-          "provider": "fork",
-          "toolName": "subagent_fork"
-        }
-      },
-      {
-        "id": "workflow-ptc",
-        "name": "@deepseek-ai/dsh-workflow-ptc",
-        "config": {
-          "provider": "spawn"
-        }
-      },
-      {
-        "id": "tool-workflow",
-        "name": "@deepseek-ai/dsh-tool-workflow"
-      }
-    ]
+    "id": "tool-subagent-control",
+    "name": "@deepseek-ai/dsh-tool-subagent-control",
+    "config": {
+      "interrupt": false
+    }
+  },
+  {
+    "id": "tool-subagent",
+    "name": "@deepseek-ai/dsh-tool-subagent",
+    "config": {
+      "provider": "spawn",
+      "toolName": "subagent",
+      "modelSelection": true,
+      "modelDiscovery": true
+    }
+  },
+  {
+    "id": "tool-subagent-fork",
+    "name": "@deepseek-ai/dsh-tool-subagent",
+    "config": {
+      "provider": "fork",
+      "toolName": "subagent_fork"
+    }
   },
   {
     "id": "tool-ask-user",

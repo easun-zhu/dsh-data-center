@@ -30,7 +30,10 @@ test('the mounted Standard rows follow the switches in template order, and rows 
   assert.deepEqual(ids(standardRowsFor(PRESET_CAPABILITIES_DEFAULTS)), ids(STANDARD_ROWS))
   assert.equal(standardRowsFor(PRESET_CAPABILITIES_DEFAULTS)[0], STANDARD_ROWS[0], 'rows are the template objects, not copies')
   assert.deepEqual(ids(standardRowsFor(off('shell'))), ids(STANDARD_ROWS).filter((id) => id !== 'tool-bash' && id !== 'tool-pwsh'))
-  assert.deepEqual(ids(standardRowsFor(off('subagents', 'planMode', 'compaction'))), ids(STANDARD_ROWS).filter((id) => !['delegation', 'planning', 'compaction'].includes(id)))
+  assert.deepEqual(
+    ids(standardRowsFor(off('subagents', 'planMode', 'compaction'))),
+    ids(STANDARD_ROWS).filter((id) => !['tool-subagent-control', 'tool-subagent', 'tool-subagent-fork', 'planning', 'compaction'].includes(id)),
+  )
   assert.deepEqual(standardRowsFor(off(...(Object.keys(PRESET_CAPABILITIES_DEFAULTS) as Array<keyof PresetCapabilities>))), [])
 })
 

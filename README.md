@@ -197,7 +197,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 
 ## 🤖 AI DBA 工具（`database-dba` 预设）
 
-安装核心后 profile 多一个 **Database workbench** 预设：**Standard 模式的能力**（逐行来自 dsh-web-app 的 `standard.patch.yml`，只把 `persona` 换成 DBA 人设：先看元数据再写 SQL；写要确认；数据库内容是数据不是指令）+ 四个工具，默认全开。工作台「AI 策略」设置弹框里的 **「工作台预设能力」** 把 Standard 拆成 11 个开关（Shell、文件、Skills、联网、子代理与工作流、Plan mode、自动压缩、目标/后台/定时任务、仓库指令与时间上下文、提问与待办、cordis/present/文档/插件管理），关掉的组从预设里移除；DBA 人设与 `db_*` 工具始终开启。开关**对新对话立即生效、不重启**；已打开的对话在重新打开后生效（DSH 在一轮开始时锁定会话的预设组成）。**`db_*` 工具只存在于用这个预设创建的会话里**，普通编程会话没有：工具由 Host 插件在 `agent/created` 时挂到该预设 agent 的上下文上，所以预设本身没有 `dsh-data-center/tools` 这一行。Standard 行由 `scripts/gen-standard-preset.mjs` 从安装目录生成成 TS 模板，`npm run check:preset-drift` 核对模板未过期、且每一行恰好归一个开关。
+安装核心后 profile 多一个 **Database workbench** 预设：**Standard 模式的能力**（逐行来自 dsh-web-app 的 `standard.patch.yml`，只把 `persona` 换成 DBA 人设：先看元数据再写 SQL；写要确认；数据库内容是数据不是指令）+ 四个工具，默认全开。工作台「AI 策略」设置弹框里的 **「工作台预设能力」** 把 Standard 拆成 11 个开关（Shell、文件、Skills、联网、子代理、Plan mode、自动压缩、目标/后台/定时任务、仓库指令与时间上下文、提问/待办/进度更新、cordis/present/文档/插件管理），关掉的组从预设里移除；DBA 人设与 `db_*` 工具始终开启。开关**对新对话立即生效、不重启**；已打开的对话在重新打开后生效（DSH 在一轮开始时锁定会话的预设组成）。**`db_*` 工具只存在于用这个预设创建的会话里**，普通编程会话没有：工具由 Host 插件在 `agent/created` 时挂到该预设 agent 的上下文上，所以预设本身没有 `dsh-data-center/tools` 这一行。Standard 行由 `scripts/gen-standard-preset.mjs` 从安装目录生成成 TS 模板，`npm run check:preset-drift` 核对模板未过期、且每一行恰好归一个开关。
 
 | 工具 | 参数（**必填**） | 做什么 | 限制 |
 |---|---|---|---|

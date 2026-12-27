@@ -10,12 +10,12 @@ export const PRESET_CAPABILITY_GROUPS = [
   { key: 'files', rows: ['tool-fs', 'tool-fs-search'] },
   { key: 'skills', rows: ['skill-filesystem', 'tool-skill'] },
   { key: 'web', rows: ['tool-web'] },
-  { key: 'subagents', rows: ['delegation'] },
+  { key: 'subagents', rows: ['tool-subagent-control', 'tool-subagent', 'tool-subagent-fork'] },
   { key: 'planMode', rows: ['planning'] },
   { key: 'compaction', rows: ['compaction'] },
   { key: 'automation', rows: ['command-goal', 'tool-goal', 'tool-jobs', 'tool-schedule'] },
   { key: 'agentContext', rows: ['agent-instructions', 'time-context'] },
-  { key: 'interaction', rows: ['tool-ask-user', 'tool-todo'] },
+  { key: 'interaction', rows: ['progress-updates', 'tool-ask-user', 'tool-todo'] },
   { key: 'extras', rows: ['tool-cordis', 'present', 'tool-document', 'tool-plugin-manager', 'tool-plugin-market'] },
 ] as const satisfies readonly { readonly key: keyof PresetCapabilities; readonly rows: readonly string[] }[]
 

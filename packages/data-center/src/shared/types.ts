@@ -676,7 +676,7 @@ export interface PresetCapabilities {
   readonly skills: boolean
   /** Web search and fetch. */
   readonly web: boolean
-  /** Subagents (spawn, fork) and the workflow engine. */
+  /** Subagent control, spawn and fork tools. */
   readonly subagents: boolean
   /** Plan mode. */
   readonly planMode: boolean

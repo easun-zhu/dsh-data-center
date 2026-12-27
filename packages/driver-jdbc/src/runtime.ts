@@ -4,6 +4,7 @@
  * and classifies failures through the preset's table. Importing this module touches no Java: the
  * first `connect` starts the JVM through the `JvmManager`.
  */
+import { randomUUID } from 'node:crypto'
 import type { ConnectionDraft, ConnectionIssue, ConnectRequest, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import { DriverFault, SidecarReplyError } from '@dsh-data-center/driver-sdk/runtime'
 import type { DriverManifest, JdbcDriverConfig, JdbcProviderContext, JsonObject } from '@dsh-data-center/driver-sdk/wire'
@@ -101,7 +102,11 @@ export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, 
         user,
       })
       const properties = { ...config.properties, ...propertiesOf(request.options['properties']) }
-      const sessionId = `${request.driverId}:${request.connectionId}`
+      // One ConnectionResolver target has several physical leases at once: the pinned browse
+      // session, capability probes, runs, transactions and explicit-namespace catalog reads.
+      // Every open needs its own bridge identity; reusing connectionId made closing a probe close
+      // the live browse pin as well ("unknown sessionId" on the next catalog read).
+      const sessionId = `${request.driverId}:${request.connectionId}:${randomUUID()}`
       let open: OpenReply
       try {
         open = await group.client.request({

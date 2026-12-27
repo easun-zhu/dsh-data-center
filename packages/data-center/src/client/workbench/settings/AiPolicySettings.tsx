@@ -37,9 +37,9 @@ function policyGroups(): ReadonlyArray<{ readonly key: string; readonly label: s
 function capabilitySwitches(): readonly { readonly key: keyof PresetCapabilities; readonly label: string }[] {
   return [
     { key: 'shell', label: t('Shell（pwsh / bash）') }, { key: 'files', label: t('文件读写与搜索') }, { key: 'skills', label: t('Skills') },
-    { key: 'web', label: t('联网搜索 / 抓取') }, { key: 'subagents', label: t('子代理与工作流') }, { key: 'planMode', label: t('Plan mode') },
+    { key: 'web', label: t('联网搜索 / 抓取') }, { key: 'subagents', label: t('子代理') }, { key: 'planMode', label: t('Plan mode') },
     { key: 'compaction', label: t('上下文自动压缩') }, { key: 'automation', label: t('目标 / 后台任务 / 定时任务') },
-    { key: 'agentContext', label: t('仓库指令（AGENTS.md 等）与时间上下文') }, { key: 'interaction', label: t('向用户提问与待办清单') },
+    { key: 'agentContext', label: t('仓库指令（AGENTS.md 等）与时间上下文') }, { key: 'interaction', label: t('向用户提问、待办清单与进度更新') },
     { key: 'extras', label: t('cordis 检查、present、文档工具与插件管理') },
   ]
 }
