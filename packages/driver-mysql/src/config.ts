@@ -44,7 +44,7 @@ function invalid(message: string): DriverFault {
 }
 
 function tlsOf(value: unknown): TlsMode {
-  if (value === undefined || value === null) return 'disabled'
+  if (value === undefined || value === null) return 'verify-full'
   if ((TLS_MODES as readonly string[]).includes(value as string)) return value as TlsMode
   throw invalid(`tls must be one of: ${TLS_MODES.join(', ')}.`)
 }

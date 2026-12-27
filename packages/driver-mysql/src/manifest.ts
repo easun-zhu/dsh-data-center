@@ -134,15 +134,15 @@ function connectionFields(): FieldSpec[] {
     { key: 'user', label: '用户', kind: 'text', role: 'user', required: true },
     { key: 'database', label: '数据库', kind: 'text', role: 'database', required: false, help: '可留空；留空时每个 SQL 标签都要先在工具栏选择数据库才能执行。' },
     {
-      key: 'tls', label: 'TLS', kind: 'enum', default: 'disabled',
+      key: 'tls', label: 'TLS', kind: 'enum', default: 'verify-full',
       options: [
-        { value: 'disabled', label: '禁用' },
+        { value: 'disabled', label: '禁用（明文传输密码，不安全）' },
         { value: 'prefer', label: '优先 TLS（不校验证书；握手失败回退明文）' },
         { value: 'require', label: '要求 TLS（只加密，不校验证书）' },
         { value: 'verify-ca', label: '校验证书链（不校验主机名）' },
         { value: 'verify-full', label: '校验证书链与主机名' },
       ],
-      help: 'verify-ca / verify-full 用 sslCa（PEM）作信任锚，未填时使用系统根证书。',
+      help: '默认 verify-full：校验证书链与主机名，sslCa 留空时使用系统根证书。disabled 会明文发送凭据，仅限明确可信的本机测试。',
       section: 'TLS',
     },
     { key: 'sslCa', label: 'CA 证书', kind: 'path', role: 'path', placeholder: '/path/to/ca.pem', help: '受信任 CA 的 PEM 文件；verify-ca / verify-full 用它校验服务器证书链。', section: 'TLS', visibleWhen: { field: 'tls', notEquals: 'disabled' } },

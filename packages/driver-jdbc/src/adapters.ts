@@ -22,8 +22,9 @@ import {
   mysqlDialect, mysqlAuthoring, type MysqlQueryRunner,
 } from '@dsh-data-center/driver-mysql/knowledge'
 import type { EditFacet } from '@dsh-data-center/driver-sdk/runtime'
-import type { EncodedParam, PlainValue, QueryReply } from './protocol.ts'
+import type { EncodedParam, QueryReply } from './protocol.ts'
 import { classifyJdbcError } from './errors.ts'
+import { plainValueOf } from './values.ts'
 
 export interface QueryPort {
   /** Runs one read-only query through the bridge and answers its plain rows. */
@@ -59,22 +60,13 @@ function pgQueryRunner(port: QueryPort): QueryRunner {
     async query(sql: string, values: readonly unknown[] = [], signal?: AbortSignal) {
       const reply = await port.query(sql, values.map(encodedParamOf), { signal })
       return {
-        rows: reply.rows.map((row) => row.map((cell) => plainValue(cell))),
+        rows: reply.rows.map((row) => row.map((cell) => plainValueOf(cell))),
         fields: reply.columns.map((name) => ({ name, dataTypeID: 0 })),
         rowCount: reply.rows.length,
         command: null,
       }
     },
   }
-}
-
-/** pg's facets read row arrays; a plain value is the JS number / string / boolean / null, int64 beyond the safe range its text. */
-function plainValue(value: PlainValue): unknown {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value
-  if (typeof value === 'number') return value
-  if ('$int64' in value) return Number(value.$int64)
-  if ('$float' in value) return value.$float === 'NaN' ? Number.NaN : value.$float === 'Infinity' ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY
-  return value.$bytes
 }
 
 function oracleQuery(port: QueryPort): OracleQuery {
@@ -84,7 +76,7 @@ function oracleQuery(port: QueryPort): OracleQuery {
     const reply = await port.query(sql, binds.map(encodedParamOf), {
       signal, ...(maxRows !== undefined && maxRows > 0 ? { maxRows: Math.max(1, Math.floor(maxRows)) } : {}),
     })
-    return reply.rows.map((row) => Object.fromEntries(reply.columns.map((column, index) => [column, row[index]])))
+    return reply.rows.map((row) => Object.fromEntries(reply.columns.map((column, index) => [column, plainValueOf(row[index]!)])))
   }
 }
 
@@ -156,7 +148,10 @@ function encodedMysqlParam(value: unknown): EncodedParam {
 function mysqlPlainValue(value: unknown): unknown {
   if (value === null || typeof value !== 'object') return value
   const tagged = value as Record<string, unknown>
-  if (typeof tagged.$int64 === 'string') return Number(tagged.$int64)
+  if (typeof tagged.$int64 === 'string') {
+    const integer = BigInt(tagged.$int64)
+    return integer >= BigInt(Number.MIN_SAFE_INTEGER) && integer <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(integer) : tagged.$int64
+  }
   if (tagged.$float === 'NaN') return Number.NaN
   if (tagged.$float === 'Infinity') return Number.POSITIVE_INFINITY
   if (tagged.$float === '-Infinity') return Number.NEGATIVE_INFINITY

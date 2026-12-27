@@ -290,7 +290,7 @@ dsh **设置 → 数据库工作台** 分七块：
 | 手动事务 limits | 4 档隔离 / 保存点 / 只读 | 3 档隔离 / 保存点 / 只读 | `serializable`，无保存点 | 2 档隔离 / 保存点 / 只读 / ROWID 编辑 |
 | 会话取消 / 断开 | 两者 | 两者 | — | 仅断开（需 `ALTER SYSTEM` 权限） |
 
-连接字段：MySQL `host · port(3306) · user · database · tls`（5 档，含 `verify-ca` / `verify-full`）；PostgreSQL `host · port(5432) · user · database(必填) · ssl`（`disabled / prefer / require / verify-full`）；SQLite `path`（`:memory:` 或文件）· `busyTimeoutMs`；Oracle `host · port(1521) · user · service(必填) · tls`（`disabled / prefer / require`；OB-Oracle 的 user 可填 `user@tenant#cluster`）。TLS 语义统一 libpq：`require` 只加密不校验证书，`verify-full` 校验证书链与主机名。密码都是可选秘密槽。
+连接字段：MySQL `host · port(3306) · user · database(可空) · tls`（默认 `verify-full`，5 档含 `verify-ca`）；PostgreSQL `host · port(5432) · user · database(可空，默认按用户名) · ssl`（默认 `verify-full`，`disabled / prefer / require / verify-full`）；SQLite `path`（`:memory:` 或文件）· `busyTimeoutMs`；Oracle `host · port(1521) · user · service(必填) · tls`（默认 `require`；OB-Oracle 的 user 可填 `user@tenant#cluster`）。TLS 语义统一 libpq：`require` 只加密不校验证书，`verify-full` 校验证书链与主机名（`sslCa` 留空用系统信任库）；`disabled` 明文发送凭据，仅限明确可信的本机测试。
 
 ### 通过 JDBC 接入（`driver-jdbc` bundle）
 

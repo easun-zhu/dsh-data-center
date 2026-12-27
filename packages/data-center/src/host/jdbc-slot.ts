@@ -17,17 +17,29 @@ export interface JdbcProviderSlot {
 export function createJdbcProviderSlot(): JdbcProviderSlot & { bind(registry: { attach(provider: JdbcProvider): () => void }): void } {
   let provider: JdbcProvider | undefined
   let registry: { attach(provider: JdbcProvider): () => void } | undefined
+  let detachFromRegistry: (() => void) | undefined
+  const clearRegistryAttachment = (): void => {
+    const detach = detachFromRegistry
+    detachFromRegistry = undefined
+    detach?.()
+  }
   const slot = {
     attach(next: JdbcProvider): () => void {
       if (provider !== undefined) throw new Error('A JDBC provider is already attached; the driver-jdbc bundle must be mounted once.')
       provider = next
-      const detach = registry?.attach(next)
-      return () => { if (provider === next) provider = undefined; detach?.() }
+      detachFromRegistry = registry?.attach(next)
+      return () => {
+        if (provider !== next) return
+        provider = undefined
+        clearRegistryAttachment()
+      }
     },
     current(): JdbcProvider | undefined { return provider },
     bind(target: { attach(provider: JdbcProvider): () => void }): void {
+      if (registry === target) return
+      clearRegistryAttachment()
       registry = target
-      if (provider !== undefined) registry.attach(provider)
+      if (provider !== undefined) detachFromRegistry = registry.attach(provider)
     },
   }
   return slot

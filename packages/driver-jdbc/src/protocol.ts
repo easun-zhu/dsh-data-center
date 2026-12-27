@@ -23,7 +23,7 @@ export type EncodedParam =
   | { readonly $array: readonly string[] }
   | { readonly $temporal: 'date' | 'time' | 'timestamp' | 'timestamptz' | 'interval'; readonly value: string }
 
-/** A raw cell on the way back, before the host decodes it into a CellValue. */
+/** A typed value on the way back. Result cells, facet values and OUT parameters share this vocabulary. */
 export type RawCell =
   | null
   | number
@@ -79,7 +79,7 @@ export interface OpenRequest {
 export interface SessionRequest { readonly sessionId: string }
 export interface CloseRequest extends SessionRequest { readonly kind: 'close' }
 export interface PingRequest extends SessionRequest { readonly kind: 'ping'; readonly timeoutMs?: number }
-export interface CancelRequest extends SessionRequest { readonly kind: 'cancel' }
+export interface CancelRequest extends SessionRequest { readonly kind: 'cancel'; readonly opId: number }
 export interface StatusRequest extends SessionRequest { readonly kind: 'status' }
 export interface TransactionRequest extends SessionRequest {
   readonly kind: 'transaction'
@@ -177,20 +177,22 @@ export interface ExecuteReply {
   readonly hasMore: boolean
   readonly cursorId?: number
   readonly stmtId?: number
-  readonly outParams?: Readonly<Record<string, string | number | null>>
+  readonly outParams?: Readonly<Record<string, RawCell>>
   readonly warnings?: readonly RawWarning[]
 }
 export interface FetchReply { readonly rows: readonly (readonly RawCell[])[]; readonly hasMore: boolean; readonly warnings?: readonly RawWarning[] }
 export type NextReply = ExecuteReply
 export type CursorCloseReply = Record<string, never>
-/** Facet queries get plain JSON: numbers as numbers (int64 beyond the safe range tagged), text as text, bytes base64. */
-export type PlainValue = null | number | string | boolean | { readonly $int64: string } | { readonly $float: 'NaN' | 'Infinity' | '-Infinity' } | { readonly $bytes: string }
+/** Facet values use the same typed wire encoding as result cells; adapters normalize only at the native-pack boundary. */
+export type PlainValue = RawCell
 export interface QueryReply { readonly columns: readonly string[]; readonly rows: readonly (readonly PlainValue[])[]; readonly warnings?: readonly RawWarning[] }
 export interface MetadataTable { readonly columns: readonly string[]; readonly rows: readonly (readonly PlainValue[])[] }
 export type MetadataReply = MetadataTable | ({ readonly catalogs: readonly PlainValue[]; readonly schemas: readonly PlainValue[][] } & MetadataTable) | Record<string, unknown>
 export type ShutdownReply = Record<string, never>
 
 /** The bridge protocol version this TS side speaks; `hello` refuses a different one. */
-export const BRIDGE_VERSION = '1'
+export const BRIDGE_VERSION = '2'
+/** Hard maximum of one bridge reply; larger logical results are paged through a cursor. */
+export const BRIDGE_MAX_FRAME_BYTES = 32 * 1024 * 1024
 /** The entry class of `dc-jdbc-bridge.jar`. */
 export const BRIDGE_MAIN_CLASS = 'dev.dsh.datacenter.jdbc.Bridge'

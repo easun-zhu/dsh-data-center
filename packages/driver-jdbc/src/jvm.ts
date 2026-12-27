@@ -12,17 +12,20 @@
  * through `java-detect` (the driver's own `javaHome` override wins over the global settings).
  */
 import { existsSync, readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { DriverFault, SidecarClient, SidecarReplyError, type SidecarSpawn } from '@dsh-data-center/driver-sdk/runtime'
 import type { JavaRuntimeView, JdbcDriverConfig, JavaSettings, JvmProcessView } from '@dsh-data-center/driver-sdk/wire'
 import { detectJava, javaBinaryName } from './java-detect.ts'
-import { BRIDGE_MAIN_CLASS, BRIDGE_VERSION, type HelloReply } from './protocol.ts'
+import { BRIDGE_MAIN_CLASS, BRIDGE_MAX_FRAME_BYTES, BRIDGE_VERSION, type HelloReply } from './protocol.ts'
 
 export const HELLO_TIMEOUT_MS = 30_000
 /** How long a group without sessions stays up before it exits (overridable per manager for tests). */
 export const DEFAULT_IDLE_MINUTES = 5
+/** Bump when JVM-visible SQL/product knowledge changes independently of the bridge protocol. */
+export const JDBC_KNOWLEDGE_VERSION = 'native-pack-v3'
 
 export interface JvmManagerDeps {
   /** Path of `dc-jdbc-bridge.jar`; defaults to the copy shipped next to `lib/` (or `src/` in the checkout). */
@@ -64,6 +67,10 @@ export function resolveBridgeJar(): string {
   throw new DriverFault('unsupported', 'The JDBC bridge jar (bridge/dc-jdbc-bridge.jar) is missing next to the driver-jdbc bundle; reinstall the bundle.', { driverCode: 'DC_JDBC_BRIDGE_MISSING' })
 }
 
+function fileDigest(path: string): string {
+  return createHash('sha256').update(readFileSync(path)).digest('hex')
+}
+
 /** The Java home a driver runs with: its own override, else the global manual directory, else whatever auto-detection finds (resolved at start). */
 export function configuredJavaHome(config: JdbcDriverConfig, settings: JavaSettings): string | undefined {
   if (config.javaHome !== undefined && config.javaHome !== '') return config.javaHome
@@ -71,10 +78,36 @@ export function configuredJavaHome(config: JdbcDriverConfig, settings: JavaSetti
   return undefined
 }
 
-/** The group key (design §4.4): every JVM-relevant field of the configuration; anything else is per connection. */
-export function jvmGroupKey(config: JdbcDriverConfig, javaHome: string | undefined): string {
-  const digests = config.jars.map((jar) => jar.digest).sort()
-  return [config.familyId, config.driverClass, digests.join(','), javaHome ?? '', [...config.jvmOptions].join('\u0001')].join('\u0000')
+export interface JvmGroupIdentity {
+  readonly javaHome: string
+  readonly javaExecutable: string
+  readonly javaVersion: string
+  readonly javaVendor: string
+  readonly bridgeDigest: string
+  readonly maxHeapMb: number
+}
+
+/**
+ * The group key: everything that can change the JVM or the classes it loads. The classpath order
+ * is preserved because duplicate driver resources resolve by first entry. Resolved runtime facts
+ * (not only the configured directory) make an in-place Java upgrade start a new group.
+ */
+export function jvmGroupKey(config: JdbcDriverConfig, identity: JvmGroupIdentity): string {
+  return JSON.stringify({
+    protocol: BRIDGE_VERSION,
+    knowledge: JDBC_KNOWLEDGE_VERSION,
+    platform: process.platform,
+    familyId: config.familyId,
+    presetId: config.presetId,
+    driverClass: config.driverClass,
+    classpath: [identity.bridgeDigest, ...config.jars.map((jar) => jar.digest)],
+    javaHome: identity.javaHome,
+    javaExecutable: identity.javaExecutable,
+    javaVersion: identity.javaVersion,
+    javaVendor: identity.javaVendor,
+    maxHeapMb: identity.maxHeapMb,
+    jvmOptions: [...config.jvmOptions],
+  })
 }
 
 /** The launch arguments (design §4.2, appendix A): fixed flags, the group's options, then the class path and the entry class. */
@@ -119,7 +152,24 @@ export class JvmManager {
 
   /** The JVM group for a saved driver, started on first use; a concurrent start of the same key is shared. */
   async acquire(config: JdbcDriverConfig, settings: JavaSettings): Promise<JvmGroup> {
-    const key = jvmGroupKey(config, configuredJavaHome(config, settings))
+    const override = configuredJavaHome(config, settings)
+    const java = await this.#detect(override === undefined ? settings : { ...settings, mode: 'manual', javaHome: override })
+    if (!java.ok || java.javaHome === undefined) {
+      throw new DriverFault('unsupported', javaProblemText(java), { driverCode: 'DC_JDBC_JAVA_MISSING', details: { hint: java.problem ?? 'not-found' } })
+    }
+    const resolvedJava: JavaRuntimeView & { readonly javaHome: string } = { ...java, javaHome: java.javaHome }
+    const platform = this.#deps.platform ?? process.platform
+    const executable = join(resolvedJava.javaHome, 'bin', javaBinaryName(platform))
+    const bridgeJar = this.#deps.bridgeJar ?? resolveBridgeJar()
+    const maxHeapMb = Math.max(128, Math.floor(settings.maxHeapMb))
+    const key = jvmGroupKey(config, {
+      javaHome: resolvedJava.javaHome,
+      javaExecutable: executable,
+      javaVersion: java.version ?? '',
+      javaVendor: java.vendor ?? '',
+      bridgeDigest: fileDigest(bridgeJar),
+      maxHeapMb,
+    })
     const existing = this.#groups.get(key)
     if (existing !== undefined) {
       existing.members.add(config.id)
@@ -130,7 +180,7 @@ export class JvmManager {
     }
     const record: GroupRecord = { group: undefined, listeners: new Set(), starting: undefined, sessions: new Map(), members: new Set([config.id]), idleTimer: undefined, idleMinutes: settings.idleMinutes }
     this.#groups.set(key, record)
-    record.starting = this.#start(config, settings, key, record).then((group) => {
+    record.starting = this.#start(config, settings, key, record, resolvedJava, executable, bridgeJar).then((group) => {
       record.group = group
       record.starting = undefined
       return group
@@ -143,23 +193,23 @@ export class JvmManager {
     }
   }
 
-  async #start(config: JdbcDriverConfig, settings: JavaSettings, key: string, record: GroupRecord): Promise<JvmGroup> {
-    const override = configuredJavaHome(config, settings)
-    const java = await this.#detect(override === undefined ? settings : { ...settings, mode: 'manual', javaHome: override })
-    if (!java.ok || java.javaHome === undefined) {
-      throw new DriverFault('unsupported', javaProblemText(java), { driverCode: 'DC_JDBC_JAVA_MISSING', details: { hint: java.problem ?? 'not-found' } })
-    }
-    const platform = this.#deps.platform ?? process.platform
-    const executable = join(java.javaHome, 'bin', javaBinaryName(platform))
+  async #start(
+      config: JdbcDriverConfig, settings: JavaSettings, key: string, record: GroupRecord,
+      java: JavaRuntimeView & { readonly javaHome: string }, executable: string, bridgeJar: string): Promise<JvmGroup> {
     const args = bridgeArgs({
       maxHeapMb: settings.maxHeapMb, jvmOptions: config.jvmOptions, debug: process.env.DC_JDBC_DEBUG === '1',
-      classpath: [this.#deps.bridgeJar ?? resolveBridgeJar(), ...config.jars.map((jar) => jar.snapshot ?? jar.path)],
+      classpath: [bridgeJar, ...config.jars.map((jar) => jar.snapshot ?? jar.path)],
     })
     const spawn: SidecarSpawn = this.#deps.spawnFor !== undefined
       ? this.#deps.spawnFor(executable, args)
       : { command: executable, args, env: process.env }
     // The SDK's own idle timer must stay off: an idle JVM with open connections is not idle.
-    const client = new SidecarClient({ spawn, idleMs: 0, shutdownRequest: { kind: 'shutdown' }, label: 'JDBC bridge', stderrTailChars: 8_000 })
+    const client = new SidecarClient({
+      spawn, idleMs: 0, shutdownRequest: { kind: 'shutdown' }, label: 'JDBC bridge', stderrTailChars: 8_000,
+      // Java enforces the same hard reply limit before writing, so an oversized logical result is
+      // paged instead of being mistaken for protocol corruption and killing every session in the JVM.
+      maxFrameBytes: BRIDGE_MAX_FRAME_BYTES + 64 * 1024,
+    })
     try {
       await client.start()
       const hello = await client.request({ kind: 'hello', driverClass: config.driverClass }, { timeoutMs: HELLO_TIMEOUT_MS }) as unknown as HelloReply

@@ -66,8 +66,10 @@ test('manifest: first-party Oracle DriverPack with both products', () => {
     assert.equal(fields.service?.required, true)
     assert.equal(fields.schema?.role, 'database')
     assert.equal(fields.schema?.required, false)
-    assert.equal(fields.tls?.default, 'disabled')
+    assert.equal(fields.tls?.default, 'require')
     assert.deepEqual(fields.tls?.options?.map((option) => option.value), ['disabled', 'prefer', 'require'])
+    const disabledTls = fields.tls?.options?.find((option) => option.value === 'disabled')?.label
+    assert.match(String(typeof disabledTls === 'object' && disabledTls !== null ? disabledTls.zh : disabledTls), /明文|不安全/)
     const a = product.authoring
     assert.equal(a.version, 2)
     assert.equal(a.identifierQuote, '"')

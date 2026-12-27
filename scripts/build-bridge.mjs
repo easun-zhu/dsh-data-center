@@ -36,6 +36,16 @@ function sourcesSha256() {
   return hash.digest('hex')
 }
 
+function classEntriesSha256(entries) {
+  const hash = createHash('sha256')
+  for (const [name, path] of [...entries].sort(([a], [b]) => a.localeCompare(b))) {
+    hash.update(`${name}\n`)
+    hash.update(readFileSync(path))
+    hash.update('\n')
+  }
+  return hash.digest('hex')
+}
+
 function jdkTool(name) {
   const home = process.env.JAVA_HOME
   const candidates = home ? [join(home, 'bin', process.platform === 'win32' ? `${name}.exe` : name)] : []
@@ -129,14 +139,65 @@ function build() {
     mkdirSync(classes, { recursive: true })
     const compile = spawnSync(javac, ['--release', '11', '-encoding', 'UTF-8', '-Xlint:-options', '-d', classes, ...sourceFiles(SOURCES)], { stdio: 'inherit', windowsHide: true })
     if (compile.status !== 0) { rmSync(work, { recursive: true, force: true }); process.exit(compile.status ?? 1) }
+    const classEntries = classFiles(classes)
+    const classDigest = classEntriesSha256(classEntries)
     const manifest = join(work, 'manifest.mf')
-    writeFileSync(manifest, `Manifest-Version: 1.0\r\nMain-Class: ${MAIN_CLASS}\r\nJdbc-Bridge-Version: 1\r\nJdbc-Bridge-Sources-Sha256: ${digest}\r\n\r\n`)
-    writeJar(JAR, { manifest, classes: classFiles(classes) })
+    writeFileSync(manifest, `Manifest-Version: 1.0\r\nMain-Class: ${MAIN_CLASS}\r\nJdbc-Bridge-Version: 2\r\nJdbc-Bridge-Sources-Sha256: ${digest}\r\nJdbc-Bridge-Classes-Sha256: ${classDigest}\r\n\r\n`)
+    writeJar(JAR, { manifest, classes: classEntries })
   } finally {
     rmSync(work, { recursive: true, force: true })
   }
-  writeFileSync(HASH_FILE, `${digest}\n`)
+  const built = readJarEntries(JAR)
+  const classDigest = storedClassesSha256(built)
+  writeFileSync(HASH_FILE, `${digest}\n${classDigest}\n`)
   console.log(`build-bridge: OK ${relative(process.cwd(), JAR)} (${statSync(JAR).size} bytes, sources ${digest.slice(0, 12)})`)
+}
+
+/** Reads the stored-entry bridge archive directly so --check validates the JAR, not just a side file. */
+function readJarEntries(file) {
+  const bytes = readFileSync(file)
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  let eocd = -1
+  for (let offset = bytes.length - 22; offset >= Math.max(0, bytes.length - 22 - 0xffff); offset -= 1) {
+    if (view.getUint32(offset, true) === 0x06054b50) { eocd = offset; break }
+  }
+  if (eocd < 0) throw new Error('end-of-central-directory record is missing')
+  const count = view.getUint16(eocd + 10, true)
+  let offset = view.getUint32(eocd + 16, true)
+  const entries = new Map()
+  for (let index = 0; index < count; index += 1) {
+    if (view.getUint32(offset, true) !== 0x02014b50) throw new Error(`central entry ${index} has no signature`)
+    const method = view.getUint16(offset + 10, true)
+    const crc = view.getUint32(offset + 16, true)
+    const compressed = view.getUint32(offset + 20, true)
+    const size = view.getUint32(offset + 24, true)
+    const nameLength = view.getUint16(offset + 28, true)
+    const extraLength = view.getUint16(offset + 30, true)
+    const commentLength = view.getUint16(offset + 32, true)
+    const localOffset = view.getUint32(offset + 42, true)
+    const name = bytes.subarray(offset + 46, offset + 46 + nameLength).toString('utf8')
+    if (method !== 0 || compressed !== size || entries.has(name)) throw new Error(`entry "${name}" is unsupported, compressed or duplicated`)
+    if (view.getUint32(localOffset, true) !== 0x04034b50) throw new Error(`local header of "${name}" has no signature`)
+    const localName = view.getUint16(localOffset + 26, true)
+    const localExtra = view.getUint16(localOffset + 28, true)
+    const start = localOffset + 30 + localName + localExtra
+    if (start + size > bytes.length) throw new Error(`entry "${name}" lies outside the archive`)
+    const data = bytes.subarray(start, start + size)
+    if (crc32(data) !== crc) throw new Error(`entry "${name}" failed its CRC check`)
+    entries.set(name, data)
+    offset += 46 + nameLength + extraLength + commentLength
+  }
+  return entries
+}
+
+function storedClassesSha256(entries) {
+  const hash = createHash('sha256')
+  for (const [name, data] of [...entries].filter(([name]) => name.endsWith('.class')).sort(([a], [b]) => a.localeCompare(b))) {
+    hash.update(`${name}\n`)
+    hash.update(data)
+    hash.update('\n')
+  }
+  return hash.digest('hex')
 }
 
 function check() {
@@ -144,13 +205,46 @@ function check() {
     console.error(`check-bridge: ${JAR} or ${HASH_FILE} is missing; run npm run build:bridge`)
     process.exit(1)
   }
-  const recorded = readFileSync(HASH_FILE, 'utf8').trim()
+  const [recorded, recordedClasses] = readFileSync(HASH_FILE, 'utf8').trim().split(/\r?\n/)
   const current = sourcesSha256()
   if (recorded !== current) {
     console.error(`check-bridge: the bridge sources changed since the jar was built (${recorded.slice(0, 12)} -> ${current.slice(0, 12)}); run npm run build:bridge and commit the jar`)
     process.exit(1)
   }
+  let entries
+  try { entries = readJarEntries(JAR) } catch (error) {
+    console.error(`check-bridge: ${JAR} is corrupt: ${error instanceof Error ? error.message : String(error)}; run npm run build:bridge`)
+    process.exit(1)
+  }
+  const manifestBytes = entries.get('META-INF/MANIFEST.MF')
+  if (manifestBytes === undefined) {
+    console.error('check-bridge: the JAR manifest is missing')
+    process.exit(1)
+  }
+  const manifest = parseManifest(manifestBytes.toString('utf8'))
+  const classesDigest = storedClassesSha256(entries)
+  const classNames = [...entries.keys()].filter((name) => name.endsWith('.class'))
+  if (manifest['Main-Class'] !== MAIN_CLASS || manifest['Jdbc-Bridge-Version'] !== '2'
+      || manifest['Jdbc-Bridge-Sources-Sha256'] !== current
+      || manifest['Jdbc-Bridge-Classes-Sha256'] !== classesDigest
+      || recordedClasses !== classesDigest
+      || !classNames.includes('dev/dsh/datacenter/jdbc/Bridge.class')
+      || !classNames.includes('dev/dsh/datacenter/jdbc/Json.class')
+      || classNames.some((name) => !name.startsWith('dev/dsh/datacenter/jdbc/') || entries.get(name)[0] !== 0xca || entries.get(name)[1] !== 0xfe || entries.get(name)[2] !== 0xba || entries.get(name)[3] !== 0xbe)) {
+    console.error('check-bridge: the JAR manifest, class list or class bytes do not match the recorded build')
+    process.exit(1)
+  }
   console.log(`check-bridge: OK (sources ${current.slice(0, 12)})`)
+}
+
+function parseManifest(text) {
+  const attributes = {}
+  for (const raw of text.split(/\r?\n/)) {
+    if (raw.trim() === '') break
+    const colon = raw.indexOf(':')
+    if (colon > 0) attributes[raw.slice(0, colon).trim()] = raw.slice(colon + 1).trim()
+  }
+  return attributes
 }
 
 if (process.argv.includes('--check')) check()

@@ -104,13 +104,13 @@ const sharedFields: readonly FieldSpec[] = [
     help: zh('可选；运行时以 CURRENT_SCHEMA 切换，不改变连接用户。小写名会在服务端拒绝时按大写重试。'),
   },
   {
-    key: 'tls', label: 'TLS', kind: 'enum', default: 'disabled',
+    key: 'tls', label: 'TLS', kind: 'enum', default: 'require',
     options: [
-      { value: 'disabled', label: zh('禁用') },
+      { value: 'disabled', label: zh('禁用（明文传输凭据，不安全）') },
       { value: 'prefer', label: zh('优先') },
       { value: 'require', label: zh('要求') },
     ],
-    help: zh('prefer 先尝试 TCPS，失败时回退到 TCP；require 只使用 TCPS。'),
+    help: zh('默认 require，只使用 TCPS；Oracle 当前不提供系统信任库下的 verify-full。disabled 会明文发送凭据，仅限明确可信的本机测试。'),
   },
 ]
 

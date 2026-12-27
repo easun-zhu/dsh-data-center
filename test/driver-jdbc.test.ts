@@ -43,6 +43,19 @@ test('zip reader: stored and deflated entries, UTF-8 names, absent entries and c
   // An archive with a trailing comment still finds its end record.
   const commented = Buffer.concat([bytes, Buffer.from('jar comment')])
   assert.equal(ZipReader.open(commented).readText('empty.txt'), '')
+  // Structural offsets are validated before slicing; duplicates are rejected rather than shadowed.
+  const brokenOffset = Buffer.from(bytes)
+  const eocd = brokenOffset.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]))
+  brokenOffset.writeUInt32LE(0xfffffff0, eocd + 16)
+  assert.throws(() => ZipReader.open(brokenOffset), ZipFormatError)
+  assert.throws(() => ZipReader.open(writeZip([
+    { name: 'same.txt', data: 'one' }, { name: 'same.txt', data: 'two' },
+  ])), /duplicate entry/)
+  // Inflating only the metadata entry is bounded even when an archive claims a decompression bomb.
+  const bomb = ZipReader.open(writeZip([
+    { name: 'META-INF/MANIFEST.MF', data: Buffer.alloc(16 * 1024 * 1024 + 1, 0x20), deflate: true },
+  ]))
+  assert.throws(() => bomb.readText('META-INF/MANIFEST.MF'), /too large to inspect/)
 })
 
 test('manifest: folded lines, first key wins, sections after the first blank line are ignored', () => {

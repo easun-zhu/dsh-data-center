@@ -1,13 +1,17 @@
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { request } from 'node:https'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
 import type { JdbcDriverConfig, JavaSettings, JdbcProviderContext } from '@dsh-data-center/driver-sdk/wire'
 import { manifestFor } from '../packages/driver-jdbc/src/manifest.ts'
 import { JDBC_PRESETS } from '../packages/driver-jdbc/src/presets.ts'
 import { detectJava } from '../packages/driver-jdbc/src/java-detect.ts'
-import { JvmManager } from '../packages/driver-jdbc/src/jvm.ts'
+import { bridgeArgs, JvmManager, resolveBridgeJar } from '../packages/driver-jdbc/src/jvm.ts'
 import { createJdbcRuntime } from '../packages/driver-jdbc/src/runtime.ts'
 
 /**
@@ -42,6 +46,74 @@ async function ensureH2(): Promise<string | undefined> {
 }
 
 function sha256Of(path: string): string { return createHash('sha256').update(readFileSync(path)).digest('hex') }
+
+interface RawReply {
+  readonly frame: Record<string, unknown>
+  readonly bytes: number
+}
+
+/** Drives the committed bridge directly when a test needs the exact JSON frame on the wire. */
+async function rawBridge(javaHome: string, h2Jar: string, options: {
+  readonly classpath?: readonly string[]
+  readonly jvmOptions?: readonly string[]
+} = {}): Promise<{
+  request(payload: Record<string, unknown>): Promise<RawReply>
+  send(payload: Record<string, unknown>): { readonly id: number; readonly reply: Promise<RawReply> }
+  close(): Promise<void>
+}> {
+  const executable = join(javaHome, 'bin', process.platform === 'win32' ? 'java.exe' : 'java')
+  const child = spawn(executable, bridgeArgs({
+    maxHeapMb: 256, jvmOptions: [...(options.jvmOptions ?? [])],
+    classpath: [resolveBridgeJar(), h2Jar, ...(options.classpath ?? [])],
+  }), { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+  const lines = createInterface({ input: child.stdout })
+  const waiting = new Map<number, (reply: RawReply) => void>()
+  const failed = new Map<number, (error: Error) => void>()
+  let stderr = ''
+  child.stderr.setEncoding('utf8')
+  child.stderr.on('data', (chunk: string) => { stderr = (stderr + chunk).slice(-8_000) })
+  lines.on('line', (line) => {
+    const frame = JSON.parse(line) as Record<string, unknown>
+    const id = Number(frame['id'])
+    const resolve = waiting.get(id)
+    if (resolve === undefined) return
+    waiting.delete(id)
+    failed.delete(id)
+    resolve({ frame, bytes: Buffer.byteLength(line, 'utf8') })
+  })
+  child.on('exit', (code) => {
+    const error = new Error(`raw bridge exited with ${String(code)}: ${stderr}`)
+    for (const reject of failed.values()) reject(error)
+    waiting.clear()
+    failed.clear()
+  })
+  let nextId = 1
+  const send = (payload: Record<string, unknown>): { readonly id: number; readonly reply: Promise<RawReply> } => {
+    const id = nextId++
+    return {
+      id,
+      reply: new Promise<RawReply>((resolve, reject) => {
+        waiting.set(id, resolve)
+        failed.set(id, reject)
+        child.stdin.write(`${JSON.stringify({ id, ...payload })}\n`)
+      }),
+    }
+  }
+  const request = (payload: Record<string, unknown>): Promise<RawReply> => send(payload).reply
+  return {
+    request,
+    send,
+    async close() {
+      await request({ kind: 'shutdown' }).catch(() => undefined)
+      child.stdin.end()
+      if (child.exitCode === null) await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => { child.kill(); resolve() }, 3_000)
+        child.once('exit', () => { clearTimeout(timer); resolve() })
+      })
+      lines.close()
+    },
+  }
+}
 
 const signal = (): AbortSignal => new AbortController().signal
 const SETTINGS: JavaSettings = { mode: 'auto', maxHeapMb: 256, idleMinutes: 1 }
@@ -91,14 +163,17 @@ test('the real bridge: H2 in memory through the committed jar — execute, binds
 
     // Cursors: five rows, read two at a time through the continuation facet.
     for (const id of [2, 3, 4, 5]) await session.execute({ sql: 'INSERT INTO bridge_t (id, name) VALUES (?, ?)', params: [{ kind: 'number', value: id }, { kind: 'text', value: `row ${id}` }], maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal: signal() })
-    // JDBC cannot peek, so a page carries the lookahead row too (up to maxRows + 1), as the core expects.
+    // Pages stay within the caller's row limit; the bridge carries its lookahead row in the cursor.
     const values = (page: { readonly rows: readonly (readonly unknown[])[] }): string[] => page.rows.map((row) => (row[0] as { value: string }).value)
     const page1 = await session.execute({ sql: 'SELECT id FROM bridge_t ORDER BY id', maxRows: 2, fetchSize: 2, offset: 0, continuable: true, signal: signal() })
-    assert.deepEqual(page1.results[0]?.kind === 'rows' ? values(page1.results[0]) : [], ['1', '2', '3'], 'the first page: maxRows + the lookahead row')
+    assert.deepEqual(page1.results[0]?.kind === 'rows' ? values(page1.results[0]) : [], ['1', '2'], 'the first page respects maxRows')
     assert.equal(page1.results[0]?.kind === 'rows' && page1.results[0].hasMore, true)
     const page2 = await session.facets.continuation!.fetch({ maxRows: 2, fetchSize: 2, signal: signal() })
-    assert.deepEqual(values(page2), ['4', '5'], 'the tail')
-    assert.equal(page2.hasMore, false)
+    assert.deepEqual(values(page2), ['3', '4'], 'the second page starts with the bridge-held lookahead row')
+    assert.equal(page2.hasMore, true)
+    const page3 = await session.facets.continuation!.fetch({ maxRows: 2, fetchSize: 2, signal: signal() })
+    assert.deepEqual(values(page3), ['5'], 'the tail')
+    assert.equal(page3.hasMore, false)
 
     // Transactions: begin / savepoint / rollbackTo / commit, and the status truth between them.
     const tx = session.facets.transaction!
@@ -151,4 +226,114 @@ test('the real bridge: H2 in memory through the committed jar — execute, binds
     await manager.closeAll()
   }
   assert.equal(manager.size, 0, 'the JVM left with its last session')
+})
+
+test('the real bridge keeps every budgeted row and preserves BIGINT / DECIMAL boundaries on the wire', { timeout: 120_000 }, async (t) => {
+  const jar = await ensureH2()
+  if (jar === undefined) { t.skip('the H2 driver JAR could not be fetched'); return }
+  const java = await detectJava({ mode: 'auto', maxHeapMb: 256, idleMinutes: 1 })
+  if (!java.ok || java.javaHome === undefined) { t.skip(`no Java 11+ runtime: ${java.problem ?? java.source}`); return }
+  const bridge = await rawBridge(java.javaHome, jar)
+  try {
+    const hello = await bridge.request({ kind: 'hello', driverClass: 'org.h2.Driver' })
+    assert.equal(hello.frame['ok'], true, JSON.stringify(hello.frame))
+    assert.equal((await bridge.request({ kind: 'open', sessionId: 'raw', url: 'jdbc:h2:mem:bridge_raw;DB_CLOSE_DELAY=-1', user: 'sa' })).frame['ok'], true)
+
+    await bridge.request({ kind: 'execute', sessionId: 'raw', sql: 'CREATE TABLE page_t (id INT PRIMARY KEY, payload VARCHAR(2000))', params: [], maxRows: 1, fetchSize: 1, continuable: false })
+    const values = Array.from({ length: 30 }, (_, index) => `(${index + 1}, 'row-${String(index + 1).padStart(2, '0')}-${'x'.repeat(180)}')`).join(',')
+    const inserted = await bridge.request({ kind: 'execute', sessionId: 'raw', sql: `INSERT INTO page_t VALUES ${values}`, params: [], maxRows: 1, fetchSize: 1, continuable: false })
+    assert.equal(inserted.frame['ok'], true, JSON.stringify(inserted.frame))
+
+    const maxBytes = 1_100
+    const pageIds: number[] = []
+    let reply = await bridge.request({ kind: 'execute', sessionId: 'raw', sql: 'SELECT id, payload FROM page_t ORDER BY id', params: [], maxRows: 50, fetchSize: 50, maxBytes, continuable: true })
+    assert.equal(reply.frame['ok'], true, JSON.stringify(reply.frame))
+    const cursorId = reply.frame['cursorId']
+    assert.equal(typeof cursorId, 'number')
+    let pages = 0
+    while (true) {
+      assert.ok(reply.bytes <= maxBytes, `the complete response frame is ${reply.bytes} bytes, over ${maxBytes}`)
+      const rows = (reply.frame['rows'] ?? (reply.frame['result'] as { readonly rows: unknown[] }).rows) as readonly (readonly [number, string])[]
+      pages += 1
+      assert.ok(rows.length > 0 && rows.length <= 50, `page ${pages} has ${rows.length} rows`)
+      for (const row of rows) pageIds.push(row[0])
+      if (reply.frame['hasMore'] !== true) break
+      reply = await bridge.request({ kind: 'fetch', sessionId: 'raw', cursorId, maxRows: 50, fetchSize: 50, maxBytes })
+    }
+    assert.ok(pages > 1, 'the byte budget split the result into more than one frame')
+    assert.deepEqual(pageIds, Array.from({ length: 30 }, (_, index) => index + 1), 'every row arrives once, in order')
+
+    const numbers = await bridge.request({
+      kind: 'execute', sessionId: 'raw',
+      sql: "SELECT CAST('-9223372036854775808' AS BIGINT), CAST('9223372036854775807' AS BIGINT), CAST('9007199254740992' AS BIGINT), CAST('100000000000000001' AS DECIMAL(38,0)), CAST('12.50' AS DECIMAL(20,2))",
+      params: [], maxRows: 1, fetchSize: 1, continuable: false,
+    })
+    assert.equal(numbers.frame['ok'], true, JSON.stringify(numbers.frame))
+    const numericRows = (numbers.frame['result'] as { readonly rows: readonly (readonly unknown[])[] }).rows
+    assert.deepEqual(numericRows[0], [
+      { $int64: '-9223372036854775808' },
+      { $int64: '9223372036854775807' },
+      { $int64: '9007199254740992' },
+      { $decimal: '100000000000000001', scale: 0 },
+      { $decimal: '12.50', scale: 2 },
+    ])
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('a slow or cancelled JDBC connect runs off the reader thread and a late connection is closed unseen', { timeout: 120_000 }, async (t) => {
+  const jar = await ensureH2()
+  if (jar === undefined) { t.skip('the H2 driver JAR could not be fetched'); return }
+  const java = await detectJava({ mode: 'auto', maxHeapMb: 256, idleMinutes: 1 })
+  if (!java.ok || java.javaHome === undefined) { t.skip(`no Java 11+ runtime: ${java.problem ?? java.source}`); return }
+  const javac = join(java.javaHome, 'bin', process.platform === 'win32' ? 'javac.exe' : 'javac')
+  if (!existsSync(javac)) { t.skip('no javac to compile the slow-driver fixture'); return }
+  const work = mkdtempSync(join(tmpdir(), 'dsh-dc-slow-driver-'))
+  const classes = join(work, 'classes')
+  mkdirSync(classes, { recursive: true })
+  const source = fileURLToPathCompat(new URL('./fixtures/jdbc-slow-driver/dev/dsh/test/SlowDriver.java', import.meta.url))
+  const compiled = spawnSync(javac, ['--release', '11', '-encoding', 'UTF-8', '-d', classes, source], { encoding: 'utf8', windowsHide: true })
+  if (compiled.status !== 0) {
+    rmSync(work, { recursive: true, force: true })
+    t.skip(`could not compile the slow-driver fixture: ${compiled.stderr}`)
+    return
+  }
+  const marker = join(work, 'late-closed.marker')
+  const bridge = await rawBridge(java.javaHome, jar, {
+    classpath: [classes],
+    jvmOptions: [`-Ddc.slow.closeMarker=${marker}`],
+  })
+  try {
+    assert.equal((await bridge.request({ kind: 'hello', driverClass: 'dev.dsh.test.SlowDriver' })).frame['ok'], true)
+    const fast = await bridge.request({ kind: 'open', sessionId: 'fast-a', url: 'jdbc:slow:fast', user: 'sa' })
+    assert.equal(fast.frame['ok'], true, JSON.stringify(fast.frame))
+
+    // The connect ignores interrupts for 1.5 seconds. Other frames must still be served immediately.
+    const late = bridge.send({ kind: 'open', sessionId: 'late-open', url: 'jdbc:slow:late:1500', user: 'sa' })
+    const started = performance.now()
+    const fastB = await bridge.request({ kind: 'open', sessionId: 'fast-b', url: 'jdbc:slow:fast', user: 'sa' })
+    assert.equal(fastB.frame['ok'], true, JSON.stringify(fastB.frame))
+    const quick = await bridge.request({
+      kind: 'execute', sessionId: 'fast-b', sql: 'SELECT 1', params: [], maxRows: 1, fetchSize: 1, continuable: false,
+    })
+    assert.equal(quick.frame['ok'], true, JSON.stringify(quick.frame))
+    assert.ok(performance.now() - started < 1_000, 'another session opened and executed while connect() was still blocked')
+
+    const cancelled = await bridge.request({ kind: 'cancel', sessionId: 'late-open', opId: late.id })
+    assert.equal(cancelled.frame['found'], true)
+    const ping = await bridge.request({ kind: 'ping', sessionId: 'fast-b', timeoutMs: 1_000 })
+    assert.equal(ping.frame['valid'], true, 'cancelling the slow connect does not occupy the reader thread')
+
+    const lateReply = await late.reply
+    assert.equal(lateReply.frame['ok'], false, 'the cancelled connect never becomes a live session')
+    const deadline = Date.now() + 3_000
+    while (!existsSync(marker) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.equal(existsSync(marker), true, 'the connection that succeeded after cancellation was closed automatically')
+    const unseen = await bridge.request({ kind: 'ping', sessionId: 'late-open' })
+    assert.equal(unseen.frame['ok'], false, 'no half-open session was published under the cancelled id')
+  } finally {
+    await bridge.close()
+    rmSync(work, { recursive: true, force: true })
+  }
 })

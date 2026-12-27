@@ -55,6 +55,11 @@ export interface SidecarOptions {
 export interface SidecarRequestOptions {
   readonly timeoutMs?: number
   readonly signal?: AbortSignal
+  /**
+   * Called with the frame id when this request is abandoned by its signal or timeout. A caller can
+   * send a cooperative cancel frame containing that id without blocking the sidecar's reader thread.
+   */
+  readonly onAbort?: (requestId: number) => void
 }
 
 interface Pending {
@@ -190,6 +195,7 @@ export class SidecarClient {
         this.#pending.delete(id)
         settle()
         pending.reject(cancelledFault())
+        try { options.onAbort?.(id) } catch { /* cancellation is best-effort; the request already settled */ }
       }
       this.#pending.set(id, {
         resolve: (reply) => {
@@ -207,6 +213,7 @@ export class SidecarClient {
           this.#pending.delete(id)
           settle()
           pending.reject(timeoutFault(`The ${this.#label} did not answer within ${Math.floor(options.timeoutMs!)} ms.`))
+          try { options.onAbort?.(id) } catch { /* cancellation is best-effort; the request already settled */ }
         }, Math.floor(options.timeoutMs))
         timer.unref?.()
       }

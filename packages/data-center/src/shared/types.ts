@@ -158,7 +158,7 @@ export type {
 /** Read-only preflight: reads the JAR entries (ServiceLoader files, manifest) without loading any class. */
 export interface InspectJdbcDriverRequest { readonly jars: readonly string[]; readonly presetId: string }
 /** Loads the inspected JARs in a throwaway JVM after the owner's trust decision; the ticket must match them. */
-export interface TestJdbcDriverRequest { readonly input: JdbcDriverInput; readonly ticket: string }
+export interface TestJdbcDriverRequest { readonly input: JdbcDriverInput; readonly ticket: string; readonly candidateId: string }
 export interface JdbcLoadTestView { readonly ok: boolean; readonly url?: string; readonly problem?: string }
 /** Detects the Java runtime the given settings resolve to, without saving them (the dialog's 「测试」 button). */
 export interface TestJavaRuntimeRequest { readonly settings: JavaSettings }
@@ -171,10 +171,13 @@ export interface JdbcDriverCandidateView {
   readonly driverVersion: string
   readonly driverTitle: string
   readonly classes: readonly string[]
+  /** Server-issued selector; the saved driver class always comes from this option, never from input. */
+  readonly candidateId: string
+  readonly candidates: readonly { readonly id: string; readonly driverClass: string }[]
   readonly expiresAt: number
 }
 /** Saves (or re-saves) a driver after the owner's trust decision; the ticket must match the inspected JARs. */
-export interface SaveJdbcDriverRequest { readonly input: JdbcDriverInput; readonly ticket: string }
+export interface SaveJdbcDriverRequest { readonly input: JdbcDriverInput; readonly ticket: string; readonly candidateId: string }
 /** Unregisters a JDBC driver and forgets its configuration; its open sessions are evicted first. */
 export interface UnloadJdbcDriverRequest { readonly driverId: string }
 export interface SetJavaSettingsRequest { readonly settings: JavaSettings }

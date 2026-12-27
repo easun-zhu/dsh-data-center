@@ -205,19 +205,27 @@ const api = {
     const jars = req.jars.map(jdbcJar)
     const candidate = { driverClass: family?.driverClasses[0] ?? 'fake.Driver', driverVersion: '8.4.0', driverTitle: family?.label === 'PostgreSQL' ? 'pgjdbc' : 'fake-jdbc' }
     const ticket = `jdbc_${jdbcDigest(req.jars.join('|')).slice(0, 24)}`
+    const classes = family?.driverClasses.length ? [...family.driverClasses] : [candidate.driverClass]
+    const candidates = classes.map((driverClass, index) => ({ id: `class-${index}`, driverClass }))
+    const candidateId = candidates[0]!.id
     jdbcTickets.set(ticket, { jars, ...candidate })
-    return { ticket, jars, digest: jdbcDigest(jars.map((jar) => jar.digest).join('\n')), ...candidate, classes: family?.driverClasses.length ? [...family.driverClasses] : [candidate.driverClass], expiresAt: Date.now() + 60_000 }
+    return { ticket, jars, digest: jdbcDigest(jars.map((jar) => jar.digest).join('\n')), ...candidate, classes, candidateId, candidates, expiresAt: Date.now() + 60_000 }
   },
-  testJdbcDriver: async (req: { readonly input: JdbcDriverInput; readonly ticket: string }) => {
+  testJdbcDriver: async (req: { readonly input: JdbcDriverInput; readonly ticket: string; readonly candidateId: string }) => {
     if (!jdbcTickets.has(req.ticket)) throw new Error('no unconsumed inspection ticket')
+    if (req.candidateId === '') throw new Error('missing candidate')
     return { ok: true, url: req.input.urlTemplate.replace('{host}', 'localhost').replace('{port}', String(req.input.defaultPort ?? 0)).replace(/\{\w+\}/g, '') }
   },
-  saveJdbcDriver: async (req: { readonly input: JdbcDriverInput; readonly ticket: string }) => {
+  saveJdbcDriver: async (req: { readonly input: JdbcDriverInput; readonly ticket: string; readonly candidateId: string }) => {
     const ticket = jdbcTickets.get(req.ticket)
     jdbcTickets.delete(req.ticket)
     if (ticket === undefined) throw new Error('no unconsumed inspection ticket')
-    const id = req.input.id ?? `jdbc-${req.input.familyId}-${req.input.driverVersion.replace(/\W+/g, '-').toLowerCase()}`
-    const saved: JdbcDriverView = { ...req.input, id, familyLabel: req.input.familyLabel, enabled: true, createdAt: 0, status: 'ready' }
+    const id = req.input.id ?? `jdbc-mock-${jdbcDrivers.length + 1}`
+    const saved: JdbcDriverView = {
+      ...req.input, id, familyId: req.input.familyId ?? `family-mock-${jdbcDrivers.length + 1}`,
+      familyLabel: req.input.familyLabel, driverClass: ticket.driverClass as string, driverVersion: ticket.driverVersion as string,
+      driverTitle: ticket.driverTitle as string, jars: ticket.jars as JdbcDriverView['jars'], enabled: true, createdAt: 0, status: 'ready',
+    }
     const index = jdbcDrivers.findIndex((driver) => driver.id === id)
     if (index >= 0) jdbcDrivers[index] = saved
     else jdbcDrivers.push(saved)
@@ -308,13 +316,6 @@ const press = (selector: string): void => {
 const escape = async (): Promise<void> => {
   window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
   await waitFor(() => modal() === null, 5_000, 'dialog closed by Escape')
-}
-// A dialog opened from a dialog: Escape closes only the top card; the outer one stays.
-const cards = (): number => document.querySelectorAll('[data-dc-modal-card]').length
-const escapeTop = async (): Promise<void> => {
-  const before = cards()
-  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
-  await waitFor(() => cards() === before - 1, 5_000, 'top dialog closed by Escape')
 }
 const setTextarea = (selector: string, value: string): void => {
   const element = document.querySelector<HTMLTextAreaElement>(selector)
@@ -525,7 +526,8 @@ async function main(): Promise<void> {
   press('[data-dc-java-test]')
   // The picked directory already reads as a found Java; the test itself shows by the button re-enabling.
   // The fake answers at once, so there is no busy state to observe; the result is the evidence.
-  await waitFor(() => document.querySelector<HTMLButtonElement>('[data-dc-java-test]')?.disabled === false && document.querySelector('[data-dc-java-result="ok"]') !== null, 3_000, 'Java test result')
+  await waitFor(() => document.querySelector<HTMLButtonElement>('[data-dc-java-test]')?.disabled === false
+    && jdbcText('[data-dc-java-result]').startsWith('Specified directory: Temurin 17.0.13 · C:\\Program Files\\Java\\jdk-21'), 3_000, 'Java test result')
   state.jdbcDebug = {
     ...state.jdbcDebug,
     title: jdbcText('[data-dc-modal="java-runtime"] .dc-modal-title'),
@@ -550,8 +552,9 @@ async function main(): Promise<void> {
   state.checks.javaRuntimeDialog = state.checks.javaRuntimeDialog
     && jdbcText('[data-dc-java-result="error"]') === 'No Java found: No Java found (11 or later is required)'
   press('[data-dc-java-reset]')
-  await waitFor(() => jdbcText('[data-dc-jdbc-java-status]').startsWith('common install directory'), 3_000, 'Java reset to auto-detect')
-  await escapeTop()
+  await wait(50)
+  press('[data-dc-java-save]')
+  await waitFor(() => document.querySelector('[data-dc-modal="java-runtime"]') === null, 3_000, 'Java draft saved')
   state.checks.javaRuntimeSaves = jdbcText('[data-dc-jdbc-java-status]').startsWith('common install directory: Temurin 17.0.13') && document.querySelector('[data-dc-modal="java-runtime"]') === null
 
   // Add a JDBC driver to the first family (the one without a driver yet): identify, test load, save.
@@ -622,10 +625,13 @@ async function main(): Promise<void> {
   press('[data-dc-jdbc-save]')
   state.jdbcDebug = { ...state.jdbcDebug, customForm: (document.querySelector('[data-dc-modal="jdbc-form"]')?.textContent ?? 'no form').slice(0, 700), customDrivers: String(document.querySelectorAll('[data-dc-jdbc-driver]').length) }
   await waitFor(() => document.querySelectorAll('[data-dc-jdbc-driver]').length === 6 && document.querySelector('[data-dc-modal="jdbc-form"]') === null, 3_000, 'custom database saved')
-  state.checks.jdbcNewCustomFlow = presetRadios.length === 4 && jdbcText('[data-dc-jdbc-family="custom-kingbase"] td') === 'Kingbase'
-    && jdbcText('[data-dc-jdbc-family="custom-kingbase"] [data-dc-jdbc-driver-name]') === 'pgjdbc 8.4.0'
-    && document.querySelector('[data-dc-jdbc-family="custom-kingbase"] .dc-pill:last-of-type')?.textContent === 'PostgreSQL compatible'
-    && document.querySelector('[data-dc-jdbc-family="custom-kingbase"] [data-dc-jdbc-add]') !== null
+  const customAddedId = [...document.querySelectorAll<HTMLElement>('[data-dc-jdbc-driver]')].map((row) => row.dataset.dcJdbcDriver ?? '')
+    .find((id) => !initialDriverIds.includes(id) && id !== addedId) ?? ''
+  const customRow = customAddedId === '' ? null : document.querySelector(`[data-dc-jdbc-driver="${customAddedId}"]`)
+  state.checks.jdbcNewCustomFlow = presetRadios.length === 4 && customRow !== null && (customRow.textContent ?? '').includes('Kingbase')
+    && jdbcText(`[data-dc-jdbc-driver="${customAddedId}"] [data-dc-jdbc-driver-name]`) === 'pgjdbc 8.4.0'
+    && (customRow?.querySelector('.dc-pill:last-of-type')?.textContent === 'PostgreSQL compatible')
+    && customRow.querySelector('[data-dc-jdbc-add]') !== null
 
   // Unload the driver added above behind a confirmation; the family shows "Add" again.
   press(`[data-dc-jdbc-unload="${addedId}"]`)

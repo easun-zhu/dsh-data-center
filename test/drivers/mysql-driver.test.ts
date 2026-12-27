@@ -88,8 +88,9 @@ test('mysql manifest: shared connection fields, Chinese labels, authoring v2 fac
     assert.equal(fields.get('user')?.required, true)
     assert.notEqual(fields.get('database')?.required, true)
     assert.equal(fields.get('tls')?.kind, 'enum')
-    assert.equal(fields.get('tls')?.default, 'disabled', 'TLS is off by default')
+    assert.equal(fields.get('tls')?.default, 'verify-full', 'TLS verifies the server by default')
     assert.deepEqual(fields.get('tls')?.options?.map((option) => option.value), ['disabled', 'prefer', 'require', 'verify-ca', 'verify-full'])
+    assert.match(String(fields.get('tls')?.options?.find((option) => option.value === 'disabled')?.label), /明文|不安全|plaintext|unsafe/)
     const authoring = product.authoring
     assert.equal(authoring.version, 2)
     assert.deepEqual(authoring.lineComments, ['--', '#'])

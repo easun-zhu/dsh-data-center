@@ -63,7 +63,7 @@ export const jdbcFamilyViewSchema = jdbcFamilyViewObject as unknown as z.ZodType
 export const jdbcCompatModeViewSchema = jdbcFamilyViewObject.omit({ builtIn: true, badge: true, driverClasses: true, presetId: true }).extend({
   hint: localizedTextSchema,
 }) as unknown as z.ZodType<T.JdbcCompatModeView>
-export const jdbcDriverStatusSchema = z.enum(['ready', 'needs-confirm', 'java-missing', 'disabled', 'unavailable'])
+export const jdbcDriverStatusSchema = z.enum(['ready', 'needs-confirm', 'needs-repair', 'java-missing', 'disabled', 'unavailable'])
 export const jdbcDriverViewSchema = jdbcDriverConfigObject.extend({ status: jdbcDriverStatusSchema }) as unknown as z.ZodType<T.JdbcDriverView>
 export const jvmProcessViewSchema = z.object({
   key: z.string().min(1), driverIds: z.array(jdbcIdSchema).min(1), state: z.enum(['running', 'starting', 'idle']),
@@ -76,9 +76,11 @@ export const jdbcSettingsViewSchema = z.object({
 }) as unknown as z.ZodType<T.JdbcSettingsView>
 
 export const inspectJdbcDriverRequestSchema = z.object({ jars: z.array(absolutePathSchema).min(1).max(16), presetId: jdbcIdSchema }) as unknown as z.ZodType<T.InspectJdbcDriverRequest>
-const jdbcDriverInputObject = jdbcDriverConfigObject.omit({ id: true, createdAt: true, enabled: true }).extend({ id: jdbcIdSchema.optional() })
+const jdbcDriverInputObject = jdbcDriverConfigObject.omit({ id: true, createdAt: true, enabled: true }).extend({
+  id: jdbcIdSchema.optional(), familyId: jdbcIdSchema.optional(),
+})
 export const jdbcDriverInputSchema = jdbcDriverInputObject as unknown as z.ZodType<T.JdbcDriverInput>
-export const testJdbcDriverRequestSchema = z.object({ input: jdbcDriverInputObject, ticket: z.string().min(1).max(256) }) as unknown as z.ZodType<T.TestJdbcDriverRequest>
+export const testJdbcDriverRequestSchema = z.object({ input: jdbcDriverInputObject, ticket: z.string().min(1).max(256), candidateId: z.string().min(1).max(256) }) as unknown as z.ZodType<T.TestJdbcDriverRequest>
 export const jdbcLoadTestViewSchema = z.object({
   ok: z.boolean(), url: z.string().min(1).max(4_096).optional(), problem: z.string().min(1).max(4_096).optional(),
 }) as unknown as z.ZodType<T.JdbcLoadTestView>
@@ -86,8 +88,10 @@ export const testJavaRuntimeRequestSchema = z.object({ settings: javaSettingsSch
 export const jdbcDriverCandidateViewSchema = z.object({
   ticket: z.string().min(1).max(256), jars: z.array(jdbcJarRefObject).min(1), digest: digestSchema,
   driverClass: z.string().min(1), driverVersion: z.string().min(1), driverTitle: z.string().min(1),
-  classes: z.array(z.string().min(1)).min(1), expiresAt: z.number().finite(),
+  classes: z.array(z.string().min(1)).min(1), candidateId: z.string().min(1).max(256),
+  candidates: z.array(z.object({ id: z.string().min(1).max(256), driverClass: z.string().min(1) })).min(1),
+  expiresAt: z.number().finite(),
 }) as unknown as z.ZodType<T.JdbcDriverCandidateView>
-export const saveJdbcDriverRequestSchema = z.object({ input: jdbcDriverInputObject, ticket: z.string().min(1).max(256) }) as unknown as z.ZodType<T.SaveJdbcDriverRequest>
+export const saveJdbcDriverRequestSchema = z.object({ input: jdbcDriverInputObject, ticket: z.string().min(1).max(256), candidateId: z.string().min(1).max(256) }) as unknown as z.ZodType<T.SaveJdbcDriverRequest>
 export const unloadJdbcDriverRequestSchema = z.object({ driverId: jdbcIdSchema }) as unknown as z.ZodType<T.UnloadJdbcDriverRequest>
 export const setJavaSettingsRequestSchema = z.object({ settings: javaSettingsSchema }) as unknown as z.ZodType<T.SetJavaSettingsRequest>

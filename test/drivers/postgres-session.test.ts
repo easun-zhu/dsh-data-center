@@ -1058,7 +1058,7 @@ test('postgres runtime: TLS files are read as PEM text at connect time and valid
     assert.throws(() => readTlsFile(`${ca}.missing`, 'sslCa'), /sslCa/)
     assert.deepEqual(parsePostgresOptions({ user: 'u', database: 'd', ssl: 'bogus' }).issues.map((issue) => issue.path), ['ssl'])
     assert.deepEqual(parsePostgresOptions({ user: 'u', database: 'd', sslCa: 5 }).issues.map((issue) => issue.path), ['sslCa'])
-  assert.deepEqual(parsePostgresOptions({ user: 'u', database: 'd', sslCa: '  ' }).values, { host: 'localhost', port: 5432, user: 'u', database: 'd', ssl: 'disabled' }, 'a blank path is unset; TLS is disabled by default')
+  assert.deepEqual(parsePostgresOptions({ user: 'u', database: 'd', sslCa: '  ' }).values, { host: 'localhost', port: 5432, user: 'u', database: 'd', ssl: 'verify-full' }, 'a blank path is unset; TLS verifies identity by default')
     assert.equal(parsePostgresOptions({ user: 'u', database: 'd', ssl: 'verify-full' }).values?.ssl, 'verify-full')
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -1124,7 +1124,7 @@ test('postgres runtime: option validation, defaults, connect timeout and pre-abo
     driverId: driverId('postgres'), productId: productId('postgres'), options: { host: 'h', port: 5432, user: 'u', database: 'd', ssl: 'prefer' }, secrets: {}, readOnly: false,
   })
   assert.deepEqual(valid, [])
-  assert.deepEqual(parsePostgresOptions({ user: 'u', database: 'd' }).values, { host: 'localhost', port: 5432, user: 'u', database: 'd', ssl: 'disabled' })
+  assert.deepEqual(parsePostgresOptions({ user: 'u', database: 'd' }).values, { host: 'localhost', port: 5432, user: 'u', database: 'd', ssl: 'verify-full' })
   assert.equal(parsePostgresOptions({ user: 'u', database: 'd', ssl: 'require' }).values?.ssl, 'require')
   assert.equal(parsePostgresOptions({ user: 'u', database: 'd', schema: ' app ' }).values?.schema, 'app')
   assert.deepEqual(parsePostgresOptions({ user: 'u', database: 'd', schema: 5 }).issues.map((issue) => issue.path), ['schema'])

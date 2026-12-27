@@ -7,6 +7,7 @@
  *   META-INF/MANIFEST.MF                `Implementation-Title` / `Implementation-Version`
  */
 import { createHash } from 'node:crypto'
+import { createReadStream } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import { basename, isAbsolute } from 'node:path'
 import type { JdbcJarCandidate, JdbcJarInspection, JdbcJarRef } from '@dsh-data-center/driver-sdk/wire'
@@ -96,8 +97,18 @@ async function readJar(path: string, deps: JarInspectDeps): Promise<{ readonly r
     throw jdbcError('database/driver-load-failed', `The JAR "${path}" does not exist or cannot be read.`)
   }
   if (size > MAX_JAR_BYTES) throw jdbcError('database/driver-load-failed', `The JAR "${path}" is larger than ${MAX_JAR_BYTES / 1024 / 1024} MB.`)
-  const bytes = await readFileImpl(path)
+  let streamedDigest: string | undefined
+  if (deps.readFile === undefined) {
+    streamedDigest = await hashFile(path)
+  }
+  const bytes = await readFileImpl(path).catch(() => { throw jdbcError('database/driver-load-failed', `The JAR "${path}" could not be read.`) })
+  if (bytes.length !== size || bytes.length > MAX_JAR_BYTES) {
+    throw jdbcError('database/driver-load-failed', `The JAR "${path}" changed while it was being inspected; choose it again.`)
+  }
   const digest = createHash('sha256').update(bytes).digest('hex')
+  if (streamedDigest !== undefined && streamedDigest !== digest) {
+    throw jdbcError('database/driver-load-failed', `The JAR "${path}" changed while it was being inspected; choose it again.`)
+  }
   let reader: ZipReader
   try {
     reader = ZipReader.open(bytes)
@@ -105,6 +116,16 @@ async function readJar(path: string, deps: JarInspectDeps): Promise<{ readonly r
     throw jdbcError('database/driver-load-failed', `The file "${path}" is not a readable JAR: ${error instanceof Error ? error.message : String(error)}`)
   }
   return { ref: { path, digest, size, name: basename(path) }, reader }
+}
+
+async function hashFile(path: string): Promise<string> {
+  return await new Promise<string>((resolve, reject) => {
+    const hash = createHash('sha256')
+    const stream = createReadStream(path)
+    stream.on('data', (chunk) => { hash.update(chunk) })
+    stream.on('error', () => { reject(jdbcError('database/driver-load-failed', `The JAR "${path}" could not be read.`)) })
+    stream.on('end', () => { resolve(hash.digest('hex')) })
+  })
 }
 
 /** Reads the JARs without loading a class: digests, ServiceLoader entries, manifest title and version. */

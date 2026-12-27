@@ -107,7 +107,15 @@ export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, 
         open = await group.client.request({
           kind: 'open', sessionId, url, ...(user === '' ? {} : { user }), password: request.secrets['password'] ?? undefined,
           properties, readOnly: request.access === 'read-only',
-        }, { signal: request.signal, timeoutMs: Math.max(1_000, request.timeouts.connectMs) }) as unknown as OpenReply
+        }, {
+          signal: request.signal,
+          timeoutMs: Math.max(1_000, request.timeouts.connectMs),
+          onAbort: (requestId) => {
+            // A connect may block inside a third-party driver. Tell the bridge to abandon exactly
+            // this attempt; if connect() later succeeds, the bridge closes that connection.
+            void group.client.request({ kind: 'cancel', sessionId, opId: requestId }, { timeoutMs: 2_000 }).catch(() => undefined)
+          },
+        }) as unknown as OpenReply
       } catch (error) {
         // A refused connection must not leave a half-open session on the bridge.
         await group.client.request({ kind: 'close', sessionId }, { timeoutMs: 2_000 }).catch(() => undefined)

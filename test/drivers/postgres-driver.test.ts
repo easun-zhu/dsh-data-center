@@ -84,8 +84,10 @@ test('postgres manifest: apiVersion 3, product fields, Chinese labels and known 
   assert.equal(fields.get('schema')?.role, 'database', 'the namespace level "schema" takes its default from this field')
   assert.equal(fields.get('schema')?.default, 'public')
   assert.equal(fields.get('ssl')?.kind, 'enum')
-  assert.equal(fields.get('ssl')?.default, 'disabled', 'TLS is off by default')
+  assert.equal(fields.get('ssl')?.default, 'verify-full', 'TLS verifies the server by default')
   assert.deepEqual(fields.get('ssl')?.options?.map((option) => option.value), ['disabled', 'prefer', 'require', 'verify-full'])
+  const disabledLabel = fields.get('ssl')?.options?.find((option) => option.value === 'disabled')?.label
+  assert.match(String(typeof disabledLabel === 'object' && disabledLabel !== null ? disabledLabel.zh : disabledLabel), /明文|不安全/)
   // The PEM files are ordinary paths (not secrets), shown only while TLS is enabled.
   for (const key of ['sslCa', 'sslCert', 'sslKey']) {
     assert.equal(fields.get(key)?.kind, 'path', key)

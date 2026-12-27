@@ -1,6 +1,7 @@
 package dev.dsh.datacenter.jdbc;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.FileDescriptor;
 import java.io.FileOutputStream;
@@ -9,6 +10,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.sql.CallableStatement;
 import java.sql.Connection;
@@ -31,6 +33,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.ServiceLoader;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -55,10 +58,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * end of stdin shuts everything down: the JVM never outlives the Host that spawned it.
  */
 public final class Bridge {
-  static final String BRIDGE_VERSION = "1";
+  static final String BRIDGE_VERSION = "2";
   static final boolean DEBUG = Boolean.getBoolean("dev.dsh.jdbc.debug");
   /** Per-batch row byte budget when the request names none. */
   static final long HARD_ROW_BUDGET = 64L * 1024 * 1024;
+  /** Hard limit of one JSON reply; larger logical results travel over multiple cursor pages. */
+  static final long MAX_FRAME_BYTES = 32L * 1024 * 1024;
   /** Per-cell byte budget when the request names none. */
   static final long HARD_CELL_BUDGET = 16L * 1024 * 1024;
   static final long SAFE_INTEGER = 9007199254740991L;
@@ -66,6 +71,9 @@ public final class Bridge {
   private final PrintStream out;
   private final Object writeLock = new Object();
   private final Map<String, Session> sessions = new ConcurrentHashMap<>();
+  private final Map<Long, OpenAttempt> opens = new ConcurrentHashMap<>();
+  private final ExecutorService openExecutor = Executors.newCachedThreadPool(r -> daemon(r, "dc-jdbc-open"));
+  private final ExecutorService cancelExecutor = Executors.newCachedThreadPool(r -> daemon(r, "dc-jdbc-cancel"));
   private Driver driver;
   private String driverClass;
   private String driverVersion;
@@ -113,7 +121,15 @@ public final class Bridge {
       case "hello": hello(id, request); return;
       case "acceptsUrl": acceptsUrl(id, request); return;
       case "open": open(id, request); return;
-      case "cancel": cancel(id, request); return;
+      case "cancel":
+        cancelExecutor.execute(() -> {
+          try {
+            cancel(id, request);
+          } catch (Throwable t) {
+            replyError(id, failure(t, null));
+          }
+        });
+        return;
       case "shutdown":
         reply(id, Json.obj());
         shuttingDown = true;
@@ -123,8 +139,19 @@ public final class Bridge {
     }
     String sessionId = str(request, "sessionId");
     Session session = sessionId == null ? null : sessions.get(sessionId);
+    if (session == null && "close".equals(kind)) {
+      cancelPendingOpen(sessionId);
+      reply(id, Json.obj());
+      return;
+    }
     if (session == null) throw failure("no-session", "unknown sessionId \"" + sessionId + "\"");
     session.submit(id, request);
+  }
+
+  private static Thread daemon(Runnable work, String prefix) {
+    Thread thread = new Thread(work, prefix + "-" + System.nanoTime());
+    thread.setDaemon(true);
+    return thread;
   }
 
   // ---- frames on the reader thread -----------------------------------------------------------------------
@@ -190,41 +217,130 @@ public final class Bridge {
     String password = str(request, "password");
     if (user != null) props.setProperty("user", user);
     if (password != null) props.setProperty("password", password);
-    Connection connection = driver.connect(url, props);
-    if (connection == null) throw failure("no-driver", "the driver did not accept the URL " + redact(url));
-    Session session = new Session(sessionId, connection);
-    Session previous = sessions.put(sessionId, session);
-    if (previous != null) previous.closeQuietly();
     boolean readOnly = Boolean.TRUE.equals(request.get("readOnly"));
-    if (readOnly) connection.setReadOnly(true);
-    DatabaseMetaData meta = connection.getMetaData();
-    reply(id, Json.obj(
-        "sessionId", sessionId,
-        "productName", meta.getDatabaseProductName(),
-        "productVersion", meta.getDatabaseProductVersion(),
-        "driverName", meta.getDriverName(),
-        "driverVersion", meta.getDriverVersion(),
-        "autoCommit", connection.getAutoCommit(),
-        "isolation", (long) connection.getTransactionIsolation(),
-        "readOnly", connection.isReadOnly()));
+    OpenAttempt attempt = new OpenAttempt(id, sessionId);
+    opens.put(id, attempt);
+    openExecutor.execute(() -> {
+      Connection connection = null;
+      try {
+        attempt.thread = Thread.currentThread();
+        synchronized (attempt) {
+          if (attempt.cancelled) throw cancelledOpen();
+        }
+        connection = driver.connect(url, props);
+        if (connection == null) throw failure("no-driver", "the driver did not accept the URL " + redact(url));
+        if (readOnly) connection.setReadOnly(true);
+        DatabaseMetaData meta = connection.getMetaData();
+        Map<String, Object> body = Json.obj(
+            "sessionId", sessionId,
+            "productName", meta.getDatabaseProductName(),
+            "productVersion", meta.getDatabaseProductVersion(),
+            "driverName", meta.getDriverName(),
+            "driverVersion", meta.getDriverVersion(),
+            "autoCommit", connection.getAutoCommit(),
+            "isolation", (long) connection.getTransactionIsolation(),
+            "readOnly", connection.isReadOnly());
+        Session replacement = new Session(sessionId, connection);
+        Session previous;
+        synchronized (attempt) {
+          if (attempt.cancelled || shuttingDown) throw cancelledOpen();
+          previous = sessions.put(sessionId, replacement);
+          attempt.completed = true;
+        }
+        if (previous != null) previous.closeQuietly();
+        reply(id, body);
+      } catch (Throwable t) {
+        if (connection != null) try { connection.close(); } catch (SQLException ignored) { /* original failure wins */ }
+        replyError(id, failure(attempt.cancelled ? cancelledOpen() : t, null));
+      } finally {
+        attempt.thread = null;
+        opens.remove(id, attempt);
+      }
+    });
+  }
+
+  private static SQLException cancelledOpen() {
+    return new SQLException("The JDBC connection attempt was cancelled.", "57014");
   }
 
   private void cancel(long id, Map<String, Object> request) throws SQLException {
     String sessionId = str(request, "sessionId");
-    Session session = sessionId == null ? null : sessions.get(sessionId);
-    if (session == null) throw failure("no-session", "unknown sessionId \"" + sessionId + "\"");
-    session.cancelRequested.set(true);
-    Statement statement = session.current;
-    String cancelError = null;
-    if (statement != null) {
-      try { statement.cancel(); } catch (SQLException e) { cancelError = e.getMessage(); }
+    long opId = longOf(request, "opId", -1);
+    if (opId < 0) throw failure("protocol", "cancel needs the opId of the operation it targets");
+    OpenAttempt attempt = opens.get(opId);
+    if (attempt != null && (sessionId == null || sessionId.equals(attempt.sessionId))) {
+      boolean found;
+      synchronized (attempt) {
+        found = !attempt.completed;
+        if (found) {
+          attempt.cancelled = true;
+          if (attempt.thread != null) attempt.thread.interrupt();
+        }
+      }
+      if (found) {
+        reply(id, Json.obj("cancelled", Boolean.TRUE, "found", Boolean.TRUE, "cancelError", (Object) null));
+        return;
+      }
     }
-    reply(id, Json.obj("cancelled", Boolean.TRUE, "found", statement != null, "cancelError", cancelError));
+    Session session = sessionId == null ? null : sessions.get(sessionId);
+    if (session == null) {
+      reply(id, Json.obj("cancelled", Boolean.TRUE, "found", Boolean.FALSE, "cancelError", (Object) null));
+      return;
+    }
+    CancelOutcome outcome = session.cancelOperation(opId);
+    reply(id, Json.obj("cancelled", Boolean.TRUE, "found", outcome.found, "cancelError", outcome.error));
+  }
+
+  private void cancelPendingOpen(String sessionId) {
+    if (sessionId == null) return;
+    for (OpenAttempt attempt : opens.values()) {
+      if (!sessionId.equals(attempt.sessionId)) continue;
+      synchronized (attempt) {
+        if (attempt.completed) continue;
+        attempt.cancelled = true;
+        if (attempt.thread != null) attempt.thread.interrupt();
+      }
+    }
   }
 
   private void shutdownAll() {
+    shuttingDown = true;
+    for (OpenAttempt attempt : opens.values()) {
+      synchronized (attempt) {
+        if (!attempt.completed) {
+          attempt.cancelled = true;
+          if (attempt.thread != null) attempt.thread.interrupt();
+        }
+      }
+    }
+    openExecutor.shutdownNow();
+    cancelExecutor.shutdownNow();
     for (Session session : sessions.values()) session.closeQuietly();
     sessions.clear();
+  }
+
+  /** One connect that runs off the reader thread; cancellation is checked before it is published. */
+  private static final class OpenAttempt {
+    final long operation;
+    final String sessionId;
+    volatile Thread thread;
+    boolean cancelled;
+    boolean completed;
+
+    OpenAttempt(long operation, String sessionId) {
+      this.operation = operation;
+      this.sessionId = sessionId;
+    }
+  }
+
+  private static final class CancelOutcome {
+    final boolean found;
+    final String error;
+
+    CancelOutcome(boolean found, String error) {
+      this.found = found;
+      this.error = error;
+    }
   }
 
   // ---- sessions ------------------------------------------------------------------------------------------
@@ -233,11 +349,14 @@ public final class Bridge {
     final String id;
     final Connection connection;
     final ExecutorService executor;
-    final AtomicBoolean cancelRequested = new AtomicBoolean();
+    /** Operation ids accepted by this session, including queued ones; cancelling one never touches another. */
+    final Set<Long> operations = ConcurrentHashMap.newKeySet();
+    final Set<Long> cancelledOperations = ConcurrentHashMap.newKeySet();
     final Map<Integer, Cursor> cursors = new HashMap<>();
     final Map<Integer, Statement> statements = new HashMap<>();
     final Map<String, Savepoint> savepoints = new HashMap<>();
     volatile Statement current;
+    volatile long currentOperation = -1;
     volatile boolean aborted;
     private int nextId = 1;
     private boolean closed;
@@ -254,14 +373,45 @@ public final class Bridge {
     }
 
     void submit(long id, Map<String, Object> request) {
+      operations.add(id);
       executor.execute(() -> {
+        currentOperation = id;
         try {
+          if (cancelledOperations.contains(id)) throw new SQLException("The JDBC statement was cancelled.", "57014");
           handle(id, request);
         } catch (Throwable t) {
           if (DEBUG) t.printStackTrace(System.err);
           replyError(id, failure(t, this));
+        } finally {
+          current = null;
+          currentOperation = -1;
+          operations.remove(id);
+          cancelledOperations.remove(id);
         }
       });
+    }
+
+    CancelOutcome cancelOperation(long opId) {
+      if (!operations.contains(opId)) return new CancelOutcome(false, null);
+      cancelledOperations.add(opId);
+      if (currentOperation != opId) return new CancelOutcome(true, null);
+      Statement statement = current;
+      if (statement == null) return new CancelOutcome(true, null);
+      try {
+        statement.cancel();
+        return new CancelOutcome(true, null);
+      } catch (SQLException e) {
+        return new CancelOutcome(true, e.getMessage());
+      }
+    }
+
+    boolean isCancelled(long operation) {
+      return cancelledOperations.contains(operation);
+    }
+
+    boolean isCurrentCancelled() {
+      long operation = currentOperation;
+      return operation >= 0 && cancelledOperations.contains(operation);
     }
 
     private void handle(long id, Map<String, Object> request) throws Exception {
@@ -380,7 +530,6 @@ public final class Bridge {
       List<String> modes = listOfStrings(request, "paramModes");
       Limits limits = Limits.of(request);
       boolean continuable = Boolean.TRUE.equals(request.get("continuable"));
-      cancelRequested.set(false);
       // A plain Statement only when there is nothing to bind; PreparedStatement / CallableStatement otherwise.
       PreparedStatement prepared = call ? connection.prepareCall(sql) : params.isEmpty() ? null : connection.prepareStatement(sql);
       Statement statement = prepared == null ? connection.createStatement() : prepared;
@@ -420,23 +569,23 @@ public final class Bridge {
         // Some drivers (Connector/J on an interrupted SLEEP) return from execute() normally after
         // Statement.cancel() instead of throwing. The cancellation was requested: never read the
         // result as a success, report it as cancelled and close the statement.
-        if (cancelRequested.get()) throw new SQLException("The JDBC statement was cancelled.", "57014");
+        if (isCancelled(id)) throw new SQLException("The JDBC statement was cancelled.", "57014");
         Map<String, Object> body = new LinkedHashMap<>();
         boolean keep = call;
         if (has) {
-          RowsOutcome outcome = rows(statement, statement.getResultSet(), limits, continuable);
+          Map<String, Object> out = call ? outParams((CallableStatement) statement, modes, limits.cellLimit()) : null;
+          RowsOutcome outcome = rows(id, statement, statement.getResultSet(), limits, continuable, out, null);
           body.putAll(outcome.body);
-          if (call) body.put("outParams", outParams((CallableStatement) statement, modes));
           keep = call || outcome.cursorKept;
         } else {
           int count = statement.getUpdateCount();
           if (count >= 0) {
             body.put("result", Json.obj("kind", "status", "affectedRows", (long) count));
-            if (call) body.put("outParams", outParams((CallableStatement) statement, modes));
+            if (call) body.put("outParams", outParams((CallableStatement) statement, modes, limits.cellLimit()));
             keep = true;
           } else {
             body.put("result", null);
-            if (call) body.put("outParams", outParams((CallableStatement) statement, modes));
+            if (call) body.put("outParams", outParams((CallableStatement) statement, modes, limits.cellLimit()));
             // Warnings must be read before the close: pgjdbc refuses getWarnings on a closed statement.
             attachWarnings(body, statement, null);
             statement.close();
@@ -460,34 +609,47 @@ public final class Bridge {
     }
 
     /**
-     * Reads up to maxRows + 1 rows (the extra one only learns hasMore). A continuable remainder
-     * becomes a cursor; otherwise unread rows are discarded, which for MySQL closes the statement.
+     * Reads at most maxRows rows. A row that proves there is a remainder is kept by the bridge in
+     * the cursor instead of leaking into the caller's page or being dropped after the JDBC cursor
+     * advanced. The byte budget is measured from the final UTF-8 JSON frame, including columns,
+     * warnings, out parameters and framing. A single row is always returned even when it alone
+     * exceeds the requested budget, so every page makes progress.
      */
-    private RowsOutcome rows(Statement statement, ResultSet rs, Limits limits, boolean continuable) throws SQLException {
+    private RowsOutcome rows(
+        long id, Statement statement, ResultSet rs, Limits limits, boolean continuable,
+        Map<String, Object> outParams, List<Object> pendingRow) throws SQLException {
       ResultSetMetaData meta = rs.getMetaData();
+      List<Object> columns = columns(meta);
+      List<Object> warnings = warningsOf(statement, rs);
       List<Object> rows = new ArrayList<>();
-      Budget budget = new Budget(limits.maxBytes > 0 ? limits.maxBytes : HARD_ROW_BUDGET);
-      boolean more = false;
-      while (limits.maxRows <= 0 || rows.size() <= limits.maxRows) {
-        if (!rs.next()) { more = false; break; }
-        List<Object> row = new ArrayList<>(meta.getColumnCount());
-        for (int column = 1; column <= meta.getColumnCount(); column++) row.add(cell(rs, column, meta, limits.cellLimit()));
-        if (!budget.add(row)) { more = true; break; }
-        rows.add(row);
-      }
-      // Up to maxRows + 1 rows travel: the lookahead row proves `hasMore` and is kept (JDBC cannot peek).
-      if (limits.maxRows > 0 && rows.size() > limits.maxRows) more = true;
-      if (cancelRequested.get()) throw new SQLException("The JDBC statement was cancelled.", "57014");
-      Map<String, Object> result = Json.obj("kind", "rows", "columns", columns(meta), "rows", rows);
+      Map<String, Object> result = new LinkedHashMap<>();
+      result.put("kind", "rows");
+      result.put("columns", columns);
+      result.put("rows", new ArrayList<>());
+      Map<String, Object> template = new LinkedHashMap<>();
+      template.put("id", (long) id);
+      template.put("ok", Boolean.TRUE);
+      template.put("result", result);
+      template.put("hasMore", Boolean.TRUE);
+      template.put("cursorId", Long.MAX_VALUE);
+      template.put("stmtId", Long.MAX_VALUE);
+      if (outParams != null) template.put("outParams", outParams);
+      if (!warnings.isEmpty()) template.put("warnings", warnings);
+      Budget budget = new Budget(frameBytes(template), Math.min(limits.maxBytes > 0 ? limits.maxBytes : HARD_ROW_BUDGET, MAX_FRAME_BYTES));
+      RowBatch batch = readRows(rs, meta, limits, budget, pendingRow);
+      rows.addAll(batch.rows);
+      boolean more = batch.hasMore;
+      if (isCancelled(id)) throw new SQLException("The JDBC statement was cancelled.", "57014");
       Map<String, Object> body = new LinkedHashMap<>();
+      result.put("rows", rows);
       body.put("result", result);
       body.put("hasMore", more);
-      // Warnings are read while the result set is still open: H2 refuses getWarnings() on a closed statement.
-      attachWarnings(body, statement, rs);
+      if (!warnings.isEmpty()) body.put("warnings", warnings);
+      if (outParams != null) body.put("outParams", outParams);
       boolean kept = false;
       if (more && continuable) {
         int cursorId = nextId++;
-        cursors.put(cursorId, new Cursor(rs, statement, meta, budget.limit));
+        cursors.put(cursorId, new Cursor(rs, statement, meta, budget.limit, batch.pending));
         body.put("cursorId", (long) cursorId);
         kept = true;
       } else if (more) {
@@ -495,8 +657,48 @@ public final class Bridge {
       } else {
         rs.close();
       }
-      if (statement instanceof CallableStatement) body.put("outParams", outParams((CallableStatement) statement));
       return new RowsOutcome(body, kept);
+    }
+
+    /**
+     * Pulls one page from a live JDBC result set. The caller's pending row, when present, is the
+     * first row of the page; otherwise the JDBC cursor is only advanced when a row is either
+     * emitted or carried forward in `pending`. `hasMore` is therefore an exact fact.
+     */
+    private RowBatch readRows(
+        ResultSet rs, ResultSetMetaData meta, Limits limits, Budget budget, List<Object> pendingRow)
+        throws SQLException {
+      List<Object> rows = new ArrayList<>();
+      List<Object> pending = pendingRow;
+      boolean more = false;
+      while (limits.maxRows <= 0 || rows.size() < limits.maxRows) {
+        List<Object> row = pending;
+        pending = null;
+        if (row == null) {
+          if (!rs.next()) { more = false; break; }
+          row = readRow(rs, meta, limits.cellLimit());
+        }
+        if (!budget.add(row)) {
+          pending = row;
+          more = true;
+          break;
+        }
+        rows.add(row);
+      }
+      if (!more && (limits.maxRows <= 0 || rows.size() == limits.maxRows)) {
+        // JDBC has no peek: read one row to learn whether another page exists, then keep it here.
+        if (rs.next()) {
+          pending = readRow(rs, meta, limits.cellLimit());
+          more = true;
+        }
+      }
+      return new RowBatch(rows, more, pending);
+    }
+
+    private List<Object> readRow(ResultSet rs, ResultSetMetaData meta, long maxCell) throws SQLException {
+      List<Object> row = new ArrayList<>(meta.getColumnCount());
+      for (int column = 1; column <= meta.getColumnCount(); column++) row.add(cell(rs, column, meta, maxCell));
+      return row;
     }
 
     private void fetch(long id, Map<String, Object> request) throws Exception {
@@ -504,27 +706,25 @@ public final class Bridge {
       Cursor cursor = cursors.get(cursorId);
       if (cursor == null) throw failure("no-cursor", "unknown cursorId " + cursorId);
       Limits limits = Limits.of(request);
-      cancelRequested.set(false);
       current = cursor.statement;
       try {
-        List<Object> rows = new ArrayList<>();
-        Budget budget = new Budget(limits.maxBytes > 0 ? limits.maxBytes : cursor.budget);
-        boolean more = false;
-        while (limits.maxRows <= 0 || rows.size() <= limits.maxRows) {
-          if (!cursor.rs.next()) { more = false; break; }
-          List<Object> row = new ArrayList<>(cursor.meta.getColumnCount());
-          for (int column = 1; column <= cursor.meta.getColumnCount(); column++) row.add(cell(cursor.rs, column, cursor.meta, limits.cellLimit()));
-          if (!budget.add(row)) { more = true; break; }
-          rows.add(row);
-        }
-        // The page carries up to maxRows + 1 rows: the extra row is the lookahead that proves `hasMore`
-        // without being lost (JDBC cannot peek); the core expects and labels the overflow row.
-        if (limits.maxRows > 0 && rows.size() > limits.maxRows) more = true;
-        if (cancelRequested.get()) throw new SQLException("The JDBC statement was cancelled.", "57014");
+        List<Object> warningsList = warningsOf(cursor.statement, cursor.rs);
+        Map<String, Object> template = new LinkedHashMap<>();
+        template.put("id", (long) id);
+        template.put("ok", Boolean.TRUE);
+        template.put("rows", new ArrayList<>());
+        template.put("hasMore", Boolean.TRUE);
+        if (!warningsList.isEmpty()) template.put("warnings", warningsList);
+        Budget budget = new Budget(frameBytes(template), Math.min(limits.maxBytes > 0 ? limits.maxBytes : cursor.budget, MAX_FRAME_BYTES));
+        RowBatch batch = readRows(cursor.rs, cursor.meta, limits, budget, cursor.pending);
+        cursor.pending = batch.pending;
+        List<Object> rows = batch.rows;
+        boolean more = batch.hasMore;
+        if (isCancelled(id)) throw new SQLException("The JDBC statement was cancelled.", "57014");
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("rows", rows);
         body.put("hasMore", more);
-        attachWarnings(body, cursor.statement, cursor.rs);
+        if (!warningsList.isEmpty()) body.put("warnings", warningsList);
         if (!more) {
           cursor.close(false);
           cursors.remove(cursorId);
@@ -552,7 +752,8 @@ public final class Bridge {
         Map<String, Object> body = new LinkedHashMap<>();
         boolean keep = false;
         if (has) {
-          RowsOutcome outcome = rows(statement, statement.getResultSet(), limits, false);
+          Map<String, Object> out = statement instanceof CallableStatement ? outParams((CallableStatement) statement, limits.cellLimit()) : null;
+          RowsOutcome outcome = rows(id, statement, statement.getResultSet(), limits, false, out, null);
           body.putAll(outcome.body);
           keep = outcome.cursorKept;
         } else {
@@ -562,7 +763,7 @@ public final class Bridge {
             keep = true;
           } else {
             body.put("result", null);
-            if (statement instanceof CallableStatement) body.put("outParams", outParams((CallableStatement) statement));
+            if (statement instanceof CallableStatement) body.put("outParams", outParams((CallableStatement) statement, limits.cellLimit()));
             // Warnings must be read before the close: pgjdbc refuses getWarnings on a closed statement.
             attachWarnings(body, statement, null);
             statement.close();
@@ -605,7 +806,6 @@ public final class Bridge {
       List<Object> params = list(request, "params");
       int maxRows = Math.max(1, intOf(request, "maxRows", 10_000));
       Limits limits = Limits.of(request);
-      cancelRequested.set(false);
       try (PreparedStatement statement = connection.prepareStatement(sql)) {
         current = statement;
         statement.setFetchSize(Math.min(maxRows, 1000));
@@ -627,7 +827,7 @@ public final class Bridge {
           List<Object> rows = new ArrayList<>();
           while (rows.size() < maxRows && rs.next()) {
             List<Object> row = new ArrayList<>(columns.size());
-            for (int column = 1; column <= columns.size(); column++) row.add(plain(rs, column, meta, limits.cellLimit()));
+            for (int column = 1; column <= columns.size(); column++) row.add(cell(rs, column, meta, limits.cellLimit()));
             rows.add(row);
           }
           Map<String, Object> body = new LinkedHashMap<>();
@@ -690,12 +890,14 @@ public final class Bridge {
     final Statement statement;
     final ResultSetMetaData meta;
     final long budget;
+    List<Object> pending;
 
-    Cursor(ResultSet rs, Statement statement, ResultSetMetaData meta, long budget) {
+    Cursor(ResultSet rs, Statement statement, ResultSetMetaData meta, long budget, List<Object> pending) {
       this.rs = rs;
       this.statement = statement;
       this.meta = meta;
       this.budget = budget;
+      this.pending = pending;
     }
 
     void close(boolean cancelFirst) throws SQLException {
@@ -740,6 +942,19 @@ public final class Bridge {
     RowsOutcome(Map<String, Object> body, boolean cursorKept) {
       this.body = body;
       this.cursorKept = cursorKept;
+    }
+  }
+
+  /** One emitted page plus the row held back for the next fetch. */
+  private static final class RowBatch {
+    final List<Object> rows;
+    final boolean hasMore;
+    final List<Object> pending;
+
+    RowBatch(List<Object> rows, boolean hasMore, List<Object> pending) {
+      this.rows = rows;
+      this.hasMore = hasMore;
+      this.pending = pending;
     }
   }
 
@@ -899,7 +1114,7 @@ public final class Bridge {
       case Types.BIGINT: {
         long value = rs.getLong(column);
         if (rs.wasNull()) return null;
-        return Math.abs(value) <= SAFE_INTEGER ? (Object) value : Json.obj("$int64", Long.toString(value));
+        return integerValue(value);
       }
       case Types.REAL:
       case Types.FLOAT:
@@ -914,10 +1129,7 @@ public final class Bridge {
       case Types.DECIMAL: {
         BigDecimal decimal = rs.getBigDecimal(column);
         if (decimal == null || rs.wasNull()) return null;
-        if (decimal.scale() <= 0 && decimal.precision() - decimal.scale() <= 18) {
-          try { return decimal.longValueExact(); } catch (ArithmeticException ignored) { /* fall through to the tagged form */ }
-        }
-        return Json.obj("$decimal", decimal.toPlainString(), "scale", (long) Math.max(0, decimal.scale()));
+        return decimalValue(decimal);
       }
       case Types.BINARY:
       case Types.VARBINARY:
@@ -976,49 +1188,61 @@ public final class Bridge {
     }
   }
 
-  /** A plain JSON value for the facet queries: numbers stay numbers, everything else is text. */
-  private static Object plain(ResultSet rs, int column, ResultSetMetaData meta, long maxCell) throws SQLException {
-    int type = meta.getColumnType(column);
-    switch (type) {
-      case Types.BIT:
-      case Types.BOOLEAN: {
-        boolean value = rs.getBoolean(column);
-        return rs.wasNull() ? null : value;
-      }
-      case Types.TINYINT:
-      case Types.SMALLINT:
-      case Types.INTEGER:
-      case Types.BIGINT: {
-        long value = rs.getLong(column);
-        if (rs.wasNull()) return null;
-        return Math.abs(value) <= SAFE_INTEGER ? (Object) value : Json.obj("$int64", Long.toString(value));
-      }
-      case Types.REAL:
-      case Types.FLOAT:
-      case Types.DOUBLE: {
-        double value = rs.getDouble(column);
-        if (rs.wasNull()) return null;
-        if (Double.isNaN(value)) return Json.obj("$float", "NaN");
-        if (Double.isInfinite(value)) return Json.obj("$float", value > 0 ? "Infinity" : "-Infinity");
-        return value;
-      }
-      case Types.BINARY:
-      case Types.VARBINARY:
-      case Types.LONGVARBINARY:
-      case Types.BLOB: {
-        java.sql.Blob blob = rs.getBlob(column);
-        if (blob == null || rs.wasNull()) return null;
-        try (InputStream stream = blob.getBinaryStream()) {
-          return Json.obj("$bytes", Base64.getEncoder().encodeToString(readBytes(stream, maxCell).data));
-        } catch (IOException e) {
-          throw failure("data", "a binary value could not be read: " + e);
-        }
-      }
-      default: {
-        String value = rs.getString(column);
-        return rs.wasNull() ? null : truncate(value, maxCell);
+  private static Object integerValue(long value) {
+    return value >= -SAFE_INTEGER && value <= SAFE_INTEGER
+        ? (Object) value
+        : Json.obj("$int64", Long.toString(value));
+  }
+
+  private static Object decimalValue(BigDecimal value) {
+    return Json.obj("$decimal", value.toPlainString(), "scale", (long) Math.max(0, value.scale()));
+  }
+
+  /** OUT / INOUT values from `getObject`, encoded with the same wire vocabulary as result cells. */
+  private static Object outValue(Object value, long maxCell) throws SQLException {
+    if (value == null) return null;
+    if (value instanceof Boolean) return value;
+    if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
+      return integerValue(((Number) value).longValue());
+    }
+    if (value instanceof BigInteger) return decimalValue(new BigDecimal((BigInteger) value));
+    if (value instanceof BigDecimal) return decimalValue((BigDecimal) value);
+    if (value instanceof Float || value instanceof Double) {
+      double number = ((Number) value).doubleValue();
+      if (Double.isNaN(number)) return Json.obj("$float", "NaN");
+      if (Double.isInfinite(number)) return Json.obj("$float", number > 0 ? "Infinity" : "-Infinity");
+      return number;
+    }
+    if (value instanceof byte[]) {
+      byte[] bytes = (byte[]) value;
+      try (InputStream stream = new ByteArrayInputStream(bytes)) {
+        Bytes read = readBytes(stream, maxCell);
+        return Json.obj("$bytes", Base64.getEncoder().encodeToString(read.data), "truncated", read.truncated ? Boolean.TRUE : null);
+      } catch (IOException impossible) {
+        throw failure("data", "a binary OUT value could not be read: " + impossible);
       }
     }
+    if (value instanceof String) return textValue((String) value, false, maxCell);
+    if (value instanceof java.sql.Blob) {
+      java.sql.Blob blob = (java.sql.Blob) value;
+      try (InputStream stream = blob.getBinaryStream()) {
+        Bytes read = readBytes(stream, maxCell);
+        return Json.obj("$bytes", Base64.getEncoder().encodeToString(read.data), "truncated", read.truncated ? Boolean.TRUE : null);
+      } catch (IOException e) {
+        throw failure("data", "a binary OUT value could not be read: " + e);
+      }
+    }
+    if (value instanceof java.sql.Clob) {
+      java.sql.Clob clob = (java.sql.Clob) value;
+      long length = clob.length();
+      long keep = Math.min(length, maxCell);
+      return textValue(clob.getSubString(1, (int) keep), keep < length, maxCell);
+    }
+    if (value instanceof java.sql.Date) return Json.obj("$temporal", "date", "value", value.toString());
+    if (value instanceof java.sql.Time) return Json.obj("$temporal", "time", "value", value.toString());
+    if (value instanceof java.sql.Timestamp) return Json.obj("$temporal", "timestamp", "value", value.toString());
+    if (value instanceof OffsetDateTime) return Json.obj("$temporal", "timestamptz", "value", value.toString());
+    return Json.obj("$opaque", value.getClass().getSimpleName(), "display", truncate(String.valueOf(value), Math.min(maxCell, 4096)));
   }
 
   /** Text within its budget as itself; beyond it as `{ $text, truncated }` cut on a UTF-8 boundary. */
@@ -1056,25 +1280,39 @@ public final class Bridge {
     return new Bytes(buffer.toByteArray(), false);
   }
 
-  /** The row byte budget of one batch (UTF-8 sizes of strings, 8 per number, the JSON size of tags). */
+  /**
+   * Exact UTF-8 size budget of a reply frame. The template already contains the columns, warnings,
+   * out parameters and framing with an empty rows array; each row contributes its own serialized
+   * JSON bytes plus the separating comma. One row is always accepted so an oversized row cannot
+   * wedge pagination.
+   */
   private static final class Budget {
     final long limit;
     long used;
-    Budget(long limit) { this.limit = limit; }
+    int rows;
+    Budget(long base, long limit) {
+      this.used = base;
+      this.limit = limit;
+      if (base > MAX_FRAME_BYTES) throw new FrameTooLarge("The JDBC result metadata exceeds the bridge frame limit.");
+    }
     boolean add(List<Object> row) {
-      long size = 2;
-      for (Object cell : row) {
-        if (cell instanceof String) size += ((String) cell).getBytes(StandardCharsets.UTF_8).length + 2;
-        else if (cell instanceof Map) size += Json.write(cell).getBytes(StandardCharsets.UTF_8).length;
-        else size += 10;
+      long size = frameBytes(row) + (rows == 0 ? 0 : 1);
+      if (rows > 0 && used + size > limit) return false;
+      if (used + size > MAX_FRAME_BYTES) {
+        throw new FrameTooLarge("A single JDBC row, including its metadata, exceeds the bridge frame limit of "
+            + MAX_FRAME_BYTES + " bytes; narrow the selected columns or lower maxCellBytes.");
       }
-      if (used + size > limit && used > 0) return false;
       used += size;
+      rows++;
       return true;
     }
   }
 
-  private static Map<String, Object> outParams(CallableStatement statement) throws SQLException {
+  private static long frameBytes(Object value) {
+    return Json.write(value).getBytes(StandardCharsets.UTF_8).length;
+  }
+
+  private static Map<String, Object> outParams(CallableStatement statement, long maxCell) throws SQLException {
     Map<String, Object> out = new LinkedHashMap<>();
     ParameterMetaData meta;
     try { meta = statement.getParameterMetaData(); } catch (SQLException | AbstractMethodError ignored) { return out; }
@@ -1085,7 +1323,7 @@ public final class Bridge {
       if (mode == ParameterMetaData.parameterModeOut || mode == ParameterMetaData.parameterModeInOut) {
         Object value;
         try { value = statement.getObject(index); } catch (SQLException e) { value = null; }
-        out.put(Integer.toString(index), value == null ? null : value instanceof Number ? value : value.toString());
+        out.put(Integer.toString(index), outValue(value, maxCell));
       }
     }
     return out;
@@ -1096,19 +1334,24 @@ public final class Bridge {
    * metadata: Oracle's PL/SQL CallableStatement does not expose parameter modes, and pgjdbc
    * reports an INOUT call parameter as IN there. A value keeps its number, anything else is text.
    */
-  private static Map<String, Object> outParams(CallableStatement statement, List<String> modes) throws SQLException {
-    if (modes == null || modes.isEmpty()) return outParams(statement);
+  private static Map<String, Object> outParams(CallableStatement statement, List<String> modes, long maxCell) throws SQLException {
+    if (modes == null || modes.isEmpty()) return outParams(statement, maxCell);
     Map<String, Object> out = new LinkedHashMap<>();
     for (int index = 0; index < modes.size(); index++) {
       if ("in".equals(modes.get(index))) continue;
       Object value;
       try { value = statement.getObject(index + 1); } catch (SQLException e) { value = null; }
-      out.put(Integer.toString(index + 1), value == null ? null : value instanceof Number ? value : value.toString());
+      out.put(Integer.toString(index + 1), outValue(value, maxCell));
     }
     return out;
   }
 
   private static void attachWarnings(Map<String, Object> body, Statement statement, ResultSet rs) throws SQLException {
+    List<Object> warnings = warningsOf(statement, rs);
+    if (!warnings.isEmpty()) body.put("warnings", warnings);
+  }
+
+  private static List<Object> warningsOf(Statement statement, ResultSet rs) throws SQLException {
     List<Object> warnings = new ArrayList<>();
     SQLWarning warning = statement.getWarnings();
     int guard = 0;
@@ -1124,7 +1367,7 @@ public final class Bridge {
         resultWarning = resultWarning.getNextWarning();
       }
     }
-    if (!warnings.isEmpty()) body.put("warnings", warnings);
+    return warnings;
   }
 
   private static void closeCursorStatement(Statement statement, ResultSet rs) {
@@ -1133,26 +1376,37 @@ public final class Bridge {
   }
 
   /**
-   * Rows of a metadata result set, as plain JSON values (numbers as Long / Double, bytes base64).
-   * Values are read by column name: every driver orders DatabaseMetaData columns differently
-   * (H2 lists TABLE_CATALOG before TABLE_SCHEM, the standard the reverse), position would mix them up.
+   * Rows of a metadata result set, encoded by the same typed cell reader as query results. The
+   * requested columns are matched by label first (case-insensitively), then by name: every driver
+   * orders DatabaseMetaData columns differently (H2 lists TABLE_CATALOG before TABLE_SCHEM, the
+   * standard the reverse), so raw positions would mix them up.
    */
   private static Map<String, Object> rowsOf(ResultSet rs, String... columns) throws SQLException {
     List<Object> names = new ArrayList<>();
     List<Object> rows = new ArrayList<>();
     try (ResultSet set = rs) {
       for (String column : columns) names.add(column);
+      ResultSetMetaData meta = set.getMetaData();
+      int[] indexes = new int[columns.length];
+      for (int wanted = 0; wanted < columns.length; wanted++) {
+        indexes[wanted] = -1;
+        for (int candidate = 1; candidate <= meta.getColumnCount(); candidate++) {
+          if (columns[wanted].equalsIgnoreCase(meta.getColumnLabel(candidate))
+              || columns[wanted].equalsIgnoreCase(meta.getColumnName(candidate))) {
+            indexes[wanted] = candidate;
+            break;
+          }
+        }
+      }
       while (set.next()) {
         List<Object> row = new ArrayList<>(columns.length);
-        for (String column : columns) {
-          Object value;
-          try { value = set.getObject(column); } catch (SQLException e) { value = null; }
-          if (value == null || value instanceof Boolean || value instanceof String) row.add(value);
-          else if (value instanceof BigDecimal) row.add(((BigDecimal) value).toPlainString());
-          else if (value instanceof Double || value instanceof Float) row.add(((Number) value).doubleValue());
-          else if (value instanceof Number) row.add(((Number) value).longValue());
-          else if (value instanceof byte[]) row.add(Base64.getEncoder().encodeToString((byte[]) value));
-          else row.add(value.toString());
+        for (int wanted = 0; wanted < columns.length; wanted++) {
+          if (indexes[wanted] < 0) {
+            try { row.add(outValue(set.getObject(columns[wanted]), HARD_CELL_BUDGET)); }
+            catch (SQLException missing) { row.add(null); }
+          } else {
+            row.add(cell(set, indexes[wanted], meta, HARD_CELL_BUDGET));
+          }
         }
         rows.add(row);
       }
@@ -1183,6 +1437,19 @@ public final class Bridge {
 
   private void write(Map<String, Object> frame) {
     String line = Json.write(frame);
+    if (line.getBytes(StandardCharsets.UTF_8).length > MAX_FRAME_BYTES) {
+      if (Boolean.FALSE.equals(frame.get("ok"))) {
+        Map<String, Object> compact = new LinkedHashMap<>();
+        compact.put("id", frame.get("id"));
+        compact.put("ok", Boolean.FALSE);
+        compact.put("error", Json.obj(
+            "className", "frame-too-large",
+            "message", "The JDBC bridge error response exceeded " + MAX_FRAME_BYTES + " bytes."));
+        line = Json.write(compact);
+      } else {
+        throw new FrameTooLarge("The JDBC bridge response exceeded the hard frame limit of " + MAX_FRAME_BYTES + " bytes.");
+      }
+    }
     synchronized (writeLock) {
       out.println(line);
       out.flush();
@@ -1205,13 +1472,19 @@ public final class Bridge {
 
   static FrameError failure(String className, String message) { return new FrameError(className, message); }
 
+  static final class FrameTooLarge extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+    FrameTooLarge(String message) { super(message); }
+  }
+
   /** The error object of a failure: SQL facts for SQLExceptions, the bridge's own words otherwise. */
   static Map<String, Object> failure(Throwable t, Session session) {
     if (t instanceof FrameError) return ((FrameError) t).error;
+    if (t instanceof FrameTooLarge) return Json.obj("className", "frame-too-large", "message", t.getMessage());
     if (t instanceof SQLException) {
       SQLException e = (SQLException) t;
       String className = e.getClass().getSimpleName();
-      if (session != null && session.cancelRequested.get()) className = "cancelled";
+      if (session != null && session.isCurrentCancelled()) className = "cancelled";
       List<Object> chain = new ArrayList<>();
       SQLException next = e.getNextException();
       int guard = 0;

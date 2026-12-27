@@ -40,7 +40,8 @@ test('the MySQL query runner maps bridge plain values and params, and keeps a cl
   }
   const run = mysqlQueryRunner(port)
   const rows = await run('SELECT things WHERE a = ? AND b = ?', [Buffer.from('ab'), 7], signal)
-  assert.deepEqual(rows, [{ name: 'x', n: 2, big: 9007199254740993, bytes: Buffer.from([1, 2]), when: '2024-01-01' }])
+  assert.deepEqual(rows, [{ name: 'x', n: 2, big: '9007199254740993', bytes: Buffer.from([1, 2]), when: '2024-01-01' }],
+    'an int64 beyond the JS safe range stays an exact decimal string instead of rounding')
   assert.deepEqual(calls[0]?.params, [{ $bytes: 'YWI=' }, 7], 'a mysql2 Buffer bind becomes the bridge $bytes tag')
   await assert.rejects(() => run('BOOM', [], signal), (error: unknown) => {
     assert.ok(error instanceof DriverFault)

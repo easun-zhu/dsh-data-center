@@ -13,7 +13,10 @@ export interface MetadataQuery { readonly op: MetadataOp; readonly schema?: stri
 
 /** One `DatabaseMetaData` op on the session's connection. */
 export async function metadata(client: SidecarClient, sessionId: string, request: MetadataQuery, signal?: AbortSignal): Promise<MetadataReply> {
-  const reply = await client.request({ kind: 'metadata', sessionId, ...request } as unknown as JsonObject, { signal, timeoutMs: METADATA_TIMEOUT_MS })
+  const reply = await client.request({ kind: 'metadata', sessionId, ...request } as unknown as JsonObject, {
+    signal, timeoutMs: METADATA_TIMEOUT_MS,
+    onAbort: (requestId) => { void client.request({ kind: 'cancel', sessionId, opId: requestId }, { timeoutMs: 2_000 }).catch(() => undefined) },
+  })
   return reply as unknown as MetadataReply
 }
 
@@ -29,7 +32,10 @@ export async function query(client: SidecarClient, sessionId: string, sql: strin
   const reply = await client.request({
     kind: 'query', sessionId, sql, params, ...(options.maxRows === undefined ? {} : { maxRows: options.maxRows }), ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
     ...(options.command === true ? { command: true } : {}),
-  } as unknown as JsonObject, { signal: options.signal, timeoutMs: (options.timeoutMs ?? METADATA_TIMEOUT_MS) + 5_000 })
+  } as unknown as JsonObject, {
+    signal: options.signal, timeoutMs: (options.timeoutMs ?? METADATA_TIMEOUT_MS) + 5_000,
+    onAbort: (requestId) => { void client.request({ kind: 'cancel', sessionId, opId: requestId }, { timeoutMs: 2_000 }).catch(() => undefined) },
+  })
   return reply as unknown as QueryReply
 }
 

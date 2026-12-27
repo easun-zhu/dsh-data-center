@@ -30,16 +30,16 @@ const fields: readonly FieldSpec[] = [
     },
   },
   {
-    key: 'ssl', label: { zh: 'SSL 模式', en: 'SSL mode' }, kind: 'enum', default: 'disabled',
+    key: 'ssl', label: { zh: 'SSL 模式', en: 'SSL mode' }, kind: 'enum', default: 'verify-full',
     options: [
-      { value: 'disabled', label: { zh: '禁用', en: 'Disabled' } },
+      { value: 'disabled', label: { zh: '禁用（明文传输凭据，不安全）', en: 'Disabled (plaintext credentials, unsafe)' } },
       { value: 'prefer', label: { zh: '优先（不校验证书，失败回退明文）', en: 'Prefer (no certificate verification, falls back to plaintext)' } },
       { value: 'require', label: { zh: '要求（加密，不校验证书）', en: 'Require (encrypted, certificate not verified)' } },
       { value: 'verify-full', label: { zh: '要求并校验证书与主机名', en: 'Verify certificate chain and host name' } },
     ],
     help: {
-      zh: 'prefer 先尝试 TLS，握手失败回退明文一次；require 强制加密但不校验证书；verify-full 校验证书链（可用 sslCa 指定 CA，否则用系统信任库）与主机名。',
-      en: 'prefer tries TLS first and falls back to plaintext once; require mandates encryption without verifying the certificate; verify-full verifies the certificate chain (sslCa, else the system store) and the host name.',
+      zh: '默认 verify-full：校验证书链与主机名（sslCa 留空时用系统信任库）。prefer 会回退明文；disabled 会明文发送凭据，仅限明确可信的本机测试。',
+      en: 'Defaults to verify-full: verifies the certificate chain and host name (system trust store when sslCa is empty). prefer can fall back to plaintext; disabled sends credentials in plaintext and is only for explicitly trusted local tests.',
     },
   },
   tlsFileField('sslCa', 'CA 证书', 'CA certificate', {

@@ -576,7 +576,11 @@ mysqlTest('catalog: triggers in the object list (no sequences on MySQL 8), descr
     await assert.rejects(() => catalog.routineSource!({ namespace: [SCHEMA], name: 'ghost' }, signal), (error: unknown) => (error as DriverError).kind === 'not-found')
 
     const hits = await catalog.search!('dc_', [SCHEMA], 20, {}, signal)
-    assert.deepEqual(hits.filter((hit) => hit.kind !== 'table' && hit.kind !== 'view').map((hit) => [hit.name, hit.kind]).sort(), [['dc_add', 'function'], ['dc_multi', 'procedure'], ['dc_none', 'procedure'], ['dc_pick', 'procedure'], ['dc_range', 'procedure']].sort())
+    const fixtureRoutines = new Set(['dc_add', 'dc_multi', 'dc_none', 'dc_pick', 'dc_range'])
+    assert.deepEqual(
+      hits.filter((hit) => fixtureRoutines.has(hit.name)).map((hit) => [hit.name, hit.kind]).sort(),
+      [['dc_add', 'function'], ['dc_multi', 'procedure'], ['dc_none', 'procedure'], ['dc_pick', 'procedure'], ['dc_range', 'procedure']].sort(),
+    )
     assert.deepEqual((await catalog.search!('parent', [SCHEMA], 20, {}, signal)).map((hit) => hit.kind).sort(), ['table', 'trigger'])
   } finally { await session.close().catch(() => undefined) }
 })

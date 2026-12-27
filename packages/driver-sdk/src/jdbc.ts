@@ -124,7 +124,7 @@ export interface JdbcJarCandidate {
  * `ready` once the pack is registered; `needs-confirm` when a JAR changed since it was trusted (not
  * registered until re-inspected); `java-missing` / `unavailable` when nothing can start it yet.
  */
-export type JdbcDriverStatus = 'ready' | 'needs-confirm' | 'java-missing' | 'disabled' | 'unavailable'
+export type JdbcDriverStatus = 'ready' | 'needs-confirm' | 'needs-repair' | 'java-missing' | 'disabled' | 'unavailable'
 export interface JdbcDriverView extends JdbcDriverConfig {
   readonly status: JdbcDriverStatus
 }
@@ -149,7 +149,9 @@ export interface JdbcSettingsView {
 /** What the add / edit / new-custom-database forms submit; `jars` must be the inspected references. */
 export interface JdbcDriverInput {
   readonly id?: string
-  readonly familyId: string
+  /** Existing database-family id; omit when creating a new custom family. */
+  readonly familyId?: string
+  /** Present only when creating a new custom family; the server assigns its opaque id. */
   readonly familyLabel?: LocalizedText
   readonly presetId: string
   readonly driverClass: string

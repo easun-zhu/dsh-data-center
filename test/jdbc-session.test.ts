@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { JdbcDriverConfig, JavaSettings, JdbcProviderContext } from '@dsh-data-center/driver-sdk/wire'
-import { asDriverError, SidecarReplyError } from '@dsh-data-center/driver-sdk/runtime'
+import { asDriverError, DriverFault, SidecarReplyError } from '@dsh-data-center/driver-sdk/runtime'
 import { DriverCatalog } from '../packages/data-center/src/host/catalog.ts'
 import { createFeatureRegistry } from '../packages/data-center/src/host/features/index.ts'
 import { manifestFor } from '../packages/driver-jdbc/src/manifest.ts'
@@ -17,6 +17,8 @@ import { createJdbcProvider } from '../packages/driver-jdbc/src/provider.ts'
 import { JvmManager } from '../packages/driver-jdbc/src/jvm.ts'
 import { createGenericCatalogFacet } from '../packages/driver-jdbc/src/catalog-generic.ts'
 import { createJdbcRuntime } from '../packages/driver-jdbc/src/runtime.ts'
+import { JdbcSession } from '../packages/driver-jdbc/src/session.ts'
+import type { JvmGroup } from '../packages/driver-jdbc/src/jvm.ts'
 import { jdbcPreset } from '../packages/driver-jdbc/src/presets.ts'
 
 /**
@@ -77,6 +79,37 @@ test('createContribution builds one product per configuration and load() returns
     assert.deepEqual(provider.jvms()[0]?.driverIds, [], 'the session left the group; the JVM idles out later')
   } finally { await provider.shutdown?.() }
   assert.deepEqual(provider.jvms(), [])
+})
+
+test('a JDBC session removes its JVM exit listener exactly once when closed', async () => {
+  let listener: ((error: DriverFault) => void) | undefined
+  let unsubscribed = 0
+  let released = 0
+  const group: JvmGroup = {
+    key: 'g', hello: { bridgeVersion: '2', javaVersion: '17', driverClass: 'fake.Driver', driverVersion: '1', majorVersion: 1, classes: ['fake.Driver'], pid: 1 },
+    java: { source: 'setting', javaHome: 'C:\\jdk-17', version: '17', ok: true },
+    client: { request: async () => ({}) } as never,
+    onExit(next) {
+      listener = next
+      return () => { unsubscribed += 1; if (listener === next) listener = undefined }
+    },
+    kill: async () => undefined,
+    startedAt: 0, driverIds: () => ['jdbc-fake-1'], sessionsOf: () => 1,
+  }
+  const config = jdbcConfig()
+  const preset = jdbcPreset('generic')
+  const session = new JdbcSession({
+    group, sessionId: 'listener-test', config, preset, manifest: manifestFor(config, preset),
+    open: { sessionId: 'listener-test', productName: 'fake', productVersion: '1', driverName: 'fake', driverVersion: '1', autoCommit: true, isolation: 2, readOnly: false },
+    access: 'read-write', statementTimeoutMs: 0, defaultSchema: undefined,
+    release: async () => { released += 1 },
+  })
+  assert.equal(typeof listener, 'function')
+  await session.close()
+  await session.close()
+  assert.equal(unsubscribed, 1, 'idempotent close unsubscribes once')
+  assert.equal(listener, undefined)
+  assert.equal(released, 1)
 })
 
 test('every preset yields a manifest the Host accepts; MySQL, PostgreSQL and Oracle reuse their native-pack depth', () => {

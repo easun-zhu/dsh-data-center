@@ -27,9 +27,9 @@ export interface JdbcSettings {
   /** Reads the JARs read-only (ServiceLoader entries, manifest); the ticket authorises a later test load and save. */
   inspect(jarPaths: readonly string[], presetId: string): Promise<JdbcDriverCandidateView>
   /** Loads the inspected JARs in a throwaway JVM; nothing is registered. */
-  testLoad(input: JdbcDriverInput, ticket: string): Promise<JdbcLoadTestView>
+  testLoad(input: JdbcDriverInput, ticket: string, candidateId: string): Promise<JdbcLoadTestView>
   /** Saves the driver (consuming the ticket) and refreshes the view. */
-  save(input: JdbcDriverInput, ticket: string): Promise<JdbcDriverView>
+  save(input: JdbcDriverInput, ticket: string, candidateId: string): Promise<JdbcDriverView>
   remove(driverId: string): Promise<void>
   saveJava(settings: JavaSettings): Promise<void>
   /** Detects the runtime the given settings resolve to without saving them. */
@@ -119,12 +119,24 @@ export function useJdbcSettings(api: JdbcSettingsApi | undefined): JdbcSettings 
   return {
     view: view ?? EMPTY_VIEW, busy, error, connected: true, reload,
     inspect: (jarPaths, presetId) => run('inspect', (api) => api.inspectJdbcDriver({ jars: [...jarPaths], presetId }), false),
-    testLoad: (input, ticket) => run('test-load', (api) => api.testJdbcDriver({ input, ticket }), false),
-    save: async (input, ticket) => {
-      await run('save', async (api) => { await api.saveJdbcDriver({ input, ticket }) })
-      await publishDriverCatalog(remote)
-      const presented = input.jars.map((jar) => jar.digest)
-      return view?.drivers.find((driver) => driver.jars.some((jar) => presented.includes(jar.digest))) ?? { ...input, id: input.id ?? '', enabled: true, createdAt: 0, status: 'ready' }
+    testLoad: (input, ticket, candidateId) => run('test-load', (api) => api.testJdbcDriver({ input, ticket, candidateId }), false),
+    save: async (input, ticket, candidateId) => {
+      const before = new Set(view?.drivers.map((driver) => driver.id) ?? [])
+      setBusy('save'); setError(undefined)
+      try {
+        const next = await remote.saveJdbcDriver({ input, ticket, candidateId })
+        setView(next)
+        await publishDriverCatalog(remote)
+        const saved = (input.id === undefined ? undefined : next.drivers.find((driver) => driver.id === input.id))
+          ?? next.drivers.find((driver) => !before.has(driver.id))
+        if (saved === undefined) throw new Error('The saved JDBC driver was not present in the returned settings.')
+        return saved
+      } catch (cause) {
+        setError(toUiError(cause))
+        throw cause
+      } finally {
+        setBusy(undefined)
+      }
     },
     remove: async (driverId) => {
       await run('remove', async (api) => { await api.unloadJdbcDriver({ driverId }) })

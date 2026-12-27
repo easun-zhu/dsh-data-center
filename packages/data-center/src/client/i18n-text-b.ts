@@ -669,6 +669,8 @@ export const EN_TEXT_B: Record<string, string> = {
   "{count} 个 jar · {class}": "{count} jar(s) · {class}",
   "jar 文件在信任之后发生了变化，请重新识别并确认。": "The JAR files changed after they were trusted; identify and confirm them again.",
   "需要重新确认": "Needs re-confirmation",
+  "受信任的 jar 快照缺失或已损坏；请重新识别并确认，系统不会回退到用户原路径。": "The trusted JAR snapshot is missing or corrupt; identify and confirm it again. The system never falls back to the original user path.",
+  "快照需要修复": "Snapshot needs repair",
   "缺少 Java": "Java missing",
   "已停用": "Disabled",
   "新建自定义数据库": "New custom database",

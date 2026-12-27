@@ -31,7 +31,7 @@ reader.on('line', (line) => {
     case 'hello': {
       if (mode === 'exit-on-hello') process.exit(3)
       const driverClass = typeof request.driverClass === 'string' ? request.driverClass : 'fake.Driver'
-      ok(id, { bridgeVersion: '1', javaVersion: '17.0.13', driverClass, driverVersion: '9.9.9', majorVersion: 9, classes: [driverClass], pid: process.pid })
+      ok(id, { bridgeVersion: '2', javaVersion: '17.0.13', driverClass, driverVersion: '9.9.9', majorVersion: 9, classes: [driverClass], pid: process.pid })
       return
     }
     case 'acceptsUrl': {

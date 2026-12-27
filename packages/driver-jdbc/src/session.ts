@@ -14,7 +14,7 @@ import { deriveFeatureStates, SidecarReplyError } from '@dsh-data-center/driver-
 import type { CellValue, ColumnMetadata, DriverManifest, ResultSet, SqlAuthoringProfile, TransactionDisposition } from '@dsh-data-center/driver-sdk/wire'
 import type { JdbcDriverConfig } from '@dsh-data-center/driver-sdk/wire'
 import type {
-  CursorCloseReply, ExecuteReply, FetchReply, NextReply, OpenReply, PingReply, RawColumn, RawWarning, TransactionStatusReply,
+  CursorCloseReply, ExecuteReply, FetchReply, NextReply, OpenReply, PingReply, RawCell, RawColumn, RawWarning, TransactionStatusReply,
 } from './protocol.ts'
 import { jdbcValueCodec, columnMetadataOf } from './values.ts'
 import {
@@ -98,6 +98,7 @@ export class JdbcSession implements DriverSession {
   readonly #codec: ValueCodec
   readonly #statementTimeoutMs: number
   readonly #release: () => Promise<void>
+  readonly #unsubscribeExit: () => void
   #state: SessionState = 'open'
   #invalidError: Error | undefined
   #closePromise: Promise<void> | undefined
@@ -105,7 +106,7 @@ export class JdbcSession implements DriverSession {
   #activeStatement: { readonly stmtId: number } | undefined
   #statementDeadline: number | undefined
   /** The request in flight, so `cancel` can abort exactly it. */
-  #inflight: { readonly controller: AbortController; readonly timedOut: () => boolean; cancelSent: boolean } | undefined
+  #inflight: { readonly controller: AbortController; readonly timedOut: () => boolean } | undefined
   #lastDisposition: TransactionDisposition | undefined
   #wasOpen = false
   #implicitCommitPending = false
@@ -130,7 +131,7 @@ export class JdbcSession implements DriverSession {
       continuation: this.continuation, transaction: this.transaction,
       ...(extra.edit !== undefined ? {} : { edit: createEditFacet(options.preset, this.dialect) }),
     }
-    this.#group.onExit((error) => { this.#handleUnexpectedExit(error) })
+    this.#unsubscribeExit = this.#group.onExit((error) => { this.#handleUnexpectedExit(error) })
   }
 
   get closed(): boolean { return this.#state !== 'open' }
@@ -149,10 +150,15 @@ export class JdbcSession implements DriverSession {
   }
 
   #handleUnexpectedExit(error: Error): void {
+    this.#detachExitListener()
     if (this.#state !== 'open') return
     this.#state = 'broken'
     this.#invalidError = error
     this.#clearActiveCursor()
+  }
+
+  #detachExitListener(): void {
+    this.#unsubscribeExit()
   }
 
   #throwIfUnusable(): void {
@@ -177,7 +183,7 @@ export class JdbcSession implements DriverSession {
     const controller = new AbortController()
     let timedOut = false
     let timer: ReturnType<typeof setTimeout> | undefined
-    const inflight = { controller, timedOut: () => timedOut, cancelSent: false }
+    const inflight = { controller, timedOut: () => timedOut }
     const onExternalAbort = (): void => { controller.abort(signal?.reason) }
     signal?.addEventListener('abort', onExternalAbort, { once: true })
     const fireTimeout = (): void => {
@@ -189,16 +195,16 @@ export class JdbcSession implements DriverSession {
       if (remaining <= 0) fireTimeout()
       else timer = setTimeout(fireTimeout, Math.min(remaining, 2_147_483_647))
     }
-    const onAbort = (): void => {
-      if (inflight.cancelSent) return
-      inflight.cancelSent = true
-      // Statement.cancel() runs on the bridge's reader thread while the session thread is still inside the statement.
-      void this.#group.client.request({ kind: 'cancel', sessionId: this.#sessionId }, { timeoutMs: 2_000 }).catch(() => undefined)
-    }
-    controller.signal.addEventListener('abort', onAbort, { once: true })
     this.#inflight = inflight
     try {
-      const reply = await this.#group.client.request({ ...payload, sessionId: this.#sessionId }, { signal: controller.signal })
+      const reply = await this.#group.client.request({ ...payload, sessionId: this.#sessionId }, {
+        signal: controller.signal,
+        onAbort: (requestId) => {
+          // Statement.cancel() runs on a dedicated bridge thread while the session thread is still
+          // inside the statement. The id ties cancellation to exactly this operation.
+          void this.#group.client.request({ kind: 'cancel', sessionId: this.#sessionId, opId: requestId }, { timeoutMs: 2_000 }).catch(() => undefined)
+        },
+      })
       return reply as T
     } catch (error) {
       if (error instanceof SidecarReplyError && (error.reply as { connectionClosed?: unknown }).connectionClosed === true && this.#state === 'open') {
@@ -213,7 +219,6 @@ export class JdbcSession implements DriverSession {
     } finally {
       if (timer !== undefined) clearTimeout(timer)
       signal?.removeEventListener('abort', onExternalAbort)
-      controller.signal.removeEventListener('abort', onAbort)
       if (this.#inflight === inflight) this.#inflight = undefined
     }
   }
@@ -297,12 +302,11 @@ export class JdbcSession implements DriverSession {
     return { results, ...(outParams === undefined ? {} : { outParams }) }
   }
 
-  #outParamsOf(raw: Readonly<Record<string, string | number | null>> | undefined): Record<string, CellValue> | undefined {
+  #outParamsOf(raw: Readonly<Record<string, RawCell>> | undefined): Record<string, CellValue> | undefined {
     if (raw === undefined) return undefined
     const out: Record<string, CellValue> = {}
     for (const [key, value] of Object.entries(raw)) {
-      if (value === null) continue
-      out[`p${key}`] = typeof value === 'number' ? { kind: 'number', value } : { kind: 'text', value }
+      out[`p${key}`] = this.#codec.decode(value, { nativeType: '', logicalType: 'unknown' })
     }
     return Object.keys(out).length === 0 ? undefined : out
   }
@@ -484,6 +488,7 @@ export class JdbcSession implements DriverSession {
           await this.#group.client.request({ kind: 'close', sessionId: this.#sessionId }, { timeoutMs: 5_000 }).catch(() => undefined)
         }
       } finally {
+        this.#detachExitListener()
         await this.#release().catch(() => undefined)
       }
     })()

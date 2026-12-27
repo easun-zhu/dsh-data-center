@@ -5,7 +5,7 @@
  * database" form. Every action goes through `useJdbcSettings`, the headless controller that talks
  * to the Host's `JdbcRegistry` over the JDBC routes (and says so when the Host lacks them).
  */
-import { useEffect, useState, type ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import type { JdbcDriverCandidateView } from '../../../shared/types.ts'
 import { t } from '../../i18n.ts'
 import { ErrorCard } from '../ErrorCard.tsx'
@@ -59,36 +59,45 @@ function jvmStateLabel(state: 'running' | 'starting' | 'idle'): string {
 
 function JavaRuntimeDialog({ jdbc, onClose }: { readonly jdbc: JdbcSettings; readonly onClose: () => void }): ReactNode {
   const { javaSettings, jvms, drivers } = jdbc.view
+  const [draft, setDraft] = useState<JavaSettings>(javaSettings)
   const [home, setHome] = useState(javaSettings.javaHome ?? '')
   const [result, setResult] = useState<JavaRuntimeView>()
-  useEffect(() => { setHome(javaSettings.javaHome ?? '') }, [javaSettings.javaHome])
   const summary = javaSummary(result ?? jdbc.view.java)
-  const commit = (patch: Partial<JavaSettings>): void => { void jdbc.saveJava({ ...javaSettings, ...patch }) }
-  const commitHome = (): void => { if (home !== (javaSettings.javaHome ?? '')) commit({ javaHome: home }) }
+  const patch = (next: Partial<JavaSettings>): void => { setResult(undefined); setDraft((current) => ({ ...current, ...next })) }
+  const effective = (): JavaSettings => ({
+    mode: draft.mode,
+    ...(draft.mode === 'manual' && home.trim() !== '' ? { javaHome: home.trim() } : {}),
+    maxHeapMb: draft.maxHeapMb,
+    idleMinutes: draft.idleMinutes,
+  })
   const test = async (): Promise<void> => {
-    setResult(await jdbc.testJava(javaSettings.mode === 'manual' ? { ...javaSettings, mode: 'manual', javaHome: home } : { ...javaSettings, mode: 'auto' }))
+    setResult(await jdbc.testJava(effective()))
+  }
+  const save = async (): Promise<void> => {
+    await jdbc.saveJava(effective())
+    onClose()
   }
   return (
     <Modal title={t('Java 运行时')} onClose={onClose} width={560} testId="java-runtime">
       <div className="dc-settings-body">
         <SettingsGroup title={t('Java 目录')}>
           <label style={ui.row}>
-            <input type="radio" name="dc-java-mode" checked={javaSettings.mode === 'auto'} onChange={() => commit({ mode: 'auto' })} data-dc-java-mode="auto" />
+            <input type="radio" name="dc-java-mode" checked={draft.mode === 'auto'} onChange={() => patch({ mode: 'auto' })} data-dc-java-mode="auto" />
             <span>{t('自动检测（推荐）')}</span>
             <span className="dc-muted">{t('按 JAVA_HOME → PATH → 常见安装目录查找')}</span>
           </label>
           <div style={ui.row}>
             <label style={{ ...ui.row, flex: 'none' }}>
-              <input type="radio" name="dc-java-mode" checked={javaSettings.mode === 'manual'} onChange={() => commit({ mode: 'manual', javaHome: home })} data-dc-java-mode="manual" />
+              <input type="radio" name="dc-java-mode" checked={draft.mode === 'manual'} onChange={() => patch({ mode: 'manual' })} data-dc-java-mode="manual" />
               <span>{t('指定目录')}</span>
             </label>
-            <input type="text" className="dc-input dc-mono" style={{ flex: 1, minWidth: 0 }} value={home} disabled={javaSettings.mode !== 'manual'} placeholder={t('目录里必须有 bin/java（Windows 为 java.exe）')}
+            <input type="text" className="dc-input dc-mono" style={{ flex: 1, minWidth: 0 }} value={home} disabled={draft.mode !== 'manual'} placeholder={t('目录里必须有 bin/java（Windows 为 java.exe）')}
               aria-label={t('Java 目录')} data-dc-java-field="javaHome" data-dc-modal-autofocus={javaSettings.mode === 'manual' ? '' : undefined}
-              onChange={(event) => setHome(event.target.value)} onBlur={commitHome}
-              onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); commitHome() } else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setHome(javaSettings.javaHome ?? '') } }} />
+              onChange={(event) => { setResult(undefined); setHome(event.target.value) }}
+              onKeyDown={(event) => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setHome(javaSettings.javaHome ?? '') } }} />
             {canPickDirectory() && (
-              <button type="button" className="dc-btn" disabled={javaSettings.mode !== 'manual'} data-dc-path-pick="directory"
-                onClick={() => void pickDirectory().then((directory) => { if (directory !== undefined) { setHome(directory); commit({ mode: 'manual', javaHome: directory }) } })}>{t('浏览…')}</button>
+              <button type="button" className="dc-btn" disabled={draft.mode !== 'manual'} data-dc-path-pick="directory"
+                onClick={() => void pickDirectory().then((directory) => { if (directory !== undefined) { setResult(undefined); setHome(directory); patch({ mode: 'manual' }) } })}>{t('浏览…')}</button>
             )}
           </div>
           <div style={{ ...ui.row, gap: 8 }}>
@@ -99,12 +108,12 @@ function JavaRuntimeDialog({ jdbc, onClose }: { readonly jdbc: JdbcSettings; rea
         <SettingsGroup title={t('JVM 参数')}>
           <label style={ui.row}>
             <span className="dc-label" style={{ width: LABEL_WIDTH }}>{t('最大堆内存（MB）')}</span>
-            <NumberInput value={javaSettings.maxHeapMb} min={128} max={8192} onCommit={(value) => commit({ maxHeapMb: value })} testId="maxHeapMb" dataAttribute="data-dc-java-field" ariaLabel={t('最大堆内存（MB）')} />
+            <NumberInput value={draft.maxHeapMb} min={128} max={8192} onCommit={(value) => patch({ maxHeapMb: value })} testId="maxHeapMb" dataAttribute="data-dc-java-field" ariaLabel={t('最大堆内存（MB）')} />
             <span className="dc-muted">{t('每个 JVM 的 -Xmx 上限；驱动各自一个 JVM，这是上限不是预占。')}</span>
           </label>
           <label style={ui.row}>
             <span className="dc-label" style={{ width: LABEL_WIDTH }}>{t('空闲退出（分钟）')}</span>
-            <NumberInput value={javaSettings.idleMinutes} min={1} max={240} onCommit={(value) => commit({ idleMinutes: value })} testId="idleMinutes" dataAttribute="data-dc-java-field" ariaLabel={t('空闲退出（分钟）')} />
+            <NumberInput value={draft.idleMinutes} min={1} max={240} onCommit={(value) => patch({ idleMinutes: value })} testId="idleMinutes" dataAttribute="data-dc-java-field" ariaLabel={t('空闲退出（分钟）')} />
             <span className="dc-muted">{t('某个 JVM 没有会话超过这个时间就自行退出，下次使用时再启动。')}</span>
           </label>
         </SettingsGroup>
@@ -126,8 +135,9 @@ function JavaRuntimeDialog({ jdbc, onClose }: { readonly jdbc: JdbcSettings; rea
             )}
         </SettingsGroup>
         <div style={{ ...ui.row, justifyContent: 'flex-end', gap: 6 }}>
-          <button type="button" className="dc-btn dc-btn-ghost" onClick={() => commit({ mode: 'auto', javaHome: undefined, maxHeapMb: 512, idleMinutes: 5 })} data-dc-java-reset="">{t('恢复默认')}</button>
+          <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { setResult(undefined); setDraft({ mode: 'auto', maxHeapMb: 512, idleMinutes: 5 }); setHome('') }} data-dc-java-reset="">{t('恢复默认')}</button>
           <button type="button" className="dc-btn" onClick={onClose} data-dc-java-close="">{t('关闭')}</button>
+          <button type="button" className="dc-btn dc-btn-primary" disabled={jdbc.busy !== undefined} onClick={() => void save()} data-dc-java-save="">{jdbc.busy === 'save' ? t('保存中…') : t('保存')}</button>
         </div>
       </div>
     </Modal>
@@ -160,6 +170,7 @@ function statusBadge(driver: JdbcDriverView | undefined, java: JavaRuntimeView):
   if (driver === undefined) return <span className="dc-muted">—</span>
   if (!driver.enabled) return <span className="dc-muted" data-dc-jdbc-status="disabled">{t('已停用')}</span>
   if (driver.status === 'needs-confirm') return <span className="dc-warn" data-dc-jdbc-status="needs-confirm" title={t('jar 文件在信任之后发生了变化，请重新识别并确认。')}>{t('需要重新确认')}</span>
+  if (driver.status === 'needs-repair') return <span className="dc-error" data-dc-jdbc-status="needs-repair" title={t('受信任的 jar 快照缺失或已损坏；请重新识别并确认，系统不会回退到用户原路径。')}>{t('快照需要修复')}</span>
   if (driver.status === 'unavailable') return <span className="dc-muted" data-dc-jdbc-status="unavailable" title={t('尚未注册到驱动目录；重新保存一次即可。')}>{t('未注册')}</span>
   if (!java.ok) return <span className="dc-error" data-dc-jdbc-status="java-missing">{t('缺少 Java')}</span>
   return <span className="dc-ok" data-dc-jdbc-status="ready" title={t('就绪')}>✓</span>
@@ -181,8 +192,12 @@ function JdbcDriversGroup({ jdbc }: { readonly jdbc: JdbcSettings }): ReactNode 
   const unload = async (driver: JdbcDriverView): Promise<void> => {
     const name = jdbcDriverName(driver)
     setUnloading(undefined)
-    await jdbc.remove(driver.id).catch(() => undefined)
-    if (jdbc.error === undefined) setNotice(t('已卸载 {name}；它的 JVM 已退出，引用它的连接记录保留。', { name }))
+    try {
+      await jdbc.remove(driver.id)
+      setNotice(t('已卸载 {name}；它的 JVM 已退出，引用它的连接记录保留。', { name }))
+    } catch {
+      // The shared controller surfaces the failure; never announce success from a stale closure.
+    }
   }
   return (
     <SettingsGroup title={t('JDBC 驱动（按数据库）')} note={t('按数据库类型组织：内置类型可以附加 JDBC 连接方式，自定义类型只有 JDBC。每个驱动各自一个 JVM（同类型、同版本、同 Java 目录、同 JVM 选项的共用），驱动类只加载一次。')} testId="jdbc">
@@ -291,7 +306,6 @@ function JarField({ jdbc, jars, onJars, identified, driverClass, onDriverClass, 
 }
 
 const jarList = (text: string): string[] => text.split('\n').map((path) => path.trim()).filter((path) => path !== '')
-const customFamilyId = (label: string): string => `custom-${label.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-')}`
 
 /** The inspection error the Host reported, as the identify row shows it. */
 function identifyProblemText(error: unknown): string {
@@ -310,6 +324,7 @@ function JdbcDriverForm({ jdbc, mode, onClose, onSaved }: { readonly jdbc: JdbcS
   // Saving consumes an inspection ticket, so an edit starts unidentified like an add does.
   const [identified, setIdentified] = useState<JdbcDriverCandidateView>()
   const [driverClass, setDriverClass] = useState('')
+  const [candidateId, setCandidateId] = useState('')
   const [urlTemplate, setUrlTemplate] = useState(editing?.urlTemplate ?? preset?.urlTemplate ?? '')
   const [port, setPort] = useState(String(editing?.defaultPort ?? preset?.defaultPort ?? ''))
   const [properties, setProperties] = useState(editing === undefined ? formatJdbcProperties(preset?.propertyDefaults ?? {}) : formatJdbcProperties(editing.properties))
@@ -325,7 +340,7 @@ function JdbcDriverForm({ jdbc, mode, onClose, onSaved }: { readonly jdbc: JdbcS
     : mode.kind === 'edit'
       ? t('编辑 JDBC 驱动 — {name}', { name: jdbcDriverName(editing!) })
       : t('添加 JDBC 驱动 — {family}', { family: jdbcText(family!.label) })
-  const canSave = identified !== undefined && jarListText.length > 0 && driverClass !== '' && urlTemplate.trim() !== '' && (mode.kind !== 'new' || label.trim() !== '')
+  const canSave = identified !== undefined && candidateId !== '' && jarListText.length > 0 && driverClass !== '' && urlTemplate.trim() !== '' && (mode.kind !== 'new' || label.trim() !== '')
   const pickPreset = (id: string, next: JdbcCompatModeView | undefined): void => {
     setPresetId(id)
     setUrlTemplate(next?.urlTemplate ?? '')
@@ -333,11 +348,12 @@ function JdbcDriverForm({ jdbc, mode, onClose, onSaved }: { readonly jdbc: JdbcS
     setProperties(formatJdbcProperties(next?.propertyDefaults ?? {}))
     setIdentified(undefined)
     setDriverClass('')
+    setCandidateId('')
     setLoadResult(undefined)
   }
   const buildInput = (): JdbcDriverInput => ({
     id: editing?.id,
-    familyId: mode.kind === 'new' ? customFamilyId(label) : family!.id,
+    familyId: mode.kind === 'new' ? undefined : family!.id,
     familyLabel: mode.kind === 'new' ? label.trim() : undefined,
     presetId, driverClass, driverVersion: identified?.driverVersion ?? '', driverTitle: identified?.driverTitle ?? driverClass,
     jars: identified?.jars ?? [], urlTemplate: urlTemplate.trim(), defaultPort: port.trim() === '' ? undefined : Number(port),
@@ -352,9 +368,11 @@ function JdbcDriverForm({ jdbc, mode, onClose, onSaved }: { readonly jdbc: JdbcS
       const candidate = await jdbc.inspect(jarList(jars), presetId)
       setIdentified(candidate)
       setDriverClass(candidate.driverClass)
+      setCandidateId(candidate.candidateId)
     } catch (error) {
       setIdentified(undefined)
       setDriverClass('')
+      setCandidateId('')
       setIdentifyProblem(identifyProblemText(error))
     }
   }
@@ -362,7 +380,7 @@ function JdbcDriverForm({ jdbc, mode, onClose, onSaved }: { readonly jdbc: JdbcS
     if (identified === undefined) return
     setProblem('')
     try {
-      const result = await jdbc.testLoad(buildInput(), identified.ticket)
+      const result = await jdbc.testLoad(buildInput(), identified.ticket, candidateId)
       setLoadResult(result.ok
         ? { ok: true, text: t('加载成功：驱动可实例化，接受 {url}', { url: result.url ?? '' }) }
         : { ok: false, text: t('加载失败：{message}', { message: result.problem ?? '' }) })
@@ -373,12 +391,8 @@ function JdbcDriverForm({ jdbc, mode, onClose, onSaved }: { readonly jdbc: JdbcS
   const save = async (): Promise<void> => {
     if (identified === undefined) return
     setProblem('')
-    if (mode.kind === 'new' && families.some((candidate) => candidate.id === customFamilyId(label))) {
-      setProblem(t('已经有同名的自定义数据库'))
-      return
-    }
     try {
-      onSaved(await jdbc.save(buildInput(), identified.ticket))
+      onSaved(await jdbc.save(buildInput(), identified.ticket, candidateId))
     } catch (error) {
       setProblem(error instanceof Error ? error.message : String(error))
     }
@@ -404,7 +418,10 @@ function JdbcDriverForm({ jdbc, mode, onClose, onSaved }: { readonly jdbc: JdbcS
             </div>
           </SettingsGroup>
         )}
-        <JarField jdbc={jdbc} jars={jars} onJars={setJars} identified={identified} driverClass={driverClass} onDriverClass={setDriverClass} identifyProblem={identifyProblem} onIdentify={identify} autofocus={mode.kind !== 'new'} />
+        <JarField jdbc={jdbc} jars={jars} onJars={setJars} identified={identified} driverClass={driverClass} onDriverClass={(value) => {
+          setDriverClass(value)
+          setCandidateId(identified?.candidates.find((candidate) => candidate.driverClass === value)?.id ?? '')
+        }} identifyProblem={identifyProblem} onIdentify={identify} autofocus={mode.kind !== 'new'} />
         <SettingsGroup title={t('连接')}>
           <Field label={t('URL 模板')}>
             <input type="text" className="dc-input dc-mono" style={{ flex: 1, minWidth: 0 }} value={urlTemplate} data-dc-jdbc-field="urlTemplate" onChange={(event) => setUrlTemplate(event.target.value)} />

@@ -91,7 +91,7 @@ export function parsePostgresOptions(
     if (typeof options.schema !== 'string') add('schema', 'Schema must be a string.')
     else if (options.schema.trim() !== '') schema = options.schema.trim()
   }
-  let ssl: SslMode = 'disabled'
+  let ssl: SslMode = 'verify-full'
   if (options.ssl !== undefined && options.ssl !== null) {
     if (typeof options.ssl === 'string' && (SSL_MODES as readonly string[]).includes(options.ssl)) ssl = options.ssl as SslMode
     else add('ssl', 'SSL mode must be disabled, prefer, require or verify-full.')

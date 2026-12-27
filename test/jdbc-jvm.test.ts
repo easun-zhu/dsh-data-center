@@ -6,8 +6,9 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { JdbcDriverConfig, JavaSettings, JdbcProviderContext } from '@dsh-data-center/driver-sdk/wire'
 import { DriverFault } from '@dsh-data-center/driver-sdk/runtime'
-import { JvmManager, bridgeArgs, jvmGroupKey, resolveBridgeJar } from '../packages/driver-jdbc/src/jvm.ts'
+import { JvmManager, bridgeArgs, jvmGroupKey, resolveBridgeJar, type JvmGroupIdentity } from '../packages/driver-jdbc/src/jvm.ts'
 import { createJdbcProvider } from '../packages/driver-jdbc/src/provider.ts'
+import { createJdbcProviderSlot } from '../packages/data-center/src/host/jdbc-slot.ts'
 
 /**
  * JvmManager（Step 3）：每个驱动组一个 JVM——分组键相同（类型 / 驱动类 / jar 摘要 / Java 目录 / JVM 选项）
@@ -40,6 +41,13 @@ function config(overrides: Partial<JdbcDriverConfig> = {}): JdbcDriverConfig {
   }
 }
 
+function identity(overrides: Partial<JvmGroupIdentity> = {}): JvmGroupIdentity {
+  return {
+    javaHome: 'C:\\jdk-17', javaExecutable: 'C:\\jdk-17\\bin\\java.exe', javaVersion: '17.0.13', javaVendor: 'Temurin',
+    bridgeDigest: 'f'.repeat(64), maxHeapMb: 512, ...overrides,
+  }
+}
+
 function fakeSpawn(options: { readonly mode?: string; readonly log?: string; readonly onSpawn?: () => void } = {}) {
   return (_javaExecutable: string, _args: readonly string[]) => {
     options.onSpawn?.()
@@ -57,15 +65,24 @@ test('launch arguments and the group key: everything JVM-relevant is in the key,
   assert.ok(args.includes('-Ddev.dsh.jdbc.debug=true'))
   assert.equal(args[args.length - 1], 'dev.dsh.datacenter.jdbc.Bridge')
   assert.ok(args.includes(resolveBridgeJar().length > 0 ? '-cp' : '-cp'))
-  const base = jvmGroupKey(config(), 'C:\\jdk-17')
-  assert.equal(jvmGroupKey(config({ jvmOptions: [] }), 'C:\\jdk-17'), base)
-  assert.equal(jvmGroupKey(config({ jars: config().jars, properties: { x: '1' } }), 'C:\\jdk-17'), base, 'connection properties are per connection')
-  assert.notEqual(jvmGroupKey(config({ familyId: 'custom-tidb' }), 'C:\\jdk-17'), base, 'database type differs')
-  assert.notEqual(jvmGroupKey(config({ driverClass: 'org.postgresql.Legacy' }), 'C:\\jdk-17'), base, 'driver class differs')
-  assert.notEqual(jvmGroupKey(config({ jars: [{ ...config().jars[0]!, digest: 'b'.repeat(64) }] }), 'C:\\jdk-17'), base, 'JAR bytes differ')
-  assert.notEqual(jvmGroupKey(config(), 'D:\\jdk-21'), base, 'Java home differs')
-  assert.notEqual(jvmGroupKey(config({ jvmOptions: ['-Duser.timezone=UTC'] }), 'C:\\jdk-17'), base, 'JVM options differ')
-  assert.equal(jvmGroupKey(config({ jars: [...config().jars, { path: 'x', digest: 'c'.repeat(64), size: 1, name: 'x' }], jvmOptions: [] }), 'C:\\jdk-17'), jvmGroupKey(config({ jars: [{ path: 'x', digest: 'c'.repeat(64), size: 1, name: 'x' }, ...config().jars] }), 'C:\\jdk-17'), 'JAR order does not matter')
+  const base = jvmGroupKey(config(), identity())
+  assert.equal(jvmGroupKey(config({ jvmOptions: [] }), identity()), base)
+  assert.equal(jvmGroupKey(config({ properties: { x: '1' } }), identity()), base, 'connection properties are per connection')
+  assert.notEqual(jvmGroupKey(config({ familyId: 'custom-tidb' }), identity()), base, 'database type differs')
+  assert.notEqual(jvmGroupKey(config({ presetId: 'mysql' }), identity()), base, 'knowledge preset differs')
+  assert.notEqual(jvmGroupKey(config({ driverClass: 'org.postgresql.Legacy' }), identity()), base, 'driver class differs')
+  assert.notEqual(jvmGroupKey(config({ jars: [{ ...config().jars[0]!, digest: 'b'.repeat(64) }] }), identity()), base, 'JAR bytes differ')
+  assert.notEqual(jvmGroupKey(config(), identity({ javaHome: 'D:\\jdk-21' })), base, 'Java home differs')
+  assert.notEqual(jvmGroupKey(config(), identity({ javaVersion: '21.0.1' })), base, 'resolved Java version differs')
+  assert.notEqual(jvmGroupKey(config(), identity({ maxHeapMb: 1024 })), base, 'effective heap differs')
+  assert.notEqual(jvmGroupKey(config(), identity({ bridgeDigest: 'e'.repeat(64) })), base, 'bridge protocol binary differs')
+  assert.notEqual(jvmGroupKey(config({ jvmOptions: ['-Duser.timezone=UTC'] }), identity()), base, 'JVM options differ')
+  const extra = { path: 'x', digest: 'c'.repeat(64), size: 1, name: 'x' }
+  assert.notEqual(
+    jvmGroupKey(config({ jars: [...config().jars, extra] }), identity()),
+    jvmGroupKey(config({ jars: [extra, ...config().jars] }), identity()),
+    'classpath order is part of the identity',
+  )
 })
 
 test('one JVM per driver group: same key shares, a differing key starts another, the last driver out closes it', async () => {
@@ -73,7 +90,7 @@ test('one JVM per driver group: same key shares, a differing key starts another,
   const manager = newManager({ detect: async () => JAVA_OK, spawnFor: fakeSpawn({ onSpawn: () => { spawned += 1 } }), rssFor: () => 64 })
   const first = await manager.acquire(config(), SETTINGS)
   assert.equal(first.hello.driverClass, 'org.postgresql.Driver')
-  assert.equal(first.hello.bridgeVersion, '1')
+  assert.equal(first.hello.bridgeVersion, '2')
   assert.ok(first.hello.pid > 0)
   assert.equal(spawned, 1)
   assert.equal(manager.size, 1)
@@ -196,4 +213,28 @@ test('javaChanged closes every JVM so the next connect starts under the new runt
   assert.equal(manager.size, 1)
   await manager.closeAll()
   assert.equal(group.client.dead, true)
+})
+
+test('the JDBC provider slot detaches from an old registry before binding the next one', () => {
+  const slot = createJdbcProviderSlot()
+  const attached: string[] = []
+  const detached: string[] = []
+  const registry = (name: string) => ({
+    attach() {
+      attached.push(name)
+      return () => { detached.push(name) }
+    },
+  })
+  const provider = { families: [], compatModes: [], inspectJars: async () => { throw new Error('unused') }, javaRuntime: async () => ({ source: 'none' as const, ok: false }), testLoad: async () => ({ ok: true as const, url: '' }), createContribution: () => { throw new Error('unused') }, jvms: () => [], javaChanged: async () => undefined }
+  const detachProvider = slot.attach(provider)
+  const first = registry('first')
+  slot.bind(first)
+  slot.bind(first)
+  slot.bind(registry('second'))
+  assert.deepEqual(attached, ['first', 'second'])
+  assert.deepEqual(detached, ['first'], 'rebinding detaches the previous registry exactly once')
+  detachProvider()
+  detachProvider()
+  assert.deepEqual(detached, ['first', 'second'])
+  assert.equal(slot.current(), undefined)
 })

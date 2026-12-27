@@ -7,7 +7,7 @@
 | 项 | 值 |
 |---|---|
 | 驱动 / 产品 | id `postgres`，版本 `1.0.0`；label `{ zh: 'PostgreSQL', en: 'PostgreSQL' }`，`icon: productBadgeIcon('PG', '#336791')`；命名空间一层 `schema` |
-| 连接字段 | `host` · `port` · `user` · `database` · `schema`（默认命名空间，`role: 'database'`，默认 `public`）· `ssl`（`disabled` / `prefer` / `require` / `verify-full`，默认 `prefer`）· `sslCa` / `sslCert` / `sslKey`（`kind: 'path'`，非敏感，所有 TLS 模式都显示）；秘密槽 `password`（可选） |
+| 连接字段 | `host` · `port` · `user` · `database` · `schema`（默认命名空间，`role: 'database'`，默认 `public`）· `ssl`（`disabled` / `prefer` / `require` / `verify-full`，默认 `verify-full`）· `sslCa` / `sslCert` / `sslKey`（`kind: 'path'`，非敏感，仅 TLS 未禁用时显示）；秘密槽 `password`（可选） |
 
 | 能力 | limits | 实现方式 |
 |---|---|---|
@@ -24,7 +24,7 @@
 
 ## 连接与 TLS（`runtime.ts`）
 
-- `validateConnection`：产品 id、host 非空、port 1–65535、user / database 非空、`schema`（若给出）是字符串、`ssl` 在四档内、三个 PEM 字段是字符串；文件已给出但读不到 → `{ code: 'not-found' }`。
+- `validateConnection`：产品 id、host 非空、port 1–65535、user / database 非空、`schema`（若给出）是字符串、`ssl` 在四档内、三个 PEM 字段是字符串；文件已给出但读不到 → `{ code: 'not-found' }`。未传 `ssl` 时默认 `verify-full`；`disabled` 只在明确可信的本机测试中使用。
 - `connect`：`new pg.Client({ host, port, user, database, password?, ssl, application_name: 'dsh-data-center', connectionTimeoutMillis })` → `SELECT pg_backend_pid()` → `SET statement_timeout`（`timeouts.statementMs`，服务器拒绝则静默放弃）→ `SET standard_conforming_strings = on` → `SET DateStyle = 'ISO, MDY'` → `SET IntervalStyle = 'postgres'` → 只读连接 `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` → `SET search_path TO "<schema>"`。命名空间取 `request.namespace[0]`，缺省回退到连接选项 `schema`（Host 的 `defaultNamespace` 也从 `options.schema` 读取）。任一步失败销毁 socket 后抛出分类过的错误。
 - TLS 四档按 libpq 语义（`sslOption`）：`disabled → false`；`prefer → { rejectUnauthorized: false }`，握手失败（服务器不支持 SSL、握手被重置、TLS 码）**回退明文重连一次**（`isTlsFailure`；认证失败、拒绝连接不回退）；`require → { rejectUnauthorized: false }`（强制加密，不校验证书）；`verify-full → { rejectUnauthorized: true }`，`sslCa` 给出则用它校验证书链，否则系统信任库，主机名由 Node 校验。`sslCert` / `sslKey` 在任何非 `disabled` 模式下都会随连接发送（客户端证书）。PEM 文件在 `connect` 时读取为文本（`readTlsFile`），读不到 → `unsupported` / `DC_TLS_FILE`。`prefer` 回退后最后的传输（明文）会被记住：后续 killer / 元数据辅助连接沿用同一传输，不会再次对纯明文服务器尝试 TLS。
 

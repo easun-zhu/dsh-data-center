@@ -95,13 +95,25 @@ export const jdbcValueCodec: ValueCodec = {
   },
 }
 
-/** A facet-query value (plain JSON from the bridge) as the JS value the native packs' facet factories expect. */
+/**
+ * A typed bridge value normalized at the native-pack boundary. Safe integers stay numbers,
+ * unsafe int64 values become exact decimal strings, decimals stay decimal strings, and the other
+ * tags lose only their wire envelope.
+ */
 export function plainValueOf(value: PlainValue): string | number | boolean | null {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return value
   if (typeof value === 'number') return value
-  if ('$int64' in value) return Number(value.$int64)
+  if ('$int64' in value) {
+    const integer = BigInt(value.$int64)
+    return integer >= BigInt(Number.MIN_SAFE_INTEGER) && integer <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(integer) : value.$int64
+  }
   if ('$float' in value) return value.$float === 'NaN' ? Number.NaN : value.$float === 'Infinity' ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY
-  return value.$bytes
+  if ('$decimal' in value) return value.$decimal
+  if ('$bytes' in value) return value.$bytes
+  if ('$text' in value) return value.$text
+  if ('$temporal' in value) return value.value
+  if ('$json' in value) return value.$json
+  return value.display
 }
 
 export function logicalTypeMatches(logicalType: LogicalType, nativeType: string): boolean {

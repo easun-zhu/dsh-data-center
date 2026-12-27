@@ -89,6 +89,37 @@ export class DriverCatalog implements DriverRegistrar {
     return this.#register(contribution, validateExternalSource(source))
   }
 
+  /**
+   * Atomically switches an externally registered pack to a fully validated replacement. The old
+   * entry stays registered until every evictor has succeeded; on failure it is restored instead
+   * of leaving a gap between unregister and register.
+   */
+  async replaceExternal(contribution: DriverContribution, source: DriverPackSource): Promise<() => Promise<void>> {
+    const validated = validateExternalSource(source)
+    const next = this.#prepareEntry(contribution, validated)
+    const old = this.#entries.get(next.manifest.id)
+    if (old === undefined) return this.#registerPrepared(next)
+    if (old.source?.kind !== 'jdbc') {
+      throw new DomainError('database/already-exists', `Driver "${next.manifest.id}" is a built-in pack and cannot be replaced.`, { driverId: next.manifest.id })
+    }
+    if (old.state === 'draining') {
+      throw new DomainError('database/driver-unavailable', `Driver "${next.manifest.id}" is already being replaced.`, { driverId: next.manifest.id })
+    }
+    old.state = 'draining'
+    const failures: unknown[] = []
+    for (const evict of [...this.#evictors]) {
+      try { await evict(next.manifest.id) } catch (error) { failures.push(error) }
+    }
+    if (failures.length > 0) {
+      old.state = 'available'
+      throw failures[0]
+    }
+    await Promise.allSettled([...old.runtimes.values()])
+    old.runtimes.clear()
+    this.#entries.set(next.manifest.id, next)
+    return () => this.unregister(next.manifest.id)
+  }
+
   /** Where a pack was loaded from; undefined for the Host's own packs and for unknown ids. */
   sourceOf(driverId: string): DriverPackSource | undefined { return this.#entries.get(driverId)?.source }
   /** Whether the id is registered or still draining; preflight callers must not import a duplicate's code. */
@@ -120,20 +151,27 @@ export class DriverCatalog implements DriverRegistrar {
   }
 
   async #register(contribution: DriverContribution, source: DriverPackSource | undefined): Promise<() => Promise<void>> {
+    return this.#registerPrepared(this.#prepareEntry(contribution, source))
+  }
+
+  #prepareEntry(contribution: DriverContribution, source: DriverPackSource | undefined): CatalogEntry {
     if (this.#closed) throw new DomainError('database/shutdown', 'The DriverCatalog is shutting down.')
     const manifest = contribution?.manifest
     if (manifest?.apiVersion !== 3) {
       throw new DomainError('database/driver-api-incompatible', `Driver "${manifest?.id ?? '<unknown>'}" uses unsupported API version ${String(manifest?.apiVersion)}; this core accepts apiVersion 3.`, { driverId: manifest?.id, apiVersion: manifest?.apiVersion })
     }
     if (typeof contribution.load !== 'function') throw new DomainError('database/driver-manifest-invalid', 'DriverContribution.load must be a function.')
-    if (this.#entries.has(manifest.id)) throw new DomainError('database/already-exists', `Driver "${manifest.id}" is already registered.`, { driverId: manifest.id })
     const issues = this.registrationIssues(manifest)
     if (issues.length > 0) {
       throw new DomainError('database/driver-manifest-invalid', `Driver "${manifest.id}" has an invalid manifest: ${issues.map((issue) => `${issue.path}: ${issue.message}`).join('; ')}`, { driverId: manifest.id, issues })
     }
-    const entry: CatalogEntry = { contribution, manifest, source, runtimes: new Map(), state: 'available' }
-    this.#entries.set(manifest.id, entry)
-    return () => this.unregister(manifest.id)
+    return { contribution, manifest, source, runtimes: new Map(), state: 'available' }
+  }
+
+  #registerPrepared(entry: CatalogEntry): () => Promise<void> {
+    if (this.#entries.has(entry.manifest.id)) throw new DomainError('database/already-exists', `Driver "${entry.manifest.id}" is already registered.`, { driverId: entry.manifest.id })
+    this.#entries.set(entry.manifest.id, entry)
+    return () => this.unregister(entry.manifest.id)
   }
 
   list(): DriverCatalogView {
@@ -198,11 +236,14 @@ export class DriverCatalog implements DriverRegistrar {
     for (const evict of [...this.#evictors]) {
       try { await evict(driverId) } catch (error) { failures.push(error) }
     }
+    if (failures.length > 0) {
+      entry.state = 'available'
+      throw failures[0]
+    }
     // Wait for loads already in flight to settle before releasing the manifest/runtime closures.
     await Promise.allSettled([...entry.runtimes.values()])
     entry.runtimes.clear()
     this.#entries.delete(driverId)
-    if (failures.length > 0) throw failures[0]
   }
 
   async shutdown(): Promise<void> {

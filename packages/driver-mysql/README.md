@@ -27,8 +27,8 @@
 | `port` | 否 | `3306` | 1–65535 的整数 |
 | `user` | 是 | | |
 | `database` | 否 | | 可留空；留空时 SQL 标签要先在工具栏选库（`namespaces[0].required: true`，否则服务器报 `ER_NO_DB_ERROR`） |
-| `tls` | 否 | `prefer` | `disabled` 明文；`prefer` 请求 TLS 不校验证书，**握手失败回退明文一次**；`require` 只加密不校验；`verify-ca` 校验证书链不校验主机名；`verify-full` 校验证书链与主机名 |
-| `sslCa` / `sslCert` / `sslKey` | 否 | | PEM 文件路径（`kind: path`）。`sslCa` 作 `verify-*` 的信任锚（不填用系统根证书），`sslCert` + `sslKey` 是客户端证书。始终可见：`visibleWhen` 只能比较单值，而这些材料对除 `disabled` 外的每种模式都生效 |
+| `tls` | 否 | `verify-full` | 默认校验证书链与主机名；`verify-ca` 校验链但不校验主机名；`require` 只加密，`prefer` 可回退明文；`disabled` 明文发送凭据，仅用于明确可信的本机测试 |
+| `sslCa` / `sslCert` / `sslKey` | 否 | | PEM 文件路径（`kind: path`）。`sslCa` 作 `verify-*` 的信任锚（不填用系统根证书），`sslCert` + `sslKey` 是客户端证书；TLS 未禁用时显示 |
 | `password` | 秘密槽，可选 | | 来自 `secrets.password` |
 
 - **mysql2 选项**（`config.ts` `connectionOptionsFor`）：`multipleStatements: false`、`namedPlaceholders: false`、`jsonStrings: true`（JSON 原文与 SQL NULL 可区分）、`supportBigNumbers + bigNumberStrings`（BIGINT 以字符串回来）、`dateStrings`（不做时区换算）、`rowsAsArray`，`flags: ['FOUND_ROWS', '-LOCAL_FILES']`——`CLIENT_FOUND_ROWS` 让 `affectedRows` 报「匹配行」而非「改动行」（命中乐观 WHERE 但写入相同值的 UPDATE 不会被误判为冲突）；`-LOCAL_FILES` 从 mysql2 默认能力里去掉 `CLIENT_LOCAL_FILES`，服务器永远无法要求本客户端上传本地文件（`LOAD DATA LOCAL INFILE` 在能力协商层就被禁掉）。`ssl` 由 `sslForTls` 给出：`verify-ca` → `{ rejectUnauthorized: true, verifyIdentity: false }`，`verify-full` → `{ rejectUnauthorized: true, verifyIdentity: true }`（mysql2 只在 `verifyIdentity` 时核对主机名），`require / prefer` → `{ rejectUnauthorized: false }`；PEM 材料经 `tlsMaterialFor` 读入 `ca / cert / key`，文件读不到报 `protocol DC_TLS_FILE`（配置错误，不是断连）。
