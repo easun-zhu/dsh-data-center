@@ -60,7 +60,7 @@ const jdbcFamilyViewObject = z.object({
   driverClasses: z.array(z.string().min(1)), propertyAllowlist: z.array(z.string().min(1)), propertyDefaults: z.record(z.string(), z.string()),
 })
 export const jdbcFamilyViewSchema = jdbcFamilyViewObject as unknown as z.ZodType<T.JdbcFamilyView>
-export const jdbcCompatModeViewSchema = jdbcFamilyViewObject.omit({ builtIn: true, badge: true, driverClasses: true }).extend({
+export const jdbcCompatModeViewSchema = jdbcFamilyViewObject.omit({ builtIn: true, badge: true, driverClasses: true, presetId: true }).extend({
   hint: localizedTextSchema,
 }) as unknown as z.ZodType<T.JdbcCompatModeView>
 export const jdbcDriverStatusSchema = z.enum(['ready', 'needs-confirm', 'java-missing', 'disabled', 'unavailable'])

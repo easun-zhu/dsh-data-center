@@ -10,6 +10,7 @@ import { commonJavaHomes, detectJava, javaExecutableOf, javaOnPath, parseJavaVen
 import { createJdbcProvider } from '../packages/driver-jdbc/src/provider.ts'
 import { JDBC_COMPAT_MODES, JDBC_FAMILIES, jdbcPreset } from '../packages/driver-jdbc/src/presets.ts'
 import { jdbcPackDigest as coreJdbcPackDigest } from '../packages/data-center/src/host/application/jdbc-drivers.ts'
+import { jdbcSettingsViewSchema } from '../packages/data-center/src/shared/schemas/jdbc.ts'
 import { writeDriverJar, writeZip } from './helpers/zip-writer.ts'
 
 /**
@@ -170,6 +171,14 @@ test('the provider exposes the presets and wires inspection, detection and contr
   assert.equal(provider.compatModes[0]?.urlTemplate, '')
   assert.equal((provider.compatModes[2]?.label as { zh: string }).zh, 'PostgreSQL 兼容')
   assert.equal((provider.compatModes[2]?.hint as { en: string }).en.includes('Kingbase'), true)
+  const view = {
+    providerInstalled: true, families: provider.families, compatModes: provider.compatModes, drivers: [],
+    java: { source: 'none', ok: false, problem: 'not-found' },
+    javaSettings: { mode: 'auto', maxHeapMb: 512, idleMinutes: 5 }, jvms: [],
+  }
+  const checked = jdbcSettingsViewSchema.safeParse(view)
+  assert.equal(checked.success, true, checked.success ? '' : JSON.stringify(checked.error.issues))
+  assert.deepEqual(checked.data?.compatModes, provider.compatModes, 'compatibility modes have no family-only presetId')
   assert.equal(JDBC_FAMILIES[0]?.propertyDefaults.useCursorFetch, 'true')
   assert.equal(JDBC_COMPAT_MODES[3]?.defaultPort, 1521)
   assert.deepEqual(await provider.javaRuntime({ mode: 'auto', maxHeapMb: 512, idleMinutes: 5 }), { source: 'none', ok: false, problem: 'not-found' })
