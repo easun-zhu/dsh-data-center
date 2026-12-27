@@ -1,0 +1,5 @@
+# JDBC DriverPack for dsh-data-center. Registers no product of its own: it hands its JdbcProvider to the
+# core's dataCenterJdbc slot, and every JDBC driver the user configures in the 驱动 dialog becomes a pack.
+- insert:
+    - id: dc-driver-jdbc
+      name: '@dsh-data-center/driver-jdbc'
