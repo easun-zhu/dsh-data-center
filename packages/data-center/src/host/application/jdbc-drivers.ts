@@ -1,0 +1,325 @@
+/**
+ * JdbcRegistry: the Host side of the 驱动 dialog's JDBC groups (design: docs/JDBC驱动接入设计
+ * §2–§4). It owns the persisted configurations (`controlState.drivers`), the one-time inspection
+ * tickets and the registration of every saved driver as an external pack with
+ * `source.kind === 'jdbc'`. Everything that needs Java — reading JAR entries, finding a runtime,
+ * starting JVMs — belongs to the `driver-jdbc` bundle, which attaches itself as the `JdbcProvider`
+ * through the `dataCenterJdbc` slot; core only orchestrates (rule R2: the core Host imports no
+ * DriverPack). Without that bundle the view still renders, with `providerInstalled: false`.
+ */
+import type { DriverContribution } from '@dsh-data-center/driver-sdk/runtime'
+import { createHash } from 'node:crypto'
+import type {
+  InspectJdbcDriverRequest, JdbcDriverCandidateView, JdbcDriverConfig, JdbcDriverInput, JdbcDriverView, JavaRuntimeView, JavaSettings, TestJavaRuntimeRequest,
+  JdbcFamilyView, JdbcCompatModeView, JdbcJarCandidate, JdbcJarRef, JdbcSettingsView, JvmProcessView, OwnerRef, SaveJdbcDriverRequest,
+  SetJavaSettingsRequest,
+} from '../../shared/types.ts'
+import { DomainError, errorMessage, notFound } from '../errors.ts'
+import { sameOwner } from '../ownership.ts'
+import type { DriverCatalog } from '../catalog.ts'
+import type { JdbcRepository } from '../storage/repositories.ts'
+import type { RuntimeEnvironment, RuntimeLogger } from '../runtime/environment.ts'
+
+/** What `driver-jdbc` reads from a set of JAR paths without loading a class. */
+export interface JdbcJarInspection {
+  readonly jars: readonly JdbcJarRef[]
+  /** SHA-256 over the sorted JAR digests. */
+  readonly digest: string
+  readonly candidate: JdbcJarCandidate
+}
+
+/** The face the `driver-jdbc` bundle exposes to the registry; every method may throw a `DomainError`. */
+export interface JdbcProvider {
+  readonly families: readonly JdbcFamilyView[]
+  readonly compatModes: readonly JdbcCompatModeView[]
+  /** Reads the JAR entries (ServiceLoader files, manifest) and digests the bytes; never starts a JVM. */
+  inspectJars(jars: readonly string[], presetId: string): Promise<JdbcJarInspection>
+  /** Detects (or validates) the Java runtime the given settings resolve to. */
+  javaRuntime(settings: JavaSettings): Promise<JavaRuntimeView>
+  /** Loads the driver in a throwaway JVM after the owner's trust decision; nothing is registered. */
+  testLoad(config: JdbcDriverConfig): Promise<{ readonly ok: true; readonly url: string }>
+  /** Builds the contribution for a saved configuration; the session loads lazily on first connect. */
+  createContribution(config: JdbcDriverConfig): DriverContribution
+  /** The JVM processes the provider keeps for the saved drivers, one per driver group. */
+  jvms(): readonly JvmProcessView[]
+  /** Called after the Java settings changed: running JVMs are closed so the next connect starts afresh. */
+  javaChanged(settings: JavaSettings): Promise<void>
+}
+
+export const JDBC_TICKET_TTL_MS = 60_000
+export const MAX_JDBC_TICKETS = 64
+
+interface JdbcTicket {
+  readonly jars: readonly JdbcJarRef[]
+  readonly digest: string
+  readonly driverClass: string
+  readonly expiresAt: number
+  readonly owner: OwnerRef
+}
+
+/** SHA-256 over the sorted JAR digests: the identity of the bytes a JDBC pack runs. */
+export function jdbcPackDigest(jars: readonly { readonly digest: string }[]): string {
+  return createHash('sha256').update(jars.map((jar) => jar.digest).sort().join('\n')).digest('hex')
+}
+
+export class JdbcRegistry {
+  readonly #repo: JdbcRepository
+  readonly #catalog: DriverCatalog
+  readonly #environment: RuntimeEnvironment
+  readonly #logger: RuntimeLogger
+  #provider: JdbcProvider | undefined
+  readonly #tickets = new Map<string, JdbcTicket>()
+  /** Configurations whose JARs changed since they were trusted; they stay unregistered until re-inspected and saved. */
+  readonly #stale = new Set<string>()
+  #queue: Promise<void> = Promise.resolve()
+
+  constructor(repo: JdbcRepository, catalog: DriverCatalog, environment: RuntimeEnvironment, logger: RuntimeLogger = {}) {
+    this.#repo = repo
+    this.#catalog = catalog
+    this.#environment = environment
+    this.#logger = logger
+  }
+
+  /** The `dataCenterJdbc` slot hands the bundle's provider over; the returned function detaches it. */
+  attach(provider: JdbcProvider): () => void {
+    this.#provider = provider
+    this.#logger.info?.('db.jdbc.provider.attached')
+    return () => { if (this.#provider === provider) this.#provider = undefined }
+  }
+
+  get providerInstalled(): boolean { return this.#provider !== undefined }
+
+  async #serialize<T>(work: () => Promise<T>): Promise<T> {
+    const prior = this.#queue
+    let release!: () => void
+    const current = new Promise<void>((resolve) => { release = resolve })
+    this.#queue = prior.then(() => current)
+    await prior
+    try { return await work() } finally { release() }
+  }
+
+  #randomHex(size: number): string { return Buffer.from(this.#environment.random.bytes(size)).toString('hex') }
+
+  #pruneTickets(now: number): void {
+    for (const [ticket, value] of this.#tickets) if (value.expiresAt <= now) this.#tickets.delete(ticket)
+    while (this.#tickets.size >= MAX_JDBC_TICKETS) {
+      const oldest = this.#tickets.keys().next().value as string | undefined
+      if (oldest === undefined) break
+      this.#tickets.delete(oldest)
+    }
+  }
+
+  #requireProvider(): JdbcProvider {
+    if (this.#provider === undefined) {
+      throw new DomainError('database/unsupported', 'The JDBC driver bundle (@dsh-data-center/driver-jdbc) is not installed; JDBC drivers cannot be configured without it.')
+    }
+    return this.#provider
+  }
+
+  async #javaView(settings: JavaSettings): Promise<JavaRuntimeView> {
+    if (this.#provider === undefined) return { source: 'none', ok: false, problem: 'not-found' }
+    return this.#provider.javaRuntime(settings).catch(() => ({ source: 'none', ok: false, problem: 'not-found' as const }))
+  }
+
+  /** What the dialog's 「测试」 button shows: the runtime the given settings resolve to, without saving them. */
+  javaRuntime(req: TestJavaRuntimeRequest): Promise<JavaRuntimeView> { return this.#javaView(req.settings) }
+
+  /** The whole view the dialog renders; families and the Java runtime come from the provider when it is installed. */
+  async settings(): Promise<JdbcSettingsView> {
+    const state = this.#repo.current()
+    const provider = this.#provider
+    const java = await this.#javaView(state.java)
+    return {
+      providerInstalled: provider !== undefined,
+      families: provider?.families ?? [],
+      compatModes: provider?.compatModes ?? [],
+      drivers: state.jdbc.map((config) => this.#viewOf(config, java)),
+      java,
+      javaSettings: state.java,
+      jvms: provider?.jvms() ?? [],
+    }
+  }
+
+  #viewOf(config: JdbcDriverConfig, java: JavaRuntimeView): JdbcDriverView {
+    let status: JdbcDriverView['status']
+    if (!config.enabled) status = 'disabled'
+    else if (this.#stale.has(config.id)) status = 'needs-confirm'
+    else if (this.#catalog.hasRegisteredDriver(config.id)) status = java.ok ? 'ready' : 'java-missing'
+    else status = 'unavailable'
+    return { ...config, status }
+  }
+
+  /**
+   * Read-only preflight: the provider reads the JAR entries and digests the bytes; the returned
+   * ticket is one-time, expires after 60 seconds and is bound to the JAR digests and the driver class.
+   */
+  inspect(req: InspectJdbcDriverRequest, requester: OwnerRef): Promise<JdbcDriverCandidateView> {
+    return this.#serialize(() => this.#inspect(req, requester))
+  }
+
+  async #inspect(req: InspectJdbcDriverRequest, requester: OwnerRef): Promise<JdbcDriverCandidateView> {
+    const provider = this.#requireProvider()
+    const now = this.#environment.clock.now()
+    this.#pruneTickets(now)
+    const jars = [...new Set((req.jars ?? []).map((path) => path.trim()).filter((path) => path !== ''))]
+    if (jars.length === 0) throw new DomainError('database/bad-request', 'Name at least one JAR to inspect.')
+    const inspection = await provider.inspectJars(jars, req.presetId)
+    const ticket = `jdbc_${this.#randomHex(24)}`
+    const candidate = inspection.candidate
+    this.#tickets.set(ticket, {
+      jars: inspection.jars, digest: inspection.digest, driverClass: candidate.driverClass, expiresAt: now + JDBC_TICKET_TTL_MS, owner: requester,
+    })
+    return {
+      ticket, jars: inspection.jars, digest: inspection.digest,
+      driverClass: candidate.driverClass, driverVersion: candidate.driverVersion, driverTitle: candidate.title,
+      classes: candidate.classes, expiresAt: now + JDBC_TICKET_TTL_MS,
+    }
+  }
+
+  /** Takes the ticket a load or save presents: it must be unconsumed, unexpired, the same owner's and name the same JARs. */
+  #takeTicket(ticketId: string, requester: OwnerRef, input: JdbcDriverInput, consume: boolean): JdbcTicket {
+    const ticket = typeof ticketId === 'string' ? this.#tickets.get(ticketId) : undefined
+    if (ticket === undefined) {
+      throw new DomainError('database/approval-required', 'This JDBC load has no unconsumed inspection ticket. Inspect the JARs again.', { ticket: ticketId })
+    }
+    if (consume) this.#tickets.delete(ticketId)
+    if (ticket.expiresAt <= this.#environment.clock.now()) {
+      throw new DomainError('database/approval-stale', 'The JAR inspection expired; inspect the JARs again.', { expiresAt: ticket.expiresAt })
+    }
+    if (!sameOwner(ticket.owner, requester)) {
+      throw new DomainError('database/permission-denied', 'This JAR inspection ticket belongs to another owner.', { ticket: ticketId })
+    }
+    const presented = (input.jars ?? []).map((jar) => jar.digest).sort().join('\n')
+    if (presented !== ticket.jars.map((jar) => jar.digest).sort().join('\n')) {
+      throw new DomainError('database/approval-stale', 'The JARs do not match the inspection ticket; inspect them again.', { ticket: ticketId })
+    }
+    if (input.driverClass !== ticket.driverClass) {
+      throw new DomainError('database/approval-stale', 'The driver class does not match the inspection ticket.', { ticket: ticketId })
+    }
+    return ticket
+  }
+
+  /** Loads the driver in a throwaway JVM after the owner's trust decision; the ticket stays valid for the save. */
+  testLoad(req: SaveJdbcDriverRequest, requester: OwnerRef): Promise<{ readonly ok: true; readonly url: string }> {
+    return this.#serialize(async () => {
+      const provider = this.#requireProvider()
+      const ticket = this.#takeTicket(req.ticket, requester, req.input, false)
+      const config = configOf(req.input, ticket.jars, ticket.digest, this.#environment.clock.now())
+      return provider.testLoad(config)
+    })
+  }
+
+  /**
+   * Saves a driver after the owner's trust decision. The one-time ticket is consumed before any
+   * await; the configuration is persisted, and the provider's contribution is registered as an
+   * external pack (a re-save evicts the old pack first, so references to the `driverId` survive).
+   */
+  save(req: SaveJdbcDriverRequest, requester: OwnerRef): Promise<JdbcSettingsView> {
+    return this.#serialize(() => this.#save(req, requester))
+  }
+
+  async #save(req: SaveJdbcDriverRequest, requester: OwnerRef): Promise<JdbcSettingsView> {
+    const provider = this.#requireProvider()
+    // Consume before the first await: a ticket can never be replayed, even by a failed save.
+    const ticket = this.#takeTicket(req.ticket, requester, req.input, true)
+    const now = this.#environment.clock.now()
+    const config = configOf(req.input, ticket.jars, ticket.digest, now)
+    const contribution = provider.createContribution(config)
+    this.#catalog.assertManifestValid(contribution.manifest)
+    if (contribution.manifest.id !== config.id) {
+      throw new DomainError('database/driver-manifest-invalid', `The JDBC provider built driver "${contribution.manifest.id}" for configuration "${config.id}".`, { driverId: config.id })
+    }
+    if (this.#catalog.hasRegisteredDriver(config.id)) await this.#catalog.unregister(config.id)
+    const state = this.#repo.current()
+    const others = state.jdbc.filter((candidate) => candidate.id !== config.id)
+    await this.#repo.update((drivers) => ({ ...drivers, jdbc: [...drivers.jdbc.filter((candidate) => candidate.id !== config.id), config] }))
+    try {
+      await this.#catalog.registerExternal(contribution, { kind: 'jdbc', jars: ticket.jars, digest: ticket.digest, driverClass: config.driverClass })
+    } catch (error) {
+      await this.#repo.update((drivers) => ({ ...drivers, jdbc: others })).catch(() => undefined)
+      throw error
+    }
+    this.#stale.delete(config.id)
+    this.#logger.info?.(`db.jdbc.saved driver=${config.id} digest=${ticket.digest} jars=${ticket.jars.length}`)
+    return this.settings()
+  }
+
+  /** Unregisters the pack (its sessions are evicted first) and forgets the configuration. */
+  unload(driverId: string): Promise<JdbcSettingsView> {
+    return this.#serialize(() => this.#unload(driverId))
+  }
+
+  async #unload(driverId: string): Promise<JdbcSettingsView> {
+    const state = this.#repo.current()
+    if (!state.jdbc.some((config) => config.id === driverId)) throw notFound('JDBC driver', driverId)
+    if (this.#catalog.hasRegisteredDriver(driverId)) await this.#catalog.unregister(driverId)
+    this.#stale.delete(driverId)
+    await this.#repo.update((drivers) => ({ ...drivers, jdbc: drivers.jdbc.filter((config) => config.id !== driverId) }))
+    this.#logger.info?.(`db.jdbc.unloaded driver=${driverId}`)
+    return this.settings()
+  }
+
+  /** The global Java settings: persisted, and running JVMs are told so they restart under the new runtime. */
+  setJavaSettings(req: SetJavaSettingsRequest): Promise<JdbcSettingsView> {
+    return this.#serialize(async () => {
+      const settings = req.settings
+      await this.#repo.update((drivers) => ({ ...drivers, java: settings }))
+      await this.#provider?.javaChanged(settings).catch((error) => { this.#logger.warn?.(`db.jdbc.java-changed-failed: ${errorMessage(error)}`) })
+      return this.settings()
+    })
+  }
+
+  /**
+   * Re-registers every saved driver after a restart. JARs are read again (never loaded): a changed
+   * or missing JAR keeps its driver unregistered with `needs-confirm`; nothing starts a JVM here.
+   */
+  async replay(): Promise<void> {
+    const provider = this.#provider
+    const state = this.#repo.current()
+    if (state.jdbc.length === 0) return
+    if (provider === undefined) {
+      this.#logger.warn?.(`db.jdbc.replay.skipped drivers=${state.jdbc.length}: the JDBC driver bundle is not installed`)
+      return
+    }
+    for (const config of state.jdbc) {
+      if (!config.enabled || this.#catalog.hasRegisteredDriver(config.id)) continue
+      try {
+        const inspection = await provider.inspectJars(config.jars.map((jar) => jar.path), config.presetId)
+        if (inspection.digest !== jdbcPackDigest(config.jars) || inspection.candidate.driverClass !== config.driverClass) {
+          this.#stale.add(config.id)
+          this.#logger.warn?.(`db.jdbc.replay.stale driver=${config.id}`)
+          continue
+        }
+        const contribution = provider.createContribution(config)
+        this.#catalog.assertManifestValid(contribution.manifest)
+        await this.#catalog.registerExternal(contribution, { kind: 'jdbc', jars: inspection.jars, digest: inspection.digest, driverClass: config.driverClass })
+        this.#logger.info?.(`db.jdbc.replayed driver=${config.id}`)
+      } catch (error) {
+        this.#stale.add(config.id)
+        this.#logger.warn?.(`db.jdbc.replay.failed driver=${config.id}: ${errorMessage(error)}`)
+      }
+    }
+  }
+
+  async close(): Promise<void> {
+    this.#tickets.clear()
+  }
+}
+
+function configOf(input: JdbcDriverInput, jars: readonly JdbcJarRef[], digest: string, now: number): JdbcDriverConfig {
+  const id = input.id ?? `jdbc-${input.familyId}-${slug(input.driverVersion)}`
+  const builtInFamily = input.familyLabel === undefined
+  return {
+    id, familyId: input.familyId, ...(builtInFamily ? {} : { familyLabel: input.familyLabel }), presetId: input.presetId,
+    driverClass: input.driverClass, driverVersion: input.driverVersion, driverTitle: input.driverTitle,
+    jars: jars.map((jar) => ({ path: jar.path, digest: jar.digest, size: jar.size, name: jar.name })),
+    urlTemplate: input.urlTemplate, ...(input.defaultPort === undefined ? {} : { defaultPort: input.defaultPort }),
+    properties: { ...(input.properties ?? {}) }, ...(input.javaHome === undefined ? {} : { javaHome: input.javaHome }),
+    jvmOptions: [...(input.jvmOptions ?? [])], enabled: true, createdAt: now,
+  }
+}
+
+function slug(value: string): string {
+  const slug = value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+  return slug === '' ? 'driver' : slug
+}

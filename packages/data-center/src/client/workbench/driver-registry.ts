@@ -15,8 +15,11 @@ import type { LocalizedText } from '@dsh-data-center/driver-sdk/wire'
 import { announceDriverCatalog } from '../driver-catalog-events.ts'
 
 export type DriverRegistryApi = Pick<DatabaseApi, 'listDrivers' | 'inspectExternalDriver' | 'loadExternalDriver' | 'unloadExternalDriver'>
+/** The JDBC RPCs the 驱动 dialog's JDBC groups use; an API object without them (an older Host) gets the in-memory preview. */
+export type JdbcSettingsApi = Partial<Pick<DatabaseApi,
+  'jdbcSettings' | 'inspectJdbcDriver' | 'testJdbcDriver' | 'testJavaRuntime' | 'saveJdbcDriver' | 'unloadJdbcDriver' | 'setJavaSettings'>>
 /** What the dialog host hands over: the full API client in production; a diagnostics-only object in tests that predate the registry. */
-export type SettingsApi = Partial<DriverRegistryApi>
+export type SettingsApi = Partial<DriverRegistryApi> & JdbcSettingsApi
 
 export interface DriverRegistry {
   readonly packs: readonly DriverPackView[]

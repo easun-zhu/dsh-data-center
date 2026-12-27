@@ -1,154 +1,43 @@
 /**
- * View model and PREVIEW data source behind the JDBC groups of the 驱动 dialog (design:
- * docs/JDBC驱动接入设计-2026-12-26.md §2–§4). The Host side — `JdbcRegistry`, the RPC routes,
- * `controlState.drivers` persistence and the JVM manager — does not exist yet, so
- * `useJdbcSettings()` runs an in-memory preview store seeded from `jdbc-preview-fixture.ts`:
- * the actions below update that store for the life of the page and nothing reaches the Host
- * (the dialog says so on screen). When the Host ships, the view types stay and the store is
- * replaced by the RPC controller, the way `driver-registry.ts` wraps the catalog RPCs; the
- * fixture goes away with it.
+ * Headless controller behind the JDBC groups of the 驱动 dialog (design: docs/JDBC驱动接入设计
+ * §2–§4). With the JDBC RPCs on the API object it is the ordinary remote controller: it reads
+ * `jdbcSettings()` after every change and routes identify / test load / save / unload / Java
+ * settings through the Host (architecture rule R16: this is the controller, the views never call
+ * the API). Without those RPCs — the E2E harness, or an older Host — it falls back to an in-memory
+ * preview store seeded from `jdbc-preview-fixture.ts`, so the page stays browsable; nothing is
+ * saved there and the group says so on screen.
  */
-import { useCallback, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 import type { LocalizedText } from '@dsh-data-center/driver-sdk/wire'
+import { toUiError, type UiError } from '../../api.ts'
 import { currentUiLocale } from '../../i18n.ts'
+import type { JdbcSettingsApi } from '../driver-registry.ts'
+import type {
+  JdbcDriverCandidateView, JdbcDriverInput, JdbcDriverView, JdbcJarCandidate, JdbcJarRef, JdbcLoadTestView, JdbcSettingsView,
+  JavaRuntimeView, JavaSettings,
+} from '../../../shared/types.ts'
 import { PREVIEW_JDBC_VIEW } from './jdbc-preview-fixture.ts'
 
-/** One database type the dialog lists: a built-in product (native driver plus optional JDBC) or a user-defined custom one (JDBC only). */
-export interface JdbcFamilyView {
-  readonly id: string
-  readonly label: LocalizedText
-  readonly builtIn: boolean
-  /** The preset whose catalog / planner / session knowledge JDBC connections reuse (the compatibility mode). */
-  readonly presetId: string
-  readonly badge?: { readonly code: string; readonly color: string }
-  readonly urlTemplate: string
-  readonly defaultPort?: number
-  readonly driverClasses: readonly string[]
-  readonly propertyAllowlist: readonly string[]
-  readonly propertyDefaults: Readonly<Record<string, string>>
-  /** Preview only: what `inspect` reports for a well-formed JAR path. */
-  readonly sample?: JdbcJarCandidate
-}
-
-/** A compatibility mode for custom databases: how deep the JDBC connection goes (design §2.2). */
-export interface JdbcCompatModeView {
-  readonly id: string
-  readonly label: LocalizedText
-  readonly hint: LocalizedText
-  readonly urlTemplate: string
-  readonly defaultPort?: number
-  readonly propertyAllowlist: readonly string[]
-  readonly propertyDefaults: Readonly<Record<string, string>>
-  readonly sample?: JdbcJarCandidate
-}
-
-export type JdbcDriverStatus = 'ready' | 'needs-confirm' | 'java-missing' | 'disabled'
-
-/** One configured JDBC driver = one `driverId` in the catalog; its connections reference it. */
-export interface JdbcDriverView {
-  readonly id: string
-  readonly familyId: string
-  /** The compatibility mode this driver connects with (a built-in family's own preset, or the one the custom database chose). */
-  readonly presetId: string
-  readonly driverClass: string
-  readonly driverVersion: string
-  /** The JAR's Implementation-Title (the connector's short name); shown before the version. */
-  readonly driverTitle: string
-  readonly jars: readonly { readonly path: string; readonly size: number }[]
-  readonly urlTemplate: string
-  readonly defaultPort?: number
-  readonly properties: Readonly<Record<string, string>>
-  /** Overrides the global Java runtime for this driver; such a driver gets its own JVM. */
-  readonly javaHome?: string
-  readonly jvmOptions: readonly string[]
-  readonly enabled: boolean
-  readonly status: JdbcDriverStatus
-}
-
-export interface JavaRuntimeView {
-  readonly source: 'setting' | 'driver-override' | 'JAVA_HOME' | 'PATH' | 'common-dir' | 'none'
-  readonly javaHome?: string
-  readonly version?: string
-  readonly vendor?: string
-  readonly ok: boolean
-  readonly problem?: 'not-found' | 'too-old' | 'no-java-binary'
-}
-
-/** The global 「Java 运行时」 settings; per-driver overrides live on the driver. */
-export interface JavaSettings {
-  readonly mode: 'auto' | 'manual'
-  readonly javaHome?: string
-  readonly maxHeapMb: number
-  readonly idleMinutes: number
-}
-
-/** One JVM process = one driver group (design §4.4): the drivers sharing it, its state and footprint. */
-export interface JvmProcessView {
-  readonly key: string
-  readonly driverIds: readonly string[]
-  readonly state: 'running' | 'starting' | 'idle'
-  readonly pid?: number
-  readonly rssMb?: number
-}
-
-export interface JdbcSettingsView {
-  readonly families: readonly JdbcFamilyView[]
-  readonly compatModes: readonly JdbcCompatModeView[]
-  readonly drivers: readonly JdbcDriverView[]
-  readonly java: JavaRuntimeView
-  readonly javaSettings: JavaSettings
-  readonly jvms: readonly JvmProcessView[]
-}
-
-/** What the read-only JAR inspection reports: the ServiceLoader entries and the implementation version. */
-export interface JdbcJarCandidate {
-  readonly driverClass: string
-  readonly driverVersion: string
-  readonly title: string
-  readonly classes: readonly string[]
-}
-export interface JdbcInspectResult {
-  readonly ok: boolean
-  readonly candidate?: JdbcJarCandidate
-  readonly problem?: 'empty' | 'not-jar' | 'not-found' | 'ambiguous'
-}
-export interface JdbcLoadTestResult {
-  readonly ok: boolean
-  readonly url?: string
-  readonly problem?: string
-}
-
-/** What the add / edit / new-custom forms submit. */
-export interface JdbcDriverInput {
-  readonly id?: string
-  readonly familyId: string
-  /** Set by the new-custom-database form: creates the family together with its first driver. */
-  readonly familyLabel?: LocalizedText
-  readonly presetId: string
-  readonly driverClass: string
-  readonly driverVersion: string
-  readonly driverTitle: string
-  readonly jars: readonly string[]
-  readonly urlTemplate: string
-  readonly defaultPort?: number
-  readonly properties: Readonly<Record<string, string>>
-  readonly javaHome?: string
-  readonly jvmOptions: readonly string[]
-}
+type RemoteApi = Required<JdbcSettingsApi>
 
 export interface JdbcSettings {
   readonly view: JdbcSettingsView
-  /** The action in flight: `inspect` · `test-load` · `save` · `remove` · `test-java`. */
+  /** The action in flight: `load` · `inspect` · `test-load` · `save` · `remove` · `test-java`. */
   readonly busy: string | undefined
-  /** Reads the JARs read-only (zip entries and ServiceLoader files); never loads driver classes. */
-  inspect(jarPaths: readonly string[], sample: JdbcJarCandidate | undefined): Promise<JdbcInspectResult>
-  /** Loads the driver in a throwaway JVM after the trust confirmation; nothing is saved. */
-  testLoad(input: JdbcDriverInput): Promise<JdbcLoadTestResult>
-  save(input: JdbcDriverInput): Promise<JdbcDriverView>
+  readonly error: UiError | undefined
+  /** True while the in-memory preview stands in for the Host; the group shows its notice then. */
+  readonly preview: boolean
+  reload(): Promise<void>
+  /** Reads the JARs read-only (ServiceLoader entries, manifest); the ticket authorises a later test load and save. */
+  inspect(jarPaths: readonly string[], presetId: string, sample: JdbcJarCandidate | undefined): Promise<JdbcDriverCandidateView>
+  /** Loads the inspected JARs in a throwaway JVM; nothing is registered. */
+  testLoad(input: JdbcDriverInput, ticket: string): Promise<JdbcLoadTestView>
+  /** Saves the driver (consuming the ticket) and refreshes the view. */
+  save(input: JdbcDriverInput, ticket: string): Promise<JdbcDriverView>
   remove(driverId: string): Promise<void>
   saveJava(settings: JavaSettings): Promise<void>
-  /** Runs the detection for the given directory, or the automatic detection when omitted. */
-  testJava(javaHome: string | undefined): Promise<JavaRuntimeView>
+  /** Detects the runtime the given settings resolve to without saving them. */
+  testJava(settings: JavaSettings): Promise<JavaRuntimeView>
 }
 
 /** A manifest-style text in the active UI language (Chinese, then English, then any). */
@@ -188,21 +77,63 @@ export function formatJdbcProperties(properties: Readonly<Record<string, string>
   return Object.entries(properties).map(([key, value]) => `${key}=${value}`).join('\n')
 }
 
-// ---- The in-memory preview store (replaced by the RPC controller when the Host ships) ----------
-
-interface PreviewState {
-  readonly view: JdbcSettingsView
-  readonly busy: string | undefined
+function remoteApi(api: JdbcSettingsApi | undefined): RemoteApi | undefined {
+  if (api === undefined) return undefined
+  const names = ['jdbcSettings', 'inspectJdbcDriver', 'testJdbcDriver', 'testJavaRuntime', 'saveJdbcDriver', 'unloadJdbcDriver', 'setJavaSettings'] as const
+  return names.every((name) => typeof api[name] === 'function') ? api as RemoteApi : undefined
 }
+
+export function useJdbcSettings(api: JdbcSettingsApi | undefined): JdbcSettings {
+  const remote = remoteApi(api)
+  const preview = usePreviewJdbcSettings()
+  const [view, setView] = useState<JdbcSettingsView>()
+  const [busy, setBusy] = useState<string>()
+  const [error, setError] = useState<UiError>()
+  const reload = useCallback(async (): Promise<void> => {
+    if (remote === undefined) return
+    setBusy('load')
+    try { setView(await remote.jdbcSettings()) } catch (cause) { setError(toUiError(cause)) } finally { setBusy(undefined) }
+  }, [remote])
+  useEffect(() => {
+    if (remote === undefined) return
+    setView(undefined); setError(undefined)
+    void reload()
+  }, [remote, reload])
+  const useRemote = useCallback(<T,>(name: string, work: (api: RemoteApi) => Promise<T>, refresh = true): Promise<T> => {
+    if (remote === undefined) return Promise.reject(new Error('JDBC settings are not connected to the Host.'))
+    setBusy(name); setError(undefined)
+    return work(remote).then(async (result) => { if (refresh) setView(await remote.jdbcSettings()); setBusy(undefined); return result })
+      .catch((cause) => { setError(toUiError(cause)); setBusy(undefined); throw cause })
+  }, [remote])
+  if (remote === undefined) return preview
+  return {
+    view: view ?? { ...PREVIEW_JDBC_VIEW, providerInstalled: false, families: [], compatModes: [], drivers: [], jvms: [] },
+    busy, error, preview: false, reload,
+    inspect: (jarPaths, presetId, _sample) => useRemote('inspect', (api) => api.inspectJdbcDriver({ jars: [...jarPaths], presetId }), false),
+    testLoad: (input, ticket) => useRemote('test-load', (api) => api.testJdbcDriver({ input, ticket }), false),
+    save: async (input, ticket) => {
+      await useRemote('save', async (api) => { await api.saveJdbcDriver({ input, ticket }) })
+      const saved = view?.drivers.find((driver) => driver.jars.some((jar) => input.jars.some((presented) => presented.digest === jar.digest)))
+      return saved ?? { ...(input as JdbcDriverView), status: 'ready' }
+    },
+    remove: async (driverId) => { await useRemote('remove', async (api) => { await api.unloadJdbcDriver({ driverId }) }) },
+    saveJava: async (settings) => { await useRemote('save', async (api) => { await api.setJavaSettings({ settings }) }) },
+    testJava: (settings) => useRemote('test-java', (api) => api.testJavaRuntime({ settings }), false),
+  }
+}
+
+// ---- The in-memory preview store (no Host on the other end: the E2E harness, or an older Host) ----
+
+interface PreviewState { readonly view: JdbcSettingsView; readonly busy: string | undefined }
 const DETECTED_JAVA: JavaRuntimeView = PREVIEW_JDBC_VIEW.java
-let preview: PreviewState = { view: PREVIEW_JDBC_VIEW, busy: undefined }
+let previewState: PreviewState = { view: PREVIEW_JDBC_VIEW, busy: undefined }
 const listeners = new Set<() => void>()
 const emit = (): void => { for (const listener of [...listeners]) listener() }
 const subscribe = (listener: () => void): (() => void) => { listeners.add(listener); return () => { listeners.delete(listener) } }
-const getSnapshot = (): PreviewState => preview
+const getSnapshot = (): PreviewState => previewState
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
-const setBusy = (busy: string | undefined): void => { preview = { ...preview, busy }; emit() }
-const patchView = (patch: Partial<JdbcSettingsView>): void => { preview = { ...preview, view: { ...preview.view, ...patch } }; emit() }
+const setBusy = (busy: string | undefined): void => { previewState = { ...previewState, busy }; emit() }
+const patchView = (patch: Partial<JdbcSettingsView>): void => { previewState = { ...previewState, view: { ...previewState.view, ...patch } }; emit() }
 const slug = (value: string): string => value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
 const manualJava = (javaHome: string): JavaRuntimeView => {
   const directory = javaHome.trim()
@@ -210,20 +141,34 @@ const manualJava = (javaHome: string): JavaRuntimeView => {
     ? { source: 'none', ok: false, problem: 'not-found' }
     : { source: 'setting', javaHome: directory, vendor: 'Temurin', version: '17.0.13', ok: true }
 }
+/** A stand-in digest: the preview never runs the bytes, but the shape must be the Host's. */
+const previewDigest = (path: string): string => {
+  let hash = 0x811c9dc5
+  for (let index = 0; index < path.length; index++) hash = Math.imul(hash ^ path.charCodeAt(index), 0x01000193) >>> 0
+  return hash.toString(16).padStart(8, '0').repeat(8)
+}
+const previewJars = (paths: readonly string[]): JdbcJarRef[] => paths.map((path) => {
+  const name = path.split(/[\\/]/).pop() ?? path
+  return { path, digest: previewDigest(path), size: 0, name }
+})
 
-export function useJdbcSettings(): JdbcSettings {
+function usePreviewJdbcSettings(): JdbcSettings {
   const { view, busy } = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
-  const inspect = useCallback(async (jarPaths: readonly string[], sample: JdbcJarCandidate | undefined): Promise<JdbcInspectResult> => {
+  const inspect = useCallback(async (jarPaths: readonly string[], _presetId: string, sample: JdbcJarCandidate | undefined) => {
     setBusy('inspect')
     await pause(350)
     setBusy(undefined)
     const jars = jarPaths.map((path) => path.trim()).filter((path) => path !== '')
-    if (jars.length === 0) return { ok: false, problem: 'empty' }
-    if (jars.some((path) => !/\.jar$/i.test(path))) return { ok: false, problem: 'not-jar' }
-    if (sample === undefined) return { ok: false, problem: 'not-found' }
-    return { ok: true, candidate: sample }
+    if (jars.length === 0) throw new Error('inspect:empty')
+    if (jars.some((path) => !/\.jar$/i.test(path))) throw new Error('inspect:not-jar')
+    if (sample === undefined) throw new Error('inspect:not-found')
+    const refs = previewJars(jars)
+    return {
+      ticket: `preview-${slug(refs.map((jar) => jar.digest).join(''))}`, jars: refs, digest: previewDigest(refs.map((jar) => jar.digest).join('')),
+      driverClass: sample.driverClass, driverVersion: sample.driverVersion, driverTitle: sample.title, classes: sample.classes, expiresAt: Number.MAX_SAFE_INTEGER,
+    }
   }, [])
-  const testLoad = useCallback(async (input: JdbcDriverInput): Promise<JdbcLoadTestResult> => {
+  const testLoad = useCallback(async (input: JdbcDriverInput): Promise<JdbcLoadTestView> => {
     setBusy('test-load')
     await pause(700)
     setBusy(undefined)
@@ -232,11 +177,13 @@ export function useJdbcSettings(): JdbcSettings {
   const save = useCallback(async (input: JdbcDriverInput): Promise<JdbcDriverView> => {
     const id = input.id ?? `jdbc-${input.familyId}-${slug(input.driverVersion) || 'x'}`
     const driver: JdbcDriverView = {
-      id, familyId: input.familyId, presetId: input.presetId, driverClass: input.driverClass, driverVersion: input.driverVersion, driverTitle: input.driverTitle,
-      jars: input.jars.map((path) => ({ path, size: 0 })), urlTemplate: input.urlTemplate, defaultPort: input.defaultPort,
-      properties: input.properties, javaHome: input.javaHome, jvmOptions: input.jvmOptions, enabled: true, status: 'ready',
+      id, familyId: input.familyId, ...(input.familyLabel === undefined ? {} : { familyLabel: input.familyLabel }), presetId: input.presetId,
+      driverClass: input.driverClass, driverVersion: input.driverVersion, driverTitle: input.driverTitle,
+      jars: input.jars, urlTemplate: input.urlTemplate, ...(input.defaultPort === undefined ? {} : { defaultPort: input.defaultPort }),
+      properties: input.properties, ...(input.javaHome === undefined ? {} : { javaHome: input.javaHome }), jvmOptions: input.jvmOptions,
+      enabled: true, createdAt: 0, status: 'ready',
     }
-    const current = preview.view
+    const current = previewState.view
     const families = input.familyLabel === undefined || current.families.some((family) => family.id === input.familyId)
       ? current.families
       : [...current.families, {
@@ -247,25 +194,25 @@ export function useJdbcSettings(): JdbcSettings {
     return driver
   }, [])
   const remove = useCallback(async (driverId: string): Promise<void> => {
-    const current = preview.view
+    const current = previewState.view
     const drivers = current.drivers.filter((candidate) => candidate.id !== driverId)
     patchView({
       drivers,
       jvms: current.jvms.filter((jvm) => !jvm.driverIds.includes(driverId)),
-      // A custom database exists through its drivers; a built-in family stays listed when empty.
       families: current.families.filter((family) => family.builtIn || drivers.some((driver) => driver.familyId === family.id)),
     })
   }, [])
   const saveJava = useCallback(async (settings: JavaSettings): Promise<void> => {
     patchView({ javaSettings: settings, java: settings.mode === 'auto' ? DETECTED_JAVA : manualJava(settings.javaHome ?? '') })
   }, [])
-  const testJava = useCallback(async (javaHome: string | undefined): Promise<JavaRuntimeView> => {
+  const testJava = useCallback(async (settings: JavaSettings): Promise<JavaRuntimeView> => {
     setBusy('test-java')
     await pause(600)
     setBusy(undefined)
-    const java = javaHome === undefined ? DETECTED_JAVA : manualJava(javaHome)
+    const java = settings.mode === 'auto' ? DETECTED_JAVA : manualJava(settings.javaHome ?? '')
     patchView({ java })
     return java
   }, [])
-  return { view, busy, inspect, testLoad, save, remove, saveJava, testJava }
+  const reload = useCallback(async (): Promise<void> => undefined, [])
+  return { view, busy, error: undefined, preview: true, reload, inspect, testLoad, save, remove, saveJava, testJava }
 }

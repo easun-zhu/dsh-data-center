@@ -5,7 +5,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Config } from '../config.ts'
-import type { OwnerRef } from '../../shared/types.ts'
+import type { DriverPackSource, OwnerRef } from '../../shared/types.ts'
 import pkg from '../../../package.json' with { type: 'json' }
 import { DriverCatalog } from '../catalog.ts'
 import { RuntimeKernel } from '../kernel.ts'
@@ -23,6 +23,13 @@ export type RemoteRoutes = RemoteHandlers & {
 
 function actor(caller: OwnerRef | undefined): OwnerRef {
   return caller ?? { kind: 'user', id: 'local' }
+}
+
+/** The facts an audit entry records about a driver pack's origin without widening the typed RPC result. */
+function sourceAuditDetail(source: DriverPackSource): Record<string, string> {
+  return source.kind === 'node-pack'
+    ? { path: source.path, contentDigest: source.digest }
+    : { path: source.jars[0]?.path ?? '', contentDigest: source.digest, driverClass: source.driverClass, jars: String(source.jars.length) }
 }
 
 export async function openRemoteRoutes(ctx: Context, config: Config): Promise<RemoteRoutes> {
@@ -81,13 +88,27 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
       const before = new Set(connectionService.catalogView().packs.map((pack) => pack.id))
       const view = await connectionService.loadExternalDriver(req, caller)
       const added = view.packs.find((pack) => !before.has(pack.id) && pack.source !== undefined)?.source
-      return added === undefined ? view : withAuditDetail(view, { path: added.path, contentDigest: added.digest })
+      return added === undefined ? view : withAuditDetail(view, sourceAuditDetail(added))
     },
     async unloadExternalDriver(_caller, req) {
       const source = connectionService.catalogView().packs.find((pack) => pack.id === req.driverId)?.source
       const view = await connectionService.unloadExternalDriver(req.driverId)
-      return source === undefined ? view : withAuditDetail(view, { path: source.path, contentDigest: source.digest })
+      return source === undefined ? view : withAuditDetail(view, sourceAuditDetail(source))
     },
+    jdbcSettings() { return kernel.jdbc.settings() },
+    inspectJdbcDriver(caller, req) { return kernel.jdbc.inspect(req, caller) },
+    testJdbcDriver(caller, req) { return kernel.jdbc.testLoad(req, caller) },
+    testJavaRuntime(_caller, req) { return kernel.jdbc.javaRuntime(req) },
+    async saveJdbcDriver(caller, req) {
+      const view = await kernel.jdbc.save(req, caller)
+      const saved = view.drivers.find((driver) => driver.jars.some((jar) => req.input.jars.some((presented) => presented.digest === jar.digest)))
+      return saved === undefined ? view : withAuditDetail(view, { path: saved.jars[0]?.path ?? '', contentDigest: saved.jars.map((jar) => jar.digest).sort().join(':'), driverId: saved.id })
+    },
+    unloadJdbcDriver(caller, req) {
+      const before = kernel.jdbcRepo.current().jdbc.find((driver) => driver.id === req.driverId)
+      return kernel.jdbc.unload(req.driverId).then((view) => withAuditDetail(view, { driverId: req.driverId, contentDigest: before?.jars.map((jar) => jar.digest).sort().join(':') ?? '' }))
+    },
+    setJavaSettings(_caller, req) { return kernel.jdbc.setJavaSettings(req) },
     async listConnections() { return connectionService.list() },
     async listConnectionSessions() { return connectionSessions.list() },
     connectConnection(_caller, connectionId, expectedRevision) { return connectionSessions.connect(connectionId, expectedRevision) },

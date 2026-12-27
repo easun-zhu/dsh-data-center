@@ -38,6 +38,28 @@ function isProductRuntime(value: unknown): value is ProductRuntime {
     && typeof runtime.valueCodec?.encode === 'function'
 }
 
+const DIGEST = /^[0-9a-f]{64}$/
+
+/** A source is what the registries hand over after the owner trusted the bytes; a malformed one is a bug, refused here. */
+export function validateExternalSource(source: DriverPackSource): DriverPackSource {
+  if (source === null || typeof source !== 'object') throw badSource()
+  if (source.kind === 'node-pack') {
+    if (typeof source.path !== 'string' || source.path === '' || typeof source.digest !== 'string' || !DIGEST.test(source.digest)) throw badSource()
+    return { kind: 'node-pack', path: source.path, digest: source.digest }
+  }
+  if (source.kind === 'jdbc') {
+    if (!Array.isArray(source.jars) || source.jars.length === 0 || typeof source.digest !== 'string' || !DIGEST.test(source.digest)
+      || typeof source.driverClass !== 'string' || source.driverClass === ''
+      || source.jars.some((jar) => jar === null || typeof jar !== 'object' || typeof jar.path !== 'string' || typeof jar.digest !== 'string' || !DIGEST.test(jar.digest))) throw badSource()
+    return { kind: 'jdbc', jars: source.jars.map((jar) => ({ path: jar.path, digest: jar.digest, size: jar.size, name: jar.name })), digest: source.digest, driverClass: source.driverClass }
+  }
+  throw badSource()
+}
+
+function badSource(): DomainError {
+  return new DomainError('database/bad-request', 'An external driver pack needs a source of kind "node-pack" (directory path and SHA-256 digest) or "jdbc" (JAR references, digest and driver class).')
+}
+
 export class DriverCatalog implements DriverRegistrar {
   readonly #entries = new Map<string, CatalogEntry>()
   readonly #evictors = new Set<(driverId: string) => Promise<void>>()
@@ -56,18 +78,15 @@ export class DriverCatalog implements DriverRegistrar {
   }
 
   /**
-   * Registers a pack the Host imported from a `node-pack` directory. Validation is exactly that of
-   * `register`; additionally the `source` is recorded so `list()` and the diagnostics view can show
-   * where a driver came from. The pack's module-level code has already run when its contribution
-   * arrives here — whether to trust it is the owner's decision (made by the Client before the
-   * import), never something this registry can check.
+   * Registers a pack the Host imported from a `node-pack` directory or built from trusted JDBC
+   * JARs. Validation is exactly that of `register`; additionally the `source` is recorded so
+   * `list()` and the diagnostics view can show where a driver came from. The pack's module-level
+   * code (node-pack) or driver classes (JDBC) have already run when its contribution arrives here
+   * — whether to trust it is the owner's decision (made by the Client before the load), never
+   * something this registry can check.
    */
   async registerExternal(contribution: DriverContribution, source: DriverPackSource): Promise<() => Promise<void>> {
-    if (source === null || typeof source !== 'object' || source.kind !== 'node-pack' || typeof source.path !== 'string' || source.path === ''
-      || typeof source.digest !== 'string' || !/^[0-9a-f]{64}$/.test(source.digest)) {
-      throw new DomainError('database/bad-request', 'An external driver pack needs a source of kind "node-pack" with its directory path and SHA-256 digest.', { source })
-    }
-    return this.#register(contribution, { kind: 'node-pack', path: source.path, digest: source.digest })
+    return this.#register(contribution, validateExternalSource(source))
   }
 
   /** Where a pack was loaded from; undefined for the Host's own packs and for unknown ids. */

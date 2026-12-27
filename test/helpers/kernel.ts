@@ -21,9 +21,10 @@ export interface TestKernel {
   close(): Promise<void>
 }
 
-export async function createTestKernel(options: { behavior?: FakeBehavior; productId?: string; config?: Partial<RuntimeConfig> } = {}): Promise<TestKernel> {
+export async function createTestKernel(options: { behavior?: FakeBehavior; productId?: string; config?: Partial<RuntimeConfig>; storage?: MemoryStorageDomain } = {}): Promise<TestKernel> {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-dc-test-'))
-  const storage = new MemoryStorageDomain()
+  // A storage handed in from a closed kernel models a host restart (the in-memory domain survives close/open).
+  const storage = options.storage ?? new MemoryStorageDomain()
   const credentials = new MemoryCredentialStore()
   const catalog = new DriverCatalog(createFeatureRegistry())
   const driver = createFakeDriver(options.productId ?? 'fake', options.behavior ?? {})

@@ -114,14 +114,32 @@ export interface ConnectionTestResult {
 export interface DriverProductView {
   readonly manifest: DriverManifest['products'][number]
 }
-/** Where a DriverPack came from; absent for the packs the Host itself mounts. */
-export interface DriverPackSource {
+/** Where a `node-pack` came from: the directory the user imported and the digest of its snapshot. */
+export interface NodePackSource {
   readonly kind: 'node-pack'
   /** Absolute directory the pack was imported from. */
   readonly path: string
   /** SHA-256 of the immutable content snapshot registered for this pack. */
   readonly digest: string
 }
+/** One trusted JAR of a JDBC pack: the path the user chose plus the digest of the bytes that were inspected. */
+export interface JdbcJarRef {
+  readonly path: string
+  readonly digest: string
+  readonly size: number
+  /** File name of the JAR (`ojdbc11-23.5.0.jar`); what the settings table shows when the path is too long. */
+  readonly name: string
+}
+/** Where a JDBC pack came from: the trusted snapshot of each JAR and the driver class it loads. */
+export interface JdbcPackSource {
+  readonly kind: 'jdbc'
+  readonly jars: readonly JdbcJarRef[]
+  /** SHA-256 over the sorted JAR digests: identifies the exact bytes the pack runs. */
+  readonly digest: string
+  readonly driverClass: string
+}
+/** Where a DriverPack came from; absent for the packs the Host itself mounts. */
+export type DriverPackSource = NodePackSource | JdbcPackSource
 export interface DriverPackView {
   readonly id: string
   readonly version: string
@@ -149,6 +167,151 @@ export interface ExternalDriverCandidateView {
 export interface LoadExternalDriverRequest { readonly path: string; readonly ticket: string }
 /** Unregisters a pack that was loaded through `loadExternalDriver`; its open sessions are evicted first. */
 export interface UnloadExternalDriverRequest { readonly driverId: string }
+
+/* -------------------------------- JDBC drivers -------------------------------- */
+
+/** What the Host found when it looked for a Java runtime (design: docs/JDBC驱动接入设计 §4.1). */
+export interface JavaRuntimeView {
+  readonly source: 'setting' | 'driver-override' | 'JAVA_HOME' | 'PATH' | 'common-dir' | 'none'
+  readonly javaHome?: string
+  readonly version?: string
+  readonly vendor?: string
+  readonly ok: boolean
+  readonly problem?: 'not-found' | 'too-old' | 'no-java-binary'
+}
+/** The global 「Java 运行时」 settings; a single driver may override the directory through `javaHome`. */
+export interface JavaSettings {
+  readonly mode: 'auto' | 'manual'
+  readonly javaHome?: string
+  readonly maxHeapMb: number
+  readonly idleMinutes: number
+}
+/** One configured JDBC driver = one `driverId` in the catalog; connections reference it like any pack. */
+export interface JdbcDriverConfig {
+  /** Stable id; also the `driverId` (`jdbc-postgresql-42-7-4`). */
+  readonly id: string
+  /** Database type: a built-in family id (`postgresql`) or a custom one (`custom-dm8`). */
+  readonly familyId: string
+  /** Display name of a custom database; built-in families take theirs from the preset. */
+  readonly familyLabel?: DriverManifest['label']
+  /** The preset whose catalog / planner / session knowledge the connections reuse (the compatibility mode). */
+  readonly presetId: string
+  readonly driverClass: string
+  readonly driverVersion: string
+  /** The JAR's Implementation-Title (`pgjdbc`, `Connector/J`); shown before the version. */
+  readonly driverTitle: string
+  readonly jars: readonly JdbcJarRef[]
+  readonly urlTemplate: string
+  readonly defaultPort?: number
+  /** Connection properties, each inside the preset's allowlist. */
+  readonly properties: Readonly<Record<string, string>>
+  /** Overrides the global Java runtime for this driver; such a driver gets its own JVM. */
+  readonly javaHome?: string
+  readonly jvmOptions: readonly string[]
+  readonly enabled: boolean
+  readonly createdAt: number
+}
+/** The persisted JDBC settings: `controlState.drivers`. */
+export interface JdbcDriversState {
+  readonly schemaVersion: 1
+  readonly java: JavaSettings
+  readonly jdbc: readonly JdbcDriverConfig[]
+}
+/** One database type the 驱动 dialog lists: a built-in product (native driver plus optional JDBC) or a custom one. */
+export interface JdbcFamilyView {
+  readonly id: string
+  readonly label: DriverManifest['label']
+  readonly builtIn: boolean
+  readonly presetId: string
+  readonly badge?: { readonly code: string; readonly color: string }
+  readonly urlTemplate: string
+  readonly defaultPort?: number
+  readonly driverClasses: readonly string[]
+  readonly propertyAllowlist: readonly string[]
+  readonly propertyDefaults: Readonly<Record<string, string>>
+}
+/** A compatibility mode for custom databases: how deep the JDBC connection goes (design §2.2). */
+export interface JdbcCompatModeView {
+  readonly id: string
+  readonly label: DriverManifest['label']
+  readonly hint: DriverManifest['label']
+  readonly urlTemplate: string
+  readonly defaultPort?: number
+  readonly propertyAllowlist: readonly string[]
+  readonly propertyDefaults: Readonly<Record<string, string>>
+}
+/** What a read-only JAR inspection reports: the ServiceLoader entries and the implementation version. */
+export interface JdbcJarCandidate {
+  readonly driverClass: string
+  readonly driverVersion: string
+  readonly title: string
+  readonly classes: readonly string[]
+}
+/**
+ * `ready` once the pack is registered; `needs-confirm` when a JAR changed since it was trusted (not
+ * registered until re-inspected); `java-missing` / `unavailable` when nothing can start it yet.
+ */
+export type JdbcDriverStatus = 'ready' | 'needs-confirm' | 'java-missing' | 'disabled' | 'unavailable'
+export interface JdbcDriverView extends JdbcDriverConfig {
+  readonly status: JdbcDriverStatus
+}
+/** One JVM process = one driver group (design §4.4): the drivers sharing it, its state and footprint. */
+export interface JvmProcessView {
+  readonly key: string
+  readonly driverIds: readonly string[]
+  readonly state: 'running' | 'starting' | 'idle'
+  readonly pid?: number
+  readonly rssMb?: number
+}
+export interface JdbcSettingsView {
+  /** False when the `driver-jdbc` bundle is not installed: families are then empty and nothing can be saved. */
+  readonly providerInstalled: boolean
+  readonly families: readonly JdbcFamilyView[]
+  readonly compatModes: readonly JdbcCompatModeView[]
+  readonly drivers: readonly JdbcDriverView[]
+  readonly java: JavaRuntimeView
+  readonly javaSettings: JavaSettings
+  readonly jvms: readonly JvmProcessView[]
+}
+/** Read-only preflight: reads the JAR entries (ServiceLoader files, manifest) without loading any class. */
+export interface InspectJdbcDriverRequest { readonly jars: readonly string[]; readonly presetId: string }
+/** Loads the inspected JARs in a throwaway JVM after the owner's trust decision; the ticket must match them. */
+export interface TestJdbcDriverRequest { readonly input: JdbcDriverInput; readonly ticket: string }
+export interface JdbcLoadTestView { readonly ok: boolean; readonly url?: string; readonly problem?: string }
+/** Detects the Java runtime the given settings resolve to, without saving them (the dialog's 「测试」 button). */
+export interface TestJavaRuntimeRequest { readonly settings: JavaSettings }
+/** One-time, short-lived approval bound to the inspected JAR digests and driver class; saving needs it. */
+export interface JdbcDriverCandidateView {
+  readonly ticket: string
+  readonly jars: readonly JdbcJarRef[]
+  readonly digest: string
+  readonly driverClass: string
+  readonly driverVersion: string
+  readonly driverTitle: string
+  readonly classes: readonly string[]
+  readonly expiresAt: number
+}
+/** What the add / edit / new-custom-database forms submit; `jars` must be the inspected references. */
+export interface JdbcDriverInput {
+  readonly id?: string
+  readonly familyId: string
+  readonly familyLabel?: DriverManifest['label']
+  readonly presetId: string
+  readonly driverClass: string
+  readonly driverVersion: string
+  readonly driverTitle: string
+  readonly jars: readonly JdbcJarRef[]
+  readonly urlTemplate: string
+  readonly defaultPort?: number
+  readonly properties: Readonly<Record<string, string>>
+  readonly javaHome?: string
+  readonly jvmOptions: readonly string[]
+}
+/** Saves (or re-saves) a driver after the owner's trust decision; the ticket must match the inspected JARs. */
+export interface SaveJdbcDriverRequest { readonly input: JdbcDriverInput; readonly ticket: string }
+/** Unregisters a JDBC driver and forgets its configuration; its open sessions are evicted first. */
+export interface UnloadJdbcDriverRequest { readonly driverId: string }
+export interface SetJavaSettingsRequest { readonly settings: JavaSettings }
 
 export interface ConnectionsExport {
   readonly format: 'dsh-data-center/connections'
@@ -835,6 +998,8 @@ export interface ControlStateRecord {
   readonly bindings: Readonly<Record<string, SessionBindingSetRecord>>
   /** Durable intent for credentials staged before their connection record commits. */
   readonly credentialIntents: readonly CredentialIntentRecord[]
+  /** JDBC driver configurations and the shared Java runtime settings; absent in records written before it existed. */
+  readonly drivers: JdbcDriversState
   readonly outbox: readonly ControlOutboxRecord[]
   readonly nextOutboxSeq: number
 }

@@ -48,6 +48,41 @@ export class DatabaseController extends DatabaseRemoteBase {
   }
 
   @Remote
+  jdbcSettings(): ReturnType<ApiFunctions['jdbcSettings']> {
+    return this.unaryRoute('jdbcSettings', []) as ReturnType<ApiFunctions['jdbcSettings']>
+  }
+
+  @Remote
+  inspectJdbcDriver(req: Parameters<ApiFunctions['inspectJdbcDriver']>[0]): ReturnType<ApiFunctions['inspectJdbcDriver']> {
+    return this.unaryRoute('inspectJdbcDriver', [req]) as ReturnType<ApiFunctions['inspectJdbcDriver']>
+  }
+
+  @Remote
+  testJdbcDriver(req: Parameters<ApiFunctions['testJdbcDriver']>[0]): ReturnType<ApiFunctions['testJdbcDriver']> {
+    return this.unaryRoute('testJdbcDriver', [req]) as ReturnType<ApiFunctions['testJdbcDriver']>
+  }
+
+  @Remote
+  testJavaRuntime(req: Parameters<ApiFunctions['testJavaRuntime']>[0]): ReturnType<ApiFunctions['testJavaRuntime']> {
+    return this.unaryRoute('testJavaRuntime', [req]) as ReturnType<ApiFunctions['testJavaRuntime']>
+  }
+
+  @Remote
+  saveJdbcDriver(req: Parameters<ApiFunctions['saveJdbcDriver']>[0]): ReturnType<ApiFunctions['saveJdbcDriver']> {
+    return this.unaryRoute('saveJdbcDriver', [req]) as ReturnType<ApiFunctions['saveJdbcDriver']>
+  }
+
+  @Remote
+  unloadJdbcDriver(req: Parameters<ApiFunctions['unloadJdbcDriver']>[0]): ReturnType<ApiFunctions['unloadJdbcDriver']> {
+    return this.unaryRoute('unloadJdbcDriver', [req]) as ReturnType<ApiFunctions['unloadJdbcDriver']>
+  }
+
+  @Remote
+  setJavaSettings(req: Parameters<ApiFunctions['setJavaSettings']>[0]): ReturnType<ApiFunctions['setJavaSettings']> {
+    return this.unaryRoute('setJavaSettings', [req]) as ReturnType<ApiFunctions['setJavaSettings']>
+  }
+
+  @Remote
   listConnections(): ReturnType<ApiFunctions['listConnections']> {
     return this.unaryRoute('listConnections', []) as ReturnType<ApiFunctions['listConnections']>
   }

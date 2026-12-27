@@ -9,6 +9,7 @@ import {
 } from '@dsh-data-center/driver-sdk/wire'
 import { ERROR_CODES } from '../error-codes.ts'
 import type * as T from '../types.ts'
+import { driverPackSourceSchema } from './jdbc.ts'
 
 /** Host-assigned event identity makes output consumption idempotent across snapshots and replays. */
 export const observedDiagnosticsSchema = z.array(diagnosticsSchema.element.extend({ eventId: z.string().min(1) }))
@@ -88,8 +89,7 @@ export const connectionTestResultSchema = z.object({
   probeMs: z.number(),
 }) as unknown as z.ZodType<T.ConnectionTestResult>
 const localizedText = localizedTextSchema
-/** Where a pack was loaded from; only packs imported through `loadExternalDriver` carry one. */
-export const driverPackSourceSchema = z.object({ kind: z.literal('node-pack'), path: z.string().min(1), digest: z.string().regex(/^[0-9a-f]{64}$/) })
+/** Where a pack was loaded from (`driverPackSourceSchema`, schemas/jdbc.ts); only packs imported through the external registries carry one. */
 export const driverCatalogViewSchema = z.object({
   apiVersion: z.literal(3),
   packs: z.array(z.object({ id: z.string(), version: z.string(), label: localizedText, products: z.array(z.object({

@@ -2,18 +2,23 @@
  * JDBC groups of the 驱动 dialog (design: docs/JDBC驱动接入设计-2026-12-26.md §2): the shared Java
  * runtime row that opens the Java-runtime dialog (directory, JVM options, running JVMs), and the
  * JDBC drivers listed by database type with the add / edit / unload flows and the "new custom
- * database" form. Every action goes through `useJdbcSettings`, an in-memory PREVIEW until the
- * Host's `JdbcRegistry` ships; the preview notice in the table group says so on screen.
+ * database" form. Every action goes through `useJdbcSettings`, the headless controller that talks
+ * to the Host's `JdbcRegistry` (or, without those RPCs, to an in-memory preview that says so).
  */
 import { useEffect, useState, type ReactNode } from 'react'
+import type { JdbcDriverCandidateView } from '../../../shared/types.ts'
 import { t } from '../../i18n.ts'
+import { ErrorCard } from '../ErrorCard.tsx'
 import { ConfirmDialog, Modal, ui } from '../ui.tsx'
 import { NumberInput, SettingsGroup } from './controls.tsx'
+import { previewSampleOf } from './jdbc-preview-fixture.ts'
 import { canPickDirectory, canPickFiles, mergePathLines, pickDirectory, pickFiles } from './path-pickers.ts'
 import {
   formatJdbcProperties, jdbcDriverName, jdbcText, parseJdbcProperties, useJdbcSettings,
-  type JdbcCompatModeView, type JdbcDriverInput, type JdbcDriverView, type JdbcFamilyView, type JdbcJarCandidate, type JdbcSettings, type JavaRuntimeView, type JavaSettings,
+  type JdbcSettings,
 } from './jdbc-settings.ts'
+import type { JdbcSettingsApi } from '../driver-registry.ts'
+import type { JdbcCompatModeView, JdbcDriverInput, JdbcDriverView, JdbcFamilyView, JavaRuntimeView, JavaSettings } from '../../../shared/types.ts'
 
 const LABEL_WIDTH = 96
 
@@ -61,7 +66,9 @@ function JavaRuntimeDialog({ jdbc, onClose }: { readonly jdbc: JdbcSettings; rea
   const summary = javaSummary(result ?? jdbc.view.java)
   const commit = (patch: Partial<JavaSettings>): void => { void jdbc.saveJava({ ...javaSettings, ...patch }) }
   const commitHome = (): void => { if (home !== (javaSettings.javaHome ?? '')) commit({ javaHome: home }) }
-  const test = async (): Promise<void> => { setResult(await jdbc.testJava(javaSettings.mode === 'manual' ? home : undefined)) }
+  const test = async (): Promise<void> => {
+    setResult(await jdbc.testJava(javaSettings.mode === 'manual' ? { ...javaSettings, mode: 'manual', javaHome: home } : { ...javaSettings, mode: 'auto' }))
+  }
   return (
     <Modal title={t('Java 运行时')} onClose={onClose} width={560} testId="java-runtime">
       <div className="dc-settings-body">
@@ -130,15 +137,17 @@ function JavaRuntimeDialog({ jdbc, onClose }: { readonly jdbc: JdbcSettings; rea
 
 function JdbcRuntimeGroup({ jdbc }: { readonly jdbc: JdbcSettings }): ReactNode {
   const [open, setOpen] = useState(false)
-  const summary = javaSummary(jdbc.view.java)
+  const [result, setResult] = useState<JavaRuntimeView>()
+  const summary = jdbc.view.providerInstalled ? javaSummary(result ?? jdbc.view.java) : { tone: 'error' as const, text: t('安装 JDBC 驱动包（@dsh-data-center/driver-jdbc）后可用') }
   const running = jdbc.view.jvms.filter((jvm) => jvm.state === 'running')
   const totalMb = running.reduce((sum, jvm) => sum + (jvm.rssMb ?? 0), 0)
+  const test = async (): Promise<void> => { setResult(await jdbc.testJava(jdbc.view.javaSettings)) }
   return (
     <SettingsGroup title={t('Java 运行时')} note={t('所有 JDBC 驱动共用的 Java；单个驱动可以在高级选项里覆盖。')} testId="java-runtime">
       <div style={{ ...ui.row, gap: 8 }} data-dc-jdbc-java="">
         <span className={summary.tone === 'ok' ? 'dc-ok' : 'dc-error'} data-dc-jdbc-java-status={summary.tone} style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={summary.text}>{summary.text}</span>
-        <button type="button" className="dc-btn" disabled={jdbc.busy !== undefined} onClick={() => void jdbc.testJava(undefined)} data-dc-jdbc-java-test="">{jdbc.busy === 'test-java' ? t('测试中…') : t('测试')}</button>
-        <button type="button" className="dc-btn" onClick={() => setOpen(true)} data-dc-jdbc-java-open="">{t('配置…')}</button>
+        <button type="button" className="dc-btn" disabled={jdbc.busy !== undefined || !jdbc.view.providerInstalled} onClick={() => void test()} data-dc-jdbc-java-test="">{jdbc.busy === 'test-java' ? t('测试中…') : t('测试')}</button>
+        <button type="button" className="dc-btn" disabled={!jdbc.view.providerInstalled} onClick={() => setOpen(true)} data-dc-jdbc-java-open="">{t('配置…')}</button>
       </div>
       {running.length > 0 && <p className="dc-muted" style={{ margin: 0 }} data-dc-jdbc-java-summary="">{t('{running} 个 JVM 运行中 · 共 {mb} MB', { running: running.length, mb: totalMb })}</p>}
       {open && <JavaRuntimeDialog jdbc={jdbc} onClose={() => setOpen(false)} />}
@@ -152,6 +161,7 @@ function statusBadge(driver: JdbcDriverView | undefined, java: JavaRuntimeView):
   if (driver === undefined) return <span className="dc-muted">—</span>
   if (!driver.enabled) return <span className="dc-muted" data-dc-jdbc-status="disabled">{t('已停用')}</span>
   if (driver.status === 'needs-confirm') return <span className="dc-warn" data-dc-jdbc-status="needs-confirm" title={t('jar 文件在信任之后发生了变化，请重新识别并确认。')}>{t('需要重新确认')}</span>
+  if (driver.status === 'unavailable') return <span className="dc-muted" data-dc-jdbc-status="unavailable" title={t('尚未注册到驱动目录；重新保存一次即可。')}>{t('未注册')}</span>
   if (!java.ok) return <span className="dc-error" data-dc-jdbc-status="java-missing">{t('缺少 Java')}</span>
   return <span className="dc-ok" data-dc-jdbc-status="ready" title={t('就绪')}>✓</span>
 }
@@ -162,20 +172,23 @@ type FormMode =
   | { readonly kind: 'new' }
 
 function JdbcDriversGroup({ jdbc }: { readonly jdbc: JdbcSettings }): ReactNode {
-  const { families, drivers, compatModes, java, jvms } = jdbc.view
+  const { families, drivers, compatModes, java, jvms, providerInstalled } = jdbc.view
   const [form, setForm] = useState<FormMode>()
   const [unloading, setUnloading] = useState<JdbcDriverView>()
   const [notice, setNotice] = useState('')
   const running = jvms.filter((jvm) => jvm.state === 'running').length
+  const canEdit = providerInstalled && jdbc.busy === undefined
   const compatLabel = (presetId: string): string => jdbcText(compatModes.find((mode) => mode.id === presetId)?.label, presetId)
   const unload = async (driver: JdbcDriverView): Promise<void> => {
+    const name = jdbcDriverName(driver)
     setUnloading(undefined)
-    await jdbc.remove(driver.id)
-    setNotice(t('已卸载 {name}；它的 JVM 已退出，引用它的连接记录保留。', { name: jdbcDriverName(driver) }))
+    await jdbc.remove(driver.id).catch(() => undefined)
+    if (jdbc.error === undefined) setNotice(t('已卸载 {name}；它的 JVM 已退出，引用它的连接记录保留。', { name }))
   }
   return (
     <SettingsGroup title={t('JDBC 驱动（按数据库）')} note={t('按数据库类型组织：内置类型可以附加 JDBC 连接方式，自定义类型只有 JDBC。每个驱动各自一个 JVM（同类型、同版本、同 Java 目录、同 JVM 选项的共用），驱动类只加载一次。')} testId="jdbc">
-      <div className="dc-warn" role="status" data-dc-jdbc-preview="">{t('预览：JDBC 接入尚未实现，这里的改动不会保存。')}</div>
+      {jdbc.preview && <div className="dc-warn" role="status" data-dc-jdbc-preview="">{t('预览：JDBC 接入尚未实现，这里的改动不会保存。')}</div>}
+      {!jdbc.preview && !providerInstalled && <div className="dc-warn" role="status" data-dc-jdbc-no-provider="">{t('未安装 JDBC 驱动包（@dsh-data-center/driver-jdbc）：无法识别 jar、保存驱动或启动 JVM。')}</div>}
       <table className="dc-table" data-dc-jdbc-table=""><thead><tr><th className="dc-th">{t('数据库')}</th><th className="dc-th">{t('原生')}</th><th className="dc-th">{t('JDBC 驱动')}</th><th className="dc-th">{t('状态')}</th><th className="dc-th" /></tr></thead><tbody>
         {families.map((family) => {
           const own = drivers.filter((driver) => driver.familyId === family.id)
@@ -204,14 +217,14 @@ function JdbcDriversGroup({ jdbc }: { readonly jdbc: JdbcSettings }): ReactNode 
               <td className="dc-td">{statusBadge(driver, java)}</td>
               <td className="dc-td" style={{ textAlign: 'right' }}>
                 {driver === undefined
-                  ? <button type="button" className="dc-btn" onClick={() => setForm({ kind: 'add', family })} data-dc-jdbc-add={family.id}>{t('添加')}</button>
+                  ? <button type="button" className="dc-btn" disabled={!canEdit} onClick={() => setForm({ kind: 'add', family })} data-dc-jdbc-add={family.id}>{t('添加')}</button>
                   : (
                     <>
-                      {index === 0 && <button type="button" className="dc-btn dc-btn-ghost" title={t('再添加一个版本')} onClick={() => setForm({ kind: 'add', family })} data-dc-jdbc-add={family.id}>+ {t('添加')}</button>}
+                      {index === 0 && <button type="button" className="dc-btn dc-btn-ghost" disabled={!canEdit} title={t('再添加一个版本')} onClick={() => setForm({ kind: 'add', family })} data-dc-jdbc-add={family.id}>+ {t('添加')}</button>}
                       {' '}
-                      <button type="button" className="dc-btn" onClick={() => setForm({ kind: 'edit', driver })} data-dc-jdbc-edit={driver.id}>{t('编辑')}</button>
+                      <button type="button" className="dc-btn" disabled={!canEdit} onClick={() => setForm({ kind: 'edit', driver })} data-dc-jdbc-edit={driver.id}>{t('编辑')}</button>
                       {' '}
-                      <button type="button" className="dc-btn dc-btn-danger" onClick={() => setUnloading(driver)} data-dc-jdbc-unload={driver.id}>{t('卸载')}</button>
+                      <button type="button" className="dc-btn dc-btn-danger" disabled={!canEdit} onClick={() => setUnloading(driver)} data-dc-jdbc-unload={driver.id}>{t('卸载')}</button>
                     </>
                   )}
               </td>
@@ -220,13 +233,14 @@ function JdbcDriversGroup({ jdbc }: { readonly jdbc: JdbcSettings }): ReactNode 
         })}
       </tbody></table>
       <div style={{ ...ui.row, gap: 10 }}>
-        <button type="button" className="dc-btn" onClick={() => setForm({ kind: 'new' })} data-dc-jdbc-new="">+ {t('新建自定义数据库')}</button>
+        <button type="button" className="dc-btn" disabled={!canEdit} onClick={() => setForm({ kind: 'new' })} data-dc-jdbc-new="">+ {t('新建自定义数据库')}</button>
         <span className="dc-muted" style={{ flex: 1, textAlign: 'right' }} data-dc-jdbc-summary="">{t('已配置 {count} 个 JDBC 驱动 · {running} 个 JVM 运行中', { count: drivers.length, running })}</span>
       </div>
       {notice !== '' && <div className="dc-ok" role="status" data-dc-jdbc-notice="">{notice}</div>}
+      <ErrorCard error={jdbc.error} testId="data-dc-jdbc-error" />
       {form !== undefined && (
         <JdbcDriverForm jdbc={jdbc} mode={form} onClose={() => setForm(undefined)}
-          onSaved={(driver) => { setForm(undefined); setNotice(t('已保存 {name}（预览：不会持久化）', { name: jdbcDriverName(driver) })) }} />
+          onSaved={(driver) => { setForm(undefined); setNotice(jdbc.preview ? t('已保存 {name}（预览：不会持久化）', { name: jdbcDriverName(driver) }) : t('已保存 {name}', { name: jdbcDriverName(driver) })) }} />
       )}
       {unloading !== undefined && (
         <ConfirmDialog title={t('卸载 JDBC 驱动 {name}？', { name: jdbcDriverName(unloading) })} confirmLabel={t('卸载')} cancelLabel={t('取消')} danger
@@ -240,17 +254,16 @@ function JdbcDriversGroup({ jdbc }: { readonly jdbc: JdbcSettings }): ReactNode 
 
 // ---- The add / edit / new-custom-database form --------------------------------------------------------
 
-/** The JAR text area and the identify row; the only place driver classes get "loaded" (preview: simulated by the parent). */
-function JarField({ jdbc, jars, onJars, identified, driverClass, onDriverClass, identifyProblem, onIdentify, sample, autofocus }: {
+/** The JAR text area and the identify row; the Host reads the JAR entries and returns the candidate plus its ticket. */
+function JarField({ jdbc, jars, onJars, identified, driverClass, onDriverClass, identifyProblem, onIdentify, autofocus }: {
   readonly jdbc: JdbcSettings
   readonly jars: string
   readonly onJars: (value: string) => void
-  readonly identified: JdbcJarCandidate | undefined
+  readonly identified: JdbcDriverCandidateView | undefined
   readonly driverClass: string
   readonly onDriverClass: (value: string) => void
   readonly identifyProblem: string
   readonly onIdentify: () => Promise<void>
-  readonly sample: JdbcJarCandidate | undefined
   readonly autofocus: boolean
 }): ReactNode {
   return (
@@ -262,10 +275,10 @@ function JarField({ jdbc, jars, onJars, identified, driverClass, onDriverClass, 
           <button type="button" className="dc-btn" data-dc-path-pick="files"
             onClick={() => void pickFiles({ accept: '.jar', multiple: true }).then((paths) => { if (paths.length > 0) onJars(mergePathLines(jars, paths)) })}>{t('选择文件…')}</button>
         )}
-        <button type="button" className="dc-btn" disabled={jdbc.busy !== undefined} onClick={() => void onIdentify()} data-dc-jdbc-identify="">{jdbc.busy === 'inspect' ? t('识别中…') : t('识别')}</button>
+        <button type="button" className="dc-btn" disabled={jdbc.busy !== undefined || jarList(jars).length === 0} onClick={() => void onIdentify()} data-dc-jdbc-identify="">{jdbc.busy === 'inspect' ? t('识别中…') : t('识别')}</button>
         {identified === undefined
           ? identifyProblem !== '' && <span className="dc-error" data-dc-jdbc-identify-problem="">{identifyProblem}</span>
-          : <span className="dc-ok" data-dc-jdbc-identified={driverClass}>{t('识别到 {title} {version} · {class}', { title: identified.title, version: identified.driverVersion, class: driverClass })}</span>}
+          : <span className="dc-ok" data-dc-jdbc-identified={driverClass}>{t('识别到 {title} {version} · {class}', { title: identified.driverTitle, version: identified.driverVersion, class: driverClass })}</span>}
       </div>
       {identified !== undefined && identified.classes.length > 1 && (
         <Field label={t('驱动类')}>
@@ -278,6 +291,18 @@ function JarField({ jdbc, jars, onJars, identified, driverClass, onDriverClass, 
   )
 }
 
+const jarList = (text: string): string[] => text.split('\n').map((path) => path.trim()).filter((path) => path !== '')
+const customFamilyId = (label: string): string => `custom-${label.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-')}`
+
+/** The inspection error the Host (or the preview) reported, as the identify row shows it. */
+function identifyProblemText(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  if (message === 'inspect:empty') return t('请先填写驱动 jar')
+  if (message === 'inspect:not-jar') return t('路径必须以 .jar 结尾')
+  if (message === 'inspect:not-found') return t('没有在 jar 里找到 java.sql.Driver 实现')
+  return message
+}
+
 function JdbcDriverForm({ jdbc, mode, onClose, onSaved }: { readonly jdbc: JdbcSettings; readonly mode: FormMode; readonly onClose: () => void; readonly onSaved: (driver: JdbcDriverView) => void }): ReactNode {
   const { families, compatModes } = jdbc.view
   const editing = mode.kind === 'edit' ? mode.driver : undefined
@@ -287,8 +312,9 @@ function JdbcDriverForm({ jdbc, mode, onClose, onSaved }: { readonly jdbc: JdbcS
   // The preset (the compatibility mode for a custom database, the family otherwise) decides the URL template, the port, the allowlist and what identify reports.
   const preset: JdbcCompatModeView | JdbcFamilyView | undefined = mode.kind === 'new' ? compatModes.find((candidate) => candidate.id === presetId) : family
   const [jars, setJars] = useState(editing?.jars.map((jar) => jar.path).join('\n') ?? '')
-  const [identified, setIdentified] = useState<JdbcJarCandidate | undefined>(editing === undefined ? undefined : { driverClass: editing.driverClass, driverVersion: editing.driverVersion, title: editing.driverTitle, classes: [editing.driverClass] })
-  const [driverClass, setDriverClass] = useState(editing?.driverClass ?? '')
+  // Saving consumes an inspection ticket, so an edit starts unidentified like an add does.
+  const [identified, setIdentified] = useState<JdbcDriverCandidateView>()
+  const [driverClass, setDriverClass] = useState('')
   const [urlTemplate, setUrlTemplate] = useState(editing?.urlTemplate ?? preset?.urlTemplate ?? '')
   const [port, setPort] = useState(String(editing?.defaultPort ?? preset?.defaultPort ?? ''))
   const [properties, setProperties] = useState(editing === undefined ? formatJdbcProperties(preset?.propertyDefaults ?? {}) : formatJdbcProperties(editing.properties))
@@ -298,13 +324,13 @@ function JdbcDriverForm({ jdbc, mode, onClose, onSaved }: { readonly jdbc: JdbcS
   const [loadResult, setLoadResult] = useState<{ readonly ok: boolean; readonly text: string }>()
   const [identifyProblem, setIdentifyProblem] = useState('')
   const [problem, setProblem] = useState('')
-  const jarList = jars.split('\n').map((path) => path.trim()).filter((path) => path !== '')
+  const jarListText = jars.split('\n').map((path) => path.trim()).filter((path) => path !== '')
   const title = mode.kind === 'new'
     ? t('新建自定义数据库')
     : mode.kind === 'edit'
       ? t('编辑 JDBC 驱动 — {name}', { name: jdbcDriverName(editing!) })
       : t('添加 JDBC 驱动 — {family}', { family: jdbcText(family!.label) })
-  const canSave = jarList.length > 0 && driverClass !== '' && urlTemplate.trim() !== '' && (mode.kind !== 'new' || label.trim() !== '')
+  const canSave = identified !== undefined && jarListText.length > 0 && driverClass !== '' && urlTemplate.trim() !== '' && (mode.kind !== 'new' || label.trim() !== '')
   const pickPreset = (id: string, next: JdbcCompatModeView | undefined): void => {
     setPresetId(id)
     setUrlTemplate(next?.urlTemplate ?? '')
@@ -316,42 +342,51 @@ function JdbcDriverForm({ jdbc, mode, onClose, onSaved }: { readonly jdbc: JdbcS
   }
   const buildInput = (): JdbcDriverInput => ({
     id: editing?.id,
-    familyId: mode.kind === 'new' ? `custom-${label.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-')}` : family!.id,
+    familyId: mode.kind === 'new' ? customFamilyId(label) : family!.id,
     familyLabel: mode.kind === 'new' ? label.trim() : undefined,
-    presetId, driverClass, driverVersion: identified?.driverVersion ?? '', driverTitle: identified?.title ?? driverClass,
-    jars: jarList, urlTemplate: urlTemplate.trim(), defaultPort: port.trim() === '' ? undefined : Number(port),
+    presetId, driverClass, driverVersion: identified?.driverVersion ?? '', driverTitle: identified?.driverTitle ?? driverClass,
+    jars: identified?.jars ?? [], urlTemplate: urlTemplate.trim(), defaultPort: port.trim() === '' ? undefined : Number(port),
     properties: parseJdbcProperties(properties),
     javaHome: javaMode === 'manual' && javaHome.trim() !== '' ? javaHome.trim() : undefined,
     jvmOptions: jvmOptions.split('\n').map((option) => option.trim()).filter((option) => option !== ''),
   })
   const identify = async (): Promise<void> => {
     setLoadResult(undefined)
-    const paths = jars.split('\n').map((path) => path.trim()).filter((path) => path !== '')
-    const result = await jdbc.inspect(paths, preset?.sample)
-    if (!result.ok || result.candidate === undefined) {
+    setIdentifyProblem('')
+    try {
+      const candidate = await jdbc.inspect(jarList(jars), presetId, previewSampleOf(preset))
+      setIdentified(candidate)
+      setDriverClass(candidate.driverClass)
+    } catch (error) {
       setIdentified(undefined)
       setDriverClass('')
-      setIdentifyProblem(result.problem === 'empty' ? t('请先填写驱动 jar') : result.problem === 'not-jar' ? t('路径必须以 .jar 结尾') : t('没有在 jar 里找到 java.sql.Driver 实现'))
-      return
+      setIdentifyProblem(identifyProblemText(error))
     }
-    setIdentified(result.candidate)
-    setDriverClass(result.candidate.driverClass)
-    setIdentifyProblem('')
   }
   const testLoad = async (): Promise<void> => {
+    if (identified === undefined) return
     setProblem('')
-    const result = await jdbc.testLoad(buildInput())
-    setLoadResult(result.ok
-      ? { ok: true, text: t('加载成功：驱动可实例化，接受 {url}', { url: result.url ?? '' }) }
-      : { ok: false, text: t('加载失败：{message}', { message: result.problem ?? '' }) })
+    try {
+      const result = await jdbc.testLoad(buildInput(), identified.ticket)
+      setLoadResult(result.ok
+        ? { ok: true, text: t('加载成功：驱动可实例化，接受 {url}', { url: result.url ?? '' }) }
+        : { ok: false, text: t('加载失败：{message}', { message: result.problem ?? '' }) })
+    } catch (error) {
+      setLoadResult({ ok: false, text: t('加载失败：{message}', { message: error instanceof Error ? error.message : String(error) }) })
+    }
   }
   const save = async (): Promise<void> => {
+    if (identified === undefined) return
     setProblem('')
-    if (mode.kind === 'new' && families.some((candidate) => candidate.id === `custom-${label.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-')}`)) {
+    if (mode.kind === 'new' && families.some((candidate) => candidate.id === customFamilyId(label))) {
       setProblem(t('已经有同名的自定义数据库'))
       return
     }
-    onSaved(await jdbc.save(buildInput()))
+    try {
+      onSaved(await jdbc.save(buildInput(), identified.ticket))
+    } catch (error) {
+      setProblem(error instanceof Error ? error.message : String(error))
+    }
   }
   return (
     <Modal title={title} onClose={onClose} width={640} testId="jdbc-form">
@@ -374,7 +409,7 @@ function JdbcDriverForm({ jdbc, mode, onClose, onSaved }: { readonly jdbc: JdbcS
             </div>
           </SettingsGroup>
         )}
-        <JarField jdbc={jdbc} jars={jars} onJars={setJars} identified={identified} driverClass={driverClass} onDriverClass={setDriverClass} identifyProblem={identifyProblem} onIdentify={identify} sample={preset?.sample} autofocus={mode.kind !== 'new'} />
+        <JarField jdbc={jdbc} jars={jars} onJars={setJars} identified={identified} driverClass={driverClass} onDriverClass={setDriverClass} identifyProblem={identifyProblem} onIdentify={identify} autofocus={mode.kind !== 'new'} />
         <SettingsGroup title={t('连接')}>
           <Field label={t('URL 模板')}>
             <input type="text" className="dc-input dc-mono" style={{ flex: 1, minWidth: 0 }} value={urlTemplate} data-dc-jdbc-field="urlTemplate" onChange={(event) => setUrlTemplate(event.target.value)} />
@@ -429,8 +464,8 @@ function JdbcDriverForm({ jdbc, mode, onClose, onSaved }: { readonly jdbc: JdbcS
 }
 
 /** Both JDBC groups of the 驱动 dialog; the Host-backed node-pack group renders after them. */
-export function JdbcSettingsGroups(): ReactNode {
-  const jdbc = useJdbcSettings()
+export function JdbcSettingsGroups({ api }: { readonly api: JdbcSettingsApi | undefined }): ReactNode {
+  const jdbc = useJdbcSettings(api)
   return (
     <>
       <JdbcRuntimeGroup jdbc={jdbc} />

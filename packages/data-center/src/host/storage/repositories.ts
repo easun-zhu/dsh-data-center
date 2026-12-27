@@ -4,12 +4,13 @@
 import { createHash, randomBytes } from 'node:crypto'
 import type {
   AiPolicy, AiPolicySettings, ConnectionRecord, ControlOutboxEvent, ControlOutboxRecord, ControlStateRecord, CredentialIntentRecord, PresetCapabilities,
-  HistoryRecord, PersistedTaskRecord, SessionBindingRecord, SessionBindingSetRecord, WorkspaceDocument,
+  HistoryRecord, JdbcDriversState, PersistedTaskRecord, SessionBindingRecord, SessionBindingSetRecord, WorkspaceDocument,
   WorkspaceOutboxRecord, WorkspacePreferences, WorkspaceStateRecord,
 } from '../../shared/types.ts'
 import {
   aiPolicySchema, connectionRecordSchema, controlStateSchema, historyRecordSchema, sessionBindingRecordSchema,
   sessionBindingSetRecordSchema, workspaceDocumentSchema, workspacePreferencesSchema, workspaceStateSchema,
+  JAVA_SETTINGS_DEFAULTS, jdbcDriversStateSchema,
 } from '../../shared/schemas.ts'
 import { PRESET_CAPABILITIES_DEFAULTS, PRESET_CAPABILITY_KEYS } from '../../shared/preset-capabilities.ts'
 import {
@@ -45,6 +46,7 @@ function initialControlState(): ControlStateRecord {
     policy: { schemaVersion: 1, revision: 0, updatedAt: 0, ...DEFAULT_AI_POLICY },
     bindings: {},
     credentialIntents: [],
+    drivers: { schemaVersion: 1, java: JAVA_SETTINGS_DEFAULTS, jdbc: [] },
     outbox: [],
     nextOutboxSeq: 1,
   }
@@ -227,6 +229,34 @@ export class PolicyRepository {
         result: normalizeAiPolicy(next),
       }
     })
+  }
+}
+
+/**
+ * `controlState.drivers`: the JDBC driver configurations and the shared Java runtime settings.
+ * A record written before the JDBC settings existed reads back with the defaults; the dialog
+ * re-reads the whole state after every change, so no outbox event is appended.
+ */
+export class JdbcRepository {
+  readonly #uow: StateUnitOfWork<ControlStateRecord>
+  constructor(uow: StateUnitOfWork<ControlStateRecord>) { this.#uow = uow }
+
+  current(): JdbcDriversState { return this.#readOf(this.#uow.read()) }
+
+  async get(): Promise<JdbcDriversState> { return this.current() }
+
+  /** Applies one change under the control unit of work; the schema validates the result before it is written. */
+  async update(change: (drivers: JdbcDriversState) => JdbcDriversState): Promise<JdbcDriversState> {
+    return this.#uow.transact((state) => {
+      const next = jdbcDriversStateSchema.parse(change(this.#readOf(state)))
+      return { state: { ...state, drivers: next }, result: next }
+    })
+  }
+
+  #readOf(state: ControlStateRecord): JdbcDriversState {
+    const stored = state.drivers as Partial<JdbcDriversState> | undefined
+    if (stored === undefined || stored.schemaVersion !== 1) return { schemaVersion: 1, java: JAVA_SETTINGS_DEFAULTS, jdbc: [] }
+    return { schemaVersion: 1, java: { ...JAVA_SETTINGS_DEFAULTS, ...stored.java }, jdbc: stored.jdbc ?? [] }
   }
 }
 

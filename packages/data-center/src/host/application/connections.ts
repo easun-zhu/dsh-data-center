@@ -586,7 +586,8 @@ export class ConnectionService {
 
   async #unloadExternalDriver(driverId: string): Promise<DriverCatalogView> {
     const source = this.#catalog.sourceOf(driverId)
-    if (source === undefined) throw notFound('external driver pack', driverId)
+    // JDBC packs unload through the JDBC registry, which also forgets their configuration.
+    if (source === undefined || source.kind !== 'node-pack') throw notFound('external driver pack', driverId)
     const digest = this.#externalDigests.get(driverId)
     let unregisterFailure: unknown
     try { await this.#catalog.unregister(driverId) } catch (error) { unregisterFailure = error }

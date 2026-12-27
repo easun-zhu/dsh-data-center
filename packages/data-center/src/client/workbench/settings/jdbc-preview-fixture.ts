@@ -9,7 +9,18 @@
  * templates), which is why it is on the architecture check's product-id allowlist. Delete it and
  * the allowlist entry once the Host serves the real view.
  */
-import type { JdbcSettingsView } from './jdbc-settings.ts'
+import type { JdbcCompatModeView, JdbcFamilyView, JdbcJarCandidate, JdbcSettingsView } from '../../../shared/types.ts'
+
+/** The preview families and modes also carry the candidate inspect reports; the Host never sends it. */
+export interface PreviewFamilyView extends JdbcFamilyView { readonly sample?: JdbcJarCandidate }
+export interface PreviewCompatModeView extends JdbcCompatModeView { readonly sample?: JdbcJarCandidate }
+export interface PreviewView extends Omit<JdbcSettingsView, 'families' | 'compatModes'> {
+  readonly families: readonly PreviewFamilyView[]
+  readonly compatModes: readonly PreviewCompatModeView[]
+}
+export function previewSampleOf(preset: JdbcFamilyView | JdbcCompatModeView | undefined): JdbcJarCandidate | undefined {
+  return (preset as PreviewFamilyView | undefined)?.sample
+}
 
 const CONNECTOR_J = { driverClass: 'com.mysql.cj.jdbc.Driver', driverVersion: '8.4.0', title: 'Connector/J', classes: ['com.mysql.cj.jdbc.Driver', 'com.mysql.jdbc.Driver'] }
 const PGJDBC = { driverClass: 'org.postgresql.Driver', driverVersion: '42.7.4', title: 'pgjdbc', classes: ['org.postgresql.Driver'] }
@@ -20,7 +31,7 @@ const MYSQL_TEMPLATE = 'jdbc:mysql://{host}:{port}/{database}'
 const MYSQL_ALLOWLIST = ['useSSL', 'allowPublicKeyRetrieval', 'serverTimezone', 'connectionTimeZone', 'characterEncoding', 'useCursorFetch', 'useServerPrepStmts', 'connectTimeout', 'socketTimeout', 'tlsVersions']
 const MYSQL_DEFAULTS = { useCursorFetch: 'true', useServerPrepStmts: 'true', characterEncoding: 'UTF-8', connectTimeout: '15000' }
 
-export const PREVIEW_JDBC_VIEW: JdbcSettingsView = {
+export const PREVIEW_JDBC_VIEW: PreviewView = {
   families: [
     {
       id: 'mysql', label: 'MySQL', builtIn: true, presetId: 'mysql', badge: { code: 'MY', color: '#00758F' },
@@ -74,29 +85,30 @@ export const PREVIEW_JDBC_VIEW: JdbcSettingsView = {
   drivers: [
     {
       id: 'jdbc-postgresql-4274', familyId: 'postgresql', presetId: 'postgresql', driverClass: PGJDBC.driverClass, driverVersion: PGJDBC.driverVersion, driverTitle: PGJDBC.title,
-      jars: [{ path: 'C:\\drivers\\postgresql-42.7.4.jar', size: 1_081_512 }],
+      jars: [{ path: 'C:\\drivers\\postgresql-42.7.4.jar', digest: 'a1'.repeat(32), size: 1_081_512, name: 'postgresql-42.7.4.jar' }],
       urlTemplate: 'jdbc:postgresql://{host}:{port}/{database}', defaultPort: 5432,
-      properties: { sslmode: 'prefer', connectTimeout: '15', prepareThreshold: '5' }, jvmOptions: [], enabled: true, status: 'ready',
+      properties: { sslmode: 'prefer', connectTimeout: '15', prepareThreshold: '5' }, jvmOptions: [], enabled: true, createdAt: 0, status: 'ready',
     },
     {
       id: 'jdbc-oracle-2350', familyId: 'oracle', presetId: 'oracle', driverClass: OJDBC.driverClass, driverVersion: OJDBC.driverVersion, driverTitle: OJDBC.title,
-      jars: [{ path: 'C:\\drivers\\ojdbc11-23.5.0.24.07.jar', size: 5_712_384 }, { path: 'C:\\drivers\\xstreams.jar', size: 1_204_104 }],
+      jars: [{ path: 'C:\\drivers\\ojdbc11-23.5.0.24.07.jar', digest: 'b2'.repeat(32), size: 5_712_384, name: 'ojdbc11-23.5.0.24.07.jar' }, { path: 'C:\\drivers\\xstreams.jar', digest: 'c3'.repeat(32), size: 1_204_104, name: 'xstreams.jar' }],
       urlTemplate: 'jdbc:oracle:thin:@//{host}:{port}/{service}', defaultPort: 1521,
-      properties: { 'oracle.jdbc.fanEnabled': 'false', 'oracle.net.CONNECT_TIMEOUT': '15000' }, javaHome: 'C:\\Program Files\\Java\\jdk-21', jvmOptions: ['-Duser.timezone=UTC'], enabled: true, status: 'ready',
+      properties: { 'oracle.jdbc.fanEnabled': 'false', 'oracle.net.CONNECT_TIMEOUT': '15000' }, javaHome: 'C:\\Program Files\\Java\\jdk-21', jvmOptions: ['-Duser.timezone=UTC'], enabled: true, createdAt: 0, status: 'ready',
     },
     {
       id: 'jdbc-custom-dm8-813', familyId: 'custom-dm8', presetId: 'generic', driverClass: DM.driverClass, driverVersion: DM.driverVersion, driverTitle: DM.title,
-      jars: [{ path: 'D:\\jdbc\\DmJdbcDriver18.jar', size: 1_703_920 }],
+      jars: [{ path: 'D:\\jdbc\\DmJdbcDriver18.jar', digest: 'd4'.repeat(32), size: 1_703_920, name: 'DmJdbcDriver18.jar' }],
       urlTemplate: 'jdbc:dm://{host}:{port}', defaultPort: 5236,
-      properties: { schema: 'SYSDBA', connectTimeout: '15000' }, jvmOptions: [], enabled: true, status: 'ready',
+      properties: { schema: 'SYSDBA', connectTimeout: '15000' }, jvmOptions: [], enabled: true, createdAt: 0, status: 'ready',
     },
     {
       id: 'jdbc-custom-tidb-840', familyId: 'custom-tidb', presetId: 'mysql', driverClass: CONNECTOR_J.driverClass, driverVersion: CONNECTOR_J.driverVersion, driverTitle: CONNECTOR_J.title,
-      jars: [{ path: 'D:\\jdbc\\mysql-connector-j-8.4.0.jar', size: 2_541_208 }],
+      jars: [{ path: 'D:\\jdbc\\mysql-connector-j-8.4.0.jar', digest: 'e5'.repeat(32), size: 2_541_208, name: 'mysql-connector-j-8.4.0.jar' }],
       urlTemplate: MYSQL_TEMPLATE, defaultPort: 4000,
-      properties: { useCursorFetch: 'true', useServerPrepStmts: 'false' }, jvmOptions: [], enabled: true, status: 'needs-confirm',
+      properties: { useCursorFetch: 'true', useServerPrepStmts: 'false' }, jvmOptions: [], enabled: true, createdAt: 0, status: 'needs-confirm',
     },
   ],
+  providerInstalled: true,
   java: { source: 'common-dir', javaHome: 'C:\\Program Files\\Eclipse Adoptium\\jdk-17.0.13.11-hotspot', vendor: 'Temurin', version: '17.0.13', ok: true },
   javaSettings: { mode: 'auto', maxHeapMb: 512, idleMinutes: 5 },
   // One process per driver group: the Oracle driver overrides the Java directory and the JVM options,

@@ -7,7 +7,7 @@
  * evicted first). Pure view over `useDriverRegistry`.
  */
 import { useState, type ReactNode } from 'react'
-import type { DriverPackView } from '../../../shared/types.ts'
+import type { DriverPackSource, DriverPackView } from '../../../shared/types.ts'
 import { t } from '../../i18n.ts'
 import { ErrorCard } from '../ErrorCard.tsx'
 import { driverPackLabel, externalPacks, localised, useDriverRegistry, type DriverRegistry, type SettingsApi } from '../driver-registry.ts'
@@ -17,6 +17,11 @@ import { SettingsGroup } from './controls.tsx'
 import { canPickDirectory, pickDirectory } from './path-pickers.ts'
 
 type Pending = { readonly kind: 'load'; readonly path: string } | { readonly kind: 'unload'; readonly pack: DriverPackView }
+
+/** Where an external pack came from: a node-pack's directory, or a JDBC pack's JAR count and driver class. */
+function sourceText(source: DriverPackSource): string {
+  return source.kind === 'node-pack' ? source.path : t('{count} 个 jar · {class}', { count: source.jars.length, class: source.driverClass })
+}
 
 function ProductList({ pack }: { readonly pack: DriverPackView }): ReactNode {
   return (
@@ -56,8 +61,8 @@ function RegistryGroup({ registry }: { readonly registry: DriverRegistry }): Rea
             <td className="dc-td">{driverPackLabel(pack)} <span className="dc-muted dc-mono">{pack.id}</span></td>
             <td className="dc-td dc-mono">{pack.version}</td>
             <td className="dc-td" style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}><ProductList pack={pack} /></td>
-            <td className="dc-td dc-mono dc-muted" style={{ maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={pack.source?.path}>
-              {pack.source === undefined ? t('内置') : pack.source.path}
+            <td className="dc-td dc-mono dc-muted" style={{ maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={pack.source === undefined ? undefined : sourceText(pack.source)}>
+              {pack.source === undefined ? t('内置') : sourceText(pack.source)}
             </td>
             <td className="dc-td">
               {pack.source !== undefined && (
@@ -101,7 +106,7 @@ export function DriverSettings({ api }: { readonly api: SettingsApi | undefined 
   const registry = useDriverRegistry(api)
   return (
     <div data-dc-settings="drivers" className="dc-settings-body">
-      <JdbcSettingsGroups />
+      <JdbcSettingsGroups api={api} />
       <div data-dc-driver-registry=""><RegistryGroup registry={registry} /></div>
     </div>
   )

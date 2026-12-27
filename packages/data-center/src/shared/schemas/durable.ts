@@ -9,6 +9,7 @@ import { taskViewSchema } from './tasks.ts'
 import {
   aiPolicySchema, preferencesViewSchema, sessionBindingRecordSchema, workspaceDocumentSchema, workspacePreferencesSchema,
 } from './workspace.ts'
+import { jdbcDriversStateSchema } from './jdbc.ts'
 
 /* durable control plane */
 const outboxRecordBaseSchema = z.object({
@@ -52,6 +53,7 @@ export const controlStateSchema = z.object({
   schemaVersion: z.literal(2), connections: z.record(z.string(), connectionRecordSchema), policy: aiPolicySchema,
   bindings: z.record(z.string(), sessionBindingSetRecordSchema),
   credentialIntents: z.array(credentialIntentRecordSchema).default([]),
+  drivers: jdbcDriversStateSchema,
   outbox: z.array(controlOutboxRecordSchema),
   nextOutboxSeq: z.number().int().positive(),
 }) as unknown as z.ZodType<T.ControlStateRecord>

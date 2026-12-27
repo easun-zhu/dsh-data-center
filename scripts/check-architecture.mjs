@@ -149,7 +149,7 @@ for (const file of files(core)) {
 // Views dispatch through WorkbenchContext.commands (or a store command). The diagnostics poller, the
 // settings dialog's driver registry and the input-trigger mention source are headless controllers
 // outside the view layer.
-const VIEW_API_EXCEPTIONS = new Set([`${core}/client/workbench/workbench-hooks.ts`, `${core}/client/workbench/diagnostics.ts`, `${core}/client/workbench/driver-registry.ts`, `${core}/client/workbench/mentions.ts`, `${core}/client/workbench/bridge.ts`])
+const VIEW_API_EXCEPTIONS = new Set([`${core}/client/workbench/workbench-hooks.ts`, `${core}/client/workbench/diagnostics.ts`, `${core}/client/workbench/driver-registry.ts`, `${core}/client/workbench/settings/jdbc-settings.ts`, `${core}/client/workbench/mentions.ts`, `${core}/client/workbench/bridge.ts`])
 for (const file of files(`${core}/client/workbench`)) {
   if (VIEW_API_EXCEPTIONS.has(show(file))) continue
   const text = stripComments(read(file))

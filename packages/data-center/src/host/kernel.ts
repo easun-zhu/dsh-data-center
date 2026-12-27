@@ -12,7 +12,7 @@ import type { DriverCatalog } from './catalog.ts'
 import { runtimeOf, type Config, type RuntimeConfig } from './config.ts'
 import { DATA_CENTER_DOMAIN_NAMES, openDataCenterDomains, type DataCenterStores } from './storage/spec.ts'
 import {
-  BindingRepository, ConnectionRepository, HistoryRepository, PolicyRepository, TaskRepository, WorkspaceRepository,
+  BindingRepository, ConnectionRepository, HistoryRepository, JdbcRepository, PolicyRepository, TaskRepository, WorkspaceRepository,
   createControlOutbox, createControlUnitOfWork, createWorkspaceOutbox, createWorkspaceUnitOfWork,
 } from './storage/repositories.ts'
 import { DshCredentialStoreAdapter, type CredentialStorePort } from './storage/credentials.ts'
@@ -23,6 +23,7 @@ import { createRuntimeEnvironment, type RuntimeEnvironment } from './runtime/env
 import { WorkScheduler } from './runtime/work-scheduler.ts'
 import { CapabilityService } from './application/capabilities.ts'
 import { ConnectionResolver, ConnectionService } from './application/connections.ts'
+import { JdbcRegistry } from './application/jdbc-drivers.ts'
 import { QueryService } from './application/query.ts'
 import { TransactionService } from './application/transactions.ts'
 import { CatalogService } from './application/catalog.ts'
@@ -85,6 +86,9 @@ export class RuntimeKernel {
   readonly capabilities: CapabilityService
   readonly resolver: ConnectionResolver
   readonly connectionService: ConnectionService
+  readonly jdbcRepo: JdbcRepository
+  /** The JDBC driver registry: persisted configurations, inspection tickets, external `jdbc` packs. */
+  readonly jdbc: JdbcRegistry
   readonly query: QueryService
   readonly queryRuntime: QueryRuntime
   readonly resultStore: ResultStore
@@ -192,6 +196,8 @@ export class RuntimeKernel {
     this.connectionService = new ConnectionService(
       this.records, credentials, catalog, this.resolver, this.capabilities, this.terminalProcessor, this.environment, logger,
     )
+    this.jdbcRepo = new JdbcRepository(controlUow)
+    this.jdbc = new JdbcRegistry(this.jdbcRepo, catalog, this.environment, logger)
     this.resultStore = new ResultStore(runtimeConfig, this.environment)
     this.sources = new ResultSourceManager(this.sessionRuntime, this.resultStore, runtimeConfig, this.environment)
     this.transactionsManager = new TransactionManager(this.sessionRuntime, runtimeConfig, this.environment, this.terminalProcessor)
@@ -258,6 +264,11 @@ export class RuntimeKernel {
       await kernel.connectionService.recoverCredentialIntents()
       await kernel.terminalProcessor.start()
       await kernel.taskCenter.restore()
+      // The `driver-jdbc` bundle attaches its provider through the slot core provided in `apply`;
+      // a bundle that loaded before this kernel kept it queued, so bind first, then replay.
+      const jdbcSlot = (ctx as unknown as { get(name: string): unknown }).get('dataCenterJdbc') as { bind?(registry: JdbcRegistry): void } | undefined
+      jdbcSlot?.bind?.(kernel.jdbc)
+      await kernel.jdbc.replay()
       kernel.#startSweeper()
       loggerOf(ctx).info?.(`db.kernel.open: domains=${DATA_CENTER_DOMAIN_NAMES.length} drivers=${catalog.list().packs.length}`)
       return kernel
@@ -371,7 +382,7 @@ export class RuntimeKernel {
     reportSettled(this.#logger, 'outbox', outbox)
     const closes = await Promise.allSettled([this.sources.shutdown(), this.transactionsManager.shutdown(), this.connectionSessions.shutdown()])
     reportSettled(this.#logger, 'close', closes)
-    const drained = await Promise.allSettled([this.sessionRuntime.shutdown()])
+    const drained = await Promise.allSettled([this.sessionRuntime.shutdown(), this.jdbc.close()])
     reportSettled(this.#logger, 'drain', drained)
     const flushed = await Promise.allSettled([this.preferences.flush(), this.audit.flush()])
     reportSettled(this.#logger, 'flush', flushed)

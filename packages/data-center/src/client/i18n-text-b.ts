@@ -667,6 +667,7 @@ export const EN_TEXT_B: Record<string, string> = {
   "添加": "Add",
   "再添加一个版本": "Add another version",
   "{count} 个 jar": "{count} jar(s)",
+  "{count} 个 jar · {class}": "{count} jar(s) · {class}",
   "jar 文件在信任之后发生了变化，请重新识别并确认。": "The JAR files changed after they were trusted; identify and confirm them again.",
   "需要重新确认": "Needs re-confirmation",
   "缺少 Java": "Java missing",
@@ -707,4 +708,9 @@ export const EN_TEXT_B: Record<string, string> = {
   "加载失败：{message}": "Load failed: {message}",
   "测试加载": "Test load",
   "{mb} MB": "{mb} MB",
+  "安装 JDBC 驱动包（@dsh-data-center/driver-jdbc）后可用": "Available once the JDBC driver bundle (@dsh-data-center/driver-jdbc) is installed",
+  "未安装 JDBC 驱动包（@dsh-data-center/driver-jdbc）：无法识别 jar、保存驱动或启动 JVM。": "The JDBC driver bundle (@dsh-data-center/driver-jdbc) is not installed: JARs cannot be identified, drivers saved or JVMs started.",
+  "未注册": "Not registered",
+  "尚未注册到驱动目录；重新保存一次即可。": "Not registered in the driver catalog yet; save it once more.",
+  "已保存 {name}": "Saved {name}",
 }

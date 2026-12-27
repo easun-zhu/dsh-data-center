@@ -35,6 +35,23 @@ export interface ApiFunctions {
   loadExternalDriver(req: T.LoadExternalDriverRequest): Promise<T.DriverCatalogView>
   /** Unregisters a pack loaded through `loadExternalDriver`, evicting its sessions first. */
   unloadExternalDriver(req: T.UnloadExternalDriverRequest): Promise<T.DriverCatalogView>
+  /** The 驱动 dialog's JDBC groups: database families, configured drivers, the Java runtime and the running JVMs. */
+  jdbcSettings(): Promise<T.JdbcSettingsView>
+  /**
+   * Read-only preflight of JDBC JARs: reads their ServiceLoader entries and manifest, never loads a
+   * class, and returns a one-time ticket bound to the JAR digests and driver class.
+   */
+  inspectJdbcDriver(req: T.InspectJdbcDriverRequest): Promise<T.JdbcDriverCandidateView>
+  /** Loads the inspected JARs in a throwaway JVM after the owner's trust decision; nothing is registered. */
+  testJdbcDriver(req: T.TestJdbcDriverRequest): Promise<T.JdbcLoadTestView>
+  /** Detects the Java runtime the given settings resolve to, without saving them. */
+  testJavaRuntime(req: T.TestJavaRuntimeRequest): Promise<T.JavaRuntimeView>
+  /** Saves a JDBC driver after the owner's trust decision; the ticket must match the inspected JARs. */
+  saveJdbcDriver(req: T.SaveJdbcDriverRequest): Promise<T.JdbcSettingsView>
+  /** Unregisters a JDBC driver and forgets its configuration, evicting its sessions first. */
+  unloadJdbcDriver(req: T.UnloadJdbcDriverRequest): Promise<T.JdbcSettingsView>
+  /** The global 「Java 运行时」 settings (directory mode, heap cap, idle exit). */
+  setJavaSettings(req: T.SetJavaSettingsRequest): Promise<T.JdbcSettingsView>
   listConnections(): Promise<readonly T.ConnectionView[]>
   listConnectionSessions(): Promise<readonly T.ConnectionSessionView[]>
   connectConnection(connectionId: T.ConnectionRecord['id'], expectedRevision: number | undefined): Promise<T.ConnectionSessionView>
@@ -154,6 +171,13 @@ export const ROUTES = [
   { key: 'inspectExternalDriver', method: 'inspectExternalDriver', audit: 'driver.inspect', params: [{ name: 'req', schema: s.inspectExternalDriverRequestSchema }], result: s.externalDriverCandidateViewSchema },
   { key: 'loadExternalDriver', method: 'loadExternalDriver', audit: 'driver.load', params: [{ name: 'req', schema: s.loadExternalDriverRequestSchema }], result: s.driverCatalogViewSchema },
   { key: 'unloadExternalDriver', method: 'unloadExternalDriver', audit: 'driver.unload', params: [{ name: 'req', schema: s.unloadExternalDriverRequestSchema }], result: s.driverCatalogViewSchema },
+  { key: 'jdbcSettings', method: 'jdbcSettings', params: [], result: s.jdbcSettingsViewSchema },
+  { key: 'inspectJdbcDriver', method: 'inspectJdbcDriver', audit: 'driver.inspect', params: [{ name: 'req', schema: s.inspectJdbcDriverRequestSchema }], result: s.jdbcDriverCandidateViewSchema },
+  { key: 'testJdbcDriver', method: 'testJdbcDriver', audit: 'driver.load', params: [{ name: 'req', schema: s.testJdbcDriverRequestSchema }], result: s.jdbcLoadTestViewSchema },
+  { key: 'testJavaRuntime', method: 'testJavaRuntime', params: [{ name: 'req', schema: s.testJavaRuntimeRequestSchema }], result: s.javaRuntimeViewSchema },
+  { key: 'saveJdbcDriver', method: 'saveJdbcDriver', audit: 'driver.load', params: [{ name: 'req', schema: s.saveJdbcDriverRequestSchema }], result: s.jdbcSettingsViewSchema },
+  { key: 'unloadJdbcDriver', method: 'unloadJdbcDriver', audit: 'driver.unload', params: [{ name: 'req', schema: s.unloadJdbcDriverRequestSchema }], result: s.jdbcSettingsViewSchema },
+  { key: 'setJavaSettings', method: 'setJavaSettings', audit: 'config.update', params: [{ name: 'req', schema: s.setJavaSettingsRequestSchema }], result: s.jdbcSettingsViewSchema },
   { key: 'listConnections', method: 'listConnections', params: [], result: z.array(s.connectionViewSchema) },
   { key: 'listConnectionSessions', method: 'listConnectionSessions', params: [], result: z.array(s.connectionSessionViewSchema) },
   { key: 'connectConnection', method: 'connectConnection', params: [{ name: 'connectionId', schema: idSchema() }, { name: 'expectedRevision', schema: z.number().int().nonnegative().optional() }], result: s.connectionSessionViewSchema },
