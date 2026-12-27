@@ -384,3 +384,30 @@ test('real JDBC MySQL: an omitted database connects at server level; the picked 
     assert.deepEqual(firstRow(await exec(picked, 'SELECT DATABASE() AS db')), [database], 'the namespace picked for the target is the database the JDBC session opens')
   } finally { await picked.close() }
 })
+
+test('real JDBC PostgreSQL: an omitted database uses the user-named database; a picked schema sets current_schema()', { skip: skipOf(TARGETS[1]!), timeout: 60_000 }, async () => {
+  const target = TARGETS[1]!
+  const env = await sessionEnv(target)
+  const parsed = new URL(process.env[target.urlEnv]!)
+  const user = decodeURIComponent(parsed.username)
+  const password = decodeURIComponent(parsed.password)
+  const options = { host: parsed.hostname, port: Number(parsed.port || 5432), user, database: '' }
+  const connect = (connectionId: string, namespace: readonly string[]): Promise<DriverSession> => env.runtime.connect({
+    connectionId, revision: 1, driverId: env.config.id as never, productId: env.config.familyId as never,
+    options, secrets: password === '' ? {} : { password }, namespace, access: 'read-write',
+    timeouts: { connectMs: 20_000, statementMs: 20_000 }, signal: sqlSignal(),
+  })
+  const admin = await connect('pg-empty-database', [])
+  const schema = `dc_ji_s_${Math.random().toString(36).slice(2, 8)}`
+  try {
+    assert.deepEqual(firstRow(await exec(admin, 'SELECT current_database()')), [user], 'pgjdbc defaults to the database named after the user')
+    await exec(admin, `CREATE SCHEMA ${schema}`)
+    const picked = await connect('pg-picked-schema', [schema])
+    try {
+      assert.deepEqual(firstRow(await exec(picked, 'SELECT current_schema()')), [schema], 'the selected schema is the session search_path')
+    } finally { await picked.close() }
+  } finally {
+    await exec(admin, `DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => undefined)
+    await admin.close().catch(() => undefined)
+  }
+})

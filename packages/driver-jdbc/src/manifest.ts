@@ -39,7 +39,9 @@ function fieldsFor(preset: JdbcPreset, config: JdbcDriverConfig): FieldSpec[] {
   if (template.includes('{database}')) fields.push({
     key: 'database', label: { zh: '数据库', en: 'Database' }, kind: 'text', role: 'database', required: preset.databaseOptional !== true,
     help: preset.databaseOptional === true
-      ? { zh: '可留空；留空时每个 SQL 标签都要先在工具栏选择数据库才能执行。', en: 'Optional; when empty, choose a database in the toolbar before running a SQL tab.' }
+      ? preset.namespaceIsDatabase === true
+        ? { zh: '可留空；留空时每个 SQL 标签都要先在工具栏选择数据库才能执行。', en: 'Optional; when empty, choose a database in the toolbar before running a SQL tab.' }
+        : { zh: '可留空；留空时使用 JDBC 驱动的默认数据库（PostgreSQL 为与用户名同名的数据库）。', en: 'Optional; when empty the JDBC driver uses its default database (PostgreSQL: the database named after the user).' }
       : { zh: '连接时打开的数据库；也是对象浏览的默认命名空间。', en: 'The database opened by the connection; also the default namespace for browsing objects.' },
   })
   fields.push({
@@ -47,7 +49,8 @@ function fieldsFor(preset: JdbcPreset, config: JdbcDriverConfig): FieldSpec[] {
     help: { zh: '登录用户；同时作为连接属性 user 传给驱动。', en: 'The login user; also passed to the driver as the user property.' },
   })
   fields.push({
-    key: 'schema', label: { zh: '默认 Schema', en: 'Default schema' }, kind: 'text',
+    key: 'schema', label: { zh: '默认 Schema', en: 'Default schema' }, kind: 'text', ...(preset.id === 'postgresql' ? { role: 'database' as const } : {}),
+    ...(preset.id === 'postgresql' ? { default: 'public' } : {}),
     help: { zh: '对象浏览的默认 schema（留空用数据库 / 用户默认值）。', en: 'The schema browsed by default (empty uses the database / user default).' },
   })
   if (preset.propertyAllowlist.length > 0) fields.push({
@@ -63,6 +66,9 @@ function fieldsFor(preset: JdbcPreset, config: JdbcDriverConfig): FieldSpec[] {
 const SECRET_SLOTS: readonly SecretSlotSpec[] = [{ key: 'password', label: { zh: '密码', en: 'Password' }, required: false }]
 
 function namespacesFor(preset: JdbcPreset, config: JdbcDriverConfig): readonly NamespaceLevel[] {
+  // PostgreSQL's namespace is its schema, as in the native pack; the connection's database is
+  // opened by the URL and is not the target namespace.
+  if (preset.id === 'postgresql') return [{ key: 'schema', label: { zh: '模式', en: 'Schema' } }]
   if (!config.urlTemplate.includes('{database}')) return []
   const label = LABELS[preset.id as 'mysql' | 'postgresql' | 'oracle']
   return [{ key: 'database', label: label ?? { zh: '数据库', en: 'Database' }, required: true }]

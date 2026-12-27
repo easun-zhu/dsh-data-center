@@ -98,10 +98,14 @@ test('every preset yields a manifest the Host accepts; MySQL, PostgreSQL and Ora
     assert.equal((product.features['result.continue'] as unknown as { limits: { nextResultSet?: boolean } }).limits.nextResultSet, true)
     assert.equal(product.secretSlots[0]?.key, 'password')
     assert.ok(product.fields.some((field) => field.key === 'host') && product.fields.some((field) => field.key === 'port' && field.default === (preset.defaultPort ?? undefined)))
-    assert.ok(product.namespaces.length === (config.urlTemplate.includes('{database}') ? 1 : 0), `${id}: namespaces follow the template`)
+    assert.ok(product.namespaces.length === (id === 'postgresql' || config.urlTemplate.includes('{database}') ? 1 : 0), `${id}: namespaces follow the preset`)
     const databaseField = product.fields.find((field) => field.key === 'database')
-    if (databaseField !== undefined) assert.equal(databaseField.required === true, id !== 'mysql', `${id}: only MySQL may omit the database`)
+    if (databaseField !== undefined) assert.equal(databaseField.required === true, id !== 'mysql' && id !== 'postgresql', `${id}: only MySQL and PostgreSQL may omit the database`)
     if (id === 'mysql') assert.equal(product.namespaces[0]?.required, true, 'a SQL tab must pick a database before running when the connection has none')
+    if (id === 'postgresql') {
+      assert.deepEqual(product.namespaces, [{ key: 'schema', label: { zh: '模式', en: 'Schema' } }], 'PostgreSQL namespaces are schemas, as in the native pack')
+      assert.equal(product.fields.find((field) => field.key === 'schema')?.default, 'public')
+    }
   }
   const deep = manifestFor(jdbcConfig({ presetId: 'postgresql', familyId: 'postgresql' }), JDBC_PRESETS.postgresql, { reuse: { catalogDdl: true, planner: true, sessions: true } })
   assert.ok(deep.products[0]?.features['catalog.ddl'] && deep.products[0]?.features['session.kill'], 'the reuse switches add the native pack depth')
@@ -299,6 +303,35 @@ test('MySQL JDBC: the database is optional, an empty value connects at server le
           'jdbc:mysql://db.example:3306/',
         ], 'the picked namespace overrides the default database; without either the URL stays at the server level')
       } finally { await bare.close() }
+    } finally {
+      await opened.session.close()
+      await opened.manager.closeAll()
+    }
+  } finally {
+    if (previous === undefined) delete process.env.FAKE_BRIDGE_LOG
+    else process.env.FAKE_BRIDGE_LOG = previous
+    rmSync(log, { force: true })
+  }
+})
+
+test('PostgreSQL JDBC: the database is optional, the namespace is the schema, and connecting sets search_path', async () => {
+  const log = join(tmpdir(), `dsh-dc-jdbc-postgres-${process.pid}-${Date.now()}.log`)
+  const previous = process.env.FAKE_BRIDGE_LOG
+  process.env.FAKE_BRIDGE_LOG = log
+  try {
+    const opened = await connectFake({
+      presetId: 'postgresql', namespace: ['audit'], options: { port: 5432, database: '' },
+      config: { familyId: 'postgres', familyLabel: undefined, urlTemplate: JDBC_PRESETS.postgresql.urlTemplate, defaultPort: 5432, properties: {} },
+    })
+    try {
+      const draft = { driverId: 'jdbc-fake-1' as never, productId: 'postgres' as never, options: { host: 'db.example', port: 5432, user: 'alice' }, readOnly: false }
+      assert.deepEqual(await opened.runtime.validateConnection(draft), [], 'pgjdbc may omit the database (it defaults to the user-named database)')
+      const frames = readFileSync(log, 'utf8').split(/\r?\n/).filter((line) => line.trim() !== '')
+        .map((line) => JSON.parse(line) as { kind?: string; url?: string; sql?: string })
+      assert.deepEqual(frames.filter((frame) => frame.kind === 'open').map((frame) => frame.url), ['jdbc:postgresql://db.example:5432/'],
+        'the schema namespace must not be put into the PostgreSQL database placeholder')
+      assert.deepEqual(frames.filter((frame) => frame.kind === 'query' && (frame.sql ?? '').startsWith('SET search_path TO ')).map((frame) => frame.sql), ['SET search_path TO "audit"'],
+        'the target schema becomes the session search_path')
     } finally {
       await opened.session.close()
       await opened.manager.closeAll()

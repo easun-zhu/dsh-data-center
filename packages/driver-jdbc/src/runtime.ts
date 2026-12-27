@@ -10,7 +10,7 @@ import type { DriverManifest, JdbcDriverConfig, JdbcProviderContext, JsonObject 
 import type { OpenReply } from './protocol.ts'
 import { JdbcSession } from './session.ts'
 import { classifyJdbcError } from './errors.ts'
-import { renderJdbcUrl } from './dialect.ts'
+import { bindJdbcSql, dialectFor, renderJdbcUrl } from './dialect.ts'
 import { jdbcValueCodec } from './values.ts'
 import { createGenericCatalogFacet } from './catalog-generic.ts'
 import { metadata } from './facets-shared.ts'
@@ -21,7 +21,6 @@ import {
 import type { JdbcPreset } from './presets.ts'
 import { reuseOf } from './presets.ts'
 import type { JvmGroup, JvmManager } from './jvm.ts'
-import { bindJdbcSql } from './dialect.ts'
 import type { DriverSessionFacets } from '@dsh-data-center/driver-sdk/runtime'
 
 export interface JdbcRuntimeDeps {
@@ -86,11 +85,12 @@ export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, 
       if (issues.length > 0) throw new DriverFault('data', `The connection is incomplete: ${issues.map((issue) => `${issue.path}: ${issue.message}`).join('; ')}`, { driverCode: 'DC_JDBC_CONNECTION_INVALID' })
       const group = await deps.manager.acquire(config, deps.context.javaSettings())
       const user = text(request.options, 'user')
+      const namespace = request.namespace?.[0]
       // MySQL's database is selectable per target: the namespace picked in the toolbar opens that
       // database on a fresh session. With neither selected nor configured, the connection stays at
-      // the server level (the native MySQL pack behaves the same way).
-      const namespace = request.namespace?.[0]
-      const database = preset.databaseOptional === true && namespace !== undefined && namespace !== ''
+      // the server level (the native MySQL pack behaves the same way). PostgreSQL's namespace is a
+      // schema, so it never overrides the database in the URL.
+      const database = preset.namespaceIsDatabase === true && namespace !== undefined && namespace !== ''
         ? namespace
         : text(request.options, 'database')
       const url = renderJdbcUrl(config.urlTemplate, {
@@ -117,9 +117,6 @@ export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, 
       }
       deps.manager.sessionOpened(group, config.id)
       try {
-        const defaultSchema = preset.databaseOptional === true
-          ? database || text(request.options, 'schema') || undefined
-          : text(request.options, 'schema') || database || user || undefined
         const port: QueryPort = {
           query: (sql, params, options) => {
             const bound = bindJdbcSql(sql, params, preset)
@@ -128,10 +125,24 @@ export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, 
             })
           },
         }
+        // PostgreSQL's target schema is where unqualified names resolve, exactly as in the native
+        // pack: set the session search_path before any user statement runs.
+        const postgresSchema = preset.id === 'postgresql'
+          ? (namespace !== undefined && namespace !== '' ? namespace : text(request.options, 'schema'))
+          : undefined
+        if (postgresSchema !== undefined && postgresSchema !== '') {
+          await query(group.client, sessionId, `SET search_path TO ${dialectFor(preset).quoteIdentifier(postgresSchema)}`, [], {
+            signal: request.signal, command: true,
+          })
+        }
+        const defaultSchema = preset.namespaceIsDatabase === true
+          ? database || text(request.options, 'schema') || undefined
+          : text(request.options, 'schema') || database || user || undefined
+        const effectiveNamespace = postgresSchema === undefined ? request.namespace : (postgresSchema === '' ? [] : [postgresSchema])
         return new JdbcSession({
           group, sessionId, config, preset, manifest: deps.manifest, open, access: request.access,
           statementTimeoutMs: request.timeouts.statementMs, defaultSchema,
-          facets: await facetsFor(preset, port, group.client, sessionId, defaultSchema, request.namespace),
+          facets: await facetsFor(preset, port, group.client, sessionId, defaultSchema, effectiveNamespace),
           release: () => deps.manager.sessionClosed(group, config.id),
         })
       } catch (error) {

@@ -26,9 +26,14 @@ export interface JdbcPreset {
   readonly defaultPort?: number
   /**
    * Whether `{database}` may be left empty. MySQL connects at the server level without a selected
-   * database (like the native pack); the target namespace then selects the database per SQL tab.
+   * database; PostgreSQL defaults to a database named after the user.
    */
   readonly databaseOptional?: boolean
+  /**
+   * Whether the target namespace is the database itself (MySQL). A picked namespace then opens
+   * that database on a fresh JDBC session; other presets treat the namespace as their schema.
+   */
+  readonly namespaceIsDatabase?: boolean
   /** Driver classes to expect, most recent first; the inspection prefers the first one present. */
   readonly driverClasses: readonly string[]
   readonly propertyAllowlist: readonly string[]
@@ -85,6 +90,7 @@ export const JDBC_PRESETS: Readonly<Record<JdbcPresetId, JdbcPreset>> = {
     urlTemplate: MYSQL_TEMPLATE,
     defaultPort: 3306,
     databaseOptional: true,
+    namespaceIsDatabase: true,
     driverClasses: ['com.mysql.cj.jdbc.Driver', 'com.mysql.jdbc.Driver'],
     propertyAllowlist: MYSQL_ALLOWLIST,
     propertyDefaults: { useCursorFetch: 'true', useServerPrepStmts: 'true', characterEncoding: 'UTF-8', connectTimeout: '15000' },
@@ -100,6 +106,7 @@ export const JDBC_PRESETS: Readonly<Record<JdbcPresetId, JdbcPreset>> = {
     hint: { zh: 'Kingbase · openGauss——复用 PostgreSQL 的目录 SQL、计划与会话', en: 'Kingbase · openGauss — reuses the PostgreSQL catalog SQL, planner and sessions' },
     urlTemplate: 'jdbc:postgresql://{host}:{port}/{database}',
     defaultPort: 5432,
+    databaseOptional: true,
     driverClasses: ['org.postgresql.Driver'],
     propertyAllowlist: PG_ALLOWLIST,
     propertyDefaults: { sslmode: 'prefer', connectTimeout: '15', prepareThreshold: '5' },
