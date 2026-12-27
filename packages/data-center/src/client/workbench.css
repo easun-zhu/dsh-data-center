@@ -441,6 +441,16 @@ textarea.dc-input {
   margin-top: 2px;
 }
 
+/* ---------- Settings: JDBC drivers table (preview page, 2026-12-27) ---------- */
+
+/* The JAR path under a driver's name: one clipped mono line; the full list sits in the title. */
+.dc-jdbc-path {
+  max-width: 300px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Group header inside the table body: not sticky, so it never covers the column heads. */
 .dc-limit-group {
   padding: 10px 8px 4px;

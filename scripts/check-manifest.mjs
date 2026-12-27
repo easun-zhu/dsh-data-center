@@ -77,8 +77,10 @@ const budgets = [
   // v3 result area / transaction bar grew the lazy chunks; the caps leave room for the Client steps.
   ['packages/data-center/lib/client.workbench.js', kib(384), kib(360)],
   // Settings dialogs (AI policy, limits table, driver registry, diagnostics): compact tables, no grids.
-  // First build after the move: 62,994 bytes.
-  ['packages/data-center/lib/client.settings.js', kib(80), kib(72)],
+  // First build after the move: 62,994 bytes. The 驱动 dialog then took the JDBC preview page
+  // (2026-12-27: Java runtime dialog, JDBC table, add / edit / new-custom forms and their English
+  // texts): 96,538 bytes, so the cap moved with it.
+  ['packages/data-center/lib/client.settings.js', kib(112), kib(100)],
   ['packages/data-center/lib/client.editor.js', kib(512), kib(480)],
   ['packages/data-center/lib/client.i18n-en.js', kib(128), kib(120)],
   ['packages/data-center/lib/index.js', kib(3_200), kib(3_000)],

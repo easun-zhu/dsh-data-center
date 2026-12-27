@@ -20,7 +20,7 @@
 - **📝 SQL 工作台** — CodeMirror 6 编辑器（高亮 / 补全 / 当前语句高亮）、流式结果网格（首批 200 行、「下一页」续取）、Host 持有的事务、实际执行计划、7 种格式的后台导出任务、带乐观并发的表数据编辑、本机历史。
 - **🤖 AI DBA 工具** — `database-dba` 预设挂载 `db_inspect / db_read / db_explain / db_execute` 四个工具。模型只能用用户 `@` 绑定到当前会话的连接；写语句逐条过策略开关，再经 DSH 标准审批卡；审批时冻结清单，SQL / 目标 / 策略有任何漂移都拒绝执行。
 - **🌐 中英双语** — 界面默认跟随 DSH 语言，也可在工作台页头「常规」设置里切换 中文 / English。
-- **⚙️ 页头设置** — 工作台页头一行五个入口，各开一个弹框：**常规**（语言 / 格式化 / 结果集 / 执行历史）、**AI 策略**（执行策略 + 工作台预设能力）、**驱动**（驱动目录、本地驱动包加载 / 卸载）、**高级**（部署配置的全部运行限制与导出默认）、**诊断**（运行状态）。插件不再往 DSH 设置页注册条目。
+- **⚙️ 页头设置** — 工作台页头一行五个入口，各开一个弹框：**常规**（语言 / 格式化 / 结果集 / 执行历史）、**AI 策略**（执行策略 + 工作台预设能力）、**驱动**（Java 运行时与 JDBC 驱动按数据库类型配置——预览页，Host 侧尚未接入；驱动目录、本地驱动包加载 / 卸载；Java 目录、驱动 jar、驱动包目录在桌面版都走系统对话框选择，不必手输路径）、**高级**（部署配置的全部运行限制与导出默认）、**诊断**（运行状态）。插件不再往 DSH 设置页注册条目。
 
 核心只认 Driver SDK 的 manifest、能力与运行时 facet，不认识任何具体数据库产品。更深的契约与默认值：[支持矩阵](<docs/数据库管理插件-支持矩阵-v3.md>)（产品 × 能力、Client 能力、Config、RPC、AI 工具）· [DETAIL.md](./docs/DETAIL.md)。
 
@@ -335,7 +335,7 @@ npm run verify:release # 要求 MySQL/PG14/PG17/Oracle URL；全套验证 + 浏�
 npm run test:e2e:browser   # 真实无头 Chromium/Edge E2E（不计入默认 npm test）
 ```
 
-Client 按入口拆包并各有硬预算：`lib/client.js`（ModuleLoader 外壳 + 槽位入口，136 KiB）、`client.workbench.js`（384 KiB）、`client.settings.js`（五个设置弹框，按需加载，80 KiB）、`client.editor.js`（CodeMirror，512 KiB）、`client.i18n-en.js`（128 KiB）；可选块走 dsh 原生包内 chunk 协议按需加载。
+Client 按入口拆包并各有硬预算：`lib/client.js`（ModuleLoader 外壳 + 槽位入口，136 KiB）、`client.workbench.js`（384 KiB）、`client.settings.js`（五个设置弹框 + 驱动弹框里的 Java 运行时 / JDBC 预览页，按需加载，112 KiB）、`client.editor.js`（CodeMirror，512 KiB）、`client.i18n-en.js`（128 KiB）；可选块走 dsh 原生包内 chunk 协议按需加载。
 
 ### 包边界（检查器强制）
 

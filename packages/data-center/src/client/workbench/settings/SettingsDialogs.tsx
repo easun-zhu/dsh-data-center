@@ -40,8 +40,8 @@ export interface SettingsDialogsProps {
   readonly api: (SettingsApi & DiagnosticsApi) | undefined
 }
 
-/** Card widths: text-and-switches dialogs stay compact; the table dialogs get room. */
-const WIDTHS: Readonly<Record<SettingsSection, number>> = { general: 560, ai: 560, drivers: 760, advanced: 760, diagnostics: 760 }
+/** Card widths: text-and-switches dialogs stay compact; the table dialogs get room (驱动 lists the JDBC table too). */
+const WIDTHS: Readonly<Record<SettingsSection, number>> = { general: 560, ai: 560, drivers: 820, advanced: 760, diagnostics: 760 }
 
 export function SettingsDialogs(props: SettingsDialogsProps): ReactNode {
   // Bind this chunk's translator before the first render (the same contract as the Workbench chunk).

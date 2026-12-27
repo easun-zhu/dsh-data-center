@@ -5,7 +5,7 @@ DSH 的数据库工作台：管理连接、在 SQL 编辑器里执行并查看�
 ## 这个包做什么
 
 - **Host（`packages/data-center/src/host`）**：连接与凭据、能力探测、SQL 切分 / 分类 / 门禁、`ExecutionSupervisor`（运行、取消、超时）、结果仓与游标续取、事务管理、导出任务、目录 / 会话、外置驱动注册表；持久化四个域（control / workspace / history / tasks）；生成式 Remote RPC 是 Client 唯一入口。
-- **Client（`packages/data-center/src/client`）**：工作台（连接侧栏、页头设置入口、工具栏、SQL 标签、结果区、状态栏、AI 面板）、设置弹框（常规 / AI 策略 / 驱动 / 高级 / 诊断）、AI 工具卡与 SQL 代码围栏；按入口拆成 shell / workbench / settings / editor / i18n-en 五个 chunk。
+- **Client（`packages/data-center/src/client`）**：工作台（连接侧栏、页头设置入口、工具栏、SQL 标签、结果区、状态栏、AI 面板）、设置弹框（常规 / AI 策略 / 驱动——含 Java 运行时与 JDBC 驱动的预览页，数据在内存里、Host 侧未接入 / 高级 / 诊断）、AI 工具卡与 SQL 代码围栏；按入口拆成 shell / workbench / settings / editor / i18n-en 五个 chunk。
 - **Driver SDK（`packages/driver-sdk`，apiVersion 3）**：`DriverPack` 契约——manifest、能力声明与 limits、`ProductRuntime`、`DriverSession` facets、规范值 `CellValue`、词法 / 错误样本表与合约套件、sidecar 与编辑构造器。
 - **四个驱动包**：`driver-mysql`（MySQL / OceanBase-MySQL）、`driver-postgres`、`driver-sqlite`（sidecar runner）、`driver-oracle`（Oracle Thin / OceanBase-Oracle）。核心不认识任何具体产品，产品事实全部来自 manifest。
 

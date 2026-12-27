@@ -89,9 +89,12 @@ else {
 // ---- R1: product vocabulary belongs to DriverPacks only ---------------------------------------
 // Word boundaries alone miss library names (mysql2, oracledb, better-sqlite3); list them explicitly.
 const PRODUCT = /\b(?:mysql2?|postgres(?:ql)?|pg|sqlite3?|better-sqlite3|oracledb?|oceanbase(?:-(?:mysql|oracle))?|sql\s*server|sqlserver|mariadb)\b/i
-// The one sanctioned exception (design §8.2): the CodeMirror module registry keyed by exact
-// editorLanguageId. It maps ids to language modules and contains no SQL, branching or field logic.
-const PRODUCT_ID_ALLOWLIST = new Set([`${core}/client/workbench/editor-dialects.ts`])
+// Two sanctioned exceptions. (1) Design §8.2: the CodeMirror module registry keyed by exact
+// editorLanguageId maps ids to language modules and contains no SQL, branching or field logic.
+// (2) The JDBC settings PREVIEW fixture (2026-12-27): like a manifest view it names products
+// (labels, compatibility modes, URL templates) while the Host's JdbcRegistry does not exist yet;
+// it holds display data only and goes away with the allowlist entry once the Host serves the view.
+const PRODUCT_ID_ALLOWLIST = new Set([`${core}/client/workbench/editor-dialects.ts`, `${core}/client/workbench/settings/jdbc-preview-fixture.ts`])
 for (const file of files(`${core}/host`)) {
   if (isGenerated(file)) continue
   const text = stripComments(read(file))

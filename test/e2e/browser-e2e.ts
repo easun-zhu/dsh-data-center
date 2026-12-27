@@ -77,6 +77,8 @@ interface SettingsHarnessState {
   errors: string[]
   checks: Record<string, boolean>
   driverCalls?: string[]
+  /** Intermediate readings of the JDBC preview phase, printed with a failed check. */
+  jdbcDebug?: Record<string, string>
   zh?: { readonly groups: string[]; readonly rows: ReadonlyArray<{ readonly key: string; readonly label: string; readonly hint: string; readonly shownKey: string }> }
   en?: { readonly groups: string[]; readonly rows: ReadonlyArray<{ readonly key: string; readonly label: string; readonly hint: string; readonly shownKey: string }> }
 }
@@ -356,10 +358,11 @@ test('browser E2E: the workbench header opens the five settings dialogs; the lim
     assert.equal(snapshot.phase, 'done')
     assert.ok(requests.includes('/harness.js'))
     const expected = ['advancedOpens', 'aiPolicyGroups', 'aiPolicySaves', 'diagnosticsPolls', 'dialogRetitlesOnSwitch', 'driverRegistryListed', 'driverRegistryLoad', 'driverRegistryUnload',
-      'enCommonHints', 'enGroups', 'enHint', 'enReadable', 'enRowsDescribed', 'entryTogglesClosed', 'escapeCloses', 'headerEntries', 'headerRetitlesOnSwitch', 'languageSelectZh',
-      'nestedConfirmOnTop', 'noDialogBeforePress', 'tableFitsDialog', 'zhCommonHints', 'zhGroups', 'zhReadable', 'zhRowsDescribed']
+      'enCommonHints', 'enGroups', 'enHint', 'enReadable', 'enRowsDescribed', 'entryTogglesClosed', 'escapeCloses', 'headerEntries', 'headerRetitlesOnSwitch', 'javaRuntimeDialog', 'javaRuntimeSaves',
+      'jdbcAddFlow', 'jdbcNewCustomFlow', 'jdbcTableListed', 'jdbcUnloadFlow', 'languageSelectZh',
+      'nestedConfirmOnTop', 'noDialogBeforePress', 'pathPickers', 'tableFitsDialog', 'zhCommonHints', 'zhGroups', 'zhReadable', 'zhRowsDescribed']
     assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every settings check ran')
-    for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify({ zh: snapshot.zh?.groups, en: snapshot.en?.groups })}`)
+    for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify({ zh: snapshot.zh?.groups, en: snapshot.en?.groups, jdbc: snapshot.jdbcDebug })}`)
     assert.deepEqual(snapshot.driverCalls, ['inspect E:\\packs\\extra', 'load E:\\packs\\extra', 'unload extra'], 'the registry section inspects, then loads with the one-time ticket and unloads through the Host')
     const keys = Object.keys(CONFIG_RANGES)
     assert.equal(snapshot.zh?.rows.length, keys.length, 'every CONFIG_RANGES key gets a row')

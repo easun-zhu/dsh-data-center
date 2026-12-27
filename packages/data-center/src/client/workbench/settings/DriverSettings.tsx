@@ -1,9 +1,10 @@
 /**
- * 驱动管理: the Host's driver catalog with the externally loaded packs marked, a form to load a
- * local `node-pack` directory (behind a trust confirmation: a pack is arbitrary Node code running
- * with the plugin's privileges) and an unload action per external pack (behind a confirmation too:
- * its sessions are evicted first). Pure view over `useDriverRegistry`. JDBC drivers and the Java
- * runtime will be further groups of this dialog once they ship; nothing here promises them yet.
+ * 驱动管理: the shared Java runtime and the JDBC drivers listed by database type (an in-memory
+ * preview until the Host's `JdbcRegistry` ships, see `JdbcSettings.tsx`), then the Host's driver
+ * catalog with the externally loaded packs marked, a form to load a local `node-pack` directory
+ * (behind a trust confirmation: a pack is arbitrary Node code running with the plugin's
+ * privileges) and an unload action per external pack (behind a confirmation too: its sessions are
+ * evicted first). Pure view over `useDriverRegistry`.
  */
 import { useState, type ReactNode } from 'react'
 import type { DriverPackView } from '../../../shared/types.ts'
@@ -11,7 +12,9 @@ import { t } from '../../i18n.ts'
 import { ErrorCard } from '../ErrorCard.tsx'
 import { driverPackLabel, externalPacks, localised, useDriverRegistry, type DriverRegistry, type SettingsApi } from '../driver-registry.ts'
 import { ConfirmDialog } from '../ui.tsx'
+import { JdbcSettingsGroups } from './JdbcSettings.tsx'
 import { SettingsGroup } from './controls.tsx'
+import { canPickDirectory, pickDirectory } from './path-pickers.ts'
 
 type Pending = { readonly kind: 'load'; readonly path: string } | { readonly kind: 'unload'; readonly pack: DriverPackView }
 
@@ -67,6 +70,9 @@ function RegistryGroup({ registry }: { readonly registry: DriverRegistry }): Rea
       <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 6 }} data-dc-driver-load="">
         <input className="dc-input" style={{ flex: 1, minWidth: 0 }} value={path} placeholder={t('本地驱动包目录的绝对路径（package.json 的 dshDataCenter.manifest 提供纯 JSON manifest，入口导出 contribution）')} aria-label={t('驱动包目录')} onChange={(event) => setPath(event.target.value)}
           onKeyDown={(event) => { if (event.key === 'Enter') submit() }} data-dc-driver-path="" />
+        {canPickDirectory() && (
+          <button type="button" className="dc-btn" data-dc-path-pick="directory" onClick={() => void pickDirectory().then((directory) => { if (directory !== undefined) setPath(directory) })}>{t('浏览…')}</button>
+        )}
         <button type="button" className="dc-btn" disabled={path.trim() === '' || registry.busy !== undefined} onClick={submit} data-dc-driver-load-submit="">{registry.busy === path.trim() && registry.busy !== '' ? t('加载中…') : t('加载')}</button>
         <button type="button" className="dc-btn dc-btn-ghost" onClick={() => void registry.reload()} disabled={registry.loading || registry.busy !== undefined} data-dc-driver-reload="">{t('刷新')}</button>
       </div>
@@ -95,6 +101,7 @@ export function DriverSettings({ api }: { readonly api: SettingsApi | undefined 
   const registry = useDriverRegistry(api)
   return (
     <div data-dc-settings="drivers" className="dc-settings-body">
+      <JdbcSettingsGroups />
       <div data-dc-driver-registry=""><RegistryGroup registry={registry} /></div>
     </div>
   )
