@@ -1,5 +1,8 @@
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { JdbcDriverConfig, JavaSettings, JdbcProviderContext } from '@dsh-data-center/driver-sdk/wire'
 import { asDriverError, SidecarReplyError } from '@dsh-data-center/driver-sdk/runtime'
@@ -41,15 +44,16 @@ export function jdbcConfig(overrides: Partial<JdbcDriverConfig> = {}): JdbcDrive
   }
 }
 
-async function connectFake(options: { readonly presetId?: string; readonly mode?: string; readonly access?: 'read-write' | 'read-only'; readonly options?: Record<string, unknown> } = {}) {
-  const config = jdbcConfig({ presetId: options.presetId ?? 'generic', familyId: options.presetId ?? 'generic' })
+async function connectFake(options: { readonly presetId?: string; readonly mode?: string; readonly access?: 'read-write' | 'read-only'; readonly options?: Record<string, unknown>; readonly namespace?: readonly string[]; readonly config?: Partial<JdbcDriverConfig> } = {}) {
+  const presetId = options.presetId ?? 'generic'
+  const config = jdbcConfig({ presetId, familyId: presetId, ...(options.config ?? {}) })
   const manager = new JvmManager({ detect: async () => ({ source: 'setting', javaHome: 'C:\\jdk-17', version: '17.0.13', vendor: 'Temurin', ok: true }), spawnFor: fakeSpawn(options.mode) })
   managers.push(manager)
   const preset = jdbcPreset(config.presetId)
   const runtime = createJdbcRuntime(config, preset, { manager, context: CONTEXT, manifest: manifestFor(config, preset) })
   const session = await runtime.connect({
     connectionId: 'c1', revision: 1, driverId: config.id as never, productId: config.familyId as never, options: { host: 'db.example', port: 5433, database: 'app', user: 'alice', schema: 'public', ...options.options },
-    secrets: { password: 'secret' }, namespace: [], access: options.access ?? 'read-write', timeouts: { connectMs: 5_000, statementMs: 0 }, signal: new AbortController().signal,
+    secrets: { password: 'secret' }, namespace: options.namespace ?? [], access: options.access ?? 'read-write', timeouts: { connectMs: 5_000, statementMs: 0 }, signal: new AbortController().signal,
   })
   return { config, manager, runtime, session }
 }
@@ -95,6 +99,9 @@ test('every preset yields a manifest the Host accepts; MySQL, PostgreSQL and Ora
     assert.equal(product.secretSlots[0]?.key, 'password')
     assert.ok(product.fields.some((field) => field.key === 'host') && product.fields.some((field) => field.key === 'port' && field.default === (preset.defaultPort ?? undefined)))
     assert.ok(product.namespaces.length === (config.urlTemplate.includes('{database}') ? 1 : 0), `${id}: namespaces follow the template`)
+    const databaseField = product.fields.find((field) => field.key === 'database')
+    if (databaseField !== undefined) assert.equal(databaseField.required === true, id !== 'mysql', `${id}: only MySQL may omit the database`)
+    if (id === 'mysql') assert.equal(product.namespaces[0]?.required, true, 'a SQL tab must pick a database before running when the connection has none')
   }
   const deep = manifestFor(jdbcConfig({ presetId: 'postgresql', familyId: 'postgresql' }), JDBC_PRESETS.postgresql, { reuse: { catalogDdl: true, planner: true, sessions: true } })
   assert.ok(deep.products[0]?.features['catalog.ddl'] && deep.products[0]?.features['session.kill'], 'the reuse switches add the native pack depth')
@@ -265,6 +272,42 @@ test('connect validation and failures: an incomplete form is a data error, a ref
     (error: unknown) => runtime.classifyError(error).kind === 'disconnect' && /Connection refused/.test((error as Error).message))
   const rejecting = createJdbcProvider({ java: JAVA_FOUND, spawnFor: fakeSpawn('reject-url') })
   try { await assert.rejects(() => rejecting.testLoad(jdbcConfig(), CONTEXT), /not the URL template/) } finally { await rejecting.shutdown?.() }
+})
+
+test('MySQL JDBC: the database is optional, an empty value connects at server level, and the picked namespace opens that database', async () => {
+  const log = join(tmpdir(), `dsh-dc-jdbc-mysql-${process.pid}-${Date.now()}.log`)
+  const previous = process.env.FAKE_BRIDGE_LOG
+  process.env.FAKE_BRIDGE_LOG = log
+  try {
+    const opened = await connectFake({
+      presetId: 'mysql', namespace: ['shop'], options: { port: 3306 },
+      config: { familyLabel: undefined, urlTemplate: JDBC_PRESETS.mysql.urlTemplate, defaultPort: 3306, properties: {} },
+    })
+    try {
+      const draft = { driverId: 'jdbc-fake-1' as never, productId: 'mysql' as never, options: { host: 'db.example', port: 3306, user: 'alice' }, readOnly: false }
+      assert.deepEqual(await opened.runtime.validateConnection(draft), [], 'a MySQL JDBC connection may leave the database empty')
+      const bare = await opened.runtime.connect({
+        connectionId: 'c2', revision: 1, driverId: opened.config.id as never, productId: opened.config.familyId as never,
+        options: { host: 'db.example', port: 3306, user: 'alice' }, secrets: {}, namespace: [], access: 'read-write',
+        timeouts: { connectMs: 5_000, statementMs: 0 }, signal: new AbortController().signal,
+      })
+      try {
+        const frames = readFileSync(log, 'utf8').split(/\r?\n/).filter((line) => line.trim() !== '')
+          .map((line) => JSON.parse(line) as { kind?: string; url?: string })
+        assert.deepEqual(frames.filter((frame) => frame.kind === 'open').map((frame) => frame.url), [
+          'jdbc:mysql://db.example:3306/shop',
+          'jdbc:mysql://db.example:3306/',
+        ], 'the picked namespace overrides the default database; without either the URL stays at the server level')
+      } finally { await bare.close() }
+    } finally {
+      await opened.session.close()
+      await opened.manager.closeAll()
+    }
+  } finally {
+    if (previous === undefined) delete process.env.FAKE_BRIDGE_LOG
+    else process.env.FAKE_BRIDGE_LOG = previous
+    rmSync(log, { force: true })
+  }
 })
 
 test('the generic catalog folds DatabaseMetaData rows: namespaces, objects, descriptions with indexes and foreign keys', async () => {

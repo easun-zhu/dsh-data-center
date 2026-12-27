@@ -24,6 +24,11 @@ export interface JdbcPreset {
   readonly hint: { readonly zh: string; readonly en: string }
   readonly urlTemplate: string
   readonly defaultPort?: number
+  /**
+   * Whether `{database}` may be left empty. MySQL connects at the server level without a selected
+   * database (like the native pack); the target namespace then selects the database per SQL tab.
+   */
+  readonly databaseOptional?: boolean
   /** Driver classes to expect, most recent first; the inspection prefers the first one present. */
   readonly driverClasses: readonly string[]
   readonly propertyAllowlist: readonly string[]
@@ -79,6 +84,7 @@ export const JDBC_PRESETS: Readonly<Record<JdbcPresetId, JdbcPreset>> = {
     hint: { zh: 'TiDB · OceanBase · StarRocks · Doris——复用 MySQL 的目录 SQL、计划与会话', en: 'TiDB · OceanBase · StarRocks · Doris — reuses the MySQL catalog SQL, planner and sessions' },
     urlTemplate: MYSQL_TEMPLATE,
     defaultPort: 3306,
+    databaseOptional: true,
     driverClasses: ['com.mysql.cj.jdbc.Driver', 'com.mysql.jdbc.Driver'],
     propertyAllowlist: MYSQL_ALLOWLIST,
     propertyDefaults: { useCursorFetch: 'true', useServerPrepStmts: 'true', characterEncoding: 'UTF-8', connectTimeout: '15000' },

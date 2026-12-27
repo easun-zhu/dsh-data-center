@@ -360,3 +360,27 @@ for (const target of TARGETS) {
   test(`real JDBC cancel: ${target.name}`, { skip: skipOf(target), timeout: 60_000 }, async () => { await runCancel(target) })
   test(`real JDBC session administration: ${target.name}`, { skip: skipOf(target) || (target.kind === 'oracle' ? 'the local Oracle test user lacks ALTER SYSTEM (session kill requires DBA)' : false), timeout: 60_000 }, async () => { await runSessionKill(target) })
 }
+
+test('real JDBC MySQL: an omitted database connects at server level; the picked namespace opens that database', { skip: skipOf(TARGETS[0]!), timeout: 60_000 }, async () => {
+  const target = TARGETS[0]!
+  const env = await sessionEnv(target)
+  const parsed = new URL(process.env[target.urlEnv]!)
+  const user = decodeURIComponent(parsed.username)
+  const password = decodeURIComponent(parsed.password)
+  const database = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''))
+  const options = { host: parsed.hostname, port: Number(parsed.port || 3306), user }
+  const connect = (connectionId: string, namespace: readonly string[]): Promise<DriverSession> => env.runtime.connect({
+    connectionId, revision: 1, driverId: env.config.id as never, productId: env.config.familyId as never,
+    options, secrets: password === '' ? {} : { password }, namespace, access: 'read-write',
+    timeouts: { connectMs: 20_000, statementMs: 20_000 }, signal: sqlSignal(),
+  })
+  const bare = await connect('mysql-empty-database', [])
+  try {
+    assert.ok((await bare.probe(sqlSignal())).serverVersion.length > 0)
+    assert.deepEqual(firstRow(await exec(bare, 'SELECT DATABASE() AS db')), ['NULL'], 'no database is opened yet')
+  } finally { await bare.close() }
+  const picked = await connect('mysql-picked-namespace', [database])
+  try {
+    assert.deepEqual(firstRow(await exec(picked, 'SELECT DATABASE() AS db')), [database], 'the namespace picked for the target is the database the JDBC session opens')
+  } finally { await picked.close() }
+})

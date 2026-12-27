@@ -37,8 +37,10 @@ function fieldsFor(preset: JdbcPreset, config: JdbcDriverConfig): FieldSpec[] {
     help: { zh: 'Oracle 服务名；填进 URL 模板的 {service}。', en: 'The Oracle service name; fills {service} in the URL template.' },
   })
   if (template.includes('{database}')) fields.push({
-    key: 'database', label: { zh: '数据库', en: 'Database' }, kind: 'text', role: 'database', required: true,
-    help: { zh: '连接时打开的数据库；也是对象浏览的默认命名空间。', en: 'The database opened by the connection; also the default namespace for browsing objects.' },
+    key: 'database', label: { zh: '数据库', en: 'Database' }, kind: 'text', role: 'database', required: preset.databaseOptional !== true,
+    help: preset.databaseOptional === true
+      ? { zh: '可留空；留空时每个 SQL 标签都要先在工具栏选择数据库才能执行。', en: 'Optional; when empty, choose a database in the toolbar before running a SQL tab.' }
+      : { zh: '连接时打开的数据库；也是对象浏览的默认命名空间。', en: 'The database opened by the connection; also the default namespace for browsing objects.' },
   })
   fields.push({
     key: 'user', label: { zh: '用户名', en: 'User' }, kind: 'text', role: 'user', required: template.includes('{user}'),
@@ -63,7 +65,7 @@ const SECRET_SLOTS: readonly SecretSlotSpec[] = [{ key: 'password', label: { zh:
 function namespacesFor(preset: JdbcPreset, config: JdbcDriverConfig): readonly NamespaceLevel[] {
   if (!config.urlTemplate.includes('{database}')) return []
   const label = LABELS[preset.id as 'mysql' | 'postgresql' | 'oracle']
-  return [{ key: 'database', label: label ?? { zh: '数据库', en: 'Database' } }]
+  return [{ key: 'database', label: label ?? { zh: '数据库', en: 'Database' }, required: true }]
 }
 
 /** The features the session implements for the preset; the native-pack reuse adds its own when the adapters exist. */

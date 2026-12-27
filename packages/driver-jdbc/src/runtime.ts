@@ -64,7 +64,7 @@ function validate(preset: JdbcPreset, config: JdbcDriverConfig, options: JsonObj
     const numeric = Number(port)
     if (port === '' || !Number.isInteger(numeric) || numeric < 1 || numeric > 65_535) issues.push({ path: 'port', message: 'Port must be an integer between 1 and 65535.', code: 'invalid' })
   }
-  if (template.includes('{database}') && text(options, 'database') === '') issues.push({ path: 'database', message: 'Database is required.', code: 'required' })
+  if (template.includes('{database}') && preset.databaseOptional !== true && text(options, 'database') === '') issues.push({ path: 'database', message: 'Database is required.', code: 'required' })
   if (template.includes('{service}') && text(options, 'service') === '') issues.push({ path: 'service', message: 'Service name is required.', code: 'required' })
   if (template.includes('{user}') && text(options, 'user') === '') issues.push({ path: 'user', message: 'User is required by the URL template.', code: 'required' })
   if (preset.propertyAllowlist.length > 0) {
@@ -86,10 +86,17 @@ export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, 
       if (issues.length > 0) throw new DriverFault('data', `The connection is incomplete: ${issues.map((issue) => `${issue.path}: ${issue.message}`).join('; ')}`, { driverCode: 'DC_JDBC_CONNECTION_INVALID' })
       const group = await deps.manager.acquire(config, deps.context.javaSettings())
       const user = text(request.options, 'user')
+      // MySQL's database is selectable per target: the namespace picked in the toolbar opens that
+      // database on a fresh session. With neither selected nor configured, the connection stays at
+      // the server level (the native MySQL pack behaves the same way).
+      const namespace = request.namespace?.[0]
+      const database = preset.databaseOptional === true && namespace !== undefined && namespace !== ''
+        ? namespace
+        : text(request.options, 'database')
       const url = renderJdbcUrl(config.urlTemplate, {
         host: text(request.options, 'host') || 'localhost',
         port: Number(text(request.options, 'port') || config.defaultPort || 0) || undefined,
-        database: text(request.options, 'database'),
+        database,
         service: text(request.options, 'service'),
         user,
       })
@@ -110,7 +117,9 @@ export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, 
       }
       deps.manager.sessionOpened(group, config.id)
       try {
-        const defaultSchema = text(request.options, 'schema') || text(request.options, 'database') || user || undefined
+        const defaultSchema = preset.databaseOptional === true
+          ? database || text(request.options, 'schema') || undefined
+          : text(request.options, 'schema') || database || user || undefined
         const port: QueryPort = {
           query: (sql, params, options) => {
             const bound = bindJdbcSql(sql, params, preset)
