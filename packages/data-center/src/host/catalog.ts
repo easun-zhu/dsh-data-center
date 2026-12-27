@@ -51,7 +51,7 @@ export function validateExternalSource(source: DriverPackSource): DriverPackSour
     if (!Array.isArray(source.jars) || source.jars.length === 0 || typeof source.digest !== 'string' || !DIGEST.test(source.digest)
       || typeof source.driverClass !== 'string' || source.driverClass === ''
       || source.jars.some((jar) => jar === null || typeof jar !== 'object' || typeof jar.path !== 'string' || typeof jar.digest !== 'string' || !DIGEST.test(jar.digest))) throw badSource()
-    return { kind: 'jdbc', jars: source.jars.map((jar) => ({ path: jar.path, digest: jar.digest, size: jar.size, name: jar.name })), digest: source.digest, driverClass: source.driverClass }
+    return { kind: 'jdbc', jars: source.jars.map((jar) => ({ path: jar.path, digest: jar.digest, size: jar.size, name: jar.name, ...(jar.snapshot === undefined ? {} : { snapshot: jar.snapshot }) })), digest: source.digest, driverClass: source.driverClass }
   }
   throw badSource()
 }

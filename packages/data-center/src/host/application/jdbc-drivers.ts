@@ -8,6 +8,8 @@
  * DriverPack). Without that bundle the view still renders, with `providerInstalled: false`.
  */
 import { createHash } from 'node:crypto'
+import { copyFile, mkdir, readdir, rm, stat } from 'node:fs/promises'
+import { join } from 'node:path'
 import type { JdbcProvider, JdbcProviderContext } from '@dsh-data-center/driver-sdk/wire'
 import type {
   InspectJdbcDriverRequest, JdbcDriverCandidateView, JdbcDriverConfig, JdbcDriverInput, JdbcDriverView, JavaRuntimeView, JavaSettings, TestJavaRuntimeRequest,
@@ -21,6 +23,8 @@ import type { RuntimeEnvironment, RuntimeLogger } from '../runtime/environment.t
 
 export const JDBC_TICKET_TTL_MS = 60_000
 export const MAX_JDBC_TICKETS = 64
+/** Where the trusted JAR copies live relative to the plugin's storage root: `<root>/<digest>/<name>`. */
+export const JDBC_SNAPSHOT_FOLDER = 'dsh_data_center_jdbc'
 
 interface JdbcTicket {
   readonly jars: readonly JdbcJarRef[]
@@ -35,22 +39,56 @@ export function jdbcPackDigest(jars: readonly { readonly digest: string }[]): st
   return createHash('sha256').update(jars.map((jar) => jar.digest).sort().join('\n')).digest('hex')
 }
 
+/**
+ * Copies the inspected JARs under the data directory, content-addressed by digest, so a JVM runs
+ * the bytes the owner trusted even after the user's file is replaced. An existing copy is kept
+ * (a running JVM holds it open on Windows); a vanished copy is written again from the same bytes.
+ */
+export async function snapshotJars(jars: readonly JdbcJarRef[], root: string): Promise<JdbcJarRef[]> {
+  await mkdir(root, { recursive: true })
+  const snapshotted: JdbcJarRef[] = []
+  for (const jar of jars) {
+    const directory = join(root, jar.digest)
+    const target = join(directory, jar.name)
+    let present = false
+    try { present = (await stat(target)).size === jar.size } catch { present = false }
+    if (!present) {
+      await mkdir(directory, { recursive: true })
+      await copyFile(jar.path, target)
+    }
+    snapshotted.push({ ...jar, snapshot: target })
+  }
+  return snapshotted
+}
+
+/** Removes the snapshot directories no configuration references any more (a digest shared with another driver stays). */
+export async function pruneJdbcSnapshots(root: string, keep: (digest: string) => boolean): Promise<void> {
+  let entries: string[]
+  try { entries = await readdir(root) } catch { return }
+  for (const entry of entries) {
+    if (!/^[0-9a-f]{64}$/.test(entry) || keep(entry)) continue
+    await rm(join(root, entry), { recursive: true, force: true }).catch(() => undefined)
+  }
+}
+
 export class JdbcRegistry {
   readonly #repo: JdbcRepository
   readonly #catalog: DriverCatalog
   readonly #environment: RuntimeEnvironment
   readonly #logger: RuntimeLogger
+  readonly #root: string
   #provider: JdbcProvider | undefined
   readonly #tickets = new Map<string, JdbcTicket>()
   /** Configurations whose JARs changed since they were trusted; they stay unregistered until re-inspected and saved. */
   readonly #stale = new Set<string>()
   #queue: Promise<void> = Promise.resolve()
 
-  constructor(repo: JdbcRepository, catalog: DriverCatalog, environment: RuntimeEnvironment, logger: RuntimeLogger = {}) {
+  constructor(repo: JdbcRepository, catalog: DriverCatalog, environment: RuntimeEnvironment, logger: RuntimeLogger = {}, root = '') {
     this.#repo = repo
     this.#catalog = catalog
     this.#environment = environment
     this.#logger = logger
+    this.#root = root
   }
 
   /** The `dataCenterJdbc` slot hands the bundle's provider over; the returned function detaches it. */
@@ -64,6 +102,11 @@ export class JdbcRegistry {
 
   /** The live Java settings the provider starts JVMs with. */
   #context(): JdbcProviderContext { return { javaSettings: () => this.#repo.current().java } }
+
+  /** The trusted copies of the inspected JARs (same digest, `snapshot` set); the originals when no root is configured. */
+  async #snapshotsOf(jars: readonly JdbcJarRef[]): Promise<readonly JdbcJarRef[]> {
+    return this.#root === '' ? jars : snapshotJars(jars, this.#root)
+  }
 
   async #serialize<T>(work: () => Promise<T>): Promise<T> {
     const prior = this.#queue
@@ -180,7 +223,7 @@ export class JdbcRegistry {
     return this.#serialize(async () => {
       const provider = this.#requireProvider()
       const ticket = this.#takeTicket(req.ticket, requester, req.input, false)
-      const config = configOf(req.input, ticket.jars, ticket.digest, this.#environment.clock.now())
+      const config = configOf(req.input, await this.#snapshotsOf(ticket.jars), ticket.digest, this.#environment.clock.now())
       return provider.testLoad(config, this.#context())
     })
   }
@@ -199,7 +242,12 @@ export class JdbcRegistry {
     // Consume before the first await: a ticket can never be replayed, even by a failed save.
     const ticket = this.#takeTicket(req.ticket, requester, req.input, true)
     const now = this.#environment.clock.now()
-    const config = configOf(req.input, ticket.jars, ticket.digest, now)
+    let config: JdbcDriverConfig
+    try {
+      config = configOf(req.input, await this.#snapshotsOf(ticket.jars), ticket.digest, now)
+    } catch (error) {
+      throw new DomainError('database/driver-load-failed', `The JARs could not be copied into the data directory: ${errorMessage(error)}`, { path: ticket.jars[0]?.path })
+    }
     const contribution = provider.createContribution(config, this.#context())
     this.#catalog.assertManifestValid(contribution.manifest)
     if (contribution.manifest.id !== config.id) {
@@ -210,7 +258,7 @@ export class JdbcRegistry {
     const others = state.jdbc.filter((candidate) => candidate.id !== config.id)
     await this.#repo.update((drivers) => ({ ...drivers, jdbc: [...drivers.jdbc.filter((candidate) => candidate.id !== config.id), config] }))
     try {
-      await this.#catalog.registerExternal(contribution, { kind: 'jdbc', jars: ticket.jars, digest: ticket.digest, driverClass: config.driverClass })
+      await this.#catalog.registerExternal(contribution, { kind: 'jdbc', jars: config.jars, digest: ticket.digest, driverClass: config.driverClass })
     } catch (error) {
       await this.#repo.update((drivers) => ({ ...drivers, jdbc: others })).catch(() => undefined)
       throw error
@@ -231,8 +279,16 @@ export class JdbcRegistry {
     if (this.#catalog.hasRegisteredDriver(driverId)) await this.#catalog.unregister(driverId)
     this.#stale.delete(driverId)
     await this.#repo.update((drivers) => ({ ...drivers, jdbc: drivers.jdbc.filter((config) => config.id !== driverId) }))
+    await this.#pruneSnapshots()
     this.#logger.info?.(`db.jdbc.unloaded driver=${driverId}`)
     return this.settings()
+  }
+
+  /** Snapshot directories that no saved driver references any more. */
+  async #pruneSnapshots(): Promise<void> {
+    if (this.#root === '') return
+    const referenced = new Set(this.#repo.current().jdbc.flatMap((config) => config.jars.map((jar) => jar.digest)))
+    await pruneJdbcSnapshots(this.#root, (digest) => referenced.has(digest)).catch((error) => { this.#logger.warn?.(`db.jdbc.snapshot-prune-failed: ${errorMessage(error)}`) })
   }
 
   /** The global Java settings: persisted, and running JVMs are told so they restart under the new runtime. */
@@ -257,7 +313,9 @@ export class JdbcRegistry {
       this.#logger.warn?.(`db.jdbc.replay.skipped drivers=${state.jdbc.length}: the JDBC driver bundle is not installed`)
       return
     }
-    for (const config of state.jdbc) {
+    for (const stored of state.jdbc) {
+      // Saved records carry the trusted copy; one without it (an older record, a cleaned data directory) is re-snapshotted in place.
+      let config = stored
       if (!config.enabled || this.#catalog.hasRegisteredDriver(config.id)) continue
       try {
         const inspection = await provider.inspectJars(config.jars.map((jar) => jar.path), config.presetId)
@@ -266,9 +324,13 @@ export class JdbcRegistry {
           this.#logger.warn?.(`db.jdbc.replay.stale driver=${config.id}`)
           continue
         }
+        if (this.#root !== '' && config.jars.some((jar) => jar.snapshot === undefined)) {
+          config = { ...config, jars: await this.#snapshotsOf(config.jars.map((jar) => ({ ...jar, snapshot: undefined }))) }
+          await this.#repo.update((drivers) => ({ ...drivers, jdbc: drivers.jdbc.map((candidate) => candidate.id === config.id ? config : candidate) }))
+        }
         const contribution = provider.createContribution(config, this.#context())
         this.#catalog.assertManifestValid(contribution.manifest)
-        await this.#catalog.registerExternal(contribution, { kind: 'jdbc', jars: inspection.jars, digest: inspection.digest, driverClass: config.driverClass })
+        await this.#catalog.registerExternal(contribution, { kind: 'jdbc', jars: config.jars, digest: inspection.digest, driverClass: config.driverClass })
         this.#logger.info?.(`db.jdbc.replayed driver=${config.id}`)
       } catch (error) {
         this.#stale.add(config.id)
@@ -288,7 +350,7 @@ function configOf(input: JdbcDriverInput, jars: readonly JdbcJarRef[], digest: s
   return {
     id, familyId: input.familyId, ...(builtInFamily ? {} : { familyLabel: input.familyLabel }), presetId: input.presetId,
     driverClass: input.driverClass, driverVersion: input.driverVersion, driverTitle: input.driverTitle,
-    jars: jars.map((jar) => ({ path: jar.path, digest: jar.digest, size: jar.size, name: jar.name })),
+    jars: jars.map((jar) => ({ path: jar.path, digest: jar.digest, size: jar.size, name: jar.name, ...(jar.snapshot === undefined ? {} : { snapshot: jar.snapshot }) })),
     urlTemplate: input.urlTemplate, ...(input.defaultPort === undefined ? {} : { defaultPort: input.defaultPort }),
     properties: { ...(input.properties ?? {}) }, ...(input.javaHome === undefined ? {} : { javaHome: input.javaHome }),
     jvmOptions: [...(input.jvmOptions ?? [])], enabled: true, createdAt: now,

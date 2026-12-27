@@ -15,7 +15,11 @@ const absolutePathSchema = z.string().min(1).max(4_096)
 const portSchema = z.number().int().min(1).max(65_535)
 const propertiesSchema = z.record(z.string().min(1), z.string().max(4_096))
 
-const jdbcJarRefObject = z.object({ path: absolutePathSchema, digest: digestSchema, size: z.number().int().nonnegative(), name: z.string().min(1) })
+const jdbcJarRefObject = z.object({
+  path: absolutePathSchema, digest: digestSchema, size: z.number().int().nonnegative(), name: z.string().min(1),
+  /** The trusted copy under the data directory; absent on an inspection. */
+  snapshot: absolutePathSchema.optional(),
+})
 export const jdbcJarRefSchema = jdbcJarRefObject as unknown as z.ZodType<T.JdbcJarRef>
 export const nodePackSourceSchema = z.object({ kind: z.literal('node-pack'), path: z.string().min(1), digest: digestSchema })
 const jdbcPackSourceObject = z.object({ kind: z.literal('jdbc'), jars: z.array(jdbcJarRefObject).min(1), digest: digestSchema, driverClass: z.string().min(1) })

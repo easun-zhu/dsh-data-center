@@ -23,7 +23,7 @@ import { createRuntimeEnvironment, type RuntimeEnvironment } from './runtime/env
 import { WorkScheduler } from './runtime/work-scheduler.ts'
 import { CapabilityService } from './application/capabilities.ts'
 import { ConnectionResolver, ConnectionService } from './application/connections.ts'
-import { JdbcRegistry } from './application/jdbc-drivers.ts'
+import { JDBC_SNAPSHOT_FOLDER, JdbcRegistry } from './application/jdbc-drivers.ts'
 import { QueryService } from './application/query.ts'
 import { TransactionService } from './application/transactions.ts'
 import { CatalogService } from './application/catalog.ts'
@@ -65,6 +65,15 @@ export function artifactRoot(ctx: Context): string {
     if (typeof home === 'function') return join((home as (...parts: string[]) => string)('storages', 'dsh_data_center_tasks', 'artifacts'))
   } catch { /* fall through to the isolated temp directory */ }
   return join(tmpdir(), 'dsh-data-center-artifacts')
+}
+
+/** The trusted JAR copies of the JDBC drivers: `<home>/storages/dsh_data_center_jdbc/<digest>/<name>` (an isolated temp directory without a home). */
+export function jdbcRoot(ctx: Context): string {
+  try {
+    const home = (ctx as unknown as { get(name: string): unknown }).get('dshHomePath')
+    if (typeof home === 'function') return join((home as (...parts: string[]) => string)('storages', JDBC_SNAPSHOT_FOLDER))
+  } catch { /* fall through to the isolated temp directory */ }
+  return join(tmpdir(), 'dsh-data-center-jdbc')
 }
 
 /** Everything a shutdown step may report; the kernel logs each one instead of swallowing it. */
@@ -197,7 +206,7 @@ export class RuntimeKernel {
       this.records, credentials, catalog, this.resolver, this.capabilities, this.terminalProcessor, this.environment, logger,
     )
     this.jdbcRepo = new JdbcRepository(controlUow)
-    this.jdbc = new JdbcRegistry(this.jdbcRepo, catalog, this.environment, logger)
+    this.jdbc = new JdbcRegistry(this.jdbcRepo, catalog, this.environment, logger, jdbcRoot(ctx))
     this.resultStore = new ResultStore(runtimeConfig, this.environment)
     this.sources = new ResultSourceManager(this.sessionRuntime, this.resultStore, runtimeConfig, this.environment)
     this.transactionsManager = new TransactionManager(this.sessionRuntime, runtimeConfig, this.environment, this.terminalProcessor)

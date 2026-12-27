@@ -24,6 +24,12 @@ export interface JdbcJarRef {
   readonly size: number
   /** File name of the JAR (`ojdbc11-23.5.0.jar`); what the settings table shows when the path is too long. */
   readonly name: string
+  /**
+   * The trusted copy under the Host's data directory (`<root>/<digest>/<name>`), written when the
+   * owner saved the driver; a JVM runs this copy, never the user's path. Absent on an inspection
+   * (nothing was trusted yet) and on records saved before snapshots existed.
+   */
+  readonly snapshot?: string
 }
 /** Where a JDBC pack came from: the trusted snapshot of each JAR and the driver class it loads. */
 export interface JdbcPackSource {

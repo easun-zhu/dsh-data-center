@@ -144,7 +144,7 @@ export class JvmManager {
     const executable = join(java.javaHome, 'bin', javaBinaryName(platform))
     const args = bridgeArgs({
       maxHeapMb: settings.maxHeapMb, jvmOptions: config.jvmOptions, debug: process.env.DC_JDBC_DEBUG === '1',
-      classpath: [this.#deps.bridgeJar ?? resolveBridgeJar(), ...config.jars.map((jar) => jar.path)],
+      classpath: [this.#deps.bridgeJar ?? resolveBridgeJar(), ...config.jars.map((jar) => jar.snapshot ?? jar.path)],
     })
     const spawn: SidecarSpawn = this.#deps.spawnFor !== undefined
       ? this.#deps.spawnFor(executable, args)

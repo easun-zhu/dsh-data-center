@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { JdbcDriverConfig, JdbcDriverInput, JdbcJarRef, JavaSettings } from '../packages/data-center/src/shared/types.ts'
 import { JDBC_TICKET_TTL_MS, jdbcPackDigest } from '../packages/data-center/src/host/application/jdbc-drivers.ts'
 import type { JdbcProvider } from '@dsh-data-center/driver-sdk/wire'
@@ -20,8 +23,15 @@ const OTHER = { kind: 'user', id: 'other' } as const
 const JAVA: JavaSettings = { mode: 'auto', maxHeapMb: 512, idleMinutes: 5 }
 const ID = 'jdbc-fake-family-9-9-9'
 
-const digestOf = (path: string): string => createHash('sha256').update(path).digest('hex')
-const refOf = (path: string): JdbcJarRef => ({ path, digest: digestOf(path), size: 1024, name: path.split(/[\\/]/).pop() ?? path })
+const digestOf = (path: string): string => createHash('sha256').update(readFileSync(path)).digest('hex')
+/** Real files, so the registry can copy them into its snapshot directory like it does with the user's JARs. */
+const JARS_DIR = mkdtempSync(join(tmpdir(), 'dsh-dc-jars-'))
+const jarPath = (name: string): string => join(JARS_DIR, name)
+for (const name of ['a.jar', 'b.jar', 'other.jar']) writeFileSync(jarPath(name), Buffer.from('fake jar bytes ' + name))
+const JARS = { a: jarPath('a.jar'), b: jarPath('b.jar'), other: jarPath('other.jar'), missing: jarPath('missing.jar') }
+test.after(() => rmSync(JARS_DIR, { recursive: true, force: true }))
+test.after(() => rmSync(JARS_DIR, { recursive: true, force: true }))
+const refOf = (path: string): JdbcJarRef => ({ path, digest: digestOf(path), size: readFileSync(path).length, name: path.split(/[\\/]/).pop() ?? path })
 
 function fakeProvider(options: { readonly digestOf?: (path: string) => string; readonly javaOk?: boolean } = {}): JdbcProvider & { testLoads: JdbcDriverConfig[]; javaChanges: JavaSettings[] } {
   const testLoads: JdbcDriverConfig[] = []
@@ -55,7 +65,7 @@ function fakeProvider(options: { readonly digestOf?: (path: string) => string; r
 }
 
 async function inspectAndSave(env: TestKernel, provider: JdbcProvider, input: Partial<JdbcDriverInput> = {}, owner = OWNER) {
-  const candidate = await env.kernel.jdbc.inspect({ jars: ['C:\\drivers\\a.jar', 'C:\\drivers\\b.jar'], presetId: 'generic' }, owner)
+  const candidate = await env.kernel.jdbc.inspect({ jars: [JARS.a, JARS.b], presetId: 'generic' }, owner)
   const built: JdbcDriverInput = {
     familyId: 'fake-family', presetId: 'generic', driverClass: candidate.driverClass, driverVersion: candidate.driverVersion, driverTitle: candidate.driverTitle,
     jars: candidate.jars, urlTemplate: 'jdbc:fake://{host}:{port}/{database}', defaultPort: 1234, properties: { schema: 'main' }, jvmOptions: [],
@@ -73,7 +83,7 @@ test('without the driver-jdbc bundle the JDBC view renders empty and every Java-
     assert.deepEqual(view.drivers, [])
     assert.deepEqual(view.java, { source: 'none', ok: false, problem: 'not-found' })
     await assert.rejects(() => env.kernel.jdbc.inspect({ jars: ['C:\\a.jar'], presetId: 'generic' }, OWNER), (error: { code?: string }) => error.code === 'database/unsupported')
-    await assert.rejects(() => env.kernel.jdbc.save({ input: { familyId: 'x', presetId: 'generic', driverClass: 'a.B', driverVersion: '1', driverTitle: 't', jars: [refOf('C:\\a.jar')], urlTemplate: 'jdbc:x://', properties: {}, jvmOptions: [] }, ticket: 'none' }, OWNER), (error: { code?: string }) => error.code === 'database/unsupported')
+    await assert.rejects(() => env.kernel.jdbc.save({ input: { familyId: 'x', presetId: 'generic', driverClass: 'a.B', driverVersion: '1', driverTitle: 't', jars: [refOf(JARS.a)], urlTemplate: 'jdbc:x://', properties: {}, jvmOptions: [] }, ticket: 'none' }, OWNER), (error: { code?: string }) => error.code === 'database/unsupported')
     // The Java settings are plain configuration: they persist even before the bundle exists.
     const next = await env.kernel.jdbc.setJavaSettings({ settings: { mode: 'manual', javaHome: 'D:\\jdk-21', maxHeapMb: 1024, idleMinutes: 1 } })
     assert.deepEqual(next.javaSettings, { mode: 'manual', javaHome: 'D:\\jdk-21', maxHeapMb: 1024, idleMinutes: 1 })
@@ -93,8 +103,8 @@ test('inspect reads the JARs through the provider and issues a ticket bound to t
     assert.equal(view.java.ok, true)
 
     const inspectedAt = env.kernel.environment.clock.now()
-    const candidate = await env.kernel.jdbc.inspect({ jars: ['C:\\drivers\\a.jar', 'C:\\drivers\\b.jar', 'C:\\drivers\\a.jar'], presetId: 'generic' }, OWNER)
-    assert.deepEqual(candidate.jars.map((jar) => jar.path), ['C:\\drivers\\a.jar', 'C:\\drivers\\b.jar'], 'duplicate paths collapse')
+    const candidate = await env.kernel.jdbc.inspect({ jars: [JARS.a, JARS.b, JARS.a], presetId: 'generic' }, OWNER)
+    assert.deepEqual(candidate.jars.map((jar) => jar.path), [JARS.a, JARS.b], 'duplicate paths collapse')
     assert.equal(candidate.digest, jdbcPackDigest(candidate.jars))
     assert.equal(candidate.driverClass, 'fake.Driver')
     assert.deepEqual(candidate.classes, ['fake.Driver', 'fake.LegacyDriver'])
@@ -108,10 +118,10 @@ test('inspect reads the JARs through the provider and issues a ticket bound to t
     await assert.rejects(() => env.kernel.jdbc.testLoad({ input: { ...input, driverClass: 'fake.LegacyDriver' }, ticket: candidate.ticket }, OWNER), (error: { code?: string }) => error.code === 'database/approval-stale')
     await assert.rejects(() => env.kernel.jdbc.testLoad({ input, ticket: candidate.ticket }, OTHER), (error: { code?: string }) => error.code === 'database/permission-denied')
     // Other JARs than the inspected ones never pass; a save consumes the ticket before it validates anything else.
-    await assert.rejects(() => env.kernel.jdbc.save({ input: { ...input, jars: [refOf('C:\\drivers\\other.jar')] }, ticket: candidate.ticket }, OWNER), (error: { code?: string }) => error.code === 'database/approval-stale')
+    await assert.rejects(() => env.kernel.jdbc.save({ input: { ...input, jars: [refOf(JARS.other)] }, ticket: candidate.ticket }, OWNER), (error: { code?: string }) => error.code === 'database/approval-stale')
     await assert.rejects(() => env.kernel.jdbc.save({ input, ticket: candidate.ticket }, OWNER), (error: { code?: string }) => error.code === 'database/approval-required')
     // A save by another owner is refused and burns the ticket just the same.
-    const fresh = await env.kernel.jdbc.inspect({ jars: ['C:\\drivers\\a.jar', 'C:\\drivers\\b.jar'], presetId: 'generic' }, OWNER)
+    const fresh = await env.kernel.jdbc.inspect({ jars: [JARS.a, JARS.b], presetId: 'generic' }, OWNER)
     await assert.rejects(() => env.kernel.jdbc.save({ input: { ...input, jars: fresh.jars }, ticket: fresh.ticket }, OTHER), (error: { code?: string }) => error.code === 'database/permission-denied')
     await assert.rejects(() => env.kernel.jdbc.save({ input: { ...input, jars: fresh.jars }, ticket: fresh.ticket }, OWNER), (error: { code?: string }) => error.code === 'database/approval-required')
   } finally { await env.close() }
@@ -127,11 +137,12 @@ test('save persists the configuration, registers a jdbc pack and consumes the ti
     assert.equal(view.drivers.length, 1)
     assert.equal(view.drivers[0]?.id, id)
     assert.equal(view.drivers[0]?.status, 'ready')
-    assert.deepEqual(view.drivers[0]?.jars, candidate.jars)
+    assert.deepEqual(view.drivers[0]?.jars.map(({ snapshot: _snapshot, ...jar }) => jar), candidate.jars, 'the saved JAR references are the inspected ones')
+    assert.ok(view.drivers[0]!.jars.every((jar) => jar.snapshot !== undefined), 'each saved JAR has its trusted copy')
     assert.equal(env.kernel.jdbcRepo.current().jdbc.length, 1)
     const pack = env.kernel.connectionService.catalogView().packs.find((entry) => entry.id === id)
     assert.ok(pack, 'the JDBC driver is an ordinary pack in the catalog')
-    assert.deepEqual(pack.source, { kind: 'jdbc', jars: candidate.jars, digest: candidate.digest, driverClass: 'fake.Driver' })
+    assert.deepEqual(pack.source, { kind: 'jdbc', jars: view.drivers[0]!.jars, digest: candidate.digest, driverClass: 'fake.Driver' }, 'the source carries the saved JAR references (with their trusted copies)')
     assert.equal(pack.products[0]?.manifest.id, 'fake-product')
     assert.equal(env.catalog.sourceOf(id)?.kind, 'jdbc')
     // A ticket is one-time: the same save again is refused, with a fresh one it re-registers (edit).
@@ -189,7 +200,7 @@ test('a saved driver survives a restart: replay re-registers it, and changed JAR
 })
 
 test('the catalog refuses a malformed jdbc source and accepts a well-formed one', () => {
-  const jar = refOf('C:\\a.jar')
+  const jar = refOf(JARS.a)
   const good = validateExternalSource({ kind: 'jdbc', jars: [jar], digest: jdbcPackDigest([jar]), driverClass: 'a.B' })
   assert.equal(good.kind, 'jdbc')
   assert.throws(() => validateExternalSource({ kind: 'jdbc', jars: [], digest: 'f'.repeat(64), driverClass: 'a.B' }), /source/)
@@ -198,4 +209,56 @@ test('the catalog refuses a malformed jdbc source and accepts a well-formed one'
   assert.throws(() => validateExternalSource({ kind: 'nope' } as never), /source/)
   const node = validateExternalSource({ kind: 'node-pack', path: 'C:\\pack', digest: 'f'.repeat(64) })
   assert.equal(node.kind, 'node-pack')
+})
+
+test('saving snapshots the JARs under the data directory: JVMs run the trusted copies, unloading prunes the ones nobody references', async () => {
+  const jarsDir = mkdtempSync(join(tmpdir(), 'dsh-dc-jars-'))
+  const env = await createTestKernel()
+  try {
+    const bytes = { a: Buffer.from('fake jar bytes A'), b: Buffer.from('fake jar bytes B') }
+    const a = join(jarsDir, 'a.jar')
+    const b = join(jarsDir, 'b.jar')
+    writeFileSync(a, bytes.a)
+    writeFileSync(b, bytes.b)
+    const sha256 = (data: Buffer): string => createHash('sha256').update(data).digest('hex')
+    const provider = fakeProvider({ digestOf: (path) => sha256(readFileSync(path)) })
+    env.kernel.jdbc.attach(provider)
+    const root = join(env.dir, 'storages', 'dsh_data_center_jdbc')
+    const input = (candidate: { jars: readonly JdbcJarRef[] }, extra: Partial<JdbcDriverInput> = {}): JdbcDriverInput => ({
+      familyId: 'fake-family', presetId: 'generic', driverClass: candidate.jars === undefined ? 'fake.Driver' : 'fake.Driver', driverVersion: '9.9.9', driverTitle: 'fake-jdbc',
+      jars: candidate.jars, urlTemplate: 'jdbc:fake://{host}:{port}/{database}', properties: {}, jvmOptions: [], ...extra,
+    })
+    // The test load already runs the copies, not the user's files.
+    const first = await env.kernel.jdbc.inspect({ jars: [a, b], presetId: 'generic' }, OWNER)
+    assert.ok(first.jars.every((jar) => jar.snapshot === undefined), 'an inspection names the originals')
+    await env.kernel.jdbc.testLoad({ input: input(first), ticket: first.ticket }, OWNER)
+    assert.ok(provider.testLoads[0]?.jars.every((jar) => jar.snapshot !== undefined && jar.snapshot.startsWith(root)), 'the test load runs the snapshots')
+    assert.ok(existsSync(join(root, first.jars[0]!.digest, 'a.jar')) && existsSync(join(root, first.jars[1]!.digest, 'b.jar')))
+    assert.ok(readFileSync(join(root, first.jars[0]!.digest, 'a.jar')).equals(bytes.a))
+    const saved = await env.kernel.jdbc.save({ input: input(first), ticket: first.ticket }, OWNER)
+    assert.ok(saved.drivers[0]?.jars.every((jar) => jar.snapshot !== undefined && jar.snapshot.startsWith(root)), 'the saved configuration carries the copies')
+    assert.deepEqual(env.catalog.sourceOf(ID)?.kind === 'jdbc' ? (env.catalog.sourceOf(ID) as { jars: readonly JdbcJarRef[] }).jars : [], saved.drivers[0]?.jars, 'the catalog source names the copies')
+    // A second driver sharing one JAR keeps that copy alive after the first is unloaded.
+    const second = await env.kernel.jdbc.inspect({ jars: [a], presetId: 'generic' }, OWNER)
+    await env.kernel.jdbc.save({ input: input(second, { driverVersion: '8.0.0' }), ticket: second.ticket }, OWNER)
+    await env.kernel.jdbc.unload(ID)
+    assert.equal(existsSync(join(root, first.jars[0]!.digest, 'a.jar')), true, 'a.jar is still referenced')
+    assert.equal(existsSync(join(root, first.jars[1]!.digest, 'b.jar')), false, 'b.jar was pruned')
+    await env.kernel.jdbc.unload('jdbc-fake-family-8-0-0')
+    assert.equal(existsSync(join(root, first.jars[0]!.digest, 'a.jar')), false)
+    // A record saved before snapshots existed is re-snapshotted on replay.
+    const third = await env.kernel.jdbc.inspect({ jars: [a], presetId: 'generic' }, OWNER)
+    await env.kernel.jdbc.save({ input: input(third), ticket: third.ticket }, OWNER)
+    const stored = env.kernel.jdbcRepo.current().jdbc[0]!
+    await env.catalog.unregister(ID)
+    await env.kernel.jdbcRepo.update((drivers) => ({ ...drivers, jdbc: [{ ...stored, jars: stored.jars.map(({ snapshot: _snapshot, ...jar }) => jar) }] }))
+    rmSync(root, { recursive: true, force: true })
+    await env.kernel.jdbc.replay()
+    const replayed = env.kernel.jdbcRepo.current().jdbc[0]?.jars[0]
+    assert.ok(replayed?.snapshot !== undefined && existsSync(replayed.snapshot), 'replay restored the copy')
+    assert.equal(env.catalog.hasRegisteredDriver(ID), true)
+  } finally {
+    await env.close()
+    rmSync(jarsDir, { recursive: true, force: true })
+  }
 })
