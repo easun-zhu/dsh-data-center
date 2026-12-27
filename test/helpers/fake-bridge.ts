@@ -1,0 +1,122 @@
+/**
+ * A stand-in for the Java bridge (test/helpers): the same JSON-lines protocol over stdin / stdout,
+ * served by Node, so the JvmManager and the JDBC session can be exercised without a JDK or a real
+ * driver. Behaviour is scripted through the environment: `FAKE_BRIDGE_MODE` selects a fault
+ * (`exit-on-hello`, `reject-url`, `hang-on-execute`), `FAKE_BRIDGE_LOG` names a file that receives
+ * one JSON line per request for assertions about the frames the host sent.
+ */
+import { createInterface } from 'node:readline'
+import { appendFileSync } from 'node:fs'
+
+const mode = process.env.FAKE_BRIDGE_MODE ?? ''
+const log = process.env.FAKE_BRIDGE_LOG
+let cursorRows: number[][] = []
+let statementResults: unknown[] = []
+
+function send(frame: Record<string, unknown>): void {
+  process.stdout.write(`${JSON.stringify(frame)}\n`)
+}
+
+function ok(id: number, body: Record<string, unknown>): void { send({ id, ok: true, ...body }) }
+function fail(id: number, className: string, message: string, extra: Record<string, unknown> = {}): void { send({ id, ok: false, error: { message, className, ...extra } }) }
+
+const reader = createInterface({ input: process.stdin })
+reader.on('line', (line) => {
+  if (line.trim() === '') return
+  const request = JSON.parse(line) as { id: number; kind: string; [key: string]: unknown }
+  if (log !== undefined && log !== '') appendFileSync(log, `${JSON.stringify(request)}\n`)
+  const id = request.id
+  switch (request.kind) {
+    case 'hello': {
+      if (mode === 'exit-on-hello') process.exit(3)
+      const driverClass = typeof request.driverClass === 'string' ? request.driverClass : 'fake.Driver'
+      ok(id, { bridgeVersion: '1', javaVersion: '17.0.13', driverClass, driverVersion: '9.9.9', majorVersion: 9, classes: [driverClass], pid: process.pid })
+      return
+    }
+    case 'acceptsUrl': {
+      const url = String(request.url ?? '')
+      if (mode === 'reject-url' || url.includes('rejected')) { ok(id, { accepts: false }); return }
+      ok(id, { accepts: true })
+      return
+    }
+    case 'open': {
+      const url = String(request.url ?? '')
+      if (url.includes('bad-host')) { fail(id, 'SQLNonTransientConnectionException', 'Connection refused', { sqlState: '08001', vendorCode: 17002 }); return }
+      ok(id, {
+        sessionId: request.sessionId, productName: 'FakeDB', productVersion: '1.0', driverName: 'fake-jdbc', driverVersion: '9.9.9',
+        autoCommit: true, isolation: 2, readOnly: request.readOnly === true,
+      })
+      return
+    }
+    case 'close': ok(id, {}); return
+    case 'ping': ok(id, { valid: mode !== 'dead' }); return
+    case 'cancel': ok(id, { cancelled: true, found: false }); return
+    case 'status': ok(id, { autoCommit: true, isolation: 2, readOnly: false, aborted: false }); return
+    case 'transaction': {
+      if (request.action === 'commit') ok(id, { autoCommit: true, isolation: 2, readOnly: false, aborted: false, outcome: 'commit' })
+      else ok(id, { autoCommit: request.action === 'begin', isolation: 2, readOnly: false, aborted: false })
+      return
+    }
+    case 'execute': {
+      if (mode === 'hang-on-execute') return // never answers: the caller must cancel or time out
+      const sql = String(request.sql ?? '')
+      if (sql.includes('THROW_25P02')) { fail(id, 'PSQLException', 'current transaction is aborted', { sqlState: '25P02', vendorCode: 0 }); return }
+      if (sql.includes('THROW_TIMEOUT')) { fail(id, 'MySQLTimeoutException', 'Statement cancelled due to timeout', { sqlState: null, vendorCode: 0 }); return }
+      if (sql.includes('SLEEP')) { setTimeout(() => ok(id, { result: null, hasMore: false }), 60_000); return }
+      if (sql.includes('SELECT 1 AS n')) { ok(id, { result: { kind: 'rows', columns: [{ name: 'n', nativeType: 'integer', logicalType: 'integer', nullable: false, precision: 32, scale: 0, length: 11 }], rows: [[1]] }, hasMore: false }); return }
+      if (sql.includes('UPDATE')) { ok(id, { result: { kind: 'status', affectedRows: 3 }, hasMore: false }); return }
+      if (sql.includes('CURSOR')) {
+        // 5 rows in pages of maxRows: the remainder is kept as cursor 1 until `fetch` reads the tail.
+        const maxRows = Number(request.maxRows)
+        const all = [[1], [2], [3], [4], [5]]
+        const page = all.slice(0, Math.max(1, maxRows))
+        cursorRows = all.slice(Math.max(1, maxRows))
+        const more = cursorRows.length > 0 && request.continuable === true
+        ok(id, {
+          result: { kind: 'rows', columns: [{ name: 'i', nativeType: 'integer', logicalType: 'integer', nullable: false, precision: 32, scale: 0, length: 11 }], rows: page },
+          hasMore: cursorRows.length > 0, ...(more ? { cursorId: 1 } : {}),
+        })
+        return
+      }
+      if (sql.includes('CALL')) {
+        statementResults = [
+          { result: { kind: 'rows', columns: [{ name: 'a', nativeType: 'int', logicalType: 'integer', nullable: false, precision: 32, scale: 0, length: 11 }], rows: [[10]] }, hasMore: false },
+          { result: { kind: 'status', affectedRows: 1 }, hasMore: false },
+          { result: null, outParams: { 2: '42' } },
+        ]
+        ok(id, { ...(statementResults.shift() as Record<string, unknown>), stmtId: 7 })
+        return
+      }
+      ok(id, { result: { kind: 'rows', columns: [], rows: [] }, hasMore: false })
+      return
+    }
+    case 'fetch': {
+      const maxRows = Number(request.maxRows)
+      const page = cursorRows.slice(0, Math.max(1, maxRows))
+      cursorRows = cursorRows.slice(Math.max(1, maxRows))
+      ok(id, { rows: page, hasMore: cursorRows.length > 0 })
+      return
+    }
+    case 'next': {
+      const next = (statementResults.shift() ?? { result: null }) as Record<string, unknown>
+      ok(id, next)
+      return
+    }
+    case 'cursorClose': ok(id, {}); return
+    case 'query': {
+      if (String(request.sql ?? '').includes('pg_catalog')) ok(id, { columns: ['nspname'], rows: [['public'], ['pg_catalog']] })
+      else ok(id, { columns: ['version'], rows: [['FakeDB 1.0']] })
+      return
+    }
+    case 'metadata': {
+      if (request.op === 'namespaces') { ok(id, { catalogs: ['main'], schemas: [{ schema: 'public', catalog: 'main' }], columns: [], rows: [] }); return }
+      if (request.op === 'objects') { ok(id, { columns: ['TABLE_CAT', 'TABLE_SCHEM', 'TABLE_NAME', 'TABLE_TYPE', 'REMARKS'], rows: [['main', 'public', 'users', 'TABLE', null], ['main', 'public', 'v_users', 'VIEW', 'a view']] }); return }
+      if (request.op === 'describe') { ok(id, { columns: ['ORDINAL_POSITION', 'COLUMN_NAME', 'DATA_TYPE', 'TYPE_NAME', 'COLUMN_SIZE', 'DECIMAL_DIGITS', 'NULLABLE', 'COLUMN_DEF', 'IS_AUTOINCREMENT', 'IS_GENERATEDCOLUMN', 'REMARKS'], rows: [[1, 'id', 4, 'int4', 10, 0, 0, null, 'YES', 'NO', null], [2, 'name', 12, 'varchar', 50, 0, 1, null, 'NO', 'NO', 'the name']], primaryKey: { columns: ['COLUMN_NAME', 'KEY_SEQ', 'PK_NAME'], rows: [['id', 1, 'users_pkey']] } }); return }
+      ok(id, { columns: [], rows: [] })
+      return
+    }
+    case 'shutdown': ok(id, {}); process.exit(0)
+    default: fail(id, 'protocol', `unknown frame kind ${request.kind}`)
+  }
+})
+reader.on('close', () => { process.exit(0) })

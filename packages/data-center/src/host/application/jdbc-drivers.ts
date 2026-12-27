@@ -8,7 +8,7 @@
  * DriverPack). Without that bundle the view still renders, with `providerInstalled: false`.
  */
 import { createHash } from 'node:crypto'
-import type { JdbcProvider } from '@dsh-data-center/driver-sdk/wire'
+import type { JdbcProvider, JdbcProviderContext } from '@dsh-data-center/driver-sdk/wire'
 import type {
   InspectJdbcDriverRequest, JdbcDriverCandidateView, JdbcDriverConfig, JdbcDriverInput, JdbcDriverView, JavaRuntimeView, JavaSettings, TestJavaRuntimeRequest,
   JdbcJarRef, JdbcSettingsView, OwnerRef, SaveJdbcDriverRequest, SetJavaSettingsRequest,
@@ -61,6 +61,9 @@ export class JdbcRegistry {
   }
 
   get providerInstalled(): boolean { return this.#provider !== undefined }
+
+  /** The live Java settings the provider starts JVMs with. */
+  #context(): JdbcProviderContext { return { javaSettings: () => this.#repo.current().java } }
 
   async #serialize<T>(work: () => Promise<T>): Promise<T> {
     const prior = this.#queue
@@ -178,7 +181,7 @@ export class JdbcRegistry {
       const provider = this.#requireProvider()
       const ticket = this.#takeTicket(req.ticket, requester, req.input, false)
       const config = configOf(req.input, ticket.jars, ticket.digest, this.#environment.clock.now())
-      return provider.testLoad(config)
+      return provider.testLoad(config, this.#context())
     })
   }
 
@@ -197,7 +200,7 @@ export class JdbcRegistry {
     const ticket = this.#takeTicket(req.ticket, requester, req.input, true)
     const now = this.#environment.clock.now()
     const config = configOf(req.input, ticket.jars, ticket.digest, now)
-    const contribution = provider.createContribution(config)
+    const contribution = provider.createContribution(config, this.#context())
     this.#catalog.assertManifestValid(contribution.manifest)
     if (contribution.manifest.id !== config.id) {
       throw new DomainError('database/driver-manifest-invalid', `The JDBC provider built driver "${contribution.manifest.id}" for configuration "${config.id}".`, { driverId: config.id })
@@ -263,7 +266,7 @@ export class JdbcRegistry {
           this.#logger.warn?.(`db.jdbc.replay.stale driver=${config.id}`)
           continue
         }
-        const contribution = provider.createContribution(config)
+        const contribution = provider.createContribution(config, this.#context())
         this.#catalog.assertManifestValid(contribution.manifest)
         await this.#catalog.registerExternal(contribution, { kind: 'jdbc', jars: inspection.jars, digest: inspection.digest, driverClass: config.driverClass })
         this.#logger.info?.(`db.jdbc.replayed driver=${config.id}`)

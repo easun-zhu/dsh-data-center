@@ -165,9 +165,14 @@ export interface JdbcJarInspection {
   readonly candidate: JdbcJarCandidate
 }
 
+/** What the core registry hands the provider besides a configuration: the persisted Java settings, read live. */
+export interface JdbcProviderContext {
+  javaSettings(): JavaSettings
+}
+
 /**
  * The face the `driver-jdbc` bundle exposes to the core registry through the `dataCenterJdbc`
- * cordis slot; every method may throw a `DomainError`-shaped error.
+ * cordis slot; every method may throw an error the registry maps onto `database/driver-load-failed`.
  */
 export interface JdbcProvider {
   readonly families: readonly JdbcFamilyView[]
@@ -177,9 +182,9 @@ export interface JdbcProvider {
   /** Detects (or validates) the Java runtime the given settings resolve to. */
   javaRuntime(settings: JavaSettings): Promise<JavaRuntimeView>
   /** Loads the driver in a throwaway JVM after the owner's trust decision; nothing is registered. */
-  testLoad(config: JdbcDriverConfig): Promise<{ readonly ok: true; readonly url: string }>
+  testLoad(config: JdbcDriverConfig, context: JdbcProviderContext): Promise<{ readonly ok: true; readonly url: string }>
   /** Builds the contribution for a saved configuration; the session loads lazily on first connect. */
-  createContribution(config: JdbcDriverConfig): DriverContribution
+  createContribution(config: JdbcDriverConfig, context: JdbcProviderContext): DriverContribution
   /** The JVM processes the provider keeps for the saved drivers, one per driver group. */
   jvms(): readonly JvmProcessView[]
   /** Called after the Java settings changed: running JVMs are closed so the next connect starts afresh. */

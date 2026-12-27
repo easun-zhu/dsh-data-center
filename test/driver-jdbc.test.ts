@@ -174,7 +174,7 @@ test('the provider exposes the presets and wires inspection and detection; Java-
   assert.equal(JDBC_COMPAT_MODES[3]?.defaultPort, 1521)
   assert.deepEqual(await provider.javaRuntime({ mode: 'auto', maxHeapMb: 512, idleMinutes: 5 }), { source: 'none', ok: false, problem: 'not-found' })
   await assert.rejects(() => provider.inspectJars(['C:\\a.jar'], 'unknown-preset'), /preset/i)
-  await assert.rejects(() => provider.testLoad({} as never), /not available yet/)
-  assert.throws(() => provider.createContribution({} as never), /not available yet/)
+  // The Java-bound halves of the provider are covered with the fake bridge in test/jdbc-jvm.test.ts; the contribution is not built yet.
+  assert.throws(() => provider.createContribution({} as never, { javaSettings: () => ({ mode: 'auto', maxHeapMb: 512, idleMinutes: 5 }) }), /not available yet/)
   assert.deepEqual(provider.jvms(), [])
 })
