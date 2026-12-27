@@ -20,10 +20,11 @@ import {
   type PostgresField, type PostgresNotice, type PostgresQueryResult, type QueryRunner,
 } from './client.ts'
 import {
-  builtinTypeInfo, columnFromField, decodeCell, encodeCell, limitCell, postgresQueryTypes, serverBool, typeInfoFromRow, type PgTypeInfo, type PgTypeRow,
+  builtinTypeInfo, columnFromField, decodeCell, encodeCell, limitCell, serverBool, typeInfoFromRow, type PgTypeInfo, type PgTypeRow,
 } from './codec.ts'
 import { createPgCursor } from './cursor.ts'
 import { createPostgresEditFacet } from './edit.ts'
+import { postgresQueryTypes } from './pg-types.ts'
 import { cancelledError, classifyError, classifyFault, makeDriverError } from './errors.ts'
 import { createPlannerFacet } from './planner.ts'
 

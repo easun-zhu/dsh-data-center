@@ -10,6 +10,13 @@
     "skipLibCheck": true,
     "verbatimModuleSyntax": true,
     "allowImportingTsExtensions": true,
+    // The JDBC bundle reuses the native packs' product knowledge (`knowledge` entries): resolved to their sources for
+    // typechecking and for esbuild, so driver-jdbc needs no built dependency on those packs.
+    "paths": {
+      "@dsh-data-center/driver-postgres/knowledge": ["./packages/driver-postgres/src/knowledge.ts"],
+      "@dsh-data-center/driver-oracle/knowledge": ["./packages/driver-oracle/src/knowledge.ts"],
+      "@dsh-data-center/driver-mysql/knowledge": ["./packages/driver-mysql/src/knowledge.ts"]
+    },
     "resolveJsonModule": true,
     "lib": ["ES2022", "DOM", "DOM.Iterable"]
   },

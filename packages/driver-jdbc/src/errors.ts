@@ -14,6 +14,7 @@ import { asDriverError, classifyBySqlState, DriverFault, SidecarReplyError, type
 import type { DriverErrorDetails } from '@dsh-data-center/driver-sdk/wire'
 import type { JdbcPresetId } from './presets.ts'
 import type { BridgeError } from './protocol.ts'
+import { nativeErrorRefinement } from './adapters.ts'
 
 export type JdbcErrorCode = 'database/bad-request' | 'database/unsupported' | 'database/driver-load-failed' | 'database/not-found'
 
@@ -161,6 +162,9 @@ export function classifyJdbcError(error: unknown, preset: JdbcPresetId = 'generi
     const vendorCode = typeof reply.vendorCode === 'number' && reply.vendorCode !== 0 ? reply.vendorCode : undefined
     if (TIMEOUT_CLASSES.has(className) || (preset === 'oracle' && vendorCode === 1013)) return result('timeout', message, className, reply.sqlState ?? undefined, undefined)
     const sqlState = typeof reply.sqlState === 'string' && reply.sqlState !== '' ? reply.sqlState : undefined
+    // A preset that reuses a native pack reads its reply through that pack's own tables first.
+    const native = nativeErrorRefinement(preset, { sqlState: reply.sqlState, vendorCode: vendorCode, message })
+    if (native.kind !== undefined && native.kind !== 'unknown') return result(native.kind, message, vendorCode === undefined ? className : `${className}:${vendorCode}`, sqlState, native.details ?? detailsOf(message, preset))
     // MySQL and Oracle spell most failures with a handful of SQLSTATEs; their own numbers are the finer fact and win.
     const vendorTable = preset === 'mysql' ? MYSQL_ERRNO : preset === 'oracle' ? ORACLE_CODES : undefined
     const byVendor = vendorCode !== undefined && vendorTable !== undefined ? vendorTable[vendorCode] : undefined

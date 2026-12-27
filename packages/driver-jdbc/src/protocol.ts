@@ -19,6 +19,8 @@ export type EncodedParam =
   | { readonly $bytes: string }
   | { readonly $decimal: string }
   | { readonly $json: string }
+  /** A text array for `= ANY(?)`: the bridge builds it with `Connection.createArrayOf("text", …)`. */
+  | { readonly $array: readonly string[] }
   | { readonly $temporal: 'date' | 'time' | 'timestamp' | 'timestamptz' | 'interval'; readonly value: string }
 
 /** A raw cell on the way back, before the host decodes it into a CellValue. */

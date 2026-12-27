@@ -392,7 +392,7 @@ public final class Bridge {
             if (!"in".equals(modes.get(index))) callable.registerOutParameter(index + 1, Types.OTHER);
           }
         }
-        if (prepared != null) bind(prepared, params);
+        if (prepared != null) bind(connection, prepared, params);
         boolean has = prepared != null ? prepared.execute() : statement.execute(sql);
         Map<String, Object> body = new LinkedHashMap<>();
         boolean keep = call;
@@ -570,7 +570,7 @@ public final class Bridge {
         current = statement;
         statement.setFetchSize(Math.min(maxRows, 1000));
         if (limits.timeoutMs > 0) statement.setQueryTimeout(Math.max(1, (limits.timeoutMs + 999) / 1000));
-        bind(statement, params);
+        bind(connection, statement, params);
         try (ResultSet rs = statement.executeQuery()) {
           ResultSetMetaData meta = rs.getMetaData();
           List<Object> columns = new ArrayList<>();
@@ -700,11 +700,11 @@ public final class Bridge {
 
   // ---- values --------------------------------------------------------------------------------------------
 
-  private static void bind(PreparedStatement statement, List<Object> params) throws SQLException {
-    for (int index = 0; index < params.size(); index++) statement.setObject(index + 1, sqlValue(params.get(index)));
+  private static void bind(Connection connection, PreparedStatement statement, List<Object> params) throws SQLException {
+    for (int index = 0; index < params.size(); index++) statement.setObject(index + 1, sqlValue(connection, params.get(index)));
   }
 
-  private static Object sqlValue(Object encoded) throws SQLException {
+  private static Object sqlValue(Connection connection, Object encoded) throws SQLException {
     if (encoded == null || encoded instanceof String || encoded instanceof Boolean) return encoded;
     if (encoded instanceof Double && !Double.isFinite((Double) encoded)) throw failure("data", "NaN and infinity need a typed parameter");
     if (encoded instanceof Number) return encoded;
@@ -714,6 +714,12 @@ public final class Bridge {
       if (tag.containsKey("$bytes")) return Base64.getDecoder().decode(String.valueOf(tag.get("$bytes")));
       if (tag.containsKey("$decimal")) return new BigDecimal(String.valueOf(tag.get("$decimal")));
       if (tag.containsKey("$json")) return String.valueOf(tag.get("$json"));
+      if (tag.containsKey("$array")) {
+        // A text array (= ANY(?)): the connection builds it, so pgjdbc binds a real SQL array.
+        List<?> items = (List<?>) tag.get("$array");
+        Object[] texts = items.stream().map(String::valueOf).toArray();
+        return connection.createArrayOf("text", texts);
+      }
       if (tag.containsKey("$temporal")) {
         String value = String.valueOf(tag.get("value"));
         try {

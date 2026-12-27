@@ -7,7 +7,7 @@
  */
 import Cursor from 'pg-cursor'
 import type { PostgresCursorFactory, PostgresCursorLike, PostgresField } from './client.ts'
-import { postgresQueryTypes } from './codec.ts'
+import { postgresQueryTypes } from './pg-types.ts'
 
 interface PgCursor {
   readonly _result?: { readonly fields?: readonly PostgresField[]; readonly command?: string | null }

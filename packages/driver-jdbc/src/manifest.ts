@@ -10,7 +10,7 @@ import type { DriverManifest, FieldSpec, NamespaceLevel, ProductManifest, Secret
 import { productBadgeIcon } from '@dsh-data-center/driver-sdk/wire'
 import type { JdbcDriverConfig } from '@dsh-data-center/driver-sdk/wire'
 import { authoringOf } from './dialect.ts'
-import type { JdbcPreset } from './presets.ts'
+import { reuseOf, type JdbcPreset } from './presets.ts'
 
 export const JDBC_PRODUCT_BADGES: Readonly<Record<'mysql' | 'postgresql' | 'oracle', { readonly code: string; readonly color: string }>> = {
   mysql: { code: 'MY', color: '#00758F' }, postgresql: { code: 'PG', color: '#336791' }, oracle: { code: 'OR', color: '#C74634' },
@@ -100,7 +100,7 @@ export interface ManifestOptions {
 }
 
 export function manifestFor(config: JdbcDriverConfig, preset: JdbcPreset, options: ManifestOptions = {}): DriverManifest {
-  const reuse = options.reuse ?? { catalogDdl: false, planner: false, sessions: false }
+  const reuse = options.reuse ?? { catalogDdl: reuseOf(preset), planner: reuseOf(preset), sessions: reuseOf(preset) }
   const badge = JDBC_PRODUCT_BADGES[preset.id as 'mysql' | 'postgresql' | 'oracle']
   const product: ProductManifest = {
     id: config.familyId as ProductManifest['id'],

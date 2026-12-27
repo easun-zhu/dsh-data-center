@@ -4,7 +4,6 @@
  * composites, ranges, other base types) arrive as `PgTypeInfo` entries the session built from
  * `pg_type` and hands to `decodeCell` / `columnFromField`.
  */
-import { types as pgTypes } from 'pg'
 import type { CellValue, ColumnMetadata, FloatSpecial, LogicalType } from '@dsh-data-center/driver-sdk/wire'
 import type { DriverFault, ValueCodec } from '@dsh-data-center/driver-sdk/runtime'
 import { bytesFromBase64Cell, numberCell } from '@dsh-data-center/driver-sdk/cells'
@@ -119,12 +118,6 @@ export function logicalTypeForUdtName(name: string | null | undefined): LogicalT
  * `json.raw`), and types pg would otherwise reshape (`point` → `{ x, y }`, money, user types)
  * keep the spelling the server sent.
  */
-export const postgresQueryTypes = {
-  getTypeParser(oid: number, format?: string): (value: string) => unknown {
-    if (format === undefined || format === 'text') return (value: string) => value
-    return pgTypes.getTypeParser(oid, format)
-  },
-}
 
 /**
  * A `pg_type` row as the session's resolver reads it. `kind` is `typtype`: `b` base, `e` enum,

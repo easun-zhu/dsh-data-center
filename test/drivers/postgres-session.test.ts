@@ -17,7 +17,7 @@ import { classifyError } from '../../packages/driver-postgres/src/errors.ts'
 import { cancelTargetMatches, normalizeStatement, PostgresSession, statementMd5 } from '../../packages/driver-postgres/src/session.ts'
 import { cursorPlan } from '../../packages/driver-postgres/src/dialect.ts'
 import { contribution } from '../../packages/driver-postgres/src/index.ts'
-import { postgresQueryTypes } from '../../packages/driver-postgres/src/codec.ts'
+import { postgresQueryTypes } from '../../packages/driver-postgres/src/pg-types.ts'
 import { createPgCursor } from '../../packages/driver-postgres/src/cursor.ts'
 import { errorSamples, lexicalSamples } from './postgres-samples.ts'
 

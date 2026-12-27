@@ -11,9 +11,10 @@ import {
   createCatalogFacet, fkAction, indexDirection, normalizeSignature, parseRoutineName, partitionKey, partitionStrategy, triggerEvent, triggerTiming,
 } from '../../packages/driver-postgres/src/catalog.ts'
 import {
-  columnFromField, columnsFromFields, decodeCell, encodeCell, limitCell, logicalTypeForUdtName, parsePgArrayLiteral, pgTypeInfo, postgresQueryTypes,
+  columnFromField, columnsFromFields, decodeCell, encodeCell, limitCell, logicalTypeForUdtName, parsePgArrayLiteral, pgTypeInfo,
   typeInfoFromRow, typmodBounds, type PgTypeRow,
 } from '../../packages/driver-postgres/src/codec.ts'
+import { postgresQueryTypes } from '../../packages/driver-postgres/src/pg-types.ts'
 import {
   createPostgresDialect, cursorPlan, cursorStatement, firstKeyword, isCursorRead, literal, pgArrayLiteralFromCells, postgresComparable, postgresDialect, quoteIdentifier,
 } from '../../packages/driver-postgres/src/dialect.ts'

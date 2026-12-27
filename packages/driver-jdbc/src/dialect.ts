@@ -9,7 +9,9 @@ import type { DialectRuntime } from '@dsh-data-center/driver-sdk/runtime'
 import { quoteIdentifier as sdkQuoteIdentifier, skipLeadingTrivia } from '@dsh-data-center/driver-sdk/runtime'
 import type { CellValue, ObjectRef, SqlAuthoringProfile, StatementCategory } from '@dsh-data-center/driver-sdk/wire'
 import { dataError } from './errors.ts'
-import type { JdbcPreset } from './presets.ts'
+import { reuseOf, type JdbcPreset } from './presets.ts'
+import { postgresDialect, postgresAuthoring } from '@dsh-data-center/driver-postgres/knowledge'
+import { oracleDialect, oracleAuthoring } from '@dsh-data-center/driver-oracle/knowledge'
 
 const CATEGORIES: Readonly<Record<string, StatementCategory>> = {
   SELECT: 'read', VALUES: 'read', TABLE: 'read', SHOW: 'read', DESCRIBE: 'read', DESC: 'read', WITH: 'read', EXPLAIN: 'explain',
@@ -113,6 +115,9 @@ const ORACLE: SqlAuthoringProfile = {
 
 /** The lexical profile of a preset; `generic` is ANSI. */
 export function authoringOf(preset: JdbcPreset): SqlAuthoringProfile {
+  // A preset that reuses a native pack takes that pack's profile verbatim, so the editor lexes
+  // a JDBC connection exactly like the native one.
+  if (reuseOf(preset)) return preset.id === 'postgresql' ? postgresAuthoring : oracleAuthoring
   switch (preset.id) {
     case 'mysql': return MYSQL
     case 'postgresql': return POSTGRES
@@ -130,6 +135,7 @@ function hexOf(base64: string): string { return Buffer.from(base64, 'base64').to
 
 /** The dialect the session exposes: the preset's quoting and placeholders, with literals spelled the product's way. */
 export function dialectFor(preset: JdbcPreset): DialectRuntime {
+  if (reuseOf(preset)) return preset.id === 'postgresql' ? postgresDialect : oracleDialect
   const quote = preset.id === 'mysql' ? '`' : '"'
   return {
     quoteIdentifier: (name) => sdkQuoteIdentifier(name, quote),

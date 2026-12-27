@@ -147,6 +147,9 @@ export const JDBC_COMPAT_MODES: readonly JdbcCompatModeView[] = (['generic', ...
   }
 })
 
+/** Whether the preset reuses a native pack's knowledge (facet adapters exist for PostgreSQL and Oracle; MySQL follows its facet extraction). */
+export function reuseOf(preset: JdbcPreset): boolean { return preset.reuse === 'postgres' || preset.reuse === 'oracle' }
+
 export function isJdbcPresetId(id: string): id is JdbcPresetId { return Object.hasOwn(JDBC_PRESETS, id) }
 
 /** The preset behind a family or compatibility mode; unknown ids are refused. */

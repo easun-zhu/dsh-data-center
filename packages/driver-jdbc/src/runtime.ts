@@ -14,8 +14,13 @@ import { renderJdbcUrl } from './dialect.ts'
 import { jdbcValueCodec } from './values.ts'
 import { createGenericCatalogFacet } from './catalog-generic.ts'
 import { metadata } from './facets-shared.ts'
+import { query } from './facets-shared.ts'
+import { oracleFacets, oracleSelfSid, postgresFacets, postgresCurrentPid, type QueryPort } from './adapters.ts'
 import type { JdbcPreset } from './presets.ts'
-import type { JvmManager } from './jvm.ts'
+import { reuseOf } from './presets.ts'
+import type { JvmGroup, JvmManager } from './jvm.ts'
+import { toJdbcSql } from './dialect.ts'
+import type { DriverSessionFacets } from '@dsh-data-center/driver-sdk/runtime'
 
 export interface JdbcRuntimeDeps {
   readonly manager: JvmManager
@@ -104,10 +109,13 @@ export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, 
       deps.manager.sessionOpened(group, config.id)
       try {
         const defaultSchema = text(request.options, 'schema') || text(request.options, 'database') || user || undefined
+        const port: QueryPort = {
+          query: (sql, params, options) => query(group.client, sessionId, toJdbcSql(sql, preset), params, { maxRows: options?.maxRows, signal: options?.signal }),
+        }
         return new JdbcSession({
           group, sessionId, config, preset, manifest: deps.manifest, open, access: request.access,
           statementTimeoutMs: request.timeouts.statementMs, defaultSchema,
-          facets: { catalog: createGenericCatalogFacet({ metadata: (query, signal) => metadata(group.client, sessionId, query, signal), defaultSchema: () => defaultSchema }) },
+          facets: await facetsFor(preset, port, group.client, sessionId, defaultSchema, request.namespace),
           release: () => deps.manager.sessionClosed(group, config.id),
         })
       } catch (error) {
@@ -119,5 +127,27 @@ export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, 
 
     valueCodec: jdbcValueCodec,
     classifyError: (error: unknown) => classifyJdbcError(error, preset.id),
+  }
+}
+
+/**
+ * The facets of a preset: the native pack's catalog / planner / sessions / edit when it reuses one
+ * (PostgreSQL, Oracle), the DatabaseMetaData catalog otherwise; a native facet that fails to come
+ * up (an old server, a missing system view) degrades to the generic catalog rather than failing the connection.
+ */
+async function facetsFor(preset: JdbcPreset, port: QueryPort, client: JvmGroup['client'], sessionId: string, defaultSchema: string | undefined, namespace: readonly string[]): Promise<Partial<DriverSessionFacets>> {
+  const generic = (): DriverSessionFacets['catalog'] => createGenericCatalogFacet({ metadata: (request, signal) => metadata(client, sessionId, request, signal), defaultSchema: () => defaultSchema })
+  if (!reuseOf(preset)) return { catalog: generic() }
+  try {
+    if (preset.id === 'postgresql') {
+      const currentPid = await postgresCurrentPid(port)
+      const native = postgresFacets(port, { defaultNamespace: namespace, currentPid })
+      return { catalog: native.catalog, planner: native.planner, sessions: native.sessions }
+    }
+    const selfSid = await oracleSelfSid(port)
+    const native = oracleFacets(port, { defaultSchema: defaultSchema ?? '', selfSid })
+    return { catalog: native.catalog, planner: native.planner, sessions: native.sessions, edit: native.edit }
+  } catch (error) {
+    return { catalog: generic() }
   }
 }
