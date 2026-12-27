@@ -21,6 +21,8 @@ import { ensureEnglishDictionary, registerLocale, translate, type LocaleLike } f
 import { EN_TEXT_A } from '../../packages/data-center/src/client/i18n-text-a.ts'
 import { EN_TEXT_B } from '../../packages/data-center/src/client/i18n-text-b.ts'
 import css from '../../packages/data-center/src/client/workbench.css'
+import { subscribeDriverCatalog } from '../../packages/data-center/src/client/driver-catalog-events.ts'
+import { productOptions } from '../../packages/data-center/src/client/workbench/ManifestForm.tsx'
 import type { AiPolicy, PreferencesView, RuntimeLimitsView } from '../../packages/data-center/src/shared/types.ts'
 import type { DriverCatalogView, DriverPackView, JavaRuntimeView, JavaSettings, JdbcDriverInput, JdbcDriverView, JdbcFamilyView, JdbcJarRef, JdbcSettingsView } from '../../packages/data-center/src/shared/types.ts'
 import { JDBC_COMPAT_MODES, JDBC_FAMILIES, JDBC_PRESETS } from '../../packages/driver-jdbc/src/presets.ts'
@@ -48,6 +50,8 @@ const state: SettingsHarnessState = { done: false, phase: 'boot', errors: [], ch
 ;(window as unknown as { __dcSettingsE2e: SettingsHarnessState }).__dcSettingsE2e = state
 window.addEventListener('error', (event) => { state.errors.push(`error: ${event.message}`) })
 window.addEventListener('unhandledrejection', (event) => { state.errors.push(`unhandledrejection: ${String((event as PromiseRejectionEvent).reason)}`) })
+const publishedCatalogs: DriverCatalogView[] = []
+subscribeDriverCatalog((view) => { publishedCatalogs.push(view) })
 
 const style = document.createElement('style')
 style.textContent = css
@@ -123,6 +127,19 @@ const jdbcDrivers: JdbcDriverView[] = [
   { id: 'jdbc-custom-dm8-8-1-3', familyId: 'custom-dm8', familyLabel: { zh: '达梦 DM8', en: 'DM8' }, presetId: 'generic', driverClass: 'dm.jdbc.driver.DmDriver', driverVersion: '8.1.3', driverTitle: 'DmJdbcDriver18', jars: [jdbcJar('D:\\jdbc\\DmJdbcDriver18.jar')], urlTemplate: 'jdbc:dm://{host}:{port}', defaultPort: 5236, properties: {}, jvmOptions: [], enabled: true, createdAt: 0, status: 'ready' },
   { id: 'jdbc-custom-tidb-8-4-0', familyId: 'custom-tidb', familyLabel: 'TiDB', presetId: 'mysql', driverClass: 'com.mysql.cj.jdbc.Driver', driverVersion: '8.4.0', driverTitle: 'Connector/J', jars: [jdbcJar('D:\\jdbc\\mysql-connector-j-8.4.0.jar')], urlTemplate: 'jdbc:mysql://{host}:{port}/{database}', defaultPort: 4000, properties: {}, jvmOptions: [], enabled: true, createdAt: 0, status: 'needs-confirm' },
 ]
+// A JDBC driver saved during this run is registered as an ordinary external pack: the next
+// listDrivers call (the one the save handler uses to refresh the workbench) answers it.
+const savedJdbcPackIds = new Set<string>()
+const jdbcPackOf = (driver: JdbcDriverView): DriverPackView => {
+  const label = driver.familyLabel ?? { zh: `${driver.driverTitle}（JDBC）`, en: `${driver.driverTitle} (JDBC)` }
+  return {
+    id: driver.id, version: driver.driverVersion, label: { zh: `${driver.driverTitle}（JDBC）`, en: `${driver.driverTitle} (JDBC)` },
+    products: [{ manifest: { id: driver.familyId, label } } as unknown as Product],
+    source: { kind: 'jdbc', jars: driver.jars, digest: jdbcDigest(driver.jars.map((jar) => jar.digest).join('\n')), driverClass: driver.driverClass },
+  }
+}
+const savedJdbcPacks = (): DriverPackView[] => jdbcDrivers.filter((driver) => savedJdbcPackIds.has(driver.id)).map(jdbcPackOf)
+const driverCatalog = (): DriverCatalogView => ({ apiVersion: 3, packs: [...catalog.packs, ...savedJdbcPacks()] })
 const jdbcFamilies: JdbcFamilyView[] = [
   ...JDBC_FAMILIES,
   { id: 'custom-dm8', label: { zh: '达梦 DM8', en: 'DM8' }, builtIn: false, presetId: 'generic', urlTemplate: 'jdbc:dm://{host}:{port}', defaultPort: 5236, driverClasses: ['dm.jdbc.driver.DmDriver'], propertyAllowlist: [], propertyDefaults: {} },
@@ -163,7 +180,7 @@ const api = {
     policy = { ...policy, ...patch, revision: revision + 1 } as AiPolicy
     return policy
   },
-  listDrivers: async () => catalog,
+  listDrivers: async () => driverCatalog(),
   inspectExternalDriver: async (req: { readonly path: string }) => {
     driverCalls.push(`inspect ${req.path}`)
     return {
@@ -175,12 +192,12 @@ const api = {
     if (req.ticket !== 'ticket-extra') throw new Error('missing inspection ticket')
     driverCalls.push(`load ${req.path}`)
     catalog = { apiVersion: 3, packs: [...catalog.packs, loaded] }
-    return catalog
+    return driverCatalog()
   },
   unloadExternalDriver: async (req: { readonly driverId: string }) => {
     driverCalls.push(`unload ${req.driverId}`)
     catalog = { apiVersion: 3, packs: catalog.packs.filter((pack) => pack.id !== req.driverId) }
-    return catalog
+    return driverCatalog()
   },
   jdbcSettings: async () => jdbcView(),
   inspectJdbcDriver: async (req: { readonly jars: readonly string[]; readonly presetId: string }) => {
@@ -204,12 +221,14 @@ const api = {
     const index = jdbcDrivers.findIndex((driver) => driver.id === id)
     if (index >= 0) jdbcDrivers[index] = saved
     else jdbcDrivers.push(saved)
+    savedJdbcPackIds.add(id)
     return jdbcView()
   },
   unloadJdbcDriver: async (req: { readonly driverId: string }) => {
     const index = jdbcDrivers.findIndex((driver) => driver.id === req.driverId)
     if (index < 0) throw new Error('not found')
     jdbcDrivers.splice(index, 1)
+    savedJdbcPackIds.delete(req.driverId)
     return jdbcView()
   },
   setJavaSettings: async (req: { readonly settings: JavaSettings }): Promise<JdbcSettingsView> => {
@@ -572,6 +591,23 @@ async function main(): Promise<void> {
     && jdbcText(`[data-dc-jdbc-driver="${addedId}"] [data-dc-jdbc-driver-name]`) === 'fake-jdbc 8.4.0'
     && jdbcText(`[data-dc-jdbc-driver="${addedId}"] .dc-jdbc-path`) === 'D:\\jdbc\\new.jar +1'
 
+  // Saving a JDBC driver must reach the workbench without a page reload: the settings controller
+  // re-reads the ordinary catalog and broadcasts it; the product options built from that catalog
+  // contain the new JDBC pack, and the driver-pack table lists it without a node-pack unload button.
+  await waitFor(() => document.querySelector(`[data-dc-driver-pack="${addedId}"]`) !== null, 3_000, 'JDBC pack listed in the driver registry')
+  const publishedAfterSave = publishedCatalogs.at(-1)
+  const mysqlOptions = publishedAfterSave === undefined ? undefined : productOptions(publishedAfterSave).find((group) => group.family === 'mysql')
+  state.jdbcDebug = {
+    ...state.jdbcDebug, catalogs: String(publishedCatalogs.length),
+    announced: String(publishedAfterSave?.packs.some((pack) => pack.id === addedId) ?? false),
+    mysqlEntries: String(mysqlOptions?.entries.length ?? 0),
+  }
+  state.checks.jdbcCatalogAnnounced = publishedAfterSave?.packs.some((pack) => pack.id === addedId && pack.source?.kind === 'jdbc'
+      && pack.products.some((product) => product.manifest.id === 'mysql')) === true
+    && mysqlOptions?.entries.some((entry) => entry.pack.id === addedId && entry.product.manifest.id === 'mysql') === true
+    && document.querySelector(`[data-dc-driver-pack="${addedId}"]`) !== null
+    && document.querySelector(`[data-dc-driver-unload="${addedId}"]`) === null
+
   // New custom database on the third compatibility mode: the preset fills the template and the allowlist; the family appears with its driver.
   press('[data-dc-jdbc-new]')
   await waitFor(() => document.querySelector('[data-dc-modal="jdbc-form"]') !== null, 2_000, 'new custom database form')
@@ -596,8 +632,11 @@ async function main(): Promise<void> {
   await waitFor(() => document.querySelector('[data-dc-confirm-ok]') !== null, 2_000, 'JDBC unload confirmation')
   press('[data-dc-confirm-ok]')
   await waitFor(() => document.querySelector(`[data-dc-jdbc-driver="${addedId}"]`) === null, 3_000, 'JDBC driver unloaded')
+  await waitFor(() => document.querySelector(`[data-dc-driver-pack="${addedId}"]`) === null
+    && publishedCatalogs.at(-1)?.packs.some((pack) => pack.id === addedId) === false, 3_000, 'JDBC pack removed from the driver registry')
   state.checks.jdbcUnloadFlow = jdbcText('[data-dc-jdbc-notice]').startsWith('Unloaded fake-jdbc 8.4.0')
     && jdbcText(`[data-dc-jdbc-add="${familyId}"]`) === 'Add' && document.querySelectorAll('[data-dc-jdbc-driver]').length === 5
+    && publishedCatalogs.at(-1)?.packs.some((pack) => pack.id === addedId) === false
   await escape()
 
   // 诊断: polls while open; the last snapshot stays after close.

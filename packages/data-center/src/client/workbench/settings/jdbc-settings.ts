@@ -10,6 +10,7 @@ import type { LocalizedText } from '@dsh-data-center/driver-sdk/wire'
 import type { DatabaseApi } from '../../generated-api.ts'
 import { toUiError, type UiError } from '../../api.ts'
 import { currentUiLocale } from '../../i18n.ts'
+import { refreshDriverCatalog } from '../../driver-catalog-events.ts'
 import type { JdbcSettingsApi } from '../driver-registry.ts'
 import type {
   JdbcDriverCandidateView, JdbcDriverInput, JdbcDriverView, JdbcLoadTestView, JdbcSettingsView, JavaRuntimeView, JavaSettings,
@@ -68,11 +69,22 @@ const EMPTY_VIEW: JdbcSettingsView = {
   javaSettings: { mode: 'auto', maxHeapMb: 512, idleMinutes: 5 }, jvms: [],
 }
 const ROUTES = ['jdbcSettings', 'inspectJdbcDriver', 'testJdbcDriver', 'testJavaRuntime', 'saveJdbcDriver', 'unloadJdbcDriver', 'setJavaSettings'] as const
-type RemoteApi = Pick<DatabaseApi, (typeof ROUTES)[number]>
+type RemoteApi = Pick<DatabaseApi, (typeof ROUTES)[number]> & Partial<Pick<DatabaseApi, 'listDrivers'>>
 
 function remoteApi(api: JdbcSettingsApi | undefined): RemoteApi | undefined {
   if (api === undefined) return undefined
   return ROUTES.every((name) => typeof api[name] === 'function') ? api as RemoteApi : undefined
+}
+
+/**
+ * The workbench product picker reads the ordinary driver catalog, while the JDBC routes answer the
+ * JDBC settings view only. After a save / unload registers or removes a pack, read and broadcast
+ * the ordinary catalog so the picker and the driver-pack table update without a page reload.
+ */
+async function publishDriverCatalog(remote: RemoteApi): Promise<void> {
+  const listDrivers = remote.listDrivers
+  if (typeof listDrivers !== 'function') return
+  await refreshDriverCatalog(() => listDrivers.call(remote))
 }
 
 export function useJdbcSettings(api: JdbcSettingsApi | undefined): JdbcSettings {
@@ -110,10 +122,14 @@ export function useJdbcSettings(api: JdbcSettingsApi | undefined): JdbcSettings 
     testLoad: (input, ticket) => run('test-load', (api) => api.testJdbcDriver({ input, ticket }), false),
     save: async (input, ticket) => {
       await run('save', async (api) => { await api.saveJdbcDriver({ input, ticket }) })
+      await publishDriverCatalog(remote)
       const presented = input.jars.map((jar) => jar.digest)
       return view?.drivers.find((driver) => driver.jars.some((jar) => presented.includes(jar.digest))) ?? { ...input, id: input.id ?? '', enabled: true, createdAt: 0, status: 'ready' }
     },
-    remove: async (driverId) => { await run('remove', async (api) => { await api.unloadJdbcDriver({ driverId }) }) },
+    remove: async (driverId) => {
+      await run('remove', async (api) => { await api.unloadJdbcDriver({ driverId }) })
+      await publishDriverCatalog(remote)
+    },
     saveJava: async (settings) => { await run('save', async (api) => { await api.setJavaSettings({ settings }) }) },
     testJava: (settings) => run('test-java', (api) => api.testJavaRuntime({ settings }), false),
   }

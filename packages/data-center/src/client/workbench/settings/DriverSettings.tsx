@@ -3,8 +3,9 @@
  * preview until the Host's `JdbcRegistry` ships, see `JdbcSettings.tsx`), then the Host's driver
  * catalog with the externally loaded packs marked, a form to load a local `node-pack` directory
  * (behind a trust confirmation: a pack is arbitrary Node code running with the plugin's
- * privileges) and an unload action per external pack (behind a confirmation too: its sessions are
- * evicted first). Pure view over `useDriverRegistry`.
+ * privileges) and an unload action per external node-pack (behind a confirmation too: its sessions
+ * are evicted first). JDBC packs appear too, but are unloaded in the JDBC table instead. Pure view
+ * over `useDriverRegistry`.
  */
 import { useState, type ReactNode } from 'react'
 import type { DriverPackSource, DriverPackView } from '../../../shared/types.ts'
@@ -65,7 +66,7 @@ function RegistryGroup({ registry }: { readonly registry: DriverRegistry }): Rea
               {pack.source === undefined ? t('内置') : sourceText(pack.source)}
             </td>
             <td className="dc-td">
-              {pack.source !== undefined && (
+              {pack.source?.kind === 'node-pack' && (
                 <button type="button" className="dc-btn dc-btn-danger" style={{ padding: '0 6px' }} disabled={registry.busy !== undefined} onClick={() => setPending({ kind: 'unload', pack })} data-dc-driver-unload={pack.id}>{t('卸载')}</button>
               )}
             </td>

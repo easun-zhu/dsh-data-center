@@ -12,7 +12,7 @@ import type { DriverCatalogView, DriverPackView } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
 import type { DatabaseApi } from '../generated-api.ts'
 import type { LocalizedText } from '@dsh-data-center/driver-sdk/wire'
-import { announceDriverCatalog } from '../driver-catalog-events.ts'
+import { announceDriverCatalog, subscribeDriverCatalog } from '../driver-catalog-events.ts'
 
 export type DriverRegistryApi = Pick<DatabaseApi, 'listDrivers' | 'inspectExternalDriver' | 'loadExternalDriver' | 'unloadExternalDriver'>
 /** The JDBC RPCs the 驱动 dialog's JDBC groups use; an API object without them (an older Host) gets the in-memory preview. */
@@ -73,7 +73,10 @@ export function useDriverRegistry(settingsApi: SettingsApi | undefined): DriverR
     void api!.listDrivers().then((view) => { if (!cancelled) setCatalog(view) })
       .catch((cause) => { if (!cancelled) setError(toUiError(cause)) })
       .finally(() => { if (!cancelled) setLoading(false) })
-    return () => { cancelled = true }
+    // A JDBC driver saved or unloaded in the same dialog changes the ordinary catalog too; the
+    // settings controller reads it again and broadcasts it here, so the 驱动包 table stays current.
+    const unsubscribe = subscribeDriverCatalog((view) => { if (!cancelled) { setCatalog(view); setError(undefined) } })
+    return () => { cancelled = true; unsubscribe() }
   }, [api, available])
   const apply = (view: DriverCatalogView): void => { setCatalog(view); setError(undefined); announceDriverCatalog(view) }
   const load = useCallback(async (path: string): Promise<boolean> => {

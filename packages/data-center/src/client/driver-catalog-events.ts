@@ -13,6 +13,16 @@ export function announceDriverCatalog(view: DriverCatalogView): void {
   try { window.dispatchEvent(new CustomEvent<DriverCatalogView>(DRIVER_CATALOG_EVENT, { detail: view })) } catch { /* no CustomEvent support */ }
 }
 
+/**
+ * Re-reads the ordinary driver catalog from the Host and broadcasts it. Some routes (a JDBC
+ * driver save / unload) answer with a different view of the change and leave the read to the
+ * caller; a failed re-read is swallowed so it can never turn an already persisted change into an
+ * error — the next bootstrap will read the catalog again.
+ */
+export async function refreshDriverCatalog(read: () => Promise<DriverCatalogView>): Promise<void> {
+  try { announceDriverCatalog(await read()) } catch { /* the change itself succeeded; the next bootstrap retries the read */ }
+}
+
 export function subscribeDriverCatalog(listener: (view: DriverCatalogView) => void): () => void {
   if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return () => undefined
   const handler = (event: Event): void => {

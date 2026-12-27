@@ -359,7 +359,7 @@ test('browser E2E: the workbench header opens the five settings dialogs; the lim
     assert.ok(requests.includes('/harness.js'))
     const expected = ['advancedOpens', 'aiPolicyGroups', 'aiPolicySaves', 'diagnosticsPolls', 'dialogRetitlesOnSwitch', 'driverRegistryListed', 'driverRegistryLoad', 'driverRegistryUnload',
       'enCommonHints', 'enGroups', 'enHint', 'enReadable', 'enRowsDescribed', 'entryTogglesClosed', 'escapeCloses', 'headerEntries', 'headerRetitlesOnSwitch', 'javaRuntimeDialog', 'javaRuntimeSaves',
-      'jdbcAddFlow', 'jdbcNewCustomFlow', 'jdbcTableListed', 'jdbcUnloadFlow', 'languageSelectZh',
+      'jdbcAddFlow', 'jdbcCatalogAnnounced', 'jdbcNewCustomFlow', 'jdbcTableListed', 'jdbcUnloadFlow', 'languageSelectZh',
       'nestedConfirmOnTop', 'noDialogBeforePress', 'pathPickers', 'tableFitsDialog', 'zhCommonHints', 'zhGroups', 'zhReadable', 'zhRowsDescribed']
     assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every settings check ran')
     for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify({ zh: snapshot.zh?.groups, en: snapshot.en?.groups, jdbc: snapshot.jdbcDebug })}`)
