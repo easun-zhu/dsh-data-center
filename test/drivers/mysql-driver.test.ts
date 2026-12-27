@@ -67,8 +67,7 @@ test('mysql manifest: one apiVersion-3 pack with two products and all declared f
     for (const key of ['sslCa', 'sslCert', 'sslKey']) {
       const field = product.fields.find((candidate) => candidate.key === key)
       assert.equal(field?.kind, 'path', key)
-      // The material applies to every TLS mode except disabled, and `visibleWhen` compares one value only, so they stay visible.
-      assert.equal(field?.visibleWhen, undefined, key)
+      assert.deepEqual(field?.visibleWhen, { field: 'tls', notEquals: 'disabled' }, `${key}: only shown while TLS is enabled`)
     }
   }
 })
@@ -89,7 +88,7 @@ test('mysql manifest: shared connection fields, Chinese labels, authoring v2 fac
     assert.equal(fields.get('user')?.required, true)
     assert.notEqual(fields.get('database')?.required, true)
     assert.equal(fields.get('tls')?.kind, 'enum')
-    assert.equal(fields.get('tls')?.default, 'prefer')
+    assert.equal(fields.get('tls')?.default, 'disabled', 'TLS is off by default')
     assert.deepEqual(fields.get('tls')?.options?.map((option) => option.value), ['disabled', 'prefer', 'require', 'verify-ca', 'verify-full'])
     const authoring = product.authoring
     assert.equal(authoring.version, 2)

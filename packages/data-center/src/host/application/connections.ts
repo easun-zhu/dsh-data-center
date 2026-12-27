@@ -9,7 +9,8 @@ import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { ConnectionDraft, DriverContribution, DriverManifest, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
-import { localized, type FieldSpec, type JsonObject, type ProductManifest } from '@dsh-data-center/driver-sdk/wire'
+import { localized, type JsonObject, type ProductManifest } from '@dsh-data-center/driver-sdk/wire'
+import { fieldVisible } from '../../shared/field-visibility.ts'
 import type {
   ConnectionExportItem, ConnectionImportSkip, ConnectionRecord, ConnectionSaveInput, ConnectionTestInput, ConnectionTestResult,
   ConnectionView, ConnectionsExport, ConnectionsImportOptions, ConnectionsImportResult, CredentialIntentRecord, DriverCatalogView,
@@ -268,10 +269,10 @@ export function applyManifestDefaults(manifest: ProductManifest, options: JsonOb
   return out
 }
 
-function validateFields(fields: readonly FieldSpec[], options: JsonObject): string[] {
+function validateFields(manifest: ProductManifest, options: JsonObject): string[] {
   const issues: string[] = []
-  for (const field of fields) {
-    if (field.visibleWhen !== undefined && options[field.visibleWhen.field] !== field.visibleWhen.equals) continue
+  for (const field of manifest.fields) {
+    if (!fieldVisible(manifest, field, options)) continue
     const value = options[field.key]
     if (value === undefined || value === null) {
       if (field.required === true) issues.push(`${field.key}: required`)
@@ -352,7 +353,7 @@ export class ConnectionResolver {
   async draft(input: ConnectionTestInput, readOnly = input.readOnly ?? false): Promise<{ readonly definition: ResolvedConnection; readonly runtime: ProductRuntime; readonly manifest: ProductManifest }> {
     const loaded = await this.#catalog.load(input.driverId, input.productId)
     const options = applyManifestDefaults(loaded.manifest, input.options)
-    const issues = [...validateFields(loaded.manifest.fields, options)]
+    const issues = [...validateFields(loaded.manifest, options)]
     issues.push(...(await loaded.runtime.validateConnection({ driverId: input.driverId, productId: input.productId, options, secrets: input.secrets ?? {}, readOnly })).map((issue) => `${issue.path}: ${issue.message}`))
     if (issues.length > 0) throw new DomainError('database/invalid-connection', `The connection fields are invalid: ${issues.join('; ')}`, { issues })
     const secrets: Record<string, string> = { ...(input.secrets ?? {}) }
@@ -673,7 +674,7 @@ export class ConnectionService {
       requireDeclared('secrets', Object.keys(input.secrets ?? {}))
       requireDeclared('clearSecrets', input.clearSecrets ?? [])
       if (!sameUnavailable) {
-        const issues = validateFields(manifest.fields, options)
+        const issues = validateFields(manifest, options)
         const loaded = await this.#catalog.load(input.driverId, input.productId)
         const runtimeIssues = await loaded.runtime.validateConnection({ driverId: input.driverId, productId: input.productId, options, secrets: input.secrets ?? {}, readOnly: input.readOnly })
         const all = [...issues, ...runtimeIssues.map((issue) => `${issue.path}: ${issue.message}`)]

@@ -5,6 +5,7 @@ import type { ConnectionColor, ConnectionId, ConnectionSaveInput, ConnectionTest
 import { toUiError, type UiError } from '../api.ts'
 import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
+import { fieldVisible } from '../../shared/field-visibility.ts'
 import { useWorkbench } from './bridge.ts'
 import {
   defaultOptions, localized, manifestFieldIssues, manifestFor, planSecrets, secretSlotIssues, secretSourceOf,
@@ -108,7 +109,7 @@ export function ManifestForm({ editing, onClose }: {
   const secretIssues = manifest === undefined || secretPlan === undefined ? [] : secretSlotIssues(manifest.secretSlots, secretDraft, existingSecrets, secretPlan, fresh)
   const secretIssueOf = (key: string): string | undefined => secretIssues.find((issue) => issue.field === `secret:${key}`)?.message
   const driverMissing = editing !== undefined && editing.driverInstalled === false
-  const selectableFields = manifest?.fields.filter((field) => field.visibleWhen === undefined || JSON.stringify(draft.options[field.visibleWhen.field]) === JSON.stringify(field.visibleWhen.equals)) ?? []
+  const selectableFields = manifest === undefined ? [] : manifest.fields.filter((field) => fieldVisible(manifest, field, draft.options))
 
   // The driver catalog can arrive after the form opens (bootstrap retry): pick the first product then.
   useEffect(() => {

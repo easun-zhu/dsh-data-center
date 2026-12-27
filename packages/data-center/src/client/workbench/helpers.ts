@@ -1,7 +1,7 @@
 /** Small pure helpers shared by the v2 workbench views. No DOM access, no Node builtins. */
 import { displayValue } from '@dsh-data-center/driver-sdk/cells'
 import type {
-  CellValue, ColumnMetadata, EffectiveCapabilities, FeatureState, FieldSpec, JsonObject, JsonValue, LocalizedText, ObjectInfo, ObjectKind,
+  CellValue, ColumnMetadata, EffectiveCapabilities, FeatureState, JsonObject, JsonValue, LocalizedText, ObjectInfo, ObjectKind,
   PlanTree, ProductManifest, SecretSlotSpec, SessionKillMode,
 } from '@dsh-data-center/driver-sdk/wire'
 import type { ConnectionView, DriverCatalogView as CatalogView, SecretBinding, SecretStatus, TargetRequest, TransactionView } from '../../shared/types.ts'
@@ -9,6 +9,7 @@ import type { CoreFeatureId } from '../../shared/features.ts'
 import type { UiError } from '../api.ts'
 import { t } from '../i18n.ts'
 import { connectionStateOf, type ConnectionsState } from '../store/connectionsStore.ts'
+import { fieldVisible, resolvedFieldValue } from '../../shared/field-visibility.ts'
 import { addressSummary } from './connection-address.ts'
 
 /** Tab title from the first non-empty SQL line; keeps the current (or a numbered) fallback when empty. */
@@ -527,15 +528,6 @@ export function serializeDetailNav(nav: DetailNav): string {
 
 export interface FieldIssue { readonly field: string; readonly label: string; readonly message: string }
 
-/** The value the Host validates: explicit options, then the manifest's defaults (`applyManifestDefaults`). */
-function resolvedOption(manifest: ProductManifest, field: FieldSpec, options: JsonObject): unknown {
-  const explicit = options[field.key]
-  if (explicit !== undefined && explicit !== null) return explicit
-  const productDefault = manifest.defaultOptions?.[field.key]
-  if (productDefault !== undefined && productDefault !== null) return productDefault
-  return field.default
-}
-
 /**
  * Client mirror of the Host's manifest field validation (`required` / `min` / `max` / `pattern` / `enum`
  * / `kind`), in Chinese for inline errors. `drafts` carries the text of `keyValue` fields the user is
@@ -544,13 +536,9 @@ function resolvedOption(manifest: ProductManifest, field: FieldSpec, options: Js
 export function manifestFieldIssues(manifest: ProductManifest, options: JsonObject, drafts: Readonly<Record<string, string>> = {}): readonly FieldIssue[] {
   const issues: FieldIssue[] = []
   for (const field of manifest.fields) {
-    if (field.visibleWhen !== undefined) {
-      const gate = manifest.fields.find((candidate) => candidate.key === field.visibleWhen!.field)
-      const gateValue = gate === undefined ? options[field.visibleWhen.field] : resolvedOption(manifest, gate, options)
-      if (JSON.stringify(gateValue) !== JSON.stringify(field.visibleWhen.equals)) continue
-    }
+    if (!fieldVisible(manifest, field, options)) continue
     const label = localized(field.label)
-    const value = resolvedOption(manifest, field, options)
+    const value = resolvedFieldValue(manifest, field, options)
     if (value === undefined || value === null) {
       if (field.required === true) issues.push({ field: field.key, label, message: t('{label}为必填项', { label }) })
       continue

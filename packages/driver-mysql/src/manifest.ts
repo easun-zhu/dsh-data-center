@@ -134,7 +134,7 @@ function connectionFields(): FieldSpec[] {
     { key: 'user', label: '用户', kind: 'text', role: 'user', required: true },
     { key: 'database', label: '数据库', kind: 'text', role: 'database', required: false, help: '可留空；留空时每个 SQL 标签都要先在工具栏选择数据库才能执行。' },
     {
-      key: 'tls', label: 'TLS', kind: 'enum', default: 'prefer',
+      key: 'tls', label: 'TLS', kind: 'enum', default: 'disabled',
       options: [
         { value: 'disabled', label: '禁用' },
         { value: 'prefer', label: '优先 TLS（不校验证书；握手失败回退明文）' },
@@ -145,10 +145,9 @@ function connectionFields(): FieldSpec[] {
       help: 'verify-ca / verify-full 用 sslCa（PEM）作信任锚，未填时使用系统根证书。',
       section: 'TLS',
     },
-    // Always visible: `visibleWhen` compares one value only, and the material applies to every mode except disabled.
-    { key: 'sslCa', label: 'CA 证书', kind: 'path', role: 'path', placeholder: '/path/to/ca.pem', help: '受信任 CA 的 PEM 文件；verify-ca / verify-full 用它校验服务器证书链。', section: 'TLS' },
-    { key: 'sslCert', label: '客户端证书', kind: 'path', role: 'path', placeholder: '/path/to/client-cert.pem', help: '客户端证书（PEM），服务器要求双向 TLS 时填写。', section: 'TLS' },
-    { key: 'sslKey', label: '客户端私钥', kind: 'path', role: 'path', placeholder: '/path/to/client-key.pem', help: '客户端私钥（PEM），与 sslCert 配对。', section: 'TLS' },
+    { key: 'sslCa', label: 'CA 证书', kind: 'path', role: 'path', placeholder: '/path/to/ca.pem', help: '受信任 CA 的 PEM 文件；verify-ca / verify-full 用它校验服务器证书链。', section: 'TLS', visibleWhen: { field: 'tls', notEquals: 'disabled' } },
+    { key: 'sslCert', label: '客户端证书', kind: 'path', role: 'path', placeholder: '/path/to/client-cert.pem', help: '客户端证书（PEM），服务器要求双向 TLS 时填写。', section: 'TLS', visibleWhen: { field: 'tls', notEquals: 'disabled' } },
+    { key: 'sslKey', label: '客户端私钥', kind: 'path', role: 'path', placeholder: '/path/to/client-key.pem', help: '客户端私钥（PEM），与 sslCert 配对。', section: 'TLS', visibleWhen: { field: 'tls', notEquals: 'disabled' } },
   ]
 }
 

@@ -54,7 +54,7 @@ export function readOracleConfig(options: JsonObject, secrets?: Readonly<Record<
   }
 
   const rawTls = options.tls
-  let tls: OracleTlsMode = 'prefer'
+  let tls: OracleTlsMode = 'disabled'
   if (rawTls !== undefined && rawTls !== null) {
     if (typeof rawTls !== 'string' || !TLS.includes(rawTls as OracleTlsMode)) push('tls', 'TLS must be disabled, prefer or require.')
     else tls = rawTls as OracleTlsMode

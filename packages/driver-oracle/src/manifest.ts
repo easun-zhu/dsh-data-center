@@ -104,7 +104,7 @@ const sharedFields: readonly FieldSpec[] = [
     help: zh('可选；运行时以 CURRENT_SCHEMA 切换，不改变连接用户。小写名会在服务端拒绝时按大写重试。'),
   },
   {
-    key: 'tls', label: 'TLS', kind: 'enum', default: 'prefer',
+    key: 'tls', label: 'TLS', kind: 'enum', default: 'disabled',
     options: [
       { value: 'disabled', label: zh('禁用') },
       { value: 'prefer', label: zh('优先') },

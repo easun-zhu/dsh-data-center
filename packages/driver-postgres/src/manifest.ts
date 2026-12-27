@@ -14,7 +14,7 @@ export type SslModeId = 'disabled' | 'prefer' | 'require' | 'verify-full'
 
 /** A PEM file field: client certificates are valid in every TLS mode (also `prefer` / `require`). */
 function tlsFileField(key: 'sslCa' | 'sslCert' | 'sslKey', zh: string, en: string, help: { readonly zh: string; readonly en: string }): FieldSpec {
-  return { key, label: { zh, en }, kind: 'path', sensitive: false, help }
+  return { key, label: { zh, en }, kind: 'path', sensitive: false, help, visibleWhen: { field: 'ssl', notEquals: 'disabled' } }
 }
 
 const fields: readonly FieldSpec[] = [
@@ -30,7 +30,7 @@ const fields: readonly FieldSpec[] = [
     },
   },
   {
-    key: 'ssl', label: { zh: 'SSL 模式', en: 'SSL mode' }, kind: 'enum', default: 'prefer',
+    key: 'ssl', label: { zh: 'SSL 模式', en: 'SSL mode' }, kind: 'enum', default: 'disabled',
     options: [
       { value: 'disabled', label: { zh: '禁用', en: 'Disabled' } },
       { value: 'prefer', label: { zh: '优先（不校验证书，失败回退明文）', en: 'Prefer (no certificate verification, falls back to plaintext)' } },
