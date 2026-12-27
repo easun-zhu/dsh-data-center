@@ -164,7 +164,7 @@ test('the provider exposes the presets and wires inspection, detection and contr
   const provider = createJdbcProvider({
     java: { platform: 'linux', env: {}, exists: () => false, run: async () => ({ stdout: '', stderr: '' }) },
   })
-  assert.deepEqual(provider.families.map((family) => family.id), ['mysql', 'postgresql', 'oracle'])
+  assert.deepEqual(provider.families.map((family) => family.id), ['mysql', 'postgres', 'oracle'], 'family ids match the native product ids')
   assert.ok(provider.families.every((family) => family.builtIn && family.badge !== undefined && family.driverClasses.length > 0))
   assert.deepEqual(provider.compatModes.map((mode) => mode.id), ['generic', 'mysql', 'postgresql', 'oracle'])
   assert.equal(provider.compatModes[0]?.urlTemplate, '')

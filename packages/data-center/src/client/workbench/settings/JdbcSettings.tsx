@@ -3,7 +3,7 @@
  * runtime row that opens the Java-runtime dialog (directory, JVM options, running JVMs), and the
  * JDBC drivers listed by database type with the add / edit / unload flows and the "new custom
  * database" form. Every action goes through `useJdbcSettings`, the headless controller that talks
- * to the Host's `JdbcRegistry` (or, without those RPCs, to an in-memory preview that says so).
+ * to the Host's `JdbcRegistry` over the JDBC routes (and says so when the Host lacks them).
  */
 import { useEffect, useState, type ReactNode } from 'react'
 import type { JdbcDriverCandidateView } from '../../../shared/types.ts'
@@ -11,7 +11,6 @@ import { t } from '../../i18n.ts'
 import { ErrorCard } from '../ErrorCard.tsx'
 import { ConfirmDialog, Modal, ui } from '../ui.tsx'
 import { NumberInput, SettingsGroup } from './controls.tsx'
-import { previewSampleOf } from './jdbc-preview-fixture.ts'
 import { canPickDirectory, canPickFiles, mergePathLines, pickDirectory, pickFiles } from './path-pickers.ts'
 import {
   formatJdbcProperties, jdbcDriverName, jdbcText, parseJdbcProperties, useJdbcSettings,
@@ -177,7 +176,7 @@ function JdbcDriversGroup({ jdbc }: { readonly jdbc: JdbcSettings }): ReactNode 
   const [unloading, setUnloading] = useState<JdbcDriverView>()
   const [notice, setNotice] = useState('')
   const running = jvms.filter((jvm) => jvm.state === 'running').length
-  const canEdit = providerInstalled && jdbc.busy === undefined
+  const canEdit = jdbc.connected && providerInstalled && jdbc.busy === undefined
   const compatLabel = (presetId: string): string => jdbcText(compatModes.find((mode) => mode.id === presetId)?.label, presetId)
   const unload = async (driver: JdbcDriverView): Promise<void> => {
     const name = jdbcDriverName(driver)
@@ -187,8 +186,8 @@ function JdbcDriversGroup({ jdbc }: { readonly jdbc: JdbcSettings }): ReactNode 
   }
   return (
     <SettingsGroup title={t('JDBC 驱动（按数据库）')} note={t('按数据库类型组织：内置类型可以附加 JDBC 连接方式，自定义类型只有 JDBC。每个驱动各自一个 JVM（同类型、同版本、同 Java 目录、同 JVM 选项的共用），驱动类只加载一次。')} testId="jdbc">
-      {jdbc.preview && <div className="dc-warn" role="status" data-dc-jdbc-preview="">{t('预览：JDBC 接入尚未实现，这里的改动不会保存。')}</div>}
-      {!jdbc.preview && !providerInstalled && <div className="dc-warn" role="status" data-dc-jdbc-no-provider="">{t('未安装 JDBC 驱动包（@dsh-data-center/driver-jdbc）：无法识别 jar、保存驱动或启动 JVM。')}</div>}
+      {!jdbc.connected && <div className="dc-warn" role="status" data-dc-jdbc-disconnected="">{t('当前 DSH 的数据库插件版本不支持 JDBC 设置；更新 dsh-data-center 后可用。')}</div>}
+      {jdbc.connected && !providerInstalled && <div className="dc-warn" role="status" data-dc-jdbc-no-provider="">{t('未安装 JDBC 驱动包（@dsh-data-center/driver-jdbc）：无法识别 jar、保存驱动或启动 JVM。')}</div>}
       <table className="dc-table" data-dc-jdbc-table=""><thead><tr><th className="dc-th">{t('数据库')}</th><th className="dc-th">{t('原生')}</th><th className="dc-th">{t('JDBC 驱动')}</th><th className="dc-th">{t('状态')}</th><th className="dc-th" /></tr></thead><tbody>
         {families.map((family) => {
           const own = drivers.filter((driver) => driver.familyId === family.id)
@@ -240,7 +239,7 @@ function JdbcDriversGroup({ jdbc }: { readonly jdbc: JdbcSettings }): ReactNode 
       <ErrorCard error={jdbc.error} testId="data-dc-jdbc-error" />
       {form !== undefined && (
         <JdbcDriverForm jdbc={jdbc} mode={form} onClose={() => setForm(undefined)}
-          onSaved={(driver) => { setForm(undefined); setNotice(jdbc.preview ? t('已保存 {name}（预览：不会持久化）', { name: jdbcDriverName(driver) }) : t('已保存 {name}', { name: jdbcDriverName(driver) })) }} />
+          onSaved={(driver) => { setForm(undefined); setNotice(t('已保存 {name}', { name: jdbcDriverName(driver) })) }} />
       )}
       {unloading !== undefined && (
         <ConfirmDialog title={t('卸载 JDBC 驱动 {name}？', { name: jdbcDriverName(unloading) })} confirmLabel={t('卸载')} cancelLabel={t('取消')} danger
@@ -294,13 +293,9 @@ function JarField({ jdbc, jars, onJars, identified, driverClass, onDriverClass, 
 const jarList = (text: string): string[] => text.split('\n').map((path) => path.trim()).filter((path) => path !== '')
 const customFamilyId = (label: string): string => `custom-${label.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-')}`
 
-/** The inspection error the Host (or the preview) reported, as the identify row shows it. */
+/** The inspection error the Host reported, as the identify row shows it. */
 function identifyProblemText(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error)
-  if (message === 'inspect:empty') return t('请先填写驱动 jar')
-  if (message === 'inspect:not-jar') return t('路径必须以 .jar 结尾')
-  if (message === 'inspect:not-found') return t('没有在 jar 里找到 java.sql.Driver 实现')
-  return message
+  return error instanceof Error && error.message !== '' ? error.message : t('识别失败')
 }
 
 function JdbcDriverForm({ jdbc, mode, onClose, onSaved }: { readonly jdbc: JdbcSettings; readonly mode: FormMode; readonly onClose: () => void; readonly onSaved: (driver: JdbcDriverView) => void }): ReactNode {
@@ -354,7 +349,7 @@ function JdbcDriverForm({ jdbc, mode, onClose, onSaved }: { readonly jdbc: JdbcS
     setLoadResult(undefined)
     setIdentifyProblem('')
     try {
-      const candidate = await jdbc.inspect(jarList(jars), presetId, previewSampleOf(preset))
+      const candidate = await jdbc.inspect(jarList(jars), presetId)
       setIdentified(candidate)
       setDriverClass(candidate.driverClass)
     } catch (error) {

@@ -1,7 +1,7 @@
 /** Connection manifest form (create / edit): fields, secrets and options all come from the product manifest; secrets go only through the dedicated save call. */
 import { useEffect, useState, type ReactNode } from 'react'
 import type { JsonObject, JsonValue, LocalizedText, ProductManifest, SecretSlotSpec } from '@dsh-data-center/driver-sdk/wire'
-import type { ConnectionColor, ConnectionId, ConnectionSaveInput, ConnectionTestResult, ConnectionView, DriverCatalogView } from '../../shared/types.ts'
+import type { ConnectionColor, ConnectionId, ConnectionSaveInput, ConnectionTestResult, ConnectionView, DriverCatalogView, DriverPackView, DriverProductView } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
 import { t } from '../i18n.ts'
 import { useStoreSelector } from '../store/react.ts'
@@ -38,6 +38,29 @@ export interface ConnectionDraft {
 function firstProduct(drivers: DriverCatalogView): { driverId: string; productId: string; manifest: ProductManifest } | undefined {
   for (const pack of drivers.packs) for (const product of pack.products) return { driverId: pack.id, productId: product.manifest.id, manifest: product.manifest }
   return undefined
+}
+
+/**
+ * The product list grouped by database type (`familyId` is the product id: a JDBC pack built for a
+ * built-in database carries the native pack's product id): the native connection first, then its
+ * JDBC variants newest driver first; the catalog order otherwise.
+ */
+export function productOptions(drivers: DriverCatalogView): { readonly family: string; readonly label: LocalizedText; readonly entries: { readonly pack: DriverPackView; readonly product: DriverProductView }[] }[] {
+  const groups = new Map<string, { family: string; label: LocalizedText; entries: { pack: DriverPackView; product: DriverProductView }[] }>()
+  for (const pack of drivers.packs) {
+    for (const product of pack.products) {
+      const family = product.manifest.id
+      const group = groups.get(family) ?? { family, label: product.manifest.label, entries: [] }
+      // The native pack names the family (a JDBC pack's label says "(JDBC)").
+      if (pack.source === undefined) group.label = product.manifest.label
+      group.entries.push({ pack, product })
+      groups.set(family, group)
+    }
+  }
+  return [...groups.values()].map((group) => ({
+    ...group,
+    entries: [...group.entries].sort((a, b) => (a.pack.source === undefined ? -1 : b.pack.source === undefined ? 1 : b.pack.version.localeCompare(a.pack.version, undefined, { numeric: true }))),
+  }))
 }
 
 export function blankDraft(drivers: DriverCatalogView): ConnectionDraft {
@@ -151,9 +174,13 @@ export function ManifestForm({ editing, onClose }: {
         {fieldRow(t('名称'), <input className="dc-input" data-dc-modal-autofocus="" aria-label={t('连接名称')} value={draft.name} onChange={(event) => patch({ name: event.target.value })} />, true)}
         {fieldRow(t('产品'), (
           <select className="dc-input" aria-label={t('数据库产品')} value={`${draft.driverId}::${draft.productId}`} disabled={editing !== undefined || drivers.packs.length === 0} onChange={(event) => selectProduct(event.target.value)}>
-            {drivers.packs.flatMap((pack) => pack.products.map((product) => (
-              <option key={`${pack.id}::${product.manifest.id}`} value={`${pack.id}::${product.manifest.id}`}>{fieldText(product.manifest.label)} · {pack.id}/{pack.version}</option>
-            )))}
+            {productOptions(drivers).map((group) => group.entries.length === 1 && group.entries[0]?.pack.source === undefined
+              ? <option key={`${group.entries[0].pack.id}::${group.entries[0].product.manifest.id}`} value={`${group.entries[0].pack.id}::${group.entries[0].product.manifest.id}`}>{fieldText(group.entries[0].product.manifest.label)} · {group.entries[0].pack.id}/{group.entries[0].pack.version}</option>
+              : (
+                <optgroup key={group.family} label={`${fieldText(group.label)} (${group.family})`}>
+                  {group.entries.map(({ pack, product }) => <option key={`${pack.id}::${product.manifest.id}`} value={`${pack.id}::${product.manifest.id}`} data-dc-product-option={pack.source?.kind ?? 'native'}>{fieldText(product.manifest.label)} · {pack.id}/{pack.version}</option>)}
+                </optgroup>
+              ))}
           </select>
         ), true)}
         {driverMissing && <div className="dc-error">{t('该连接引用的驱动未安装。可改名/删除/导出，但不能测试或打开；选项与凭据不能修改。')}</div>}

@@ -6,7 +6,7 @@ import { asDriverError, SidecarReplyError } from '@dsh-data-center/driver-sdk/ru
 import { DriverCatalog } from '../packages/data-center/src/host/catalog.ts'
 import { createFeatureRegistry } from '../packages/data-center/src/host/features/index.ts'
 import { manifestFor } from '../packages/driver-jdbc/src/manifest.ts'
-import { JDBC_PRESETS } from '../packages/driver-jdbc/src/presets.ts'
+import { JDBC_FAMILIES, JDBC_PRESETS } from '../packages/driver-jdbc/src/presets.ts'
 import { toJdbcSql, renderJdbcUrl, dialectFor, leadingKeywordOf } from '../packages/driver-jdbc/src/dialect.ts'
 import { classifyJdbcError, jdbcError } from '../packages/driver-jdbc/src/errors.ts'
 import { jdbcValueCodec } from '../packages/driver-jdbc/src/values.ts'
@@ -78,11 +78,12 @@ test('createContribution builds one product per configuration and load() returns
 test('every preset yields a manifest the Host accepts, with the generic feature set until the native-pack adapters exist', () => {
   const catalog = new DriverCatalog(createFeatureRegistry())
   for (const [id, preset] of Object.entries(JDBC_PRESETS)) {
-    const config = jdbcConfig({ id: `jdbc-${id}-1`, familyId: id, presetId: id, driverClass: preset.driverClasses[0] ?? 'x.Driver', urlTemplate: preset.urlTemplate || 'jdbc:generic://{host}:{port}/{database}', defaultPort: preset.defaultPort, familyLabel: id === 'generic' ? { zh: '测试库', en: 'Fake DB' } : undefined })
+    const familyId = JDBC_FAMILIES.find((family) => family.presetId === id)?.id ?? id
+    const config = jdbcConfig({ id: `jdbc-${id}-1`, familyId, presetId: id, driverClass: preset.driverClasses[0] ?? 'x.Driver', urlTemplate: preset.urlTemplate || 'jdbc:generic://{host}:{port}/{database}', defaultPort: preset.defaultPort, familyLabel: id === 'generic' ? { zh: '测试库', en: 'Fake DB' } : undefined })
     const manifest = manifestFor(config, preset)
     assert.deepEqual(catalog.registrationIssues(manifest), [], `${id}: ${JSON.stringify(catalog.registrationIssues(manifest))}`)
     const product = manifest.products[0]!
-    assert.equal(product.id, id)
+    assert.equal(product.id, familyId, 'the family id matches the native product id so the connection form can group them')
     // PostgreSQL and Oracle reuse their native pack's knowledge; generic and MySQL stop at the generic depth for now.
     const deep = id === 'postgresql' || id === 'oracle'
     assert.equal(product.features['catalog.ddl'] !== undefined, deep, `${id}: ddl follows the native-pack reuse`)

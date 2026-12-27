@@ -124,6 +124,8 @@ type BuiltInPresetId = 'mysql' | 'postgresql' | 'oracle'
 const BADGES: Readonly<Record<BuiltInPresetId, { readonly code: string; readonly color: string }>> = {
   mysql: { code: 'MY', color: '#00758F' }, postgresql: { code: 'PG', color: '#336791' }, oracle: { code: 'OR', color: '#C74634' },
 }
+/** The built-in families share their ids with the native packs' product ids, so the connection form groups native and JDBC connections of one database. */
+const FAMILY_IDS: Readonly<Record<BuiltInPresetId, string>> = { mysql: 'mysql', postgresql: 'postgres', oracle: 'oracle' }
 const BUILT_IN: readonly BuiltInPresetId[] = ['mysql', 'postgresql', 'oracle']
 
 function presetOf(id: JdbcPresetId): JdbcPreset { return JDBC_PRESETS[id] }
@@ -132,7 +134,7 @@ function presetOf(id: JdbcPresetId): JdbcPreset { return JDBC_PRESETS[id] }
 export const JDBC_FAMILIES: readonly JdbcFamilyView[] = BUILT_IN.map((id) => {
   const preset = presetOf(id)
   return {
-    id, label: preset.label, builtIn: true, presetId: id, badge: BADGES[id], urlTemplate: preset.urlTemplate, defaultPort: preset.defaultPort,
+    id: FAMILY_IDS[id], label: preset.label, builtIn: true, presetId: id, badge: BADGES[id], urlTemplate: preset.urlTemplate, defaultPort: preset.defaultPort,
     driverClasses: preset.driverClasses, propertyAllowlist: preset.propertyAllowlist, propertyDefaults: preset.propertyDefaults,
   }
 })

@@ -150,13 +150,32 @@ export class JdbcRegistry {
     const java = await this.#javaView(state.java)
     return {
       providerInstalled: provider !== undefined,
-      families: provider?.families ?? [],
+      families: this.#familiesOf(state.jdbc, provider),
       compatModes: provider?.compatModes ?? [],
       drivers: state.jdbc.map((config) => this.#viewOf(config, java)),
       java,
       javaSettings: state.java,
       jvms: provider?.jvms() ?? [],
     }
+  }
+
+  /**
+   * The database types the dialog lists: the provider's built-in ones, then one per custom family
+   * the saved configurations name (its first driver's template, port and class stand in for the
+   * family's "add another version" form).
+   */
+  #familiesOf(configs: readonly JdbcDriverConfig[], provider: JdbcProvider | undefined): readonly JdbcSettingsView['families'][number][] {
+    const builtIn = provider?.families ?? []
+    const custom: JdbcSettingsView['families'][number][] = []
+    for (const config of configs) {
+      if (builtIn.some((family) => family.id === config.familyId) || custom.some((family) => family.id === config.familyId)) continue
+      custom.push({
+        id: config.familyId, label: config.familyLabel ?? config.familyId, builtIn: false, presetId: config.presetId,
+        urlTemplate: config.urlTemplate, ...(config.defaultPort === undefined ? {} : { defaultPort: config.defaultPort }),
+        driverClasses: [config.driverClass], propertyAllowlist: provider?.compatModes.find((mode) => mode.id === config.presetId)?.propertyAllowlist ?? [], propertyDefaults: {},
+      })
+    }
+    return [...builtIn, ...custom]
   }
 
   #viewOf(config: JdbcDriverConfig, java: JavaRuntimeView): JdbcDriverView {

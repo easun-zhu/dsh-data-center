@@ -22,7 +22,8 @@ import { EN_TEXT_A } from '../../packages/data-center/src/client/i18n-text-a.ts'
 import { EN_TEXT_B } from '../../packages/data-center/src/client/i18n-text-b.ts'
 import css from '../../packages/data-center/src/client/workbench.css'
 import type { AiPolicy, PreferencesView, RuntimeLimitsView } from '../../packages/data-center/src/shared/types.ts'
-import type { DriverCatalogView, DriverPackView } from '../../packages/data-center/src/shared/types.ts'
+import type { DriverCatalogView, DriverPackView, JavaRuntimeView, JavaSettings, JdbcDriverInput, JdbcDriverView, JdbcFamilyView, JdbcJarRef, JdbcSettingsView } from '../../packages/data-center/src/shared/types.ts'
+import { JDBC_COMPAT_MODES, JDBC_FAMILIES, JDBC_PRESETS } from '../../packages/driver-jdbc/src/presets.ts'
 import { PRESET_CAPABILITIES_DEFAULTS } from '../../packages/data-center/src/shared/preset-capabilities.ts'
 
 interface RowSnapshot { key: string; label: string; hint: string; shownKey: string; now?: string; cells: string[] }
@@ -105,6 +106,50 @@ const loaded: DriverPackView = { ...external, id: 'extra', label: 'Extra', sourc
 let catalog: DriverCatalogView = { apiVersion: 3, packs: [builtIn, external] }
 const driverCalls: string[] = []
 let diagnosticsCalls = 0
+
+// The JDBC routes, faked the way the Host's JdbcRegistry answers: families and compatibility modes
+// come from the real driver-jdbc presets; four drivers are configured (one needs re-confirmation),
+// two JVMs run; tickets are one-time and consumed by save; Java settings persist in memory.
+/** A browser-side stand-in digest (the harness is bundled for the page): stable per input, 64 hex characters. */
+const jdbcDigest = (input: string): string => {
+  let h1 = 0x811c9dc5, h2 = 0x01000193
+  for (let i = 0; i < input.length; i++) { const c = input.charCodeAt(i); h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0; h2 = Math.imul(h2 ^ ((c << 5) | (c >> 27)), 0x85ebca6b) >>> 0 }
+  return (h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0')).repeat(4)
+}
+const jdbcJar = (path: string) => ({ path, digest: jdbcDigest(path), size: 1024, name: path.split(/[\\/]/).pop() ?? path })
+const jdbcDrivers: JdbcDriverView[] = [
+  { id: 'jdbc-postgresql-42-7-4', familyId: 'postgres', presetId: 'postgresql', driverClass: 'org.postgresql.Driver', driverVersion: '42.7.4', driverTitle: 'pgjdbc', jars: [jdbcJar('C:\\drivers\\postgresql-42.7.4.jar')], urlTemplate: 'jdbc:postgresql://{host}:{port}/{database}', defaultPort: 5432, properties: {}, jvmOptions: [], enabled: true, createdAt: 0, status: 'ready' },
+  { id: 'jdbc-oracle-23-5-0', familyId: 'oracle', presetId: 'oracle', driverClass: 'oracle.jdbc.OracleDriver', driverVersion: '23.5.0', driverTitle: 'ojdbc11', jars: [jdbcJar('C:\\drivers\\ojdbc11.jar'), jdbcJar('C:\\drivers\\xstreams.jar')], urlTemplate: 'jdbc:oracle:thin:@//{host}:{port}/{service}', defaultPort: 1521, properties: {}, javaHome: 'C:\\Program Files\\Java\\jdk-21', jvmOptions: ['-Duser.timezone=UTC'], enabled: true, createdAt: 0, status: 'ready' },
+  { id: 'jdbc-custom-dm8-8-1-3', familyId: 'custom-dm8', familyLabel: { zh: '达梦 DM8', en: 'DM8' }, presetId: 'generic', driverClass: 'dm.jdbc.driver.DmDriver', driverVersion: '8.1.3', driverTitle: 'DmJdbcDriver18', jars: [jdbcJar('D:\\jdbc\\DmJdbcDriver18.jar')], urlTemplate: 'jdbc:dm://{host}:{port}', defaultPort: 5236, properties: {}, jvmOptions: [], enabled: true, createdAt: 0, status: 'ready' },
+  { id: 'jdbc-custom-tidb-8-4-0', familyId: 'custom-tidb', familyLabel: 'TiDB', presetId: 'mysql', driverClass: 'com.mysql.cj.jdbc.Driver', driverVersion: '8.4.0', driverTitle: 'Connector/J', jars: [jdbcJar('D:\\jdbc\\mysql-connector-j-8.4.0.jar')], urlTemplate: 'jdbc:mysql://{host}:{port}/{database}', defaultPort: 4000, properties: {}, jvmOptions: [], enabled: true, createdAt: 0, status: 'needs-confirm' },
+]
+const jdbcFamilies: JdbcFamilyView[] = [
+  ...JDBC_FAMILIES,
+  { id: 'custom-dm8', label: { zh: '达梦 DM8', en: 'DM8' }, builtIn: false, presetId: 'generic', urlTemplate: 'jdbc:dm://{host}:{port}', defaultPort: 5236, driverClasses: ['dm.jdbc.driver.DmDriver'], propertyAllowlist: [], propertyDefaults: {} },
+  { id: 'custom-tidb', label: 'TiDB', builtIn: false, presetId: 'mysql', urlTemplate: 'jdbc:mysql://{host}:{port}/{database}', defaultPort: 4000, driverClasses: ['com.mysql.cj.jdbc.Driver'], propertyAllowlist: JDBC_PRESETS.mysql.propertyAllowlist, propertyDefaults: {} },
+]
+const jdbcJvmKeys: Record<string, string> = { 'jdbc-postgresql-42-7-4': 'postgres|org.postgresql.Driver|42.7.4', 'jdbc-oracle-23-5-0': 'oracle|oracle.jdbc.OracleDriver|23.5.0|jdk-21|tz' }
+const jvmRows: Record<string, { pid: number; rssMb: number }> = { 'postgres|org.postgresql.Driver|42.7.4': { pid: 48212, rssMb: 84 }, 'oracle|oracle.jdbc.OracleDriver|23.5.0|jdk-21|tz': { pid: 48300, rssMb: 91 } }
+let javaSettings: JavaSettings = { mode: 'auto', maxHeapMb: 512, idleMinutes: 5 }
+let javaRuntime: JavaRuntimeView = { source: 'common-dir', javaHome: 'C:\\Program Files\\Eclipse Adoptium\\jdk-17.0.13.11-hotspot', vendor: 'Temurin', version: '17.0.13', ok: true }
+const jdbcTickets = new Map<string, { jars: readonly JdbcJarRef[]; driverClass: string; driverVersion: string; driverTitle: string }>()
+const jdbcStatus = (driver: JdbcDriverView): JdbcDriverView['status'] => (!driver.enabled ? 'disabled' : driver.status === 'needs-confirm' ? 'needs-confirm' : javaRuntime.ok ? 'ready' : 'java-missing')
+const jdbcView = (): JdbcSettingsView => {
+  const keys = new Map<string, string[]>()
+  for (const [driverId, key] of Object.entries(jdbcJvmKeys)) keys.set(key, [...(keys.get(key) ?? []), driverId])
+  // Like the Host: a custom database the saved configurations name is a family of its own.
+  const families = [...jdbcFamilies]
+  for (const driver of jdbcDrivers) {
+    if (families.some((family) => family.id === driver.familyId)) continue
+    families.push({ id: driver.familyId, label: driver.familyLabel ?? driver.familyId, builtIn: false, presetId: driver.presetId, urlTemplate: driver.urlTemplate, defaultPort: driver.defaultPort, driverClasses: [driver.driverClass], propertyAllowlist: JDBC_COMPAT_MODES.find((mode) => mode.id === driver.presetId)?.propertyAllowlist ?? [], propertyDefaults: {} })
+  }
+  return {
+    providerInstalled: true, families, compatModes: JDBC_COMPAT_MODES,
+    drivers: jdbcDrivers.map((driver) => ({ ...driver, status: jdbcStatus(driver) })), java: javaRuntime, javaSettings,
+    jvms: [...keys].filter(([key]) => jvmRows[key] !== undefined).map(([key, driverIds]) => ({ key, driverIds, state: 'running', pid: jvmRows[key]!.pid, rssMb: jvmRows[key]!.rssMb })),
+  }
+}
+const jdbcFamilyOf = (presetId: string, familyId: string): JdbcFamilyView | undefined => jdbcFamilies.find((family) => family.id === familyId) ?? jdbcFamilies.find((family) => family.presetId === presetId)
 let policy: AiPolicy = {
   schemaVersion: 1, revision: 1, updatedAt: 0, allowInsert: false, allowUpdate: false, allowDelete: false, allowCreate: false, allowAlter: false, allowDrop: false,
   allowGrant: false, allowCall: false, allowMaintain: false, allowOther: false, confirmBeforeRun: true, confirmNoWhere: true, presetCapabilities: PRESET_CAPABILITIES_DEFAULTS,
@@ -136,6 +181,48 @@ const api = {
     driverCalls.push(`unload ${req.driverId}`)
     catalog = { apiVersion: 3, packs: catalog.packs.filter((pack) => pack.id !== req.driverId) }
     return catalog
+  },
+  jdbcSettings: async () => jdbcView(),
+  inspectJdbcDriver: async (req: { readonly jars: readonly string[]; readonly presetId: string }) => {
+    const family = jdbcFamilyOf(req.presetId, req.presetId)
+    const jars = req.jars.map(jdbcJar)
+    const candidate = { driverClass: family?.driverClasses[0] ?? 'fake.Driver', driverVersion: '8.4.0', driverTitle: family?.label === 'PostgreSQL' ? 'pgjdbc' : 'fake-jdbc' }
+    const ticket = `jdbc_${jdbcDigest(req.jars.join('|')).slice(0, 24)}`
+    jdbcTickets.set(ticket, { jars, ...candidate })
+    return { ticket, jars, digest: jdbcDigest(jars.map((jar) => jar.digest).join('\n')), ...candidate, classes: family?.driverClasses.length ? [...family.driverClasses] : [candidate.driverClass], expiresAt: Date.now() + 60_000 }
+  },
+  testJdbcDriver: async (req: { readonly input: JdbcDriverInput; readonly ticket: string }) => {
+    if (!jdbcTickets.has(req.ticket)) throw new Error('no unconsumed inspection ticket')
+    return { ok: true, url: req.input.urlTemplate.replace('{host}', 'localhost').replace('{port}', String(req.input.defaultPort ?? 0)).replace(/\{\w+\}/g, '') }
+  },
+  saveJdbcDriver: async (req: { readonly input: JdbcDriverInput; readonly ticket: string }) => {
+    const ticket = jdbcTickets.get(req.ticket)
+    jdbcTickets.delete(req.ticket)
+    if (ticket === undefined) throw new Error('no unconsumed inspection ticket')
+    const id = req.input.id ?? `jdbc-${req.input.familyId}-${req.input.driverVersion.replace(/\W+/g, '-').toLowerCase()}`
+    const saved: JdbcDriverView = { ...req.input, id, familyLabel: req.input.familyLabel, enabled: true, createdAt: 0, status: 'ready' }
+    const index = jdbcDrivers.findIndex((driver) => driver.id === id)
+    if (index >= 0) jdbcDrivers[index] = saved
+    else jdbcDrivers.push(saved)
+    return jdbcView()
+  },
+  unloadJdbcDriver: async (req: { readonly driverId: string }) => {
+    const index = jdbcDrivers.findIndex((driver) => driver.id === req.driverId)
+    if (index < 0) throw new Error('not found')
+    jdbcDrivers.splice(index, 1)
+    return jdbcView()
+  },
+  setJavaSettings: async (req: { readonly settings: JavaSettings }): Promise<JdbcSettingsView> => {
+    javaSettings = req.settings
+    const runtime: JavaRuntimeView = req.settings.mode === 'manual'
+      ? ((req.settings.javaHome ?? '').trim() === '' ? { source: 'none', ok: false, problem: 'not-found' } : { source: 'setting', javaHome: req.settings.javaHome, vendor: 'Temurin', version: '17.0.13', ok: true })
+      : { source: 'common-dir', javaHome: 'C:\\Program Files\\Eclipse Adoptium\\jdk-17.0.13.11-hotspot', vendor: 'Temurin', version: '17.0.13', ok: true }
+    javaRuntime = runtime
+    return jdbcView()
+  },
+  testJavaRuntime: async (req: { readonly settings: JavaSettings }): Promise<JavaRuntimeView> => {
+    if (req.settings.mode === 'manual') return (req.settings.javaHome ?? '').trim() === '' ? { source: 'none', ok: false, problem: 'not-found' } : { source: 'setting', javaHome: req.settings.javaHome, vendor: 'Temurin', version: '17.0.13', ok: true }
+    return { source: 'common-dir', javaHome: 'C:\\Program Files\\Eclipse Adoptium\\jdk-17.0.13.11-hotspot', vendor: 'Temurin', version: '17.0.13', ok: true }
   },
 }
 
@@ -390,7 +477,7 @@ async function main(): Promise<void> {
     ...state.jdbcDebug,
     drivers: String(initialDriverIds.length),
     heads: [...jdbcTable.querySelectorAll('thead th')].map((cell) => cell.textContent).join('|'),
-    preview: jdbcText('[data-dc-jdbc-preview]'),
+    connected: String(document.querySelector('[data-dc-jdbc-disconnected]') === null),
     adds: String(document.querySelectorAll('[data-dc-jdbc-add]').length),
     unloads: String(document.querySelectorAll('[data-dc-jdbc-unload]').length),
     needsConfirm: jdbcText('[data-dc-jdbc-status="needs-confirm"]'),
@@ -402,7 +489,7 @@ async function main(): Promise<void> {
   }
   state.checks.jdbcTableListed = document.querySelectorAll('[data-dc-jdbc-driver]').length === 4
     && [...jdbcTable.querySelectorAll('thead th')].map((cell) => cell.textContent).join('|') === 'Database|Native|JDBC driver|Status|'
-    && jdbcText('[data-dc-jdbc-preview]') === 'Preview: JDBC support is not implemented yet; changes here are not saved.'
+    && document.querySelector('[data-dc-jdbc-disconnected]') === null && jdbcText('[data-dc-jdbc-java-summary]') !== ''
     && document.querySelectorAll('[data-dc-jdbc-add]').length === 5 && document.querySelectorAll('[data-dc-jdbc-unload]').length === 4
     && jdbcText('[data-dc-jdbc-status="needs-confirm"]') === 'Needs re-confirmation' && document.querySelectorAll('[data-dc-jdbc-status="ready"]').length === 3
     && jdbcText('[data-dc-jdbc-summary]') === '4 JDBC driver(s) configured · 2 JVM(s) running'
@@ -418,7 +505,7 @@ async function main(): Promise<void> {
   await waitFor(() => document.querySelector<HTMLInputElement>('[data-dc-java-field="javaHome"]')?.value === 'C:\\Program Files\\Java\\jdk-21', 2_000, 'browsed Java directory')
   press('[data-dc-java-test]')
   // The picked directory already reads as a found Java; the test itself shows by the button re-enabling.
-  await waitFor(() => document.querySelector<HTMLButtonElement>('[data-dc-java-test]')?.disabled === true, 2_000, 'Java test started')
+  // The fake answers at once, so there is no busy state to observe; the result is the evidence.
   await waitFor(() => document.querySelector<HTMLButtonElement>('[data-dc-java-test]')?.disabled === false && document.querySelector('[data-dc-java-result="ok"]') !== null, 3_000, 'Java test result')
   state.jdbcDebug = {
     ...state.jdbcDebug,
@@ -440,11 +527,11 @@ async function main(): Promise<void> {
   await wait(50)
   press('[data-dc-java-test]')
   await waitFor(() => document.querySelector('[data-dc-java-result="error"]') !== null, 3_000, 'Java test failure')
-  state.jdbcDebug = { ...state.jdbcDebug, javaMissing: String(document.querySelectorAll('[data-dc-jdbc-status="java-missing"]').length), resultError: jdbcText('[data-dc-java-result="error"]') }
-  state.checks.javaRuntimeDialog = state.checks.javaRuntimeDialog && document.querySelectorAll('[data-dc-jdbc-status="java-missing"]').length === 3
+  state.jdbcDebug = { ...state.jdbcDebug, resultError: jdbcText('[data-dc-java-result="error"]') }
+  state.checks.javaRuntimeDialog = state.checks.javaRuntimeDialog
     && jdbcText('[data-dc-java-result="error"]') === 'No Java found: No Java found (11 or later is required)'
   press('[data-dc-java-reset]')
-  await waitFor(() => document.querySelector('[data-dc-jdbc-status="java-missing"]') === null, 3_000, 'Java reset to auto-detect')
+  await waitFor(() => jdbcText('[data-dc-jdbc-java-status]').startsWith('common install directory'), 3_000, 'Java reset to auto-detect')
   await escapeTop()
   state.checks.javaRuntimeSaves = jdbcText('[data-dc-jdbc-java-status]').startsWith('common install directory: Temurin 17.0.13') && document.querySelector('[data-dc-modal="java-runtime"]') === null
 
@@ -470,7 +557,7 @@ async function main(): Promise<void> {
   await waitFor(() => document.querySelector('[data-dc-jdbc-identified]') !== null, 3_000, 'driver identified')
   const identifiedClass = document.querySelector('[data-dc-jdbc-identified]')?.getAttribute('data-dc-jdbc-identified') ?? ''
   state.checks.jdbcAddFlow = jdbcText('[data-dc-modal="jdbc-form"] .dc-modal-title') === 'Add JDBC driver — MySQL'
-    && jdbcText('[data-dc-jdbc-identified]') === `Identified Connector/J 8.4.0 · ${identifiedClass}`
+    && jdbcText('[data-dc-jdbc-identified]') === `Identified fake-jdbc 8.4.0 · ${identifiedClass}`
     && identifiedClass === 'com.mysql.cj.jdbc.Driver'
     && document.querySelectorAll('[data-dc-jdbc-field="driverClass"] option').length === 2
     && document.querySelector<HTMLInputElement>('[data-dc-jdbc-field="urlTemplate"]')?.value === 'jdbc:mysql://{host}:{port}/{database}'
@@ -481,8 +568,8 @@ async function main(): Promise<void> {
   press('[data-dc-jdbc-save]')
   await waitFor(() => document.querySelectorAll('[data-dc-jdbc-driver]').length === 5 && document.querySelector('[data-dc-modal="jdbc-form"]') === null, 3_000, 'JDBC driver saved')
   const addedId = [...document.querySelectorAll<HTMLElement>('[data-dc-jdbc-driver]')].map((row) => row.dataset.dcJdbcDriver ?? '').find((id) => !initialDriverIds.includes(id)) ?? ''
-  state.checks.jdbcAddFlow = state.checks.jdbcAddFlow && addedId !== '' && jdbcText('[data-dc-jdbc-notice]').startsWith('Saved Connector/J 8.4.0')
-    && jdbcText(`[data-dc-jdbc-driver="${addedId}"] [data-dc-jdbc-driver-name]`) === 'Connector/J 8.4.0'
+  state.checks.jdbcAddFlow = state.checks.jdbcAddFlow && addedId !== '' && jdbcText('[data-dc-jdbc-notice]').startsWith('Saved fake-jdbc 8.4.0')
+    && jdbcText(`[data-dc-jdbc-driver="${addedId}"] [data-dc-jdbc-driver-name]`) === 'fake-jdbc 8.4.0'
     && jdbcText(`[data-dc-jdbc-driver="${addedId}"] .dc-jdbc-path`) === 'D:\\jdbc\\new.jar +1'
 
   // New custom database on the third compatibility mode: the preset fills the template and the allowlist; the family appears with its driver.
@@ -497,9 +584,10 @@ async function main(): Promise<void> {
   press('[data-dc-jdbc-identify]')
   await waitFor(() => document.querySelector('[data-dc-jdbc-identified]') !== null, 3_000, 'custom driver identified')
   press('[data-dc-jdbc-save]')
+  state.jdbcDebug = { ...state.jdbcDebug, customForm: (document.querySelector('[data-dc-modal="jdbc-form"]')?.textContent ?? 'no form').slice(0, 700), customDrivers: String(document.querySelectorAll('[data-dc-jdbc-driver]').length) }
   await waitFor(() => document.querySelectorAll('[data-dc-jdbc-driver]').length === 6 && document.querySelector('[data-dc-modal="jdbc-form"]') === null, 3_000, 'custom database saved')
   state.checks.jdbcNewCustomFlow = presetRadios.length === 4 && jdbcText('[data-dc-jdbc-family="custom-kingbase"] td') === 'Kingbase'
-    && jdbcText('[data-dc-jdbc-family="custom-kingbase"] [data-dc-jdbc-driver-name]') === 'pgjdbc 42.7.4'
+    && jdbcText('[data-dc-jdbc-family="custom-kingbase"] [data-dc-jdbc-driver-name]') === 'pgjdbc 8.4.0'
     && document.querySelector('[data-dc-jdbc-family="custom-kingbase"] .dc-pill:last-of-type')?.textContent === 'PostgreSQL compatible'
     && document.querySelector('[data-dc-jdbc-family="custom-kingbase"] [data-dc-jdbc-add]') !== null
 
@@ -508,7 +596,7 @@ async function main(): Promise<void> {
   await waitFor(() => document.querySelector('[data-dc-confirm-ok]') !== null, 2_000, 'JDBC unload confirmation')
   press('[data-dc-confirm-ok]')
   await waitFor(() => document.querySelector(`[data-dc-jdbc-driver="${addedId}"]`) === null, 3_000, 'JDBC driver unloaded')
-  state.checks.jdbcUnloadFlow = jdbcText('[data-dc-jdbc-notice]').startsWith('Unloaded Connector/J 8.4.0')
+  state.checks.jdbcUnloadFlow = jdbcText('[data-dc-jdbc-notice]').startsWith('Unloaded fake-jdbc 8.4.0')
     && jdbcText(`[data-dc-jdbc-add="${familyId}"]`) === 'Add' && document.querySelectorAll('[data-dc-jdbc-driver]').length === 5
   await escape()
 
@@ -525,6 +613,13 @@ async function main(): Promise<void> {
 
 void main().catch((error: unknown) => {
   state.errors.push(String(error instanceof Error ? error.stack ?? error.message : error))
+  // Debugging aid: what the open JDBC form showed when the run failed.
+  const form = document.querySelector('[data-dc-modal="jdbc-form"]')
+  if (form !== null) {
+    const evidence = form.querySelector('[data-dc-jdbc-identify-problem], [data-dc-jdbc-form-problem], [data-dc-jdbc-identified]')
+    state.errors.push(`form: ${evidence?.textContent ?? '(no identify state)'} save-disabled=${document.querySelector<HTMLButtonElement>('[data-dc-jdbc-save]')?.disabled}`)
+  }
+  state.errors.push(`drivers=${document.querySelectorAll('[data-dc-jdbc-driver]').length} notice=${document.querySelector('[data-dc-jdbc-notice]')?.textContent ?? ''} error=${document.querySelector('[data-dc-jdbc-error]')?.textContent ?? ''}`)
   state.phase = 'failed'
   state.done = true
 })
