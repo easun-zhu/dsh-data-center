@@ -3,12 +3,13 @@
  * driver class, JAR bytes, Java home and JVM options all equal, or a process of its own. Each
  * group is one `SidecarClient` over `java -cp bridge.jar;jars… Bridge`; the group's driver classes
  * are loaded once at `hello` and every session on the group calls `open` on that JVM. A group
- * exits by itself after the configured idle time (the SDK client's `idleMs`), is killed when a
- * cancel does not answer, and is closed by `closeAll` when the Java settings change.
+ * exits by itself after the configured idle time *with no open session* (the SDK client's own
+ * idle timer is disabled: an idle JVM with open connections must stay), is killed when a cancel
+ * does not answer, and is closed by `closeAll` when the Java settings change.
  *
- * Nothing here knows SQL: it hands out `{ client, hello }` and keeps the process table the
- * 驱动 dialog shows. The Java runtime is resolved per group through `java-detect` (the driver's
- * own `javaHome` override wins over the global settings).
+ * Nothing here knows SQL: it hands out `{ client, hello }`, counts the sessions that keep a group
+ * alive and keeps the process table the 驱动 dialog shows. The Java runtime is resolved per group
+ * through `java-detect` (the driver's own `javaHome` override wins over the global settings).
  */
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -19,6 +20,8 @@ import { detectJava, javaBinaryName } from './java-detect.ts'
 import { BRIDGE_MAIN_CLASS, BRIDGE_VERSION, type HelloReply } from './protocol.ts'
 
 export const HELLO_TIMEOUT_MS = 30_000
+/** How long a group without sessions stays up before it exits (overridable per manager for tests). */
+export const DEFAULT_IDLE_MINUTES = 5
 
 export interface JvmManagerDeps {
   /** Path of `dc-jdbc-bridge.jar`; defaults to the copy shipped next to `lib/` (or `src/` in the checkout). */
@@ -28,18 +31,23 @@ export interface JvmManagerDeps {
   /** Builds the spawn spec for a Java executable; tests replace it to run a stand-in bridge. */
   readonly spawnFor?: (javaExecutable: string, args: readonly string[]) => SidecarSpawn
   readonly now?: () => number
+  /** Schedules the idle exit; defaults to `setTimeout`, tests inject a controllable clock. */
+  readonly schedule?: (callback: () => void, delayMs: number) => () => void
 }
 
-/** One JVM and the drivers sharing it. */
+/** One JVM and what keeps it alive. */
 export interface JvmGroup {
   readonly key: string
   readonly client: SidecarClient
   readonly hello: HelloReply
   readonly java: JavaRuntimeView
-  readonly driverIds: Set<string>
   /** Registers a listener for the JVM's unexpected exit (sessions turn it into `disconnect`). */
   onExit(listener: (error: DriverFault) => void): () => void
   readonly startedAt: number
+  /** The drivers with at least one open session on this JVM. */
+  driverIds(): string[]
+  /** Open sessions per driver (the process table and the idle decision read it). */
+  sessionsOf(driverId: string): number
 }
 
 export function resolveBridgeJar(): string {
@@ -78,44 +86,44 @@ export function bridgeArgs(options: { readonly maxHeapMb: number; readonly jvmOp
   ]
 }
 
+interface GroupRecord {
+  group: JvmGroup | undefined
+  starting: Promise<JvmGroup> | undefined
+  readonly listeners: Set<(error: DriverFault) => void>
+  readonly sessions: Map<string, number>
+  idleTimer: (() => void) | undefined
+  idleMinutes: number
+}
+
 export class JvmManager {
   readonly #deps: JvmManagerDeps
   readonly #groups = new Map<string, GroupRecord>()
   readonly #detect: typeof detectJava
   readonly #now: () => number
+  readonly #schedule: (callback: () => void, delayMs: number) => () => void
 
   constructor(deps: JvmManagerDeps = {}) {
     this.#deps = deps
     this.#detect = deps.detect ?? detectJava
     this.#now = deps.now ?? Date.now
+    this.#schedule = deps.schedule ?? ((callback, delayMs) => { const timer = setTimeout(callback, delayMs); return () => { clearTimeout(timer) } })
   }
 
-  /** The JVM group for a saved driver, started on first use; the driver joins an existing group when the key matches. */
+  /** The JVM group for a saved driver, started on first use; a concurrent start of the same key is shared. */
   async acquire(config: JdbcDriverConfig, settings: JavaSettings): Promise<JvmGroup> {
     const key = jvmGroupKey(config, configuredJavaHome(config, settings))
     const existing = this.#groups.get(key)
     if (existing !== undefined) {
-      if (existing.starting !== undefined) {
-        const group = await existing.starting
-        group.driverIds.add(config.id)
-        return group
-      }
+      if (existing.starting !== undefined) return existing.starting
       const running = existing.group
-      if (running !== undefined && !running.client.dead && running.client.started) {
-        running.driverIds.add(config.id)
-        return running
-      }
+      if (running !== undefined && !running.client.dead && running.client.started) return running
       this.#groups.delete(key)
     }
-    const record: GroupRecord = { group: undefined, listeners: new Set(), starting: undefined }
+    const record: GroupRecord = { group: undefined, listeners: new Set(), starting: undefined, sessions: new Map(), idleTimer: undefined, idleMinutes: settings.idleMinutes }
     this.#groups.set(key, record)
-    record.starting = this.#start(config, settings, key, record.listeners).then((group) => {
+    record.starting = this.#start(config, settings, key, record).then((group) => {
       record.group = group
       record.starting = undefined
-      group.client.onUnexpectedExit = (error) => {
-        this.#groups.delete(key)
-        for (const listener of [...record.listeners]) listener(error)
-      }
       return group
     })
     try {
@@ -126,7 +134,7 @@ export class JvmManager {
     }
   }
 
-  async #start(config: JdbcDriverConfig, settings: JavaSettings, key: string, listeners: Set<(error: DriverFault) => void>): Promise<JvmGroup> {
+  async #start(config: JdbcDriverConfig, settings: JavaSettings, key: string, record: GroupRecord): Promise<JvmGroup> {
     const override = configuredJavaHome(config, settings)
     const java = await this.#detect(override === undefined ? settings : { ...settings, mode: 'manual', javaHome: override })
     if (!java.ok || java.javaHome === undefined) {
@@ -141,10 +149,8 @@ export class JvmManager {
     const spawn: SidecarSpawn = this.#deps.spawnFor !== undefined
       ? this.#deps.spawnFor(executable, args)
       : { command: executable, args, env: process.env }
-    const client = new SidecarClient({
-      spawn, idleMs: Math.max(1, settings.idleMinutes) * 60_000, shutdownRequest: { kind: 'shutdown' },
-      label: 'JDBC bridge', stderrTailChars: 8_000,
-    })
+    // The SDK's own idle timer must stay off: an idle JVM with open connections is not idle.
+    const client = new SidecarClient({ spawn, idleMs: 0, shutdownRequest: { kind: 'shutdown' }, label: 'JDBC bridge', stderrTailChars: 8_000 })
     try {
       await client.start()
       const hello = await client.request({ kind: 'hello', driverClass: config.driverClass }, { timeoutMs: HELLO_TIMEOUT_MS }) as unknown as HelloReply
@@ -155,8 +161,16 @@ export class JvmManager {
         throw new DriverFault('protocol', `The bridge loaded driver class ${hello.driverClass} instead of ${config.driverClass}.`, { driverCode: 'DC_JDBC_BRIDGE_DRIVER' })
       }
       const group: JvmGroup = {
-        key, client, hello, java, driverIds: new Set([config.id]), startedAt: this.#now(),
-        onExit(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
+        key, client, hello, java, startedAt: this.#now(),
+        onExit(listener) { record.listeners.add(listener); return () => { record.listeners.delete(listener) } },
+        driverIds: () => [...record.sessions.entries()].filter(([, count]) => count > 0).map(([driverId]) => driverId),
+        sessionsOf: (driverId) => record.sessions.get(driverId) ?? 0,
+      }
+      client.onUnexpectedExit = (error) => {
+        this.#groups.delete(key)
+        record.idleTimer?.()
+        record.idleTimer = undefined
+        for (const listener of [...record.listeners]) listener(error)
       }
       return group
     } catch (error) {
@@ -165,27 +179,61 @@ export class JvmManager {
     }
   }
 
-  /** The driver leaves its group; a group nobody uses any more is shut down gracefully. */
-  async release(driverId: string): Promise<void> {
-    for (const [key, record] of [...this.#groups]) {
-      if (record.starting !== undefined) {
-        await record.starting.catch(() => undefined)
-      }
-      if (record.group === undefined || !record.group.driverIds.has(driverId)) continue
-      record.group.driverIds.delete(driverId)
-      if (record.group.driverIds.size === 0) {
-        this.#groups.delete(key)
-        await record.group.client.close(5_000).catch(() => undefined)
-      }
+  #recordOf(group: JvmGroup): GroupRecord | undefined {
+    for (const record of this.#groups.values()) if (record.group === group) return record
+    return undefined
+  }
+
+  #disarmIdle(record: GroupRecord): void {
+    record.idleTimer?.()
+    record.idleTimer = undefined
+  }
+
+  #armIdle(record: GroupRecord): void {
+    this.#disarmIdle(record)
+    if (record.group === undefined || record.group.client.dead) return
+    record.idleTimer = this.#schedule(() => {
+      record.idleTimer = undefined
+      if ([...record.sessions.values()].some((count) => count > 0)) return
+      this.#groups.delete(record.group!.key)
+      void record.group!.client.close(5_000).catch(() => undefined)
+    }, Math.max(1, record.idleMinutes) * 60_000)
+  }
+
+  /** A session opened on the group: the group stays up regardless of activity. */
+  sessionOpened(group: JvmGroup, driverId: string): void {
+    const record = this.#recordOf(group)
+    if (record === undefined) return
+    this.#disarmIdle(record)
+    record.sessions.set(driverId, (record.sessions.get(driverId) ?? 0) + 1)
+  }
+
+  /**
+   * A session closed. The group exits after the idle minutes once its last session is gone — at
+   * once with `immediate` (a test load, a killed session) instead.
+   */
+  async sessionClosed(group: JvmGroup, driverId: string, options: { readonly immediate?: boolean } = {}): Promise<void> {
+    const record = this.#recordOf(group)
+    if (record === undefined) return
+    const remaining = Math.max(0, (record.sessions.get(driverId) ?? 1) - 1)
+    if (remaining === 0) record.sessions.delete(driverId)
+    else record.sessions.set(driverId, remaining)
+    if ([...record.sessions.values()].some((count) => count > 0)) return
+    if (options.immediate) {
+      this.#groups.delete(record.group?.key ?? group.key)
+      this.#disarmIdle(record)
+      await record.group?.client.close(5_000).catch(() => undefined)
       return
     }
+    this.#armIdle(record)
   }
 
   /** Kills the JVM a driver runs on (a cancel that never answered); its sessions learn through their exit listeners. */
   async kill(driverId: string, reason: DriverFault): Promise<void> {
     for (const [key, record] of [...this.#groups]) {
-      if (record.group?.driverIds.has(driverId) !== true) continue
+      if (record.group === undefined || !record.group.driverIds().includes(driverId)) continue
       this.#groups.delete(key)
+      this.#disarmIdle(record)
       await record.group.client.kill(reason).catch(() => undefined)
       return
     }
@@ -196,6 +244,7 @@ export class JvmManager {
     const records = [...this.#groups.values()]
     this.#groups.clear()
     await Promise.all(records.map(async (record) => {
+      this.#disarmIdle(record)
       if (record.starting !== undefined) await record.starting.catch(() => undefined)
       await record.group?.client.close(5_000).catch(() => undefined)
     }))
@@ -206,7 +255,7 @@ export class JvmManager {
     const views: JvmProcessView[] = []
     for (const record of this.#groups.values()) {
       if (record.group === undefined || record.group.client.dead) continue
-      views.push({ key: record.group.key, driverIds: [...record.group.driverIds], state: 'running', pid: record.group.hello.pid })
+      views.push({ key: record.group.key, driverIds: record.group.driverIds(), state: 'running', pid: record.group.hello.pid })
     }
     return views
   }
@@ -231,10 +280,4 @@ export function toFault(error: unknown): DriverFault {
   }
   if (error instanceof Error && error.name === 'TimeoutError') return new DriverFault('timeout', error.message, { driverCode: 'DC_SIDECAR_TIMEOUT', cause: error })
   return new DriverFault('disconnect', error instanceof Error ? error.message : String(error), { driverCode: 'DC_SIDECAR_EXIT', cause: error })
-}
-
-interface GroupRecord {
-  group: JvmGroup | undefined
-  readonly listeners: Set<(error: DriverFault) => void>
-  starting: Promise<JvmGroup> | undefined
 }

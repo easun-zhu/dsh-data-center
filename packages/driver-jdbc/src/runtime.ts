@@ -1,0 +1,123 @@
+/**
+ * The ProductRuntime of one JDBC driver configuration: validates the connection form, opens a
+ * session on the configuration's JVM group (`open` frame with the rendered URL and properties)
+ * and classifies failures through the preset's table. Importing this module touches no Java: the
+ * first `connect` starts the JVM through the `JvmManager`.
+ */
+import type { ConnectionDraft, ConnectionIssue, ConnectRequest, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'
+import { DriverFault, SidecarReplyError } from '@dsh-data-center/driver-sdk/runtime'
+import type { DriverManifest, JdbcDriverConfig, JdbcProviderContext, JsonObject } from '@dsh-data-center/driver-sdk/wire'
+import type { OpenReply } from './protocol.ts'
+import { JdbcSession } from './session.ts'
+import { classifyJdbcError } from './errors.ts'
+import { renderJdbcUrl } from './dialect.ts'
+import { jdbcValueCodec } from './values.ts'
+import { createGenericCatalogFacet } from './catalog-generic.ts'
+import { metadata } from './facets-shared.ts'
+import type { JdbcPreset } from './presets.ts'
+import type { JvmManager } from './jvm.ts'
+
+export interface JdbcRuntimeDeps {
+  readonly manager: JvmManager
+  readonly context: JdbcProviderContext
+  /** The pack's manifest; the session derives its feature states from it so the two cannot drift. */
+  readonly manifest: DriverManifest
+}
+
+function text(options: JsonObject, key: string): string {
+  const value = options[key]
+  if (typeof value === 'string') return value.trim()
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  return ''
+}
+
+/** The `properties` field: a key/value map, or the `k=v` lines the key/value control may send. */
+export function propertiesOf(raw: unknown): Record<string, string> {
+  const properties: Record<string, string> = {}
+  if (typeof raw === 'string') {
+    for (const line of raw.split(/\r?\n/)) {
+      const equals = line.indexOf('=')
+      if (equals <= 0) continue
+      properties[line.slice(0, equals).trim()] = line.slice(equals + 1).trim()
+    }
+    return properties
+  }
+  if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
+    for (const [key, value] of Object.entries(raw)) if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') properties[key] = String(value)
+  }
+  return properties
+}
+
+function validate(preset: JdbcPreset, config: JdbcDriverConfig, options: JsonObject): ConnectionIssue[] {
+  const issues: ConnectionIssue[] = []
+  const template = config.urlTemplate
+  if (template.includes('{host}') && text(options, 'host') === '') issues.push({ path: 'host', message: 'Host is required.', code: 'required' })
+  if (template.includes('{port}')) {
+    const port = text(options, 'port') || (config.defaultPort === undefined ? '' : String(config.defaultPort))
+    const numeric = Number(port)
+    if (port === '' || !Number.isInteger(numeric) || numeric < 1 || numeric > 65_535) issues.push({ path: 'port', message: 'Port must be an integer between 1 and 65535.', code: 'invalid' })
+  }
+  if (template.includes('{database}') && text(options, 'database') === '') issues.push({ path: 'database', message: 'Database is required.', code: 'required' })
+  if (template.includes('{service}') && text(options, 'service') === '') issues.push({ path: 'service', message: 'Service name is required.', code: 'required' })
+  if (template.includes('{user}') && text(options, 'user') === '') issues.push({ path: 'user', message: 'User is required by the URL template.', code: 'required' })
+  if (preset.propertyAllowlist.length > 0) {
+    for (const key of Object.keys(propertiesOf(options['properties']))) {
+      if (!preset.propertyAllowlist.includes(key)) issues.push({ path: 'properties', message: `Connection property "${key}" is not in the preset's allowlist.`, code: 'not-allowed' })
+    }
+  }
+  return issues
+}
+
+export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, deps: JdbcRuntimeDeps): ProductRuntime {
+  return {
+    async validateConnection(input: ConnectionDraft): Promise<ConnectionIssue[]> {
+      return validate(preset, config, input.options)
+    },
+
+    async connect(request: ConnectRequest) {
+      const issues = validate(preset, config, request.options)
+      if (issues.length > 0) throw new DriverFault('data', `The connection is incomplete: ${issues.map((issue) => `${issue.path}: ${issue.message}`).join('; ')}`, { driverCode: 'DC_JDBC_CONNECTION_INVALID' })
+      const group = await deps.manager.acquire(config, deps.context.javaSettings())
+      const user = text(request.options, 'user')
+      const url = renderJdbcUrl(config.urlTemplate, {
+        host: text(request.options, 'host') || 'localhost',
+        port: Number(text(request.options, 'port') || config.defaultPort || 0) || undefined,
+        database: text(request.options, 'database'),
+        service: text(request.options, 'service'),
+        user,
+      })
+      const properties = { ...config.properties, ...propertiesOf(request.options['properties']) }
+      const sessionId = `${request.driverId}:${request.connectionId}`
+      let open: OpenReply
+      try {
+        open = await group.client.request({
+          kind: 'open', sessionId, url, ...(user === '' ? {} : { user }), password: request.secrets['password'] ?? undefined,
+          properties, readOnly: request.access === 'read-only',
+        }, { signal: request.signal, timeoutMs: Math.max(1_000, request.timeouts.connectMs) }) as unknown as OpenReply
+      } catch (error) {
+        // A refused connection must not leave a half-open session on the bridge.
+        await group.client.request({ kind: 'close', sessionId }, { timeoutMs: 2_000 }).catch(() => undefined)
+        throw error instanceof SidecarReplyError
+          ? new DriverFault(classifyJdbcError(error, preset.id).kind, error.message, { driverCode: (error.reply.className as string | undefined) ?? 'DC_JDBC_CONNECT', ...(typeof error.reply.sqlState === 'string' ? { sqlState: error.reply.sqlState } : {}), cause: error })
+          : error
+      }
+      deps.manager.sessionOpened(group, config.id)
+      try {
+        const defaultSchema = text(request.options, 'schema') || text(request.options, 'database') || user || undefined
+        return new JdbcSession({
+          group, sessionId, config, preset, manifest: deps.manifest, open, access: request.access,
+          statementTimeoutMs: request.timeouts.statementMs, defaultSchema,
+          facets: { catalog: createGenericCatalogFacet({ metadata: (query, signal) => metadata(group.client, sessionId, query, signal), defaultSchema: () => defaultSchema }) },
+          release: () => deps.manager.sessionClosed(group, config.id),
+        })
+      } catch (error) {
+        await group.client.request({ kind: 'close', sessionId }, { timeoutMs: 2_000 }).catch(() => undefined)
+        await deps.manager.sessionClosed(group, config.id).catch(() => undefined)
+        throw error
+      }
+    },
+
+    valueCodec: jdbcValueCodec,
+    classifyError: (error: unknown) => classifyJdbcError(error, preset.id),
+  }
+}

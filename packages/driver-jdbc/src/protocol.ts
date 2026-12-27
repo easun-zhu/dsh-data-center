@@ -80,7 +80,7 @@ export interface StatusRequest extends SessionRequest { readonly kind: 'status' 
 export interface TransactionRequest extends SessionRequest {
   readonly kind: 'transaction'
   readonly action: 'begin' | 'commit' | 'rollback' | 'savepoint' | 'rollbackTo' | 'release'
-  readonly isolation?: 'read-uncommitted' | 'read-committed' | 'repeatable-read' | 'serializable'
+  readonly isolation?: 'read-uncommitted' | 'read-committed' | 'repeatable-read' | 'serializable' | 'snapshot'
   readonly readOnly?: boolean
   readonly name?: string
 }
@@ -106,6 +106,7 @@ export interface FetchRequest extends SessionRequest {
 }
 export interface NextRequest extends SessionRequest { readonly kind: 'next'; readonly stmtId: number; readonly maxRows?: number; readonly maxCellBytes?: number; readonly maxBytes?: number }
 export interface CursorCloseRequest extends SessionRequest { readonly kind: 'cursorClose'; readonly cursorId: number; readonly cancelFirst?: boolean }
+export interface StatementCloseRequest extends SessionRequest { readonly kind: 'statementClose'; readonly stmtId: number }
 export interface QueryRequest extends SessionRequest {
   readonly kind: 'query'
   readonly sql: string
@@ -127,7 +128,7 @@ export interface ShutdownRequest { readonly kind: 'shutdown' }
 
 export type BridgeRequest =
   | HelloRequest | AcceptsUrlRequest | OpenRequest | CloseRequest | PingRequest | CancelRequest | StatusRequest | TransactionRequest
-  | ExecuteRequest | FetchRequest | NextRequest | CursorCloseRequest | QueryRequest | MetadataRequest | ShutdownRequest
+  | ExecuteRequest | FetchRequest | NextRequest | CursorCloseRequest | StatementCloseRequest | QueryRequest | MetadataRequest | ShutdownRequest
 
 /* ---- replies (everything but `id` and `ok`) -------------------------------------------------------- */
 

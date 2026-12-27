@@ -160,7 +160,7 @@ test('jar inspection: digests, driver classes, folded manifest title and version
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('the provider exposes the presets and wires inspection and detection; Java-bound halves are not built yet', async () => {
+test('the provider exposes the presets and wires inspection, detection and contributions', async () => {
   const provider = createJdbcProvider({
     java: { platform: 'linux', env: {}, exists: () => false, run: async () => ({ stdout: '', stderr: '' }) },
   })
@@ -174,7 +174,17 @@ test('the provider exposes the presets and wires inspection and detection; Java-
   assert.equal(JDBC_COMPAT_MODES[3]?.defaultPort, 1521)
   assert.deepEqual(await provider.javaRuntime({ mode: 'auto', maxHeapMb: 512, idleMinutes: 5 }), { source: 'none', ok: false, problem: 'not-found' })
   await assert.rejects(() => provider.inspectJars(['C:\\a.jar'], 'unknown-preset'), /preset/i)
-  // The Java-bound halves of the provider are covered with the fake bridge in test/jdbc-jvm.test.ts; the contribution is not built yet.
-  assert.throws(() => provider.createContribution({} as never, { javaSettings: () => ({ mode: 'auto', maxHeapMb: 512, idleMinutes: 5 }) }), /not available yet/)
+  // The Java-bound halves (test load, JVMs, sessions) are covered with the fake bridge in test/jdbc-jvm.test.ts and test/jdbc-session.test.ts.
+  const base = {
+    id: 'jdbc-postgresql-42-7-4', driverVersion: '42.7.4', driverTitle: 'pgjdbc', driverClass: 'org.postgresql.Driver',
+    jars: [{ path: 'C:\\drivers\\postgresql-42.7.4.jar', digest: 'a'.repeat(64), size: 1, name: 'postgresql-42.7.4.jar' }],
+    urlTemplate: 'jdbc:postgresql://{host}:{port}/{database}', properties: {}, jvmOptions: [], enabled: true, createdAt: 0,
+  }
+  const contribution = provider.createContribution({ ...base, familyId: 'postgresql', presetId: 'postgresql' }, { javaSettings: () => ({ mode: 'auto', maxHeapMb: 512, idleMinutes: 5 }) })
+  assert.equal(contribution.manifest.id, base.id)
+  assert.deepEqual(contribution.manifest.products.map((product) => product.id), ['postgresql'])
+  assert.equal(typeof contribution.load, 'function')
+  assert.throws(() => provider.createContribution({ ...base, familyId: 'x', presetId: 'nope' }, { javaSettings: () => ({ mode: 'auto', maxHeapMb: 512, idleMinutes: 5 }) }), /Unknown JDBC preset/)
+  await provider.shutdown?.()
   assert.deepEqual(provider.jvms(), [])
 })

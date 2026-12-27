@@ -189,4 +189,6 @@ export interface JdbcProvider {
   jvms(): readonly JvmProcessView[]
   /** Called after the Java settings changed: running JVMs are closed so the next connect starts afresh. */
   javaChanged(settings: JavaSettings): Promise<void>
+  /** Closes every JVM the provider keeps (the bundle is unloaded); sessions learn through their exit listeners. */
+  shutdown?(): Promise<void>
 }

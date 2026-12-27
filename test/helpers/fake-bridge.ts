@@ -12,6 +12,7 @@ const mode = process.env.FAKE_BRIDGE_MODE ?? ''
 const log = process.env.FAKE_BRIDGE_LOG
 let cursorRows: number[][] = []
 let statementResults: unknown[] = []
+let inTransaction = false
 
 function send(frame: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(frame)}\n`)
@@ -51,10 +52,16 @@ reader.on('line', (line) => {
     case 'close': ok(id, {}); return
     case 'ping': ok(id, { valid: mode !== 'dead' }); return
     case 'cancel': ok(id, { cancelled: true, found: false }); return
-    case 'status': ok(id, { autoCommit: true, isolation: 2, readOnly: false, aborted: false }); return
+    case 'status': ok(id, { autoCommit: !inTransaction, isolation: 2, readOnly: false, aborted: false }); return
     case 'transaction': {
-      if (request.action === 'commit') ok(id, { autoCommit: true, isolation: 2, readOnly: false, aborted: false, outcome: 'commit' })
-      else ok(id, { autoCommit: request.action === 'begin', isolation: 2, readOnly: false, aborted: false })
+      if (request.action === 'commit') {
+        inTransaction = false
+        ok(id, { autoCommit: true, isolation: 2, readOnly: false, aborted: false, outcome: 'commit' })
+      } else {
+        if (request.action === 'begin') inTransaction = true
+        if (request.action === 'rollback') inTransaction = false
+        ok(id, { autoCommit: !inTransaction, isolation: 2, readOnly: false, aborted: false })
+      }
       return
     }
     case 'execute': {
@@ -109,10 +116,12 @@ reader.on('line', (line) => {
       return
     }
     case 'metadata': {
-      if (request.op === 'namespaces') { ok(id, { catalogs: ['main'], schemas: [{ schema: 'public', catalog: 'main' }], columns: [], rows: [] }); return }
+      if (request.op === 'namespaces') { ok(id, { catalogs: ['main'], schemas: { columns: ['TABLE_SCHEM', 'TABLE_CATALOG'], rows: [['public', 'main'], ['audit', 'main']] } }); return }
       if (request.op === 'objects') { ok(id, { columns: ['TABLE_CAT', 'TABLE_SCHEM', 'TABLE_NAME', 'TABLE_TYPE', 'REMARKS'], rows: [['main', 'public', 'users', 'TABLE', null], ['main', 'public', 'v_users', 'VIEW', 'a view']] }); return }
-      if (request.op === 'describe') { ok(id, { columns: ['ORDINAL_POSITION', 'COLUMN_NAME', 'DATA_TYPE', 'TYPE_NAME', 'COLUMN_SIZE', 'DECIMAL_DIGITS', 'NULLABLE', 'COLUMN_DEF', 'IS_AUTOINCREMENT', 'IS_GENERATEDCOLUMN', 'REMARKS'], rows: [[1, 'id', 4, 'int4', 10, 0, 0, null, 'YES', 'NO', null], [2, 'name', 12, 'varchar', 50, 0, 1, null, 'NO', 'NO', 'the name']], primaryKey: { columns: ['COLUMN_NAME', 'KEY_SEQ', 'PK_NAME'], rows: [['id', 1, 'users_pkey']] } }); return }
-      ok(id, { columns: [], rows: [] })
+      if (request.op === 'describe') {
+        if (request.table === 'missing') { ok(id, { columns: ['ORDINAL_POSITION', 'COLUMN_NAME', 'DATA_TYPE', 'TYPE_NAME', 'COLUMN_SIZE', 'DECIMAL_DIGITS', 'NULLABLE', 'COLUMN_DEF', 'IS_AUTOINCREMENT', 'IS_GENERATEDCOLUMN', 'REMARKS'], rows: [], primaryKey: { columns: ['COLUMN_NAME', 'KEY_SEQ', 'PK_NAME'], rows: [] } }); return }
+        ok(id, { columns: ['ORDINAL_POSITION', 'COLUMN_NAME', 'DATA_TYPE', 'TYPE_NAME', 'COLUMN_SIZE', 'DECIMAL_DIGITS', 'NULLABLE', 'COLUMN_DEF', 'IS_AUTOINCREMENT', 'IS_GENERATEDCOLUMN', 'REMARKS'], rows: [[1, 'id', 4, 'int4', 10, 0, 0, null, 'YES', 'NO', null], [2, 'name', 12, 'varchar', 50, 0, 1, null, 'NO', 'NO', 'the name']], primaryKey: { columns: ['COLUMN_NAME', 'KEY_SEQ', 'PK_NAME'], rows: [['id', 1, 'users_pkey']] } }); return }
+      ok(id, { procedures: { columns: ['PROCEDURE_CAT', 'PROCEDURE_SCHEM', 'PROCEDURE_NAME', 'PROCEDURE_TYPE', 'REMARKS'], rows: [['main', 'public', 'add_user', 1, null]] }, functions: { columns: ['FUNCTION_CAT', 'FUNCTION_SCHEM', 'FUNCTION_NAME', 'FUNCTION_TYPE', 'REMARKS'], rows: [['main', 'public', 'user_count', 1, null]] } })
       return
     }
     case 'shutdown': ok(id, {}); process.exit(0)

@@ -273,6 +273,7 @@ public final class Bridge {
         case "fetch": fetch(id, request); return;
         case "next": next(id, request); return;
         case "cursorClose": cursorClose(id, request); return;
+        case "statementClose": statementClose(id, request); return;
         case "query": query(id, request); return;
         case "metadata": metadata(id, request); return;
         default: throw failure("protocol", "unknown frame kind \"" + str(request, "kind") + "\"");
@@ -548,6 +549,15 @@ public final class Bridge {
       reply(id, Json.obj());
     }
 
+    /** Closes a statement kept for `next` (multi-result) before it ran to its end. */
+    private void statementClose(long id, Map<String, Object> request) throws Exception {
+      int statementId = intOf(request, "stmtId", -1);
+      Statement statement = statements.remove(statementId);
+      if (statement == null) throw failure("no-statement", "unknown stmtId " + statementId);
+      statement.close();
+      reply(id, Json.obj());
+    }
+
     /** One-shot read for the facets' catalog / planner / session SQL: reads up to maxRows and closes. */
     private void query(long id, Map<String, Object> request) throws Exception {
       String sql = str(request, "sql");
@@ -613,9 +623,9 @@ public final class Bridge {
         body.putAll(rowsOf(meta.getIndexInfo(catalog, schema, table, false, true), "INDEX_NAME", "NON_UNIQUE", "COLUMN_NAME", "ORDINAL_POSITION", "TYPE"));
         body.put("imports", rowsOf(meta.getImportedKeys(catalog, schema, table), "PKTABLE_CAT", "PKTABLE_SCHEM", "PKTABLE_NAME", "PKCOLUMN_NAME", "FKCOLUMN_NAME", "FK_NAME", "PK_NAME", "UPDATE_RULE", "DELETE_RULE"));
       } else if ("routines".equals(op)) {
-        body.putAll(rowsOf(meta.getProcedures(catalog, schema, "%"), "PROCEDURE_CAT", "PROCEDURE_SCHEM", "PROCEDURE_NAME", "PROCEDURE_TYPE", "REMARKS"));
+        body.put("procedures", rowsOf(meta.getProcedures(catalog, schema, "%"), "PROCEDURE_CAT", "PROCEDURE_SCHEM", "PROCEDURE_NAME", "PROCEDURE_TYPE", "REMARKS"));
         try {
-          body.putAll(rowsOf(meta.getFunctions(catalog, schema, "%"), "FUNCTION_CAT", "FUNCTION_SCHEM", "FUNCTION_NAME", "FUNCTION_TYPE", "REMARKS"));
+          body.put("functions", rowsOf(meta.getFunctions(catalog, schema, "%"), "FUNCTION_CAT", "FUNCTION_SCHEM", "FUNCTION_NAME", "FUNCTION_TYPE", "REMARKS"));
         } catch (SQLException | AbstractMethodError ignored) { /* JDBC 2 legacy: functions are not catalogued */ }
       } else {
         throw failure("protocol", "unknown metadata op \"" + op + "\"");

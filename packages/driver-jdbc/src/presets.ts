@@ -9,7 +9,7 @@
  * knowledge a JDBC connection can reuse); custom databases pick a compatibility mode and may name
  * any product (TiDB → mysql, Kingbase → postgresql, 达梦 → oracle or generic).
  */
-import type { JdbcCompatModeView, JdbcFamilyView } from '@dsh-data-center/driver-sdk/wire'
+import type { IsolationLevel, JdbcCompatModeView, JdbcFamilyView } from '@dsh-data-center/driver-sdk/wire'
 
 export type JdbcPresetId = 'generic' | 'mysql' | 'postgresql' | 'oracle'
 
@@ -35,7 +35,7 @@ export interface JdbcPreset {
     readonly implicitCommit: boolean
     readonly readOnlyBegin: boolean
     readonly savepoints: boolean
-    readonly isolations: readonly ('read-uncommitted' | 'read-committed' | 'repeatable-read' | 'serializable')[]
+    readonly isolations: readonly IsolationLevel[]
   }
   /** Features beyond the generic depth; each names the native pack facet the session reuses. */
   readonly features: {

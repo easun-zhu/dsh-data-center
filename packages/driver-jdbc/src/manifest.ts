@@ -1,0 +1,126 @@
+/**
+ * The manifest of one JDBC pack (design §7): built from the saved configuration and its preset.
+ * One product per pack — the database type (`familyId`) — whose connection form is the URL
+ * template's placeholders. The features declared here are exactly the facets the session
+ * implements: the generic depth (execute / cancel / cursor continuation with next-result-set /
+ * managed transactions / DatabaseMetaData catalog / primary-key editing) plus, when the preset
+ * reuses a native pack's knowledge, that pack's deeper catalog, planner and sessions.
+ */
+import type { DriverManifest, FieldSpec, NamespaceLevel, ProductManifest, SecretSlotSpec, SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
+import { productBadgeIcon } from '@dsh-data-center/driver-sdk/wire'
+import type { JdbcDriverConfig } from '@dsh-data-center/driver-sdk/wire'
+import { authoringOf } from './dialect.ts'
+import type { JdbcPreset } from './presets.ts'
+
+export const JDBC_PRODUCT_BADGES: Readonly<Record<'mysql' | 'postgresql' | 'oracle', { readonly code: string; readonly color: string }>> = {
+  mysql: { code: 'MY', color: '#00758F' }, postgresql: { code: 'PG', color: '#336791' }, oracle: { code: 'OR', color: '#C74634' },
+}
+
+const LABELS: Readonly<Record<'mysql' | 'postgresql' | 'oracle', { readonly zh: string; readonly en: string }>> = {
+  mysql: { zh: '数据库', en: 'Database' }, postgresql: { zh: '数据库', en: 'Database' }, oracle: { zh: 'Schema', en: 'Schema' },
+}
+
+function fieldsFor(preset: JdbcPreset, config: JdbcDriverConfig): FieldSpec[] {
+  const template = config.urlTemplate
+  const fields: FieldSpec[] = []
+  if (template.includes('{host}')) fields.push({
+    key: 'host', label: { zh: '主机', en: 'Host' }, kind: 'text', role: 'host', required: true, default: 'localhost',
+    help: { zh: '数据库服务器地址；填进 URL 模板的 {host}。', en: 'The database server; fills {host} in the URL template.' },
+  })
+  if (template.includes('{port}')) fields.push({
+    key: 'port', label: { zh: '端口', en: 'Port' }, kind: 'integer', role: 'port', min: 1, max: 65_535,
+    ...(config.defaultPort === undefined ? { required: true } : { default: config.defaultPort }),
+    help: { zh: '服务器端口；填进 URL 模板的 {port}。', en: 'The server port; fills {port} in the URL template.' },
+  })
+  if (template.includes('{service}')) fields.push({
+    key: 'service', label: { zh: '服务名', en: 'Service name' }, kind: 'text', role: 'service', required: true,
+    help: { zh: 'Oracle 服务名；填进 URL 模板的 {service}。', en: 'The Oracle service name; fills {service} in the URL template.' },
+  })
+  if (template.includes('{database}')) fields.push({
+    key: 'database', label: { zh: '数据库', en: 'Database' }, kind: 'text', role: 'database', required: true,
+    help: { zh: '连接时打开的数据库；也是对象浏览的默认命名空间。', en: 'The database opened by the connection; also the default namespace for browsing objects.' },
+  })
+  fields.push({
+    key: 'user', label: { zh: '用户名', en: 'User' }, kind: 'text', role: 'user', required: template.includes('{user}'),
+    help: { zh: '登录用户；同时作为连接属性 user 传给驱动。', en: 'The login user; also passed to the driver as the user property.' },
+  })
+  fields.push({
+    key: 'schema', label: { zh: '默认 Schema', en: 'Default schema' }, kind: 'text',
+    help: { zh: '对象浏览的默认 schema（留空用数据库 / 用户默认值）。', en: 'The schema browsed by default (empty uses the database / user default).' },
+  })
+  if (preset.propertyAllowlist.length > 0) fields.push({
+    key: 'properties', label: { zh: '连接属性', en: 'Connection properties' }, kind: 'keyValue',
+    help: {
+      zh: `附加 JDBC 连接属性（每行 key=value）。允许：${preset.propertyAllowlist.join(', ')}`,
+      en: `Extra JDBC connection properties (one key=value per line). Allowed: ${preset.propertyAllowlist.join(', ')}`,
+    },
+  })
+  return fields
+}
+
+const SECRET_SLOTS: readonly SecretSlotSpec[] = [{ key: 'password', label: { zh: '密码', en: 'Password' }, required: false }]
+
+function namespacesFor(preset: JdbcPreset, config: JdbcDriverConfig): readonly NamespaceLevel[] {
+  if (!config.urlTemplate.includes('{database}')) return []
+  const label = LABELS[preset.id as 'mysql' | 'postgresql' | 'oracle']
+  return [{ key: 'database', label: label ?? { zh: '数据库', en: 'Database' } }]
+}
+
+/** The features the session implements for the preset; the native-pack reuse adds its own when the adapters exist. */
+export function featuresFor(preset: JdbcPreset, reuse: { readonly catalogDdl: boolean; readonly planner: boolean; readonly sessions: boolean }): NonNullable<ProductManifest['features']> {
+  return {
+    'query.execute': { available: true, limits: { paramModes: ['in', 'out', 'inout'] } },
+    'query.cancel': { available: true, limits: { mode: 'protocol' } },
+    'result.continue': { available: true, limits: { mode: 'cursor', nextResultSet: true } },
+    'transaction.managed': {
+      available: true,
+      limits: { isolations: [...preset.transaction.isolations], savepoints: preset.transaction.savepoints, readOnlyBegin: preset.transaction.readOnlyBegin },
+    },
+    'catalog.browse': { available: true, limits: { namespaces: configHasNamespaces(preset) } },
+    'catalog.search': { available: true },
+    'catalog.routines': { available: true },
+    'data.edit': { available: true, limits: { batchInsert: preset.features.editBatch === true } },
+    ...(reuse.catalogDdl ? { 'catalog.ddl': { available: true } } : {}),
+    ...(reuse.planner ? { 'planner.estimated': { available: true, limits: { params: true } }, 'planner.analyze': { available: true, limits: { params: true } } } : {}),
+    ...(reuse.sessions ? { 'session.list': { available: true }, 'session.kill': { available: true, limits: { modes: ['cancel', 'terminate'] } } } : {}),
+  }
+}
+
+function configHasNamespaces(preset: JdbcPreset): boolean { return preset.urlTemplate.includes('{database}') }
+
+export function productLabelOf(config: JdbcDriverConfig, preset: JdbcPreset): ProductManifest['label'] {
+  if (config.familyLabel !== undefined) return config.familyLabel
+  return { zh: `${preset.label}（JDBC）`, en: `${preset.label} (JDBC)` }
+}
+
+export interface ManifestOptions {
+  /** Which native-pack facets the session can reuse (false until the adapters are attached). */
+  readonly reuse?: { readonly catalogDdl: boolean; readonly planner: boolean; readonly sessions: boolean }
+  readonly authoring?: SqlAuthoringProfile
+}
+
+export function manifestFor(config: JdbcDriverConfig, preset: JdbcPreset, options: ManifestOptions = {}): DriverManifest {
+  const reuse = options.reuse ?? { catalogDdl: false, planner: false, sessions: false }
+  const badge = JDBC_PRODUCT_BADGES[preset.id as 'mysql' | 'postgresql' | 'oracle']
+  const product: ProductManifest = {
+    id: config.familyId as ProductManifest['id'],
+    label: productLabelOf(config, preset),
+    ...(badge === undefined ? {} : { icon: productBadgeIcon(badge.code, badge.color, { ring: true }) }),
+    description: {
+      zh: `通过 JDBC 驱动 ${config.driverTitle} ${config.driverVersion} 连接的 ${preset.label}；每个驱动组一个 JVM。`,
+      en: `${preset.label} through the JDBC driver ${config.driverTitle} ${config.driverVersion}; one JVM per driver group.`,
+    },
+    namespaces: namespacesFor(preset, config),
+    fields: fieldsFor(preset, config),
+    secretSlots: SECRET_SLOTS,
+    authoring: options.authoring ?? authoringOf(preset),
+    features: featuresFor(preset, reuse),
+  }
+  return {
+    apiVersion: 3,
+    id: config.id as DriverManifest['id'],
+    version: config.driverVersion,
+    label: { zh: `${preset.label}（JDBC · ${config.driverTitle} ${config.driverVersion}）`, en: `${preset.label} (JDBC · ${config.driverTitle} ${config.driverVersion})` },
+    products: [product],
+  }
+}

@@ -21,7 +21,8 @@ export function apply(ctx: JdbcPluginContext): void {
   ctx.effect(() => {
     const slot = ctx.get('dataCenterJdbc')
     if (slot === undefined) throw new Error('The dataCenterJdbc service is not available; the dsh-data-center Host must be loaded first.')
-    return slot.attach(provider)
+    const detach = slot.attach(provider)
+    return () => { detach(); void provider.shutdown?.().catch(() => undefined) }
   }, 'driver-jdbc: attach the JDBC provider')
 }
 

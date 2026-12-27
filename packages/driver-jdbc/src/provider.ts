@@ -5,13 +5,16 @@
  * `JvmManager` (one `java -cp bridge.jar;jars… Bridge` per driver group); the sessions (Step 4)
  * reuse the same groups.
  */
-import type { JdbcProvider } from '@dsh-data-center/driver-sdk/wire'
+import type { DriverContribution, JdbcProvider } from '@dsh-data-center/driver-sdk/wire'
 import { jdbcError } from './errors.ts'
 import { inspectJars, type JarInspectDeps } from './jar-inspect.ts'
 import { detectJava, type JavaDetectDeps } from './java-detect.ts'
 import { JDBC_COMPAT_MODES, JDBC_FAMILIES } from './presets.ts'
 import type { AcceptsUrlReply } from './protocol.ts'
 import { JvmManager, toFault } from './jvm.ts'
+import { createJdbcRuntime } from './runtime.ts'
+import { manifestFor } from './manifest.ts'
+import { jdbcPreset } from './presets.ts'
 
 export interface JdbcProviderDeps {
   readonly java?: JavaDetectDeps
@@ -38,26 +41,36 @@ export function createJdbcProvider(deps: JdbcProviderDeps = {}): JdbcProvider {
     async testLoad(config, context) {
       const settings = context.javaSettings()
       const url = renderSampleUrl(config.urlTemplate, config.defaultPort)
-      const probeId = `test:${config.id}`
       let group
       try {
-        group = await manager.acquire({ ...config, id: probeId }, settings)
+        group = await manager.acquire(config, settings)
       } catch (error) {
         throw toLoadError(error)
       }
+      manager.sessionOpened(group, config.id)
       try {
         const reply = await group.client.request({ kind: 'acceptsUrl', url }, { timeoutMs: 15_000 }).catch((error: unknown) => { throw toLoadError(error) }) as unknown as AcceptsUrlReply
         if (!reply.accepts) throw jdbcError('database/driver-load-failed', `The driver accepted the JARs but not the URL template "${url}".`, { url })
         return { ok: true as const, url }
       } finally {
-        await manager.release(probeId)
+        await manager.sessionClosed(group, config.id, { immediate: true })
       }
     },
-    createContribution(_config) {
-      throw jdbcError('database/unsupported', 'JDBC sessions are not available yet: the Java bridge is not built.')
+    /** One contribution per saved configuration: the manifest now, the runtime (and its first JVM) on first connect. */
+    createContribution(config, context): DriverContribution {
+      const preset = jdbcPreset(config.presetId)
+      const manifest = manifestFor(config, preset)
+      return {
+        manifest,
+        async load(productId) {
+          if (productId !== config.familyId) throw new Error(`The JDBC driver "${config.id}" does not provide product "${productId}".`)
+          return createJdbcRuntime(config, preset, { manager, context, manifest })
+        },
+      }
     },
     jvms: () => manager.processes(),
     async javaChanged() { await manager.closeAll() },
+    async shutdown() { await manager.closeAll() },
   }
 }
 
