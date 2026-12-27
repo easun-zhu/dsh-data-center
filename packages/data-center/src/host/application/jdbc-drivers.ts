@@ -7,44 +7,17 @@
  * through the `dataCenterJdbc` slot; core only orchestrates (rule R2: the core Host imports no
  * DriverPack). Without that bundle the view still renders, with `providerInstalled: false`.
  */
-import type { DriverContribution } from '@dsh-data-center/driver-sdk/runtime'
 import { createHash } from 'node:crypto'
+import type { JdbcProvider } from '@dsh-data-center/driver-sdk/wire'
 import type {
   InspectJdbcDriverRequest, JdbcDriverCandidateView, JdbcDriverConfig, JdbcDriverInput, JdbcDriverView, JavaRuntimeView, JavaSettings, TestJavaRuntimeRequest,
-  JdbcFamilyView, JdbcCompatModeView, JdbcJarCandidate, JdbcJarRef, JdbcSettingsView, JvmProcessView, OwnerRef, SaveJdbcDriverRequest,
-  SetJavaSettingsRequest,
+  JdbcJarRef, JdbcSettingsView, OwnerRef, SaveJdbcDriverRequest, SetJavaSettingsRequest,
 } from '../../shared/types.ts'
 import { DomainError, errorMessage, notFound } from '../errors.ts'
 import { sameOwner } from '../ownership.ts'
 import type { DriverCatalog } from '../catalog.ts'
 import type { JdbcRepository } from '../storage/repositories.ts'
 import type { RuntimeEnvironment, RuntimeLogger } from '../runtime/environment.ts'
-
-/** What `driver-jdbc` reads from a set of JAR paths without loading a class. */
-export interface JdbcJarInspection {
-  readonly jars: readonly JdbcJarRef[]
-  /** SHA-256 over the sorted JAR digests. */
-  readonly digest: string
-  readonly candidate: JdbcJarCandidate
-}
-
-/** The face the `driver-jdbc` bundle exposes to the registry; every method may throw a `DomainError`. */
-export interface JdbcProvider {
-  readonly families: readonly JdbcFamilyView[]
-  readonly compatModes: readonly JdbcCompatModeView[]
-  /** Reads the JAR entries (ServiceLoader files, manifest) and digests the bytes; never starts a JVM. */
-  inspectJars(jars: readonly string[], presetId: string): Promise<JdbcJarInspection>
-  /** Detects (or validates) the Java runtime the given settings resolve to. */
-  javaRuntime(settings: JavaSettings): Promise<JavaRuntimeView>
-  /** Loads the driver in a throwaway JVM after the owner's trust decision; nothing is registered. */
-  testLoad(config: JdbcDriverConfig): Promise<{ readonly ok: true; readonly url: string }>
-  /** Builds the contribution for a saved configuration; the session loads lazily on first connect. */
-  createContribution(config: JdbcDriverConfig): DriverContribution
-  /** The JVM processes the provider keeps for the saved drivers, one per driver group. */
-  jvms(): readonly JvmProcessView[]
-  /** Called after the Java settings changed: running JVMs are closed so the next connect starts afresh. */
-  javaChanged(settings: JavaSettings): Promise<void>
-}
 
 export const JDBC_TICKET_TTL_MS = 60_000
 export const MAX_JDBC_TICKETS = 64

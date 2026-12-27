@@ -948,3 +948,6 @@ export function scan<T>(schema: z.ZodType<T>, value: unknown): ScanResult<T> {
   if (result.success) return { ok: true, value: result.data }
   return { ok: false, error: result.error.issues.map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.message}`).join('; ') }
 }
+
+/** JDBC driver contracts (src/jdbc.ts): the driver-jdbc bundle implements JdbcProvider, the core Host consumes it. */
+export type * from './jdbc.ts'

@@ -101,7 +101,8 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
     testJavaRuntime(_caller, req) { return kernel.jdbc.javaRuntime(req) },
     async saveJdbcDriver(caller, req) {
       const view = await kernel.jdbc.save(req, caller)
-      const saved = view.drivers.find((driver) => driver.jars.some((jar) => req.input.jars.some((presented) => presented.digest === jar.digest)))
+      const presented = req.input.jars.map((jar) => jar.digest)
+      const saved = view.drivers.find((driver) => driver.jars.some((jar) => presented.includes(jar.digest)))
       return saved === undefined ? view : withAuditDetail(view, { path: saved.jars[0]?.path ?? '', contentDigest: saved.jars.map((jar) => jar.digest).sort().join(':'), driverId: saved.id })
     },
     unloadJdbcDriver(caller, req) {

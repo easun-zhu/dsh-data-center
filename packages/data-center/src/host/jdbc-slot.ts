@@ -5,7 +5,7 @@
  * `JdbcRegistry`, and a later `attach` forwards at once. Architecture rule R2 forbids the core Host
  * from importing a DriverPack, so this hand-over at runtime is the only way the two meet.
  */
-import type { JdbcProvider } from './application/jdbc-drivers.ts'
+import type { JdbcProvider } from '@dsh-data-center/driver-sdk/wire'
 
 export interface JdbcProviderSlot {
   /** Registers the bundle's provider; the returned function detaches it (plugin dispose). */
