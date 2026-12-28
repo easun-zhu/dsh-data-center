@@ -2,6 +2,14 @@
     "name":  "@dsh-data-center/driver-postgres",
     "version":  "1.0.0",
     "description":  "PostgreSQL DriverPack for dsh-data-center.",
+    "license":  "MIT",
+    "keywords":  ["dsh", "deepseek-harness", "dsh-plugin", "dsh-data-center", "driverpack", "database", "postgresql", "postgres"],
+    "homepage":  "https://github.com/easun-zhu/dsh-data-center#readme",
+    "repository":  {
+                        "type":  "git",
+                        "url":  "git+https://github.com/easun-zhu/dsh-data-center.git",
+                        "directory":  "packages/driver-postgres"
+                    },
     "type":  "module",
     "main":  "lib/driver.js",
     "exports":  {

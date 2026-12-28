@@ -2,6 +2,14 @@
   "name": "@dsh-data-center/driver-mysql",
   "version": "1.0.0",
   "description": "MySQL and OceanBase MySQL DriverPack for dsh-data-center.",
+  "license": "MIT",
+  "keywords": ["dsh", "deepseek-harness", "dsh-plugin", "dsh-data-center", "driverpack", "database", "mysql", "oceanbase"],
+  "homepage": "https://github.com/easun-zhu/dsh-data-center#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/easun-zhu/dsh-data-center.git",
+    "directory": "packages/driver-mysql"
+  },
   "type": "module",
   "main": "lib/driver.js",
   "exports": {

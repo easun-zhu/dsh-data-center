@@ -2,6 +2,14 @@
   "name": "@dsh-data-center/driver-sqlite",
   "version": "1.0.0",
   "description": "SQLite DriverPack for dsh-data-center, including its cancellable runner process.",
+  "license": "MIT",
+  "keywords": ["dsh", "deepseek-harness", "dsh-plugin", "dsh-data-center", "driverpack", "database", "sqlite"],
+  "homepage": "https://github.com/easun-zhu/dsh-data-center#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/easun-zhu/dsh-data-center.git",
+    "directory": "packages/driver-sqlite"
+  },
   "type": "module",
   "main": "lib/driver.js",
   "exports": {

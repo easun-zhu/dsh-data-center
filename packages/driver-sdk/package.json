@@ -2,6 +2,14 @@
   "name": "@dsh-data-center/driver-sdk",
   "version": "1.0.0",
   "description": "Public Driver SDK for dsh-data-center: wire contracts, typed cell values, SQL scanning, host-side runtime helpers and the driver contract-test kit.",
+  "license": "MIT",
+  "keywords": ["dsh", "deepseek-harness", "dsh-plugin", "dsh-data-center", "driver-sdk", "driverpack", "database", "sql"],
+  "homepage": "https://github.com/easun-zhu/dsh-data-center#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/easun-zhu/dsh-data-center.git",
+    "directory": "packages/driver-sdk"
+  },
   "type": "module",
   "sideEffects": false,
   "engines": {

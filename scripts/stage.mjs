@@ -61,10 +61,18 @@ for (const { dir, dest } of packages) {
     delete staged.dependencies['@dsh-data-center/driver-sdk']
   }
   let changed = writeIfChanged(join(dest, 'package.json'), JSON.stringify(staged, null, 2) + '\n') ? 1 : 0
-  const wanted = new Set(['package.json'])
+  // The root LICENSE is mirrored into every staged package (npm includes it in the tarball), and a
+  // package README.md travels with it. The sweep below removes top-level entries the build no longer
+  // emits, so it must keep the top-level segment of every `files` entry (docs/DETAIL.md keeps `docs`).
+  const wanted = new Set(['package.json', 'LICENSE'])
+  for (const item of pkg.files ?? []) wanted.add(item.split('/')[0])
+  const readme = existsSync(join(dir, 'README.md'))
+  if (readme) wanted.add('README.md')
   // The dependency junctions are recreated below; the sweep must not remove their directory.
   if (dest === ALL_IN_ONE) wanted.add('node_modules')
   let copied = 0
+  changed += syncFile('LICENSE', join(dest, 'LICENSE')) ? 1 : 0
+  if (readme) changed += syncFile(join(dir, 'README.md'), join(dest, 'README.md')) ? 1 : 0
   for (const item of pkg.files ?? []) {
     if (item === 'package.json') continue
     if (!existsSync(join(dir, item))) throw new Error(`${dir}: files entry missing: ${item} (run npm run build first)`)
@@ -76,6 +84,11 @@ for (const { dir, dest } of packages) {
     if (wanted.has(name)) continue
     rmSync(join(dest, name), { recursive: true, force: true })
     changed += 1
+  }
+  // The sweep must never remove something a `files` entry names; a nested entry lost here ships an
+  // incomplete package (the core's docs/DETAIL.md once vanished this way).
+  for (const item of pkg.files ?? []) {
+    if (!existsSync(join(dest, item))) throw new Error(`${dest}: files entry missing after staging: ${item}`)
   }
   console.log(`stage: ${dest} (${copied} file entries, ${changed} updated)`)
 }

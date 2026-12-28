@@ -2,6 +2,14 @@
   "name": "dsh-data-center-all",
   "version": "0.3.0",
   "description": "Database workbench for DeepSeek Harness in one install: the core bundle plus every first-party DriverPack (MySQL / OceanBase, PostgreSQL, SQLite, Oracle, JDBC).",
+  "license": "MIT",
+  "keywords": ["dsh", "deepseek-harness", "dsh-plugin", "dsh-data-center", "database", "sql", "workbench", "dba", "mysql", "postgresql", "sqlite", "oracle", "jdbc"],
+  "homepage": "https://github.com/easun-zhu/dsh-data-center#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/easun-zhu/dsh-data-center.git",
+    "directory": "packages/bundle-all"
+  },
   "type": "module",
   "exports": {
     "./locale/*.json": "./locale/*.json",
