@@ -22,9 +22,9 @@ import {
 } from './errors.ts'
 import { authoringOf, bindJdbcSql, dialectFor, leadingKeywordOf, mysqlLexicalMode } from './dialect.ts'
 import { createEditFacet } from './edit.ts'
-import type { JdbcPreset } from './presets.ts'
+import { streamingFor, type JdbcPreset, type JdbcStreaming } from './presets.ts'
 import type { JvmGroup } from './jvm.ts'
-import { mayChangeSqlMode } from '@dsh-data-center/driver-mysql/knowledge'
+import { mayChangeSqlMode } from '@dsh-data-center/database-kit/mysql-knowledge'
 
 export type JdbcExecuteRequest = ExecuteRequest
 export interface JdbcContinuationFacet extends ContinuationFacet {
@@ -40,6 +40,8 @@ export interface JdbcSessionOptions {
   readonly manifest: DriverManifest
   readonly open: OpenReply
   readonly access: 'read-write' | 'read-only'
+  /** The driver-level streaming strategy; defaults to the preset / known driver class. */
+  readonly streaming?: JdbcStreaming
   readonly statementTimeoutMs: number
   readonly defaultSchema: string | undefined
   /** The live value read from `@@sql_mode`; required for a MySQL preset. */
@@ -56,6 +58,9 @@ export const CANCEL_GRACE_MS = 5_000
 type SessionState = 'open' | 'broken' | 'closed'
 
 const ISOLATIONS: Readonly<Record<number, IsolationLevel>> = { 1: 'read-uncommitted', 2: 'read-committed', 4: 'repeatable-read', 8: 'serializable' }
+
+/** Statements whose rows can be consumed through a driver cursor; DML/DDL stay outside a bridge-owned transaction. */
+const CURSOR_TRANSACTION_KEYWORDS = new Set(['SELECT', 'WITH', 'VALUES', 'TABLE', 'SHOW'])
 
 function countOf(value: unknown, fallback = 0): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.min(Math.floor(value), Number.MAX_SAFE_INTEGER) : fallback
@@ -97,6 +102,7 @@ export class JdbcSession implements DriverSession {
   readonly #manifest: DriverManifest
   readonly #open: OpenReply
   readonly #access: 'read-write' | 'read-only'
+  readonly #streaming: JdbcStreaming
   readonly #codec: ValueCodec
   readonly #statementTimeoutMs: number
   readonly #release: () => Promise<void>
@@ -121,14 +127,15 @@ export class JdbcSession implements DriverSession {
     this.#manifest = options.manifest
     this.#open = options.open
     this.#access = options.access
+    this.#streaming = options.streaming ?? streamingFor(options.preset, options.config.driverClass)
     this.#codec = options.codec ?? jdbcValueCodec
     this.#statementTimeoutMs = countOf(options.statementTimeoutMs, 0)
     this.#release = options.release
     this.#mysqlSqlMode = options.mysqlSqlMode
-    if (options.preset.id === 'mysql' && this.#mysqlSqlMode === undefined) {
+    if (options.preset.reuse === 'mysql' && this.#mysqlSqlMode === undefined) {
       throw protocolError('The MySQL JDBC session was created without its live sql_mode.')
     }
-    if (options.preset.id === 'mysql') {
+    if (options.preset.reuse === 'mysql') {
       const current = (): DialectRuntime => dialectFor(options.preset, this.#mysqlSqlMode)
       this.dialect = {
         quoteIdentifier: (name) => current().quoteIdentifier(name),
@@ -155,7 +162,7 @@ export class JdbcSession implements DriverSession {
   get sessionClosed(): boolean { return this.closed }
   get serverVersion(): string { return this.#open.productVersion }
   get authoring(): SqlAuthoringProfile {
-    if (this.#preset.id === 'mysql' && this.#mysqlSqlMode === undefined) {
+    if (this.#preset.reuse === 'mysql' && this.#mysqlSqlMode === undefined) {
       throw protocolError('The MySQL JDBC session has no verified sql_mode.')
     }
     return authoringOf(this.#preset, this.#mysqlSqlMode)
@@ -163,7 +170,7 @@ export class JdbcSession implements DriverSession {
   get facts(): ProbeResult['facts'] {
     return {
       readOnlyEnforcement: this.#access === 'read-only' ? 'server' : 'policy-only',
-      stringEscapes: this.#preset.id === 'mysql' ? mysqlLexicalMode(this.#mysqlSqlMode!).stringEscape : 'standard',
+      stringEscapes: this.#preset.reuse === 'mysql' ? mysqlLexicalMode(this.#mysqlSqlMode!).stringEscape : 'standard',
       transport: 'sidecar',
       jvm: this.#group.hello.pid,
       driverClass: this.#group.hello.driverClass,
@@ -289,11 +296,16 @@ export class JdbcSession implements DriverSession {
         ? bound.order.map((source) => paramModes[source] ?? 'in')
         : paramModes
     const call = /^\s*CALL\b/i.test(request.sql) || (paramModes !== undefined && paramModes.some((mode) => mode !== 'in'))
+    // pgjdbc only fetches by fetchSize when autoCommit is off. The bridge opens this short-lived
+    // transaction around a continuable read cursor and restores autocommit when the cursor ends.
+    const cursorTransaction = this.#streaming === 'postgres-tx-cursor'
+      && request.continuable === true && !call && CURSOR_TRANSACTION_KEYWORDS.has(leadingKeywordOf(request.sql))
     let reply: ExecuteReply
     try {
       reply = await this.#request<ExecuteReply>({
         kind: 'execute', sql: bound.sql, params: bound.params, ...(boundModes === undefined ? {} : { paramModes: boundModes }), call,
         ...(timeoutMs === undefined ? {} : { timeoutMs }), maxRows, fetchSize, continuable: request.continuable === true,
+        ...(cursorTransaction ? { cursorTransaction: true } : {}),
         ...(positiveLimit(request.maxCellBytes) === undefined ? {} : { maxCellBytes: positiveLimit(request.maxCellBytes) }),
         ...(maxBytes === undefined ? {} : { maxBytes }),
       }, request.signal, deadline)
@@ -301,7 +313,7 @@ export class JdbcSession implements DriverSession {
       this.#statementDeadline = undefined
       throw error
     }
-    if (this.#preset.id === 'mysql' && mayChangeSqlMode(request.sql)) {
+    if (this.#preset.reuse === 'mysql' && mayChangeSqlMode(request.sql)) {
       await this.#refreshMysqlSqlMode(request.signal, deadline)
     }
     this.#trackTransactionStatement(request.sql)
@@ -396,7 +408,7 @@ export class JdbcSession implements DriverSession {
     }
     const nextResult = async (signal?: AbortSignal): Promise<ResultSet | undefined> => {
       this.#throwIfUnusable()
-      if (this.#activeCursor !== undefined) await this.#request<CursorCloseReply>({ kind: 'cursorClose', cursorId: this.#activeCursor.cursorId, cancelFirst: this.#preset.streaming === 'mysql-cursor' }, signal)
+      if (this.#activeCursor !== undefined) await this.#request<CursorCloseReply>({ kind: 'cursorClose', cursorId: this.#activeCursor.cursorId, cancelFirst: this.#streaming === 'mysql-cursor' }, signal)
       this.#activeCursor = undefined
       const statement = this.#activeStatement
       if (statement === undefined) { this.#clearActiveCursor(); return undefined }
@@ -420,7 +432,7 @@ export class JdbcSession implements DriverSession {
         this.#clearActiveCursor()
         if (this.#state !== 'open') return
         try {
-          if (cursor !== undefined) await this.#request<CursorCloseReply>({ kind: 'cursorClose', cursorId: cursor.cursorId, cancelFirst: this.#preset.streaming === 'mysql-cursor' })
+          if (cursor !== undefined) await this.#request<CursorCloseReply>({ kind: 'cursorClose', cursorId: cursor.cursorId, cancelFirst: this.#streaming === 'mysql-cursor' })
           if (statement !== undefined) await this.#request({ kind: 'statementClose', stmtId: statement.stmtId })
         } catch { /* closing is idempotent and never revives a dead session */ }
       },
@@ -484,7 +496,22 @@ export class JdbcSession implements DriverSession {
   async probe(): Promise<ProbeResult> {
     this.#throwIfUnusable()
     const product = this.#manifest.products[0]
-    return { serverVersion: this.#open.productVersion || this.#open.driverVersion, facts: this.facts, features: product === undefined ? {} : deriveFeatureStates(product) }
+    const features = product === undefined ? {} : deriveFeatureStates(product)
+    // OceanBase's MySQL mode gates EXPLAIN ANALYZE by server capability rather than by the
+    // MySQL version number the native profile can compare. Probe the syntax once, as the native
+    // pack does, so an older OceanBase does not advertise a command it rejects as a syntax error.
+    if (this.#preset.id === 'oceanbase-mysql' && features['planner.analyze']?.state === 'supported') {
+      try {
+        await this.#request<QueryReply>({ kind: 'query', sql: 'EXPLAIN ANALYZE SELECT 1', params: [] })
+      } catch (error) {
+        if (this.#state !== 'open') throw error
+        features['planner.analyze'] = {
+          state: 'unavailable', reason: 'unsupported',
+          message: { zh: '当前 OceanBase 版本不支持 EXPLAIN ANALYZE。', en: 'This OceanBase version does not support EXPLAIN ANALYZE.' },
+        }
+      }
+    }
+    return { serverVersion: this.#open.productVersion || this.#open.driverVersion, facts: this.facts, features }
   }
 
   async ping(): Promise<void> {
@@ -532,7 +559,7 @@ export class JdbcSession implements DriverSession {
       try {
         if (prior !== 'closed') {
           try {
-            if (cursor !== undefined) await this.#group.client.request({ kind: 'cursorClose', sessionId: this.#sessionId, cursorId: cursor.cursorId, cancelFirst: this.#preset.streaming === 'mysql-cursor' }, { timeoutMs: 2_000 })
+            if (cursor !== undefined) await this.#group.client.request({ kind: 'cursorClose', sessionId: this.#sessionId, cursorId: cursor.cursorId, cancelFirst: this.#streaming === 'mysql-cursor' }, { timeoutMs: 2_000 })
             if (statement !== undefined) await this.#group.client.request({ kind: 'statementClose', sessionId: this.#sessionId, stmtId: statement.stmtId }, { timeoutMs: 2_000 })
           } catch { /* closing is idempotent */ }
           await this.#group.client.request({ kind: 'close', sessionId: this.#sessionId }, { timeoutMs: 5_000 }).catch(() => undefined)

@@ -1,13 +1,12 @@
 # @dsh-data-center/driver-mysql 实现说明
 
-> 两个产品：`mysql`（MySQL 5.7 / 8.x / Aurora）与 `oceanbase-mysql`（OceanBase MySQL 兼容模式），都用 `mysql2`（`^3.27.0`）经 MySQL 协议连接；每个会话是一条独立的 `mysql.createConnection`，没有连接池。驱动 id `mysql2`，apiVersion 3，版本 `1.0.0`（`manifest.ts`）。通用骨架见 [DriverPack 接入指南](../driver-sdk/docs/DRIVER-PACK-GUIDE.md)，本文只讲这个包自己怎么实现。
+> 原生 MySQL 5.7 / 8.x / Aurora 产品 `mysql`。每个会话是一条独立的 `mysql2`（`^3.27.0`）`createConnection`，没有连接池。驱动 id `mysql2`，apiVersion 3，版本 `2.0.0`（`manifest.ts`）。传输无关的会话、目录、计划、错误和方言在 `database-kit/mysql`；OceanBase 使用同一内核但有自己的驱动包，见 [driver-oceanbase](../driver-oceanbase/README.md)。通用骨架见 [DriverPack 接入指南](../driver-sdk/docs/DRIVER-PACK-GUIDE.md)。
 
 ## 产品与能力
 
 | 产品 id | label | icon | 差异（`profiles.ts`） |
 |---|---|---|---|
 | `mysql` | MySQL 数据库 | `MY` `#00758F` | `analyzeGate: version [8, 0, 18]`（探测到 Aurora 版本时改为实跑探测）；`SET SESSION max_execution_time` 封顶 SELECT |
-| `oceanbase-mysql` | OceanBase（MySQL 模式） | `OB` `#0A6EBD` | `analyzeGate: probe`；`SET SESSION ob_query_timeout`（微秒，按文档实现，**待真机验证**） |
 
 13 个能力全部声明可用（`manifest.ts` `declaredFeatures()`），带 limits 的几项：
 
@@ -27,13 +26,13 @@
 | `port` | 否 | `3306` | 1–65535 的整数 |
 | `user` | 是 | | |
 | `database` | 否 | | 可留空；留空时 SQL 标签要先在工具栏选库（`namespaces[0].required: true`，否则服务器报 `ER_NO_DB_ERROR`） |
-| `tls` | 否 | `verify-full` | 默认校验证书链与主机名；`verify-ca` 校验链但不校验主机名；`require` 只加密，`prefer` 可回退明文；`disabled` 明文发送凭据，仅用于明确可信的本机测试 |
+| `tls` | 否 | `disabled` | 新建连接默认不协商 TLS，连接与凭据以明文传输；生产或不可信网络建议显式选择 `verify-full`（校验证书链与主机名）；`verify-ca` 校验链但不校验主机名；`require` 只加密，`prefer` 可回退明文 |
 | `sslCa` / `sslCert` / `sslKey` | 否 | | PEM 文件路径（`kind: path`）。`sslCa` 作 `verify-*` 的信任锚（不填用系统根证书），`sslCert` + `sslKey` 是客户端证书；TLS 未禁用时显示 |
 | `password` | 秘密槽，可选 | | 来自 `secrets.password` |
 
 - **mysql2 选项**（`config.ts` `connectionOptionsFor`）：`multipleStatements: false`、`namedPlaceholders: false`、`jsonStrings: true`（JSON 原文与 SQL NULL 可区分）、`supportBigNumbers + bigNumberStrings`（BIGINT 以字符串回来）、`dateStrings`（不做时区换算）、`rowsAsArray`，`flags: ['FOUND_ROWS', '-LOCAL_FILES']`——`CLIENT_FOUND_ROWS` 让 `affectedRows` 报「匹配行」而非「改动行」（命中乐观 WHERE 但写入相同值的 UPDATE 不会被误判为冲突）；`-LOCAL_FILES` 从 mysql2 默认能力里去掉 `CLIENT_LOCAL_FILES`，服务器永远无法要求本客户端上传本地文件（`LOAD DATA LOCAL INFILE` 在能力协商层就被禁掉）。`ssl` 由 `sslForTls` 给出：`verify-ca` → `{ rejectUnauthorized: true, verifyIdentity: false }`，`verify-full` → `{ rejectUnauthorized: true, verifyIdentity: true }`（mysql2 只在 `verifyIdentity` 时核对主机名），`require / prefer` → `{ rejectUnauthorized: false }`；PEM 材料经 `tlsMaterialFor` 读入 `ca / cert / key`，文件读不到报 `protocol DC_TLS_FILE`（配置错误，不是断连）。
 - **`prefer` 回退**（`runtime.ts` `connectWithSignal`）：带 `ssl` 拨号失败且错误是 TLS 握手类（`HANDSHAKE_NO_SSL_SUPPORT`、`HANDSHAKE_SSL_ERROR`、`ERR_TLS_*`、`EPROTO` 等，`errors.ts` `isTlsHandshakeFailure`）时，去掉 `ssl` 再拨一次；其它失败（`ECONNREFUSED`、认证失败）不重试。回退发生时输出一条 `db.mysql.tls-fallback: …` 警告（`onWarning` 钩子，默认 `console.warn`），会话 `probe().facts.tls` 报 `plaintext-fallback`（正常 TLS 为 `tls`，`disabled` 为 `disabled`）。
-- **超时与信号**：`connectTimeout` 取 `timeouts.connectMs`（非法则 10 000）；拨号用 `raceAbort(...)`，调用方不再等待后迟到的连接被 `destroy`。`timeouts.statementMs`（> 0 才生效）在 `initialize()` 里变成服务端界限：`mysql` 产品 `SET SESSION max_execution_time = <ms>`（顶层 SELECT 超时服务器自己以 3024 `ER_QUERY_TIMEOUT` 结束，归 `timeout`；DML / DDL / CALL 不在它的覆盖内，仍靠 Host 计时后取消），`oceanbase-mysql` 产品 `SET SESSION ob_query_timeout = <ms × 1000>`（OB 的变量以微秒计；没有该变量或没权限时静默放弃，`facts.statementTimeout` 报 `host`）。
+- **超时与信号**：`connectTimeout` 取 `timeouts.connectMs`（非法则 10 000）；拨号用 `raceAbort(...)`，调用方不再等待后迟到的连接被 `destroy`。`timeouts.statementMs`（> 0 才生效）在 `initialize()` 里变成服务端界限：`mysql` 产品 `SET SESSION max_execution_time = <ms>`（顶层 SELECT 超时服务器自己以 3024 `ER_QUERY_TIMEOUT` 结束，归 `timeout`；DML / DDL / CALL 不在它的覆盖内，仍靠 Host 计时后取消）。共享会话 profile 也支持 OceanBase 的 `ob_query_timeout`，由独立包启用。
 - **只读**：`access === 'read-only'` 时 `SET SESSION TRANSACTION READ ONLY` 并回读 `@@session.transaction_read_only`，为 1 才算验证通过；`facts.readOnlyEnforcement` = 只读且已验证 ? `server` : `policy-only`。
 - **初始化读取**（`session.ts` `initialize`）：`SELECT @@sql_mode` 决定字面量转义，读取失败会让会话不可用；`SELECT @@transaction_isolation`（5.7.20 之前退回 `@@tx_isolation`）作为 `status().isolation` 的会话默认值，隔离级别探测仍是 best-effort。
 - namespace：`namespace[0]` 非空时覆盖 `options.database` 作为连接的库，不发 `USE`；多于一层报 `protocol`。
@@ -137,7 +136,7 @@ OceanBase 的负数码：`-4012` timeout、`-5065` cancelled、`-4014` / `-5066`
 - **CALL 的结果集**由 mysql2 一次收齐后再分页，单集合超大时内存占用等于该集合大小（与 mysql2 本身一致）；`next()` 放弃当前集合的剩余行。
 - **OUT 参数**按用户变量的实际字段 charset 解码：非 binary 的字符串是 `text`，binary 的 VARBINARY 值仍是 `bytes`（`outParamColumns` 不再强制改 text）。
 - **列范围**：`DECIMAL` 的 precision 由线路宽度反推（近似），`VARCHAR` 的 `length` 按字符集每字符字节数换算，未知字符集不给；系统变量 / 用户变量经 `execute` 读成 `bytes`。
-- **OceanBase（全部待真机验证）**：`SET SESSION ob_query_timeout` 的单位与可用性；负数码（`-4012` 等）的到达形式（负数还是 16 位补码，两者都认）；`EXPLAIN ANALYZE` 虚线表格解析；`KILL QUERY` 在事务内被 1235 拒绝时的消息分类（`permission`）；`information_schema.EXPRESSION / COLLATION / CHECK_CONSTRAINTS / REFERENTIAL_CONSTRAINTS / PARAMETERS / data_lock_waits` 缺失时的降级路径（单元测试覆盖了「缺失 → 静默为空」）。
+- **OceanBase 已独立**：本包不再注册 OceanBase 产品。共享内核保留了 OceanBase 负数码和计划形态的处理，真实 OBServer / ODP、兼容模式守卫与 `ob_query_timeout` 的验证记录见 [driver-oceanbase](../driver-oceanbase/README.md)。
 - **Aurora**：`@@aurora_version` 探测与「改为实跑探测 EXPLAIN ANALYZE」只有单元测试。
 - **MariaDB**：序列查询使用 `SEQUENCES.CYCLE_OPTION`（旧版本回退 `CYCLE`），并从 TABLES 的 `TABLE_TYPE='SEQUENCE'` 去重；`CHECK_CONSTRAINTS` 的 JOIN 形态按文档实现，仍未在 MariaDB 真机验证。
 - `statementMs` 的服务端界限只覆盖顶层 SELECT；DML / DDL / CALL 仍只靠 Host 计时与取消。`SHOW ROUTINE` 权限不足时例程源码报 `permission`。

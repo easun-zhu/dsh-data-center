@@ -11,6 +11,8 @@
       name: dsh-data-center
     - id: dc-driver-mysql
       name: '@dsh-data-center/driver-mysql'
+    - id: dc-driver-oceanbase
+      name: '@dsh-data-center/driver-oceanbase'
     - id: dc-driver-postgres
       name: '@dsh-data-center/driver-postgres'
     - id: dc-driver-sqlite

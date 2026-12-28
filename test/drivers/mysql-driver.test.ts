@@ -40,11 +40,11 @@ const JSON_COLUMN: ColumnMetadata = {
 function text(value: string): CellValue { return { kind: 'text', value } }
 function int(value: string): CellValue { return { kind: 'int64', value } }
 
-test('mysql manifest: one apiVersion-3 pack with two products and all declared features known', () => {
+test('mysql manifest: one apiVersion-3 pack with one native MySQL product and all declared features known', () => {
   assert.equal(manifest.apiVersion, 3)
   assert.equal(manifest.id, MYSQL_DRIVER_ID)
   assert.equal(manifest.version, MYSQL_DRIVER_VERSION)
-  assert.deepEqual(manifest.products.map((product) => product.id), ['mysql', 'oceanbase-mysql'])
+  assert.deepEqual(manifest.products.map((product) => product.id), ['mysql'])
   assert.deepEqual(validateManifest(manifest, new Set(FEATURE_IDS)), [])
   for (const product of manifest.products) {
     assert.deepEqual(Object.keys(product.features).sort(), [...FEATURE_IDS].sort())
@@ -72,13 +72,11 @@ test('mysql manifest: one apiVersion-3 pack with two products and all declared f
   }
 })
 
-test('mysql manifest: shared connection fields, Chinese labels, authoring v2 facts and product differences', () => {
-  const [mysql, oceanbase] = manifest.products
-  assert.ok(mysql !== undefined && oceanbase !== undefined)
+test('mysql manifest: connection fields, Chinese labels and authoring v2 facts', () => {
+  const [mysql] = manifest.products
+  assert.ok(mysql !== undefined)
   assert.equal(mysql.label, 'MySQL 数据库')
-  assert.ok(String(oceanbase.label).includes('OceanBase'))
-  assert.notEqual(mysql.description, oceanbase.description)
-  for (const product of [mysql, oceanbase]) {
+  for (const product of [mysql]) {
     const fields = new Map(product.fields.map((field) => [field.key, field]))
     assert.deepEqual(fields.get('host'), { ...fields.get('host'), kind: 'text', required: true, default: 'localhost' })
     assert.equal(fields.get('port')?.kind, 'integer')
@@ -88,7 +86,8 @@ test('mysql manifest: shared connection fields, Chinese labels, authoring v2 fac
     assert.equal(fields.get('user')?.required, true)
     assert.notEqual(fields.get('database')?.required, true)
     assert.equal(fields.get('tls')?.kind, 'enum')
-    assert.equal(fields.get('tls')?.default, 'verify-full', 'TLS verifies the server by default')
+    assert.equal(fields.get('tls')?.default, 'disabled', 'new connections disable TLS by default')
+    assert.equal(mysql.defaultOptions?.tls, 'disabled', 'the product default and the field default agree')
     assert.deepEqual(fields.get('tls')?.options?.map((option) => option.value), ['disabled', 'prefer', 'require', 'verify-ca', 'verify-full'])
     assert.match(String(fields.get('tls')?.options?.find((option) => option.value === 'disabled')?.label), /明文|不安全|plaintext|unsafe/)
     const authoring = product.authoring
@@ -139,10 +138,8 @@ test('mysql manifest: shared connection fields, Chinese labels, authoring v2 fac
     assert.equal(causesImplicitCommit('LOAD DATA INFILE \'x\' INTO TABLE t'), true)
     assert.equal(causesImplicitCommit('CHECK TABLE t'), false)
   }
-  assert.deepEqual(mysql.authoring, oceanbase.authoring)
-  assert.deepEqual(mysql.features, oceanbase.features)
-  assert.deepEqual(Object.keys(MYSQL_PROFILES), ['mysql', 'oceanbase-mysql'])
-  assert.deepEqual([...MYSQL_PRODUCT_IDS], ['mysql', 'oceanbase-mysql'])
+  assert.deepEqual(Object.keys(MYSQL_PROFILES), ['mysql'])
+  assert.deepEqual([...MYSQL_PRODUCT_IDS], ['mysql'])
 })
 
 test('value codec: decode keeps integer/decimal precision and maps native families to canonical cells', () => {
@@ -549,8 +546,6 @@ test('runtime facade: validateConnection, codec exposure and lazy product loadin
     assert.equal(runtime.classifyError({ errno: 1146 }).kind, 'not-found')
   }
   const mysql = await loadProduct('mysql')
-  const oceanbase = await loadProduct('oceanbase-mysql')
-  assert.notEqual(mysql, oceanbase)
   // Core's catalog caches runtimes; the pack hands out a fresh stateless runtime per load.
   const again = await loadProduct('mysql')
   assert.notEqual(again, mysql)
@@ -608,8 +603,7 @@ test('the session-bound dialect exposes quoting, paginateRead and literal render
 test('lexical sample table: the shared splitter under the MySQL authoring profile', () => {
   assert.ok(lexicalSamples.length >= 30, `lexical samples: ${lexicalSamples.length}`)
   for (const product of manifest.products) assert.deepEqual(checkLexicalSamples(product.authoring, lexicalSamples), [])
-  const runtime = createProductRuntime(MYSQL_PROFILES['oceanbase-mysql'])
-  assert.equal(runtime.classifyError({ errno: -5065, sqlState: '70100', message: 'Query execution was interrupted' }).kind, 'cancelled')
+  assert.equal(classifyMysqlError({ errno: -5065, sqlState: '70100', message: 'Query execution was interrupted' }).kind, 'cancelled')
 })
 
 interface MysqlContractWorld {
@@ -745,6 +739,7 @@ test('connect config: TLS modes map onto mysql2 ssl options, PEM material is rea
   assert.deepEqual(sslForTls('verify-ca'), { rejectUnauthorized: true, verifyIdentity: false }, 'verify-ca checks the chain, not the host name')
   assert.deepEqual(sslForTls('verify-full'), { rejectUnauthorized: true, verifyIdentity: true })
   assert.equal(connectionOptionsFor(configFor('disabled')).ssl, undefined)
+  assert.equal(resolveConnectConfig({ ...base, options: { host: 'h', user: 'root' } }).tls, 'disabled', 'an omitted TLS option uses the disabled default')
   assert.deepEqual(connectionOptionsFor(configFor('require')).ssl, { rejectUnauthorized: false, verifyIdentity: false })
   assert.deepEqual(connectionOptionsFor(configFor('verify-full', { sslCa: '/ca.pem', sslCert: '/cert.pem', sslKey: '/key.pem' }), read).ssl, {
     rejectUnauthorized: true, verifyIdentity: true, ca: 'CA', cert: 'CERT', key: 'KEY',
@@ -773,8 +768,7 @@ test('driver contract suite: manifest, probe and facets agree for both products,
   const report = await runContractSuite(plugin.contribution, {
     knownFeatureIds: new Set(FEATURE_IDS),
     strict: true,
-    // EXPLAIN ANALYZE is gated by version for the mysql product (8.0.18+); OceanBase is probed.
-    connect: async (product: ProductManifest) => contractSession(product, product.id === 'mysql' ? '8.0.36' : '5.7.25-OceanBase_CE-v4.2.1.0', world),
+    connect: async (product: ProductManifest) => contractSession(product, '8.0.36', world),
     samples: {
       namespace: ['shop'],
       execute: { sql: 'SELECT * FROM t', maxRows: 1 },
@@ -803,7 +797,7 @@ test('driver contract suite: manifest, probe and facets agree for both products,
     errorSamples,
     lexicalSamples,
   })
-  assert.deepEqual(report.map((entry) => entry.productId), ['mysql', 'oceanbase-mysql'])
+  assert.deepEqual(report.map((entry) => entry.productId), ['mysql'])
   for (const product of report) {
     assert.equal(product.serverVersion.startsWith('8.0') || product.serverVersion.startsWith('5.7'), true)
     assert.equal(product.features.length, FEATURE_IDS.length)

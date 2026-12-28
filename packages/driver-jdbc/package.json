@@ -1,6 +1,6 @@
 {
   "name": "@dsh-data-center/driver-jdbc",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "JDBC DriverPack for dsh-data-center: local driver JARs run in a Java sidecar, one JVM per driver group, with the native packs' product knowledge reused through compatibility modes.",
   "license": "MIT",
   "keywords": ["dsh", "deepseek-harness", "dsh-plugin", "dsh-data-center", "driverpack", "database", "jdbc", "java"],
@@ -24,6 +24,9 @@
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
   "dshDataCenter": { "budgetBytes": { "driver": { "hard": 2097152, "warn": 1572864 } } },
   "scripts": { "build": "node ../../scripts/build-driver.mjs jdbc" },
-  "dependencies": { "@dsh-data-center/driver-sdk": "1.0.0" },
+  "dependencies": {
+    "@dsh-data-center/database-kit": "1.0.0",
+    "@dsh-data-center/driver-sdk": "1.0.0"
+  },
   "peerDependencies": { "zod": "^4" }
 }

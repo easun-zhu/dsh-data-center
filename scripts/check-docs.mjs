@@ -16,6 +16,7 @@ const rootDocs = [
   'packages/driver-sdk/README.md',
   'packages/driver-sdk/docs/DRIVER-PACK-GUIDE.md',
   'packages/driver-mysql/README.md',
+  'packages/driver-oceanbase/README.md',
   'packages/driver-postgres/README.md',
   'packages/driver-sqlite/README.md',
   'packages/driver-oracle/README.md',

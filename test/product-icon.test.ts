@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { iconSvgSchema, productBadgeIcon } from '../packages/driver-sdk/src/wire.ts'
 import { manifest as mysqlManifest } from '../packages/driver-mysql/src/manifest.ts'
+import { manifest as oceanbaseManifest } from '../packages/driver-oceanbase/src/manifest.ts'
 import { manifest as postgresManifest } from '../packages/driver-postgres/src/manifest.ts'
 import { oracleManifest } from '../packages/driver-oracle/src/manifest.ts'
 import { manifest as sqliteManifest } from '../packages/driver-sqlite/src/manifest.ts'
@@ -38,14 +39,14 @@ test('productBadgeIcon: validates the code and colour and keeps the text legible
 
 test('every shipped product declares a distinct icon that passes the schema', () => {
   const icons = new Map<string, string>()
-  for (const pack of [mysqlManifest, postgresManifest, oracleManifest, sqliteManifest]) {
+  for (const pack of [mysqlManifest, oceanbaseManifest, postgresManifest, oracleManifest, sqliteManifest]) {
     for (const product of pack.products) {
       assert.ok(product.icon !== undefined, `${pack.id}/${product.id} declares no icon`)
       assert.equal(iconSvgSchema.safeParse(product.icon).success, true, `${pack.id}/${product.id} icon is invalid`)
       icons.set(product.id, product.icon)
     }
   }
-  assert.deepEqual([...icons.keys()].sort(), ['mysql', 'oceanbase-mysql', 'oceanbase-oracle', 'oracle', 'postgres', 'sqlite'])
+  assert.deepEqual([...icons.keys()].sort(), ['mysql', 'oceanbase-mysql', 'oracle', 'postgres', 'sqlite'])
   assert.equal(new Set(icons.values()).size, icons.size, 'each product has its own icon')
 })
 

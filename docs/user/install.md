@@ -24,9 +24,9 @@
 
 ### DSH 版本
 
-核心 `packages/data-center/package.json` 与五个驱动包（`driver-mysql` / `driver-postgres` / `driver-sqlite` / `driver-oracle` / `driver-jdbc`）的 `engines.dsh` 都是 `>=0.4.0-rc.1`。只要 `engines.dsh` 存在，DSH 只检查它，`peerDependencies` 里的 `@deepseek-ai/dsh-*` 范围被忽略。比较器带预发布后缀时预发布版本本身也能匹配：`>=0.4.0-rc.1` 接受 `0.4.0-rc.1` / `0.4.0-rc.2` / `0.4.0` / `0.4.1` / `0.5.0`，拒绝 `0.4.0-alpha.3` / `0.3.0-rc.4` / `0.3.0`。不满足时 DSH 拒绝加载，返回 `incompatible-version` 代码并带 `runtimeVersion`。
+核心 `packages/data-center/package.json` 与六个驱动包（`driver-mysql` / `driver-oceanbase` / `driver-postgres` / `driver-sqlite` / `driver-oracle` / `driver-jdbc`）的 `engines.dsh` 都是 `>=0.4.0-rc.1`。只要 `engines.dsh` 存在，DSH 只检查它，`peerDependencies` 里的 `@deepseek-ai/dsh-*` 范围被忽略。比较器带预发布后缀时预发布版本本身也能匹配：`>=0.4.0-rc.1` 接受 `0.4.0-rc.1` / `0.4.0-rc.2` / `0.4.0` / `0.4.1` / `0.5.0`，拒绝 `0.4.0-alpha.3` / `0.3.0-rc.4` / `0.3.0`。不满足时 DSH 拒绝加载，返回 `incompatible-version` 代码并带 `runtimeVersion`。
 
-下界不能更低：`database-dba` 预设模板（`packages/data-center/src/host/preset/standard-template.ts`）含 `progress-updates` → `@deepseek-ai/dsh-progress-updates` 一行，该包在 DSH `0.4.0-alpha.1` 才首次发布；0.3.x 上这一行永远起不来，预设（AI 面板与 `db_*` 工具）不可用。运行时验证只做过 `0.4.0-rc.1`（核心 + 四个驱动在 desktop profile 里 `active`）。细节见 [DSH 版本兼容](../development/compatibility.md)。
+下界不能更低：`database-dba` 预设模板（`packages/data-center/src/host/preset/standard-template.ts`）含 `progress-updates` → `@deepseek-ai/dsh-progress-updates` 一行，该包在 DSH `0.4.0-alpha.1` 才首次发布；0.3.x 上这一行永远起不来，预设（AI 面板与 `db_*` 工具）不可用。运行时验证只做过 `0.4.0-rc.1`（核心 + 六个驱动在 desktop profile 里 `active`）。细节见 [DSH 版本兼容](../development/compatibility.md)。
 
 ### Java（仅 JDBC）
 
@@ -34,7 +34,7 @@ JDBC 桥需要一个 Java 11+ 运行时，`driver-jdbc` 按这个顺序找：「
 
 ## 从 npm 安装
 
-七个包已发布到 npm：核心 `dsh-data-center@0.3.0`、五个驱动 `@dsh-data-center/driver-{mysql,postgres,sqlite,oracle,jdbc}@1.0.0`、全家桶 `dsh-data-center-all@0.3.0`。两种装法二选一：
+八个包已发布到 npm：核心 `dsh-data-center@0.4.0`、六个驱动 `@dsh-data-center/driver-{mysql@2.0.0,oceanbase@1.0.0,postgres@1.1.0,sqlite@1.0.0,oracle@2.0.0,jdbc@1.1.0}`、全家桶 `dsh-data-center-all@0.4.0`。两种装法二选一：
 
 ```bash
 dsh plugin --profile desktop add dsh-data-center-all          # 一次装齐：核心 + 全部驱动
@@ -43,8 +43,8 @@ dsh plugin --profile desktop add dsh-data-center
 dsh plugin --profile desktop add @dsh-data-center/driver-mysql
 ```
 
-- 全家桶的 `dependencies` 精确钉住其余六个包，一条命令装完。
-- 刚发布的版本可能被 pnpm 的 `minimumReleaseAge` 冷却期拦住：钉版本安装（`add dsh-data-center-all@0.3.0`），过一段时间再放开。
+- 全家桶的 `dependencies` 精确钉住其余七个包，一条命令装完。
+- 刚发布的版本可能被 pnpm 的 `minimumReleaseAge` 冷却期拦住：钉版本安装（`add dsh-data-center-all@0.4.0`），过一段时间再放开。
 - 首次从 npm 装全家桶（或单独装 Oracle 驱动）时，pnpm 会拦下 `oracledb` 的构建脚本（`ERR_PNPM_IGNORED_BUILDS`，退出 1，bundle 还没选中）：在 Plugins 页 / Discover 安装时点「允许这些脚本并重试」；用命令行时给该 profile 的 `pnpm-workspace.yaml` 加 `allowBuilds: { oracledb: true }`，再 `dsh plugin … remove` 后重新 `add`。该脚本只准备可选的 Thick 模式原生库，工作台用 Thin 模式。
 - 在 DSH 里用 Discover 页：Plugins → 实验插件打开 **Custom plugin indexes** → **Discover → Add index source**，填 `https://easun-zhu.github.io/dsh-data-center/market/index.json`，在卡片上点 Install。
 
@@ -59,36 +59,38 @@ npm install
 npm run stage
 ```
 
-`npm run stage` 等于 `npm run build` 加 `scripts/stage.mjs`：先把 SDK、五个驱动、核心 Host / Client / tools 全部构建出来，再把每个包 `files` 条目镜像到 `stage/` 下。它只重写内容有变化的文件（运行中的 DSH 可能在 Windows 上占着没变的 sidecar JAR），构建不再产出的文件会被删掉：
+`npm run stage` 等于 `npm run build` 加 `scripts/stage.mjs`：先把 SDK、六个驱动、核心 Host / Client / tools 全部构建出来，再把每个包 `files` 条目镜像到 `stage/` 下。它只重写内容有变化的文件（运行中的 DSH 可能在 Windows 上占着没变的 sidecar JAR），构建不再产出的文件会被删掉：
 
 ```text
 stage: stage/dsh-data-center (5 file entries, … updated)
-stage: stage/dsh-data-center-driver-jdbc (3 file entries, … updated)
+stage: stage/dsh-data-center-driver-jdbc (5 file entries, … updated)
 stage: stage/dsh-data-center-driver-mysql (4 file entries, … updated)
+stage: stage/dsh-data-center-driver-oceanbase (4 file entries, … updated)
 stage: stage/dsh-data-center-driver-oracle (4 file entries, … updated)
 stage: stage/dsh-data-center-driver-postgres (4 file entries, … updated)
 stage: stage/dsh-data-center-driver-sqlite (4 file entries, … updated)
 stage: stage/dsh-data-center-all (4 file entries, … updated)
-stage: stage/dsh-data-center-all linked 6 dependencies to the staged packages
+stage: stage/dsh-data-center-all linked 7 dependencies to the staged packages
 ```
 
 | 目录 | 内容 |
 |---|---|
 | `stage/dsh-data-center` | 核心包（Host + Client + DBA 预设工具）：`lib/`、`cordis.patch.yml`、`locale/`、`icon.svg`、`docs/DETAIL.md`、`package.json` |
-| `stage/dsh-data-center-driver-mysql` | MySQL / OceanBase-MySQL（`mysql2`）：`lib/`、`cordis.patch.yml`、`locale/`、`icon.svg`、`package.json` |
+| `stage/dsh-data-center-driver-mysql` | MySQL（`mysql2`）：`lib/`、`cordis.patch.yml`、`locale/`、`icon.svg`、`package.json` |
+| `stage/dsh-data-center-driver-oceanbase` | OceanBase MySQL 模式（OBServer / ODP）：文件结构同上 |
 | `stage/dsh-data-center-driver-postgres` | PostgreSQL（`pg` + `pg-cursor`），文件同上 |
 | `stage/dsh-data-center-driver-sqlite` | SQLite（Node 内置 `node:sqlite`），文件同上 |
-| `stage/dsh-data-center-driver-oracle` | Oracle Thin / OceanBase-Oracle（`oracledb`），文件同上 |
+| `stage/dsh-data-center-driver-oracle` | Oracle Thin（`oracledb`），文件同上 |
 | `stage/dsh-data-center-driver-jdbc` | JDBC 桥（零依赖 Java）：`lib/`、`cordis.patch.yml`、`bridge/`（含提交的 `dc-jdbc-bridge.jar`）、`locale/`、`icon.svg`、`package.json` |
-| `stage/dsh-data-center-all` | 全家桶：没有自己的代码，只有 `cordis.patch.yml`（插入核心行与五个驱动行）、`locale/`、`icon.svg`、`docs/DETAIL.md`、`package.json`；`node_modules/` 下是指向兄弟 stage 目录的 junction，重现 pnpm 安装后的依赖形状 |
+| `stage/dsh-data-center-all` | 全家桶：没有自己的代码，只有 `cordis.patch.yml`（插入核心行与六个驱动行）、`locale/`、`icon.svg`、`docs/DETAIL.md`、`package.json`；`node_modules/` 下是指向兄弟 stage 目录的 junction，重现 pnpm 安装后的依赖形状 |
 
-每个 staged `package.json` 都去掉了 `@dsh-data-center/driver-sdk` 依赖：SDK 代码已编进每个 Host bundle，工作区里的链接只在构建时存在。核心不打包任何数据库库，每个驱动包 (DriverPack) 只打包自己的；只装你用的驱动即可，或直接装全家桶。
+每个 staged `package.json` 都去掉了只用于构建的 `@dsh-data-center/driver-sdk` 与 `@dsh-data-center/database-kit` 依赖：它们已编进每个 Host bundle，工作区里的链接只在构建时存在。核心不打包任何数据库库，每个驱动包 (DriverPack) 只打包自己的；只装你用的驱动即可，或直接装全家桶。
 
 ## 装进 profile
 
 profile 是 DSH 的启动单元：`$DSH_HOME/profiles/<name>` 下的一叠 bundle patch 层加你自己的覆盖；bundle 是 `package.json` 里声明了 `dsh.bundle.patch` 的包，每个 `stage/*` 目录都是一个 bundle。两种装法二选一，装进你在用的 profile（`desktop` / `web` 换成你的 profile 名）。
 
-**一次装齐**（核心 + 全部五个驱动）：
+**一次装齐**（核心 + 全部六个驱动）：
 
 ```bash
 dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-data-center-all
@@ -105,7 +107,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 
 `dsh plugin` 把剩余参数原样转发给 profile 目录里的 pnpm（`add <pkg>` / `remove <pkg>` / `why <pkg>`）。本地目录安装是链接：profile `package.json` 的 `dependencies` 里出现 `link:<绝对路径>`（Windows 上是 junction）。因此之后再跑 `npm run stage`，产物原地更新，不必重新 `add`——Host 侧改动要重启 DSH，纯 Client 改动刷新页面即可。
 
-全家桶 `dsh-data-center-all` 自己没有代码：它的 `cordis.patch.yml` 插入核心行与五个驱动行，`package.json` 把这六个包都声明在 `dependencies` 里并精确钉版本。DSH 的规则是 bundle 插入的行按「该 bundle 自己的 import 方式」解析，所以这六行都从全家桶的目录加载：从 npm 安装时六个包由 pnpm 作为兄弟包装进来，stage 目录则用 `node_modules/` 下的 junction 指向兄弟 stage 目录。两种装法不要同时用：DSH 对同一个行 id 只挂载一个实例、以最后装的层为准，并存不会跑出两个核心，但同一组行会在两个 bundle 下各列一遍，更新也要做两次。
+全家桶 `dsh-data-center-all` 自己没有代码：它的 `cordis.patch.yml` 插入核心行与六个驱动行，`package.json` 把这七个包都声明在 `dependencies` 里并精确钉版本。DSH 的规则是 bundle 插入的行按「该 bundle 自己的 import 方式」解析，所以这七行都从全家桶的目录加载：从 npm 安装时七个包由 pnpm 作为兄弟包装进来，stage 目录则用 `node_modules/` 下的 junction 指向兄弟 stage 目录。两种装法不要同时用：DSH 对同一个行 id 只挂载一个实例、以最后装的层为准，并存不会跑出两个核心，但同一组行会在两个 bundle 下各列一遍，更新也要做两次。
 
 装完后 profile `package.json` 的 `dsh.profile.bundles` 多出 `dsh-data-center-all`（按需挑选时是 `dsh-data-center` 与每个驱动的包名）；核心 bundle 自带的 `cordis.patch.yml` 只往 profile 插入一行：
 
@@ -149,7 +151,7 @@ dsh plugin --profile desktop remove @dsh-data-center/driver-mysql
 
 ## 验证安装
 
-- DSH 插件管理器（Plugins）里全家桶 `dsh-data-center-all` 显示为已启用 / active，名下六行（`database` 与五个 `dc-driver-*`）；按需挑选时则是 `dsh-data-center` 与装过的 `@dsh-data-center/driver-*`。
+- DSH 插件管理器（Plugins）里全家桶 `dsh-data-center-all` 显示为已启用 / active，名下七行（`database` 与六个 `dc-driver-*`）；按需挑选时则是 `dsh-data-center` 与装过的 `@dsh-data-center/driver-*`。
 - `dsh --profile <name> --dump-config` 打印合成后的 profile，能看到 `id: database` / `name: dsh-data-center` 这一行。
 - 工作台页头打开「诊断」弹框：运行状态、生效 Config 与来源、驱动目录与版本。
 - 插件管理器若报 `incompatible-version`（带 `runtimeVersion`），说明运行中的 DSH 低于 `engines.dsh` 的下界，见 [DSH 版本兼容](../development/compatibility.md)。

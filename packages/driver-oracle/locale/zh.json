@@ -1,1 +1,1 @@
-{ "meta": { "title": "Oracle / OceanBase 数据库驱动", "description": "为数据库工作台提供 Oracle Thin 与 OceanBase Oracle 的连接、游标续取、目录、计划、会话与参数化编辑能力。" } }
+{ "meta": { "title": "Oracle 数据库驱动", "description": "为数据库工作台提供原生 Oracle Thin 的连接、游标续取、目录、计划、会话与参数化编辑能力。" } }

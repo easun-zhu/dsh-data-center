@@ -1,1 +1,1 @@
-{ "meta": { "title": "MySQL / OceanBase driver", "description": "DriverPack for MySQL and OceanBase MySQL connections, execution, catalog, plans, sessions and parameterised edits." } }
+{ "meta": { "title": "MySQL driver", "description": "Native MySQL connectivity, execution, catalog, plans, sessions and parameterised edits." } }

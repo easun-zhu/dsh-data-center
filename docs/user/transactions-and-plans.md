@@ -69,9 +69,9 @@ type TransactionStatus =
 
 | 数据库 | 实际计划的取法 | 门禁 |
 |---|---|---|
-| MySQL / OceanBase-MySQL | `EXPLAIN ANALYZE` 的树形文本，按缩进解析成算子树（每个 iterator 的估计行 / 成本与实测行 / 耗时） | 版本 ≥ 8.0.18 |
+| MySQL / OceanBase-MySQL | `EXPLAIN ANALYZE` 的树形文本或 OceanBase 虚线表，按缩进解析成算子树（估计行 / 成本与实测行 / 耗时）；OceanBase 由真实探针决定 | MySQL ≥ 8.0.18；OceanBase 按探针 |
 | PostgreSQL | `EXPLAIN (ANALYZE, FORMAT JSON)` | 最低 12 |
-| Oracle / OceanBase-Oracle | 把语句包成 `FETCH FIRST 1000 ROWS ONLY` 并加 `GATHER_PLAN_STATISTICS` 提示真跑一遍，再通过 `V$SESSION.PREV_SQL_ID` 定位游标、用 `DBMS_XPLAN.DISPLAY_CURSOR` 读回运行时统计 | `V$` 目录可读，否则按钮禁用并说明 |
+| Oracle（含 OceanBase Oracle JDBC 兼容层） | 把语句包成 `FETCH FIRST 1000 ROWS ONLY` 并加 `GATHER_PLAN_STATISTICS` 提示真跑一遍，再通过 `V$SESSION.PREV_SQL_ID` 定位游标、用 `DBMS_XPLAN.DISPLAY_CURSOR` 读回运行时统计 | `V$` 目录可读，否则按钮禁用并说明 |
 | SQLite | 不提供 | — |
 
 结果区多一个「执行计划」标签（带 × 可关）：标题「实际执行计划」与生成时间，默认显示归一化的计划树表——「操作」（按深度缩进）、「表」、「索引 / 访问方式」、「估计行」、「实际行」、「实际耗时」（ms）、「成本」，下方「涉及对象」列出各表的估计 / 实际行与索引。「查看原始计划」切到服务器原文；驱动没有可归一化的算子节点时直接显示原文并提示；「原始执行计划数据」折叠区是驱动的 raw JSON。「让 AI 分析」把 SQL 与这份计划作为引用放进当前连接绑定的 AI 对话草稿，不自动发送。

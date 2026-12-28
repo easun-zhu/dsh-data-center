@@ -1,6 +1,6 @@
 /**
  * Real-database matrix (方案 §12.3). Skipped with an explicit reason unless the server URL is set:
- *   DC_MYSQL_URL  DC_PG14_URL  DC_PG17_URL  DC_ORACLE_URL  DC_OB_URL  DC_OB_ORACLE_URL
+ *   DC_MYSQL_URL  DC_PG14_URL  DC_PG17_URL  DC_ORACLE_URL  DC_OB_URL
  * URL forms: mysql://user:pass@host:port/db  postgres://user:pass@host:port/db  oracle://user:pass@host:port/service
  */
 import test from 'node:test'
@@ -15,8 +15,7 @@ const TARGETS: readonly Target[] = [
   { name: 'PostgreSQL 14', env: 'DC_PG14_URL', driver: 'postgres', product: 'postgres', kind: 'postgres' },
   { name: 'PostgreSQL 17', env: 'DC_PG17_URL', driver: 'postgres', product: 'postgres', kind: 'postgres' },
   { name: 'Oracle', env: 'DC_ORACLE_URL', driver: 'oracledb', product: 'oracle', kind: 'oracle' },
-  { name: 'OceanBase MySQL', env: 'DC_OB_URL', driver: 'mysql2', product: 'oceanbase-mysql', kind: 'mysql' },
-  { name: 'OceanBase Oracle', env: 'DC_OB_ORACLE_URL', driver: 'oracledb', product: 'oceanbase-oracle', kind: 'oracle' },
+  { name: 'OceanBase MySQL', env: 'DC_OB_URL', driver: 'oceanbase', product: 'oceanbase-mysql', kind: 'mysql' },
 ]
 
 function parseTarget(target: Target, url: string): Pick<ConnectRequest, 'options' | 'secrets'> {
@@ -30,6 +29,16 @@ function parseTarget(target: Target, url: string): Pick<ConnectRequest, 'options
     return { options: { host, port, user, service, tls: 'disabled' }, secrets: password === '' ? {} : { password } }
   }
   const database = parsed.pathname.replace(/^\/+/, '')
+  if (target.driver === 'oceanbase') {
+    const [account, tenant] = user.split('@')
+    return {
+      options: {
+        access: 'observer', host, port, user: account ?? '', ...(tenant === undefined ? {} : { tenant }),
+        tls: 'prefer', ...(database === '' ? {} : { database }),
+      },
+      secrets: password === '' ? {} : { password },
+    }
+  }
   // `prefer` negotiates TLS when the server offers it and falls back to plaintext otherwise; with
   // `disabled` a cold caching_sha2_password cache refuses the handshake (PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED).
   const options = target.kind === 'mysql'
@@ -39,6 +48,7 @@ function parseTarget(target: Target, url: string): Pick<ConnectRequest, 'options
 }
 
 async function loadContribution(target: Target): Promise<DriverContribution> {
+  if (target.driver === 'oceanbase') return (await import('../../packages/driver-oceanbase/src/index.ts')).contribution as DriverContribution
   if (target.driver === 'mysql2') return (await import('../../packages/driver-mysql/src/index.ts')).contribution as DriverContribution
   if (target.driver === 'postgres') return (await import('../../packages/driver-postgres/src/index.ts')).contribution as DriverContribution
   return (await import('../../packages/driver-oracle/src/index.ts')).contribution as DriverContribution

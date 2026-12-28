@@ -7,10 +7,11 @@ One install for the DeepSeek Harness database workbench. This bundle carries no 
 | Row | Package | Products |
 |---|---|---|
 | `database` | `dsh-data-center` | The workbench: connection pane, SQL editor, result grid, object browser, transactions, export tasks, the AI DBA pane and its `db_*` tools |
-| `dc-driver-mysql` | `@dsh-data-center/driver-mysql` | MySQL, OceanBase MySQL |
+| `dc-driver-mysql` | `@dsh-data-center/driver-mysql` | MySQL |
+| `dc-driver-oceanbase` | `@dsh-data-center/driver-oceanbase` | OceanBase MySQL mode (OBServer / ODP) |
 | `dc-driver-postgres` | `@dsh-data-center/driver-postgres` | PostgreSQL 12 and later |
 | `dc-driver-sqlite` | `@dsh-data-center/driver-sqlite` | SQLite files and `:memory:`, through Node's built-in `node:sqlite` |
-| `dc-driver-oracle` | `@dsh-data-center/driver-oracle` | Oracle 12c and later (Thin mode), OceanBase Oracle |
+| `dc-driver-oracle` | `@dsh-data-center/driver-oracle` | Oracle 12c and later (Thin mode) |
 | `dc-driver-jdbc` | `@dsh-data-center/driver-jdbc` | Any database with a JDBC driver: local JARs run in a Java sidecar |
 
 ## Use it

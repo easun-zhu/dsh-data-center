@@ -142,7 +142,8 @@ function detailsOf(message: string, preset: JdbcPresetId): DriverErrorDetails | 
   const details: { position?: number; constraint?: string; table?: string; column?: string } = {}
   const position = /(?:at character|at position|position)\s+(\d+)/i.exec(message)
   if (position !== null) details.position = Number(position[1])
-  const constraint = preset === 'postgresql' ? /constraint "([^"]+)"/.exec(message) : preset === 'oracle' ? /\(ORA-\d+\)/.exec(message) && /\((\w+\.[\w#$]+)\)/.exec(message) : /for key '([^']+)'/i.exec(message) ?? /on constraint '([^']+)'/i.exec(message)
+  const oracleLike = preset === 'oracle' || preset === 'oceanbase-oracle'
+  const constraint = preset === 'postgresql' ? /constraint "([^"]+)"/.exec(message) : oracleLike ? /\(ORA-\d+\)/.exec(message) && /\((\w+\.[\w#$]+)\)/.exec(message) : /for key '([^']+)'/i.exec(message) ?? /on constraint '([^']+)'/i.exec(message)
   if (constraint !== null && constraint[1] !== undefined) details.constraint = constraint[1]
   const table = /(?:relation|table|view|sequence) "([^"]+)"/i.exec(message) ?? /Table '([^']+)' doesn't exist/i.exec(message) ?? /(?:table|view) ([\w.]+) (?:does not exist|not found)/i.exec(message)
   if (table !== null && table[1] !== undefined) details.table = table[1].split('.').pop()
@@ -172,13 +173,15 @@ export function classifyJdbcError(error: unknown, preset: JdbcPresetId = 'generi
     const message = reply.message ?? 'The JDBC bridge reported a failure.'
     if (className === 'cancelled') return result('cancelled', message, 'cancelled', undefined, undefined)
     const vendorCode = typeof reply.vendorCode === 'number' && reply.vendorCode !== 0 ? reply.vendorCode : undefined
-    if (TIMEOUT_CLASSES.has(className) || (preset === 'oracle' && vendorCode === 1013)) return result('timeout', message, className, reply.sqlState ?? undefined, undefined)
+    const oracleLike = preset === 'oracle' || preset === 'oceanbase-oracle'
+    const mysqlLike = preset === 'mysql' || preset === 'oceanbase-mysql'
+    if (TIMEOUT_CLASSES.has(className) || (oracleLike && vendorCode === 1013)) return result('timeout', message, className, reply.sqlState ?? undefined, undefined)
     const sqlState = typeof reply.sqlState === 'string' && reply.sqlState !== '' ? reply.sqlState : undefined
     // A preset that reuses a native pack reads its reply through that pack's own tables first.
     const native = nativeErrorRefinement(preset, { sqlState: reply.sqlState, vendorCode: vendorCode, message })
     if (native.kind !== undefined && native.kind !== 'unknown') return result(native.kind, message, vendorCode === undefined ? className : `${className}:${vendorCode}`, sqlState, native.details ?? detailsOf(message, preset))
     // MySQL and Oracle spell most failures with a handful of SQLSTATEs; their own numbers are the finer fact and win.
-    const vendorTable = preset === 'mysql' ? MYSQL_ERRNO : preset === 'oracle' ? ORACLE_CODES : undefined
+    const vendorTable = mysqlLike ? MYSQL_ERRNO : oracleLike ? ORACLE_CODES : undefined
     const byVendor = vendorCode !== undefined && vendorTable !== undefined ? vendorTable[vendorCode] : undefined
     if (byVendor !== undefined) return result(byVendor, message, String(vendorCode), sqlState, detailsOf(message, preset))
     const byState = classifyBySqlState(sqlState, JDBC_SQLSTATE, 'unknown')

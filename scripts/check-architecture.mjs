@@ -183,11 +183,10 @@ for (const file of files(`${core}/host`)) {
   }
 }
 
-// ---- R3: DriverPacks depend on the SDK and their own library only -----------------------------
-// One sanctioned exception (design §8.1): the JDBC bundle reuses the native packs' product knowledge
-// through their `knowledge` entries (facet factories, dialects, error tables — no database library).
-// The subpath resolves to the packs' sources (tsconfig `paths`), so driver-jdbc takes no built dependency.
-const JDBC_KNOWLEDGE_IMPORTS = /^@dsh-data-center\/driver-(?:postgres|oracle|mysql)\/knowledge$/
+// ---- R3: DriverPacks depend on the SDK, shared compatibility kernels and their own library -----
+// SQL facts shared by several drivers live in @dsh-data-center/database-kit. PostgreSQL's thin
+// JDBC knowledge entry is the remaining provider-specific exception until it is extracted too.
+const JDBC_KNOWLEDGE_IMPORTS = /^@dsh-data-center\/driver-postgres\/knowledge$/
 for (const dir of drivers) {
   for (const file of files(`${dir}/src`)) {
     const text = stripComments(read(file))
@@ -195,6 +194,7 @@ for (const dir of drivers) {
       const spec = match[1]
       if (spec.startsWith('node:')) continue
       if (spec === '@dsh-data-center/driver-sdk' || /^@dsh-data-center\/driver-sdk\/(wire|cells|runtime|contract|sql)$/.test(spec)) continue
+      if (spec === '@dsh-data-center/database-kit' || /^@dsh-data-center\/database-kit\/(mysql|mysql-knowledge|oracle|oceanbase)$/.test(spec)) continue
       if (spec.startsWith('.') && !/\.\.\/\.\.\//.test(spec)) continue
       if (show(file).startsWith('packages/driver-jdbc/src/') && JDBC_KNOWLEDGE_IMPORTS.test(spec)) continue
       if (/data-center|packages\/driver-/.test(spec) || /^@dsh-data-center\/driver-(?!sdk)/.test(spec)) problems.push(`${show(file)}: DriverPack imports core or another DriverPack (${spec})`)

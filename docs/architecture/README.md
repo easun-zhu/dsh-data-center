@@ -24,7 +24,7 @@ SessionRuntime / GenerationReaper ─ LeaseTable（唯一租约账本）/ Runtim
    │
 DriverCatalog ── DriverContribution.manifest + 懒加载 ProductRuntime
    │  Driver SDK apiVersion 3
-driver-{mysql,postgres,sqlite,oracle,jdbc}（各自独立 bundle）
+driver-{mysql,oceanbase,postgres,sqlite,oracle,jdbc}（各自独立 bundle）
    │  driver-jdbc：JdbcProvider ──(dataCenterJdbc slot)──▶ Host JdbcRegistry（配置 / ticket / 快照 / 注册）
    ▼  JvmManager：每个驱动组一个 java 进程 ─ JSON lines ─▶ dc-jdbc-bridge.jar ─▶ JDBC 驱动 jar
 ```
@@ -80,10 +80,12 @@ Host 核心没有产品分支，也没有 `jdbc` 分支：每条产品事实（�
 | 包 | 一行说明 |
 |---|---|
 | [`packages/driver-sdk`](../../packages/driver-sdk/README.md) | 公开边界：`./wire`、`./cells`、`./runtime`、`./contract`、`./sql`、`./sidecar`；`apiVersion 3` |
-| [`packages/driver-mysql`](../../packages/driver-mysql/README.md) | MySQL / OceanBase-MySQL（`mysql2`）；`knowledge.ts` 供 JDBC 复用 |
+| [`packages/database-kit`](../../packages/database-kit/README.md) | MySQL / Oracle 传输无关知识内核；OceanBase 身份路由 |
+| [`packages/driver-mysql`](../../packages/driver-mysql/README.md) | MySQL（`mysql2`）；复用 `database-kit/mysql` |
+| [`packages/driver-oceanbase`](../../packages/driver-oceanbase/README.md) | OceanBase MySQL（OBServer / ODP）；复用 MySQL 内核与 OceanBase 路由 |
 | [`packages/driver-postgres`](../../packages/driver-postgres/README.md) | PostgreSQL（`pg` + `pg-cursor` 命名 portal 续取）；`knowledge.ts` |
 | [`packages/driver-sqlite`](../../packages/driver-sqlite/README.md) | SQLite（`node:sqlite`，可杀死的 runner 子进程）；不提供 planner |
-| [`packages/driver-oracle`](../../packages/driver-oracle/README.md) | Oracle Thin / OceanBase-Oracle（`oracledb`）；`knowledge.ts` |
+| [`packages/driver-oracle`](../../packages/driver-oracle/README.md) | Oracle Thin（`oracledb`）；复用 `database-kit/oracle` |
 | [`packages/driver-jdbc`](../drivers/jdbc-bridge.md) | JDBC：`bridge/` Java 桥 + 每驱动组一个 JVM + 预设；唯一允许跨驱动 import 的包 |
 | `packages/data-center` · `src/host/kernel.ts` | 组合根 `RuntimeKernel`：构造顺序、失效顺序、关停顺序；`open()` 半初始化失败即整体回滚 |
 | `packages/data-center` · `src/host/application/` | 应用服务：query / connections / bindings / catalog / sessions / edit / explain / transactions / query-rules / capabilities / policy / preferences / scripts / audit / tasks / runtime-config / execution-guard / jdbc-drivers，以及 `*-runtime-port.ts` |
@@ -97,7 +99,7 @@ Host 核心没有产品分支，也没有 `jdbc` 分支：每条产品事实（�
 
 ## 包边界
 
-`scripts/check-architecture.mjs` 用 R1–R20 守住依赖方向：核心不点名产品、核心 Host 不 import 驱动、DriverPack 不 import 核心或彼此、Client 不 import Host / Node 内置 / SDK runtime、只有 `host/runtime/` 触碰 `DriverSession`、`ROUTES` 只在 `host/remote/` 读取、每张持久化表声明 `schemaVersion`、生成物过期即构建失败、cordis Service 不用 `#private`、原始会话与 facets 不出 `SessionRuntime`、应用层只依赖 `*-runtime-port.ts`、终态副作用只走 outbox、能力 id 不用裸字面量、视图不直接调 API、Host 运行时不用环境时钟。唯一的驱动包间例外是 `driver-jdbc` → `driver-{postgres,oracle,mysql}/knowledge`。逐条规则表、正则与例外清单位于[开发指南](../development/README.md#包边界检查器强制)，运行方式见[构建与检查](../development/build-and-checks.md)。
+`scripts/check-architecture.mjs` 用 R1–R20 守住依赖方向：核心不点名产品、核心 Host 不 import 驱动、DriverPack 不 import 核心或彼此、Client 不 import Host / Node 内置 / SDK runtime、只有 `host/runtime/` 触碰 `DriverSession`、`ROUTES` 只在 `host/remote/` 读取、每张持久化表声明 `schemaVersion`、生成物过期即构建失败、cordis Service 不用 `#private`、原始会话与 facets 不出 `SessionRuntime`、应用层只依赖 `*-runtime-port.ts`、终态副作用只走 outbox、能力 id 不用裸字面量、视图不直接调 API、Host 运行时不用环境时钟。驱动之间共享的知识放在工作区包 `@dsh-data-center/database-kit`（构建时编入各自 bundle）；唯一的跨驱动包直接依赖例外是 `driver-jdbc` → `driver-postgres/knowledge`。逐条规则表、正则与例外清单位于[开发指南](../development/README.md#包边界检查器强制)，运行方式见[构建与检查](../development/build-and-checks.md)。
 
 ## 相关页面
 

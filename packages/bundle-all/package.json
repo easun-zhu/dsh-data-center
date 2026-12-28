@@ -1,9 +1,9 @@
 {
   "name": "dsh-data-center-all",
-  "version": "0.3.0",
-  "description": "Database workbench for DeepSeek Harness in one install: the core bundle plus every first-party DriverPack (MySQL / OceanBase, PostgreSQL, SQLite, Oracle, JDBC).",
+  "version": "0.4.0",
+  "description": "Database workbench for DeepSeek Harness in one install: the core bundle plus every first-party DriverPack (MySQL, OceanBase, PostgreSQL, SQLite, Oracle, JDBC).",
   "license": "MIT",
-  "keywords": ["dsh", "deepseek-harness", "dsh-plugin", "dsh-data-center", "database", "sql", "workbench", "dba", "mysql", "postgresql", "sqlite", "oracle", "jdbc"],
+  "keywords": ["dsh", "deepseek-harness", "dsh-plugin", "dsh-data-center", "database", "sql", "workbench", "dba", "mysql", "oceanbase", "postgresql", "sqlite", "oracle", "jdbc"],
   "homepage": "https://github.com/easun-zhu/dsh-data-center#readme",
   "repository": {
     "type": "git",
@@ -26,11 +26,12 @@
     }
   },
   "dependencies": {
-    "dsh-data-center": "0.3.0",
-    "@dsh-data-center/driver-mysql": "1.0.0",
-    "@dsh-data-center/driver-postgres": "1.0.0",
+    "dsh-data-center": "0.4.0",
+    "@dsh-data-center/driver-mysql": "2.0.0",
+    "@dsh-data-center/driver-oceanbase": "1.0.0",
+    "@dsh-data-center/driver-postgres": "1.1.0",
     "@dsh-data-center/driver-sqlite": "1.0.0",
-    "@dsh-data-center/driver-oracle": "1.0.0",
-    "@dsh-data-center/driver-jdbc": "1.0.0"
+    "@dsh-data-center/driver-oracle": "2.0.0",
+    "@dsh-data-center/driver-jdbc": "1.1.0"
   }
 }

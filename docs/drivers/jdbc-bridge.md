@@ -38,7 +38,7 @@
 | `src/jvm.ts` | `JvmManager`：分组键、启动参数、空闲退出、kill / forget / closeAll、「驱动」弹框的进程表 |
 | `src/session.ts` | `JdbcSession`：execute / 游标续取 / 事务 / cancel / close，全部走桥的帧 |
 | `src/adapters.ts` | 复用原生包知识：把桥的 `query` 帧包成 PostgreSQL / Oracle / MySQL facet 工厂需要的查询回调，绑定值转成桥的 `EncodedParam` |
-| `src/presets.ts` | 数据：`generic` / `mysql` / `postgresql` / `oracle` 四个预设（URL 模板、端口、属性白名单与默认、驱动类、流式策略、占位符、事务事实、复用哪个原生包） |
+| `src/presets.ts` | 数据：`generic` / `mysql` / `postgresql` / `oracle` / `oceanbase-mysql` / `oceanbase-oracle` 六个预设（URL 模板、端口、属性白名单与默认、驱动类、流式策略、占位符、事务事实、复用哪个原生包） |
 | `src/jar-inspect.ts` · `src/zip-reader.ts` | 只读识别：SHA-256、`META-INF/services/java.sql.Driver`、`META-INF/MANIFEST.MF` 的标题 / 版本 |
 | `src/java-detect.ts` | Java 运行时探测 |
 | `src/manifest.ts` | `manifestFor(config, preset)`：按 URL 模板的占位符生成连接字段，产出 `apiVersion 3` 的 `DriverManifest`，一个配置一个产品 |
@@ -96,12 +96,18 @@ java -Xmx<maxHeapMb>m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512k -XX:-Use
 
 | 预设 id | 适用 | URL 模板 · 端口 · 驱动类 | 流式 · 占位符 | 复用 |
 |---|---|---|---|---|
-| `generic` | 任何 JDBC 驱动（自定义数据库的「通用」兼容模式） | 用户填写 · — · jar 声明的第一个 | `plain` · `?` | 无：只用 `DatabaseMetaData`（执行 / 取消 / 续取 / 事务 / 通用目录 / 按主键编辑；无执行计划、会话管理、DDL） |
-| `mysql` | 内置 MySQL；TiDB · OceanBase · StarRocks · Doris | `jdbc:mysql://{host}:{port}/{database}` · 3306 · `com.mysql.cj.jdbc.Driver`（回落 `com.mysql.jdbc.Driver`） | `mysql-cursor` · `?` | `driver-mysql/knowledge`：目录 SQL（含 DDL、触发器、签名）、`EXPLAIN`、会话、批量 INSERT |
+| `generic` | 任何 JDBC 驱动（自定义数据库的「通用」兼容模式） | 用户填写 · — · jar 声明的第一个 | `plain`（Connector/J、OceanBase Connector/J、pgjdbc 按驱动类自动启用各自游标策略） · `?` | 无：只用 `DatabaseMetaData`（执行 / 取消 / 续取 / 事务 / 通用目录 / 按主键编辑；无执行计划、会话管理、DDL） |
+| `mysql` | 内置 MySQL；TiDB · StarRocks · Doris | `jdbc:mysql://{host}:{port}/{database}` · 3306 · `com.mysql.cj.jdbc.Driver`（回落 `com.mysql.jdbc.Driver`） | `mysql-cursor` · `?` | `database-kit/mysql`：目录 SQL（含 DDL、触发器、签名）、`EXPLAIN`、会话、批量 INSERT |
 | `postgresql` | 内置 PostgreSQL；Kingbase · openGauss | `jdbc:postgresql://{host}:{port}/{database}` · 5432 · `org.postgresql.Driver` | `postgres-tx-cursor` · `$n` | `driver-postgres/knowledge`：目录 SQL、`EXPLAIN`、会话 |
-| `oracle` | 内置 Oracle | `jdbc:oracle:thin:@//{host}:{port}/{service}` · 1521 · `oracle.jdbc.OracleDriver` | `plain` · `:name` | `driver-oracle/knowledge`：目录 SQL、`DBMS_XPLAN`、会话（仅 `terminate`） |
+| `oracle` | 内置 Oracle | `jdbc:oracle:thin:@//{host}:{port}/{service}` · 1521 · `oracle.jdbc.OracleDriver` | `plain` · `:name` | `database-kit/oracle`：目录 SQL、`DBMS_XPLAN`、会话（仅 `terminate`） |
+| `oceanbase-mysql` | 内置 OceanBase（MySQL 模式） | `jdbc:oceanbase://{host}:{port}/{database}` · 直连 2881 / ODP 2883 · `com.oceanbase.jdbc.Driver` | `mysql-cursor` · `?` | `database-kit/mysql` 目录、计划、会话与批量 INSERT；与原生驱动共用 OBServer / ODP 路由字段 |
+| `oceanbase-oracle` | 内置 OceanBase（Oracle 模式） | `jdbc:oceanbase://{host}:{port}/{database}` · 直连 2881 / ODP 2883 · `com.oceanbase.jdbc.Driver` | `mysql-cursor` · `?` | `database-kit/oracle` 的 `oceanbase-oracle` profile：Oracle 语义目录 / 计划 / 会话、DDL 回退；Oracle 方言但按 `?` 位置绑定 |
 
-内置三族的 `familyId` 与原生包的产品 id 相同（`mysql` / `postgres` / `oracle`），所以连接表单把同一数据库的原生连接与 JDBC 连接归在一起。自定义数据库（达梦 → oracle 或 generic，TiDB → mysql，Kingbase → postgresql…）选一个兼容模式：「通用」「MySQL 兼容」「PostgreSQL 兼容」「Oracle 兼容」。
+内置族的 `familyId` 与产品 id 对齐（`mysql` / `postgres` / `oracle` / `oceanbase-mysql` / `oceanbase-oracle`），其中 OceanBase MySQL 由独立原生驱动 `driver-oceanbase` 提供，OceanBase Oracle 只由 JDBC 提供。OceanBase 用 `jdbc:oceanbase://` 与 `com.oceanbase.jdbc.Driver`，默认 `useCursorFetch=true` + `useServerPrepStmts=true`，Oracle 模式仍是 OceanBase Connector/J 的 `?` 绑定。连接表单与原生驱动共用 `access`：`observer` 生成 `user@tenant`、`odp-cluster` 生成 `user@tenant#cluster`、`odp-service` 生成 `user@SERVICE:name`，`raw-observer` / `raw-odp` 原样传递完整登录名。端口留空按接入方式取 2881 / 2883；不再根据端口号猜测 OBServer 或 ODP。直连 OBServer 带集群名会被拒绝，SERVICE 与租户 / 集群互斥。
+
+JDBC 预设新建时默认关闭 TLS：MySQL 预设（含自定义数据库的 MySQL 兼容模式）默认 `sslMode=DISABLED`，PostgreSQL 预设（含 PostgreSQL 兼容模式）默认 `sslmode=disable`，OceanBase 两种模式默认 `useSSL=false`；Oracle Thin 预设使用明文 TCP URL。需要加密时在驱动表单的「连接属性」中显式修改对应参数，Oracle Thin 需将 URL 模板改为 `tcps`。
+
+自定义数据库（达梦 → oracle 或 generic，TiDB → mysql，Kingbase → postgresql…）仍选一个兼容模式：「通用」「MySQL 兼容」「PostgreSQL 兼容」「Oracle 兼容」。
 
 `./knowledge` 入口只导出 facet 工厂、方言、词法 profile 与错误表，不含数据库库；`driver-jdbc` 对它的 import 是架构规则唯一允许的跨驱动引用（R3），经 tsconfig `paths` 从源码打包，不产生构建顺序或运行时依赖。适配器只需要一个 `query(sql, params, signal, maxRows) → rows[]` 回调，所以 JDBC 连接的分类、引用与词法和原生连接完全一致。
 
@@ -109,9 +115,9 @@ java -Xmx<maxHeapMb>m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512k -XX:-Use
 
 - **取消**。`cancel(reason)` 先中止在途请求，桥收到 `cancel` 帧后在专用线程上调用 `Statement.cancel()`；随后排在语句之后的 `ping` 确认它已结束。5 秒内回到 `idle` → 会话继续可用（PostgreSQL 与 Oracle 正常如此）；回到 `dead`（驱动在取消后关掉了连接，已知情形是 Connector/J 开启服务器端游标，预设默认 `useCursorFetch=true`）→ 本次会话如实报 `disconnect`（`DC_JDBC_CANCEL_CLOSED_CONNECTION`），重连即可；超时无回答 → 杀 JVM。语句错误回报 `connectionClosed: true` 时会话同样标为断开（`DC_JDBC_CONNECTION_CLOSED`）。
 - **事务与保存点**。`begin` 关自动提交并设置隔离级别 / 只读（隔离级别必须在预设列表内，只读 begin 只在预设允许时）；`commit` 返回服务器的事实 `{ commandTag: 'COMMIT' | 'ROLLBACK' }`；`status()` 从桥的 `autoCommit` 与 TS 侧记录的 disposition 组成判别联合（`committed` / `rolled-back` / `implicit-commit` / 带原因的 `unknown`），`aborted` 由桥跟踪（PostgreSQL 经 SQLSTATE `25P02`）；MySQL / Oracle 的 DDL 隐式提交由 TS 侧按预设与 `implicitCommitKeywords` 跟踪。保存点只在预设允许时提供，名字须匹配 `[A-Za-z_][A-Za-z0-9_]{0,63}`。
-- **游标续取**。`execute` 带 `continuable` 时桥保留 `cursorId`；`fetch` 按 `maxRows` / `maxBytes` / `maxCellBytes` 与语句 deadline 分页；`next()` 进入下一个结果集（`getMoreResults`，`result.continue` 的 `nextResultSet: true`）；`cursorClose` 对 `mysql-cursor` 流式先取消再关。流式策略按预设：`mysql-cursor`（`setFetchSize` + `useCursorFetch`）、`postgres-tx-cursor`（`setFetchSize` + 可续取且自动提交时用只读事务包住，关游标后提交并恢复）、`plain`（`setFetchSize`）。
+- **游标续取**。`execute` 带 `continuable` 时桥保留 `cursorId`；`fetch` 按 `maxRows` / `maxBytes` / `maxCellBytes` 与语句 deadline 分页；`next()` 进入下一个结果集（`getMoreResults`，`result.continue` 的 `nextResultSet: true`）；`cursorClose` 对 `mysql-cursor` 流式先取消再关。流式策略按预设：`mysql-cursor`（`setFetchSize` + `useCursorFetch`；缺失的 `useCursorFetch=true` / `useServerPrepStmts=true` 在连接时自动补齐，用户显式写 `false` 则不覆盖）、`postgres-tx-cursor`（`setFetchSize` + 可续取读语句在自动提交时由桥用隐式事务包住，游标耗尽、提前关闭或出错时提交 / 回滚并恢复自动提交；`status()` 仍报告自动提交）、`plain`（只调用 `setFetchSize`，是否按批取数由驱动决定）。`generic` 连接若驱动类是 Connector/J 或 pgjdbc，会自动采用对应的 `mysql-cursor` / `postgres-tx-cursor`，不需要选 MySQL / PostgreSQL 兼容模式；其他未知驱动没有通用办法强制游标，仍依赖驱动自己遵守 `setFetchSize`，大结果应选匹配的兼容模式或改写 SQL 限定范围。
 - **多结果集与 OUT 参数**。SQL 以 `CALL` 开头或 `paramModes` 含非 `in` 时走 `CallableStatement`；`registerOutParameter` 的值进 `outParams`（键 `p<index>`，按线格式解码：字符串为 `text`、数值为 `number`；Oracle 的 OUT 标量按文本返回）；`getWarnings` 进 diagnostics（级别 warning、sqlState、厂商码、正文）。
-- **占位符**。你按预设写 `?`（MySQL / 通用）、`$n`（PostgreSQL）或 `:name`（Oracle），到 JDBC 的永远是 `?`（`bindJdbcSql` 改写，跳过字符串与注释）。
+- **占位符**。你按预设写 `?`（MySQL / OceanBase / 通用）、`$n`（PostgreSQL）或 `:name`（Oracle），到 JDBC 的永远是 `?`（`bindJdbcSql` 改写，跳过字符串与注释）；OceanBase Oracle 模式的内部 Oracle 知识 SQL 在适配器里把 `:n` 重写为位置 `?` 并按出现顺序重排参数。
 
 ## 构建与校验
 
@@ -130,12 +136,13 @@ java -Xmx<maxHeapMb>m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512k -XX:-Use
 | `test/jdbc-mysql-knowledge.test.ts` | 无 | MySQL 知识入口在 JDBC 侧的复用 |
 | `test/jdbc-bridge.test.ts` | 本机 JDK + 网络 | 提交的桥接 jar 在真实 JVM 里跑 H2 内存库（2.3.232，SHA-256 钉死）：execute、绑定、游标、事务、目录、错误分类、取消。H2 首次从 Maven Central 下载到 `node_modules/.cache/dsh-dc/h2.jar`；无 JDK 或无网时显式 skip |
 | `test/integration/jdbc-matrix.integration.test.ts` | `DC_MYSQL_URL` / `DC_PG17_URL` / `DC_ORACLE_URL` + `DC_JDBC_MYSQL_JAR` / `DC_JDBC_PG_JAR` / `DC_JDBC_ORACLE_JAR` | 厂商 JAR 对真实 MySQL / PostgreSQL 17 / Oracle：连接与 probe、绑定参数、多页游标、事务与保存点、错误分类、复用的原生目录 / 计划 / 会话、编辑 facet 与 SDK 合约套件。JAR 不提交（许可），缺省查 `node_modules/.cache/dsh-dc/` 下的 `mysql-connector-j-8.4.0.jar` · `postgresql-42.7.4.jar` · `ojdbc11-23.5.0.24.07.jar`，否则显式 skip |
+| `test/integration/oceanbase-jdbc.integration.test.ts` | `DC_OB_URL`（如 `mysql://root@test@127.0.0.1:2881/test`）、可选 `DC_OB_ODP_URL` / `DC_OB_CLUSTER` + 可选的 `DC_OB_JDBC_JAR`（默认 `node_modules/.cache/dsh-dc/oceanbase-client-2.4.18.jar`） | 真实 OceanBase CE 4.4.2.1 MySQL 模式 + OceanBase Connector/J：OBServer 直连覆盖 probe、绑定参数、多页游标、早关游标、目录 / 计划 / 编辑 / 事务 / 保存点 / 错误分类 / 取消 / 会话管理，以及 96 MB 堆下 10 万行分页流式取数；ODP 用例覆盖 `root@test#obcluster` 路由与分页；`EXPLAIN ANALYZE` 能力按真实服务探测 |
 
 默认 `npm test` 不需要 JDK、网络或真实库：真链路用例全部按上表显式 skip。
 
 ## 预算
 
-`packages/driver-jdbc/package.json` 用 `dshDataCenter.budgetBytes.driver` 声明 `lib/driver.js` 的预算：hard 2,097,152 B（2 MiB）/ warn 1,572,864 B（1.5 MiB），当前 449,440 B（`build-report.json`）。`npm run check` 的 `check-manifest.mjs` 读这组数字，超 hard 失败、超 warn 告警。`bridge/dc-jdbc-bridge.jar` 在 `files` 里随包分发，不计入这组预算。
+`packages/driver-jdbc/package.json` 用 `dshDataCenter.budgetBytes.driver` 声明 `lib/driver.js` 的预算：hard 2,097,152 B（2 MiB）/ warn 1,572,864 B（1.5 MiB），当前 461,377 B（`build-report.json`）。`npm run check` 的 `check-manifest.mjs` 读这组数字，超 hard 失败、超 warn 告警。`bridge/dc-jdbc-bridge.jar` 在 `files` 里随包分发，不计入这组预算。
 
 ## 相关页面
 

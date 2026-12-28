@@ -84,7 +84,7 @@ test('postgres manifest: apiVersion 3, product fields, Chinese labels and known 
   assert.equal(fields.get('schema')?.role, 'database', 'the namespace level "schema" takes its default from this field')
   assert.equal(fields.get('schema')?.default, 'public')
   assert.equal(fields.get('ssl')?.kind, 'enum')
-  assert.equal(fields.get('ssl')?.default, 'verify-full', 'TLS verifies the server by default')
+  assert.equal(fields.get('ssl')?.default, 'disabled', 'new connections disable TLS by default')
   assert.deepEqual(fields.get('ssl')?.options?.map((option) => option.value), ['disabled', 'prefer', 'require', 'verify-full'])
   const disabledLabel = fields.get('ssl')?.options?.find((option) => option.value === 'disabled')?.label
   assert.match(String(typeof disabledLabel === 'object' && disabledLabel !== null ? disabledLabel.zh : disabledLabel), /明文|不安全/)

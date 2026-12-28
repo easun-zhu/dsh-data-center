@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url'
 import { discoverDriverDirs } from './packages.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const dryRun = process.argv.includes('--dry-run')
+const dryRun = process.argv.includes('--dry-run') || /^(?:1|true)$/i.test(process.env.npm_config_dry_run ?? '')
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
 
 /** Run npm with this terminal's stdio; `capture` returns the output instead. */

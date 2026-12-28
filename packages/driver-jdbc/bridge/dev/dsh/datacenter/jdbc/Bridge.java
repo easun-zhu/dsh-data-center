@@ -64,6 +64,8 @@ public final class Bridge {
   static final long HARD_ROW_BUDGET = 64L * 1024 * 1024;
   /** Hard limit of one JSON reply; larger logical results travel over multiple cursor pages. */
   static final long MAX_FRAME_BYTES = 32L * 1024 * 1024;
+  /** Fetch size for a bridge-owned cursor transaction when the request names none. */
+  static final int DEFAULT_CURSOR_FETCH_SIZE = 100;
   /** Per-cell byte budget when the request names none. */
   static final long HARD_CELL_BUDGET = 16L * 1024 * 1024;
   static final long SAFE_INTEGER = 9007199254740991L;
@@ -358,6 +360,12 @@ public final class Bridge {
     volatile Statement current;
     volatile long currentOperation = -1;
     volatile boolean aborted;
+    /**
+     * True while this session holds a bridge-owned read transaction around an open cursor. Some
+     * drivers (pgjdbc) only fetch by fetchSize with autocommit off; callers still observe
+     * autocommit semantics and the transaction ends with the cursor.
+     */
+    private boolean implicitTransaction;
     private int nextId = 1;
     private boolean closed;
 
@@ -437,6 +445,7 @@ public final class Bridge {
       SQLException failure = null;
       for (Cursor cursor : new ArrayList<>(cursors.values())) { try { cursor.close(false); } catch (SQLException e) { failure = e; } }
       cursors.clear();
+      if (implicitTransaction) { try { endImplicitTransaction(false); } catch (SQLException e) { failure = e; } }
       for (Statement statement : new ArrayList<>(statements.values())) { try { statement.close(); } catch (SQLException e) { failure = e; } }
       statements.clear();
       try { connection.close(); } catch (SQLException e) { failure = e; }
@@ -458,12 +467,48 @@ public final class Bridge {
     }
 
     private Map<String, Object> status() throws SQLException {
-      boolean autoCommit = connection.getAutoCommit();
+      // The bridge-owned read transaction is an implementation detail of an open cursor: callers
+      // see the same autocommit state they would see without it.
+      boolean autoCommit = connection.getAutoCommit() || implicitTransaction;
       return Json.obj(
           "autoCommit", autoCommit,
           "isolation", (long) connection.getTransactionIsolation(),
           "readOnly", connection.isReadOnly(),
           "aborted", aborted && !autoCommit);
+    }
+
+    /**
+     * Commits (a fully consumed read) or rolls back (abandoned / failed) the transaction opened
+     * for a cursor, then restores autocommit. The flag is cleared first so an exception from the
+     * cleanup itself cannot leave the session believing it still owns the transaction.
+     */
+    private void endImplicitTransaction(boolean commit) throws SQLException {
+      if (!implicitTransaction) return;
+      implicitTransaction = false;
+      SQLException failure = null;
+      try {
+        if (!connection.getAutoCommit()) {
+          if (commit) connection.commit(); else connection.rollback();
+        }
+      } catch (SQLException e) {
+        failure = e;
+        // A failed commit (for example an aborted transaction) must not leave the connection
+        // parked in a transaction: roll back before restoring autocommit.
+        try { if (!connection.getAutoCommit()) connection.rollback(); } catch (SQLException cleanup) { e.addSuppressed(cleanup); }
+      }
+      try {
+        if (!connection.getAutoCommit()) connection.setAutoCommit(true);
+      } catch (SQLException e) {
+        if (failure == null) failure = e;
+      }
+      aborted = false;
+      if (failure != null) throw failure;
+    }
+
+    /** Best-effort rollback on an error path; the original failure is always the one reported. */
+    private void rollbackImplicit(Throwable primary) {
+      if (!implicitTransaction) return;
+      try { endImplicitTransaction(false); } catch (SQLException cleanup) { primary.addSuppressed(cleanup); }
     }
 
     private void transaction(long id, Map<String, Object> request) throws SQLException {
@@ -472,6 +517,7 @@ public final class Bridge {
       Boolean readOnly = request.get("readOnly") instanceof Boolean ? (Boolean) request.get("readOnly") : null;
       String name = str(request, "name");
       try {
+        if (implicitTransaction) endImplicitTransaction(false);
         switch (action == null ? "" : action) {
           case "begin":
             if (!connection.getAutoCommit()) connection.setAutoCommit(true);
@@ -530,12 +576,28 @@ public final class Bridge {
       List<String> modes = listOfStrings(request, "paramModes");
       Limits limits = Limits.of(request);
       boolean continuable = Boolean.TRUE.equals(request.get("continuable"));
-      // A plain Statement only when there is nothing to bind; PreparedStatement / CallableStatement otherwise.
-      PreparedStatement prepared = call ? connection.prepareCall(sql) : params.isEmpty() ? null : connection.prepareStatement(sql);
-      Statement statement = prepared == null ? connection.createStatement() : prepared;
-      current = statement;
+      boolean cursorTransaction = Boolean.TRUE.equals(request.get("cursorTransaction")) && continuable && !call;
+      // A cursor owns its bridge transaction until it is exhausted or closed. A previous cursor
+      // must have been closed first; if it was abandoned, roll its transaction back before reuse.
+      if (implicitTransaction) endImplicitTransaction(false);
+      boolean wrapped = false;
+      PreparedStatement prepared = null;
+      Statement statement = null;
+      current = null;
       try {
+        // pgjdbc only fetches by fetchSize with autocommit off. The transaction is internal to
+        // the cursor (status still reports autocommit) and ends with the cursor.
+        if (cursorTransaction && connection.getAutoCommit()) {
+          connection.setAutoCommit(false);
+          implicitTransaction = true;
+          wrapped = true;
+        }
+        // A plain Statement only when there is nothing to bind; PreparedStatement / CallableStatement otherwise.
+        prepared = call ? connection.prepareCall(sql) : params.isEmpty() ? null : connection.prepareStatement(sql);
+        statement = prepared == null ? connection.createStatement() : prepared;
+        current = statement;
         if (limits.fetchSize > 0) statement.setFetchSize(limits.fetchSize);
+        else if (wrapped) statement.setFetchSize(DEFAULT_CURSOR_FETCH_SIZE);
         if (limits.timeoutMs > 0) statement.setQueryTimeout(Math.max(1, (limits.timeoutMs + 999) / 1000));
         if (call && prepared instanceof CallableStatement) {
           CallableStatement callable = (CallableStatement) statement;
@@ -572,11 +634,13 @@ public final class Bridge {
         if (isCancelled(id)) throw new SQLException("The JDBC statement was cancelled.", "57014");
         Map<String, Object> body = new LinkedHashMap<>();
         boolean keep = call;
+        boolean cursorOwnsTransaction = false;
         if (has) {
           Map<String, Object> out = call ? outParams((CallableStatement) statement, modes, limits.cellLimit()) : null;
-          RowsOutcome outcome = rows(id, statement, statement.getResultSet(), limits, continuable, out, null);
+          RowsOutcome outcome = rows(id, statement, statement.getResultSet(), limits, continuable, out, null, wrapped);
           body.putAll(outcome.body);
           keep = call || outcome.cursorKept;
+          cursorOwnsTransaction = outcome.cursor != null && outcome.cursor.implicitTransaction;
         } else {
           int count = statement.getUpdateCount();
           if (count >= 0) {
@@ -598,10 +662,18 @@ public final class Bridge {
           statements.put(statementId, statement);
           body.put("stmtId", (long) statementId);
         }
+        // A wrapped statement with no cursor to keep the transaction alive (one page, empty result,
+        // or a status) is finished before the reply, so the caller never sees an open transaction.
+        if (implicitTransaction && !cursorOwnsTransaction) endImplicitTransaction(true);
         reply(id, body);
       } catch (SQLException e) {
         noteAbort(e);
-        try { statement.close(); } catch (SQLException ignored) { /* the original failure is the answer */ }
+        rollbackImplicit(e);
+        if (statement != null) try { statement.close(); } catch (SQLException ignored) { /* the original failure is the answer */ }
+        throw e;
+      } catch (RuntimeException e) {
+        rollbackImplicit(e);
+        if (statement != null) try { statement.close(); } catch (SQLException ignored) { /* the original failure is the answer */ }
         throw e;
       } finally {
         current = null;
@@ -617,7 +689,7 @@ public final class Bridge {
      */
     private RowsOutcome rows(
         long id, Statement statement, ResultSet rs, Limits limits, boolean continuable,
-        Map<String, Object> outParams, List<Object> pendingRow) throws SQLException {
+        Map<String, Object> outParams, List<Object> pendingRow, boolean ownsImplicitTransaction) throws SQLException {
       ResultSetMetaData meta = rs.getMetaData();
       List<Object> columns = columns(meta);
       List<Object> warnings = warningsOf(statement, rs);
@@ -647,9 +719,11 @@ public final class Bridge {
       if (!warnings.isEmpty()) body.put("warnings", warnings);
       if (outParams != null) body.put("outParams", outParams);
       boolean kept = false;
+      Cursor keptCursor = null;
       if (more && continuable) {
         int cursorId = nextId++;
-        cursors.put(cursorId, new Cursor(rs, statement, meta, budget.limit, batch.pending));
+        keptCursor = new Cursor(rs, statement, meta, budget.limit, batch.pending, ownsImplicitTransaction);
+        cursors.put(cursorId, keptCursor);
         body.put("cursorId", (long) cursorId);
         kept = true;
       } else if (more) {
@@ -657,7 +731,7 @@ public final class Bridge {
       } else {
         rs.close();
       }
-      return new RowsOutcome(body, kept);
+      return new RowsOutcome(body, kept, keptCursor);
     }
 
     /**
@@ -728,12 +802,19 @@ public final class Bridge {
         if (!more) {
           cursor.close(false);
           cursors.remove(cursorId);
+          if (cursor.implicitTransaction) endImplicitTransaction(true);
         }
         reply(id, body);
       } catch (SQLException e) {
         noteAbort(e);
-        cursor.closeQuietly();
+        try { cursor.closeQuietly(); } catch (RuntimeException ignored) { /* keep the original failure */ }
         cursors.remove(cursorId);
+        rollbackImplicit(e);
+        throw e;
+      } catch (RuntimeException e) {
+        try { cursor.closeQuietly(); } catch (RuntimeException ignored) { /* keep the original failure */ }
+        cursors.remove(cursorId);
+        rollbackImplicit(e);
         throw e;
       } finally {
         current = null;
@@ -753,7 +834,7 @@ public final class Bridge {
         boolean keep = false;
         if (has) {
           Map<String, Object> out = statement instanceof CallableStatement ? outParams((CallableStatement) statement, limits.cellLimit()) : null;
-          RowsOutcome outcome = rows(id, statement, statement.getResultSet(), limits, false, out, null);
+          RowsOutcome outcome = rows(id, statement, statement.getResultSet(), limits, false, out, null, false);
           body.putAll(outcome.body);
           keep = outcome.cursorKept;
         } else {
@@ -786,8 +867,18 @@ public final class Bridge {
       int cursorId = intOf(request, "cursorId", -1);
       Cursor cursor = cursors.remove(cursorId);
       if (cursor == null) throw failure("no-cursor", "unknown cursorId " + cursorId);
-      cursor.close(Boolean.TRUE.equals(request.get("cancelFirst")));
-      reply(id, Json.obj());
+      boolean cancelFirst = Boolean.TRUE.equals(request.get("cancelFirst"));
+      try {
+        cursor.close(cancelFirst);
+        if (cursor.implicitTransaction) endImplicitTransaction(!cancelFirst);
+        reply(id, Json.obj());
+      } catch (SQLException e) {
+        if (cursor.implicitTransaction) rollbackImplicit(e);
+        throw e;
+      } catch (RuntimeException e) {
+        if (cursor.implicitTransaction) rollbackImplicit(e);
+        throw e;
+      }
     }
 
     /** Closes a statement kept for `next` (multi-result) before it ran to its end. */
@@ -890,14 +981,17 @@ public final class Bridge {
     final Statement statement;
     final ResultSetMetaData meta;
     final long budget;
+    /** This cursor is the only reason the session's bridge-owned read transaction is open. */
+    final boolean implicitTransaction;
     List<Object> pending;
 
-    Cursor(ResultSet rs, Statement statement, ResultSetMetaData meta, long budget, List<Object> pending) {
+    Cursor(ResultSet rs, Statement statement, ResultSetMetaData meta, long budget, List<Object> pending, boolean implicitTransaction) {
       this.rs = rs;
       this.statement = statement;
       this.meta = meta;
       this.budget = budget;
       this.pending = pending;
+      this.implicitTransaction = implicitTransaction;
     }
 
     void close(boolean cancelFirst) throws SQLException {
@@ -938,10 +1032,12 @@ public final class Bridge {
   private static final class RowsOutcome {
     final Map<String, Object> body;
     final boolean cursorKept;
+    final Cursor cursor;
 
-    RowsOutcome(Map<String, Object> body, boolean cursorKept) {
+    RowsOutcome(Map<String, Object> body, boolean cursorKept, Cursor cursor) {
       this.body = body;
       this.cursorKept = cursorKept;
+      this.cursor = cursor;
     }
   }
 

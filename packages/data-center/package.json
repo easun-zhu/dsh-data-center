@@ -1,9 +1,9 @@
 {
   "name": "dsh-data-center",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Database workbench for DeepSeek Harness: manifest-driven drivers, managed sessions and typed results.",
   "license": "MIT",
-  "keywords": ["dsh", "deepseek-harness", "dsh-plugin", "dsh-data-center", "database", "sql", "workbench", "dba", "mysql", "postgresql", "sqlite", "oracle", "jdbc"],
+  "keywords": ["dsh", "deepseek-harness", "dsh-plugin", "dsh-data-center", "database", "sql", "workbench", "dba", "mysql", "oceanbase", "postgresql", "sqlite", "oracle", "jdbc"],
   "homepage": "https://github.com/easun-zhu/dsh-data-center#readme",
   "repository": {
     "type": "git",

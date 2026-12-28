@@ -2,8 +2,10 @@
  * SQL tabs, connection-detail tabs and the working connection selection. A tab executes against
  * exactly its own `targetRef`; nothing here guesses a replacement connection: restored tabs keep
  * their saved target and `bindingOf` reports `missing` / `changed` so the toolbar can ask for an
- * explicit rebind. Workspace persistence is delegated to the debounced writer installed by the
- * composer (`persist()`), which reads `document()` at flush time.
+ * explicit rebind. Switching the working connection activates that connection's last-used SQL tab
+ * when one is already open; otherwise the active editor is left untouched. Workspace persistence is
+ * delegated to the debounced writer installed by the composer (`persist()`), which reads
+ * `document()` at flush time.
  */
 import type { ObjectInfo } from '@dsh-data-center/driver-sdk/wire'
 import type { ConnectionView, DriverCatalogView, EditorTabRecord, TargetRequest, WorkspaceDocument } from '../../shared/types.ts'
@@ -44,9 +46,13 @@ export interface EditorStoreDependencies {
 
 export interface EditorStore {
   readonly store: StateStore<EditorState>
-  /** Makes `id` the connection new tabs inherit and highlights it; does not dial it. */
+  /**
+   * Makes `id` the connection new tabs inherit and highlights it. Activates the connection's
+   * last-used SQL tab when one exists; otherwise the active editor stays as it is. Never dials or
+   * rewrites a tab's targetRef.
+   */
   pickConnection(id: string): void
-  /** `pickConnection` plus an on-demand dial, for explicit actions (menu "连接", tab / detail switches). */
+  /** `pickConnection` plus an on-demand dial (toolbar picker, menu "连接", explicit actions). */
   selectConnection(id: string): void
   activateTab(id: string): void
   activateDetail(id: string | undefined): void
@@ -109,8 +115,55 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
   const onTabClosed = createEmitter<string>()
   const selection: MutableSelection = { tabId: '', from: 0, to: 0 }
   const viewStates = new Map<string, EditorViewState>()
+  /** Last SQL tab activated for each connection, so switching back resumes where the user left off. */
+  const lastSqlTabByConnection = new Map<string, string>()
   let focusNonce = 0
   const tabOf = (id: string): EditorTabRecord | undefined => state.get().tabs.find((tab) => tab.id === id)
+  const hasConnection = (id: string): boolean => deps.connections().some((connection) => connection.id === id)
+  const rememberTab = (tab: EditorTabRecord | undefined): void => {
+    const connectionId = tab?.targetRef?.connectionId
+    if (tab !== undefined && connectionId !== undefined) lastSqlTabByConnection.set(connectionId, tab.id)
+  }
+  const forgetTab = (tabId: string): void => {
+    for (const [connectionId, remembered] of lastSqlTabByConnection) {
+      if (remembered === tabId) lastSqlTabByConnection.delete(connectionId)
+    }
+  }
+  const rememberIfActive = (tabId: string): void => {
+    const current = state.get()
+    if (current.activeDetailId === undefined && current.activeTabId === tabId) rememberTab(current.tabs.find((tab) => tab.id === tabId))
+  }
+  const sqlTabForConnection = (connectionId: string): EditorTabRecord | undefined => {
+    const tabs = state.get().tabs
+    const rememberedId = lastSqlTabByConnection.get(connectionId)
+    const remembered = rememberedId === undefined ? undefined : tabs.find((tab) => tab.id === rememberedId && tab.targetRef?.connectionId === connectionId)
+    if (remembered !== undefined) return remembered
+    for (let index = tabs.length - 1; index >= 0; index -= 1) {
+      const tab = tabs[index]!
+      if (tab.targetRef?.connectionId === connectionId) return tab
+    }
+    return undefined
+  }
+  const setWorkingConnection = (id: string, dial: boolean): void => {
+    state.update((current) => (current.selectedConnectionId === id ? current : { ...current, selectedConnectionId: id }))
+    if (dial) void deps.connect(id)
+  }
+  /** Activates an existing SQL tab for `connectionId`; returns false when the connection has none. */
+  const activateConnectionTab = (connectionId: string): boolean => {
+    const tab = sqlTabForConnection(connectionId)
+    if (tab === undefined) return false
+    lastSqlTabByConnection.set(connectionId, tab.id)
+    const changed = state.update((current) => (
+      current.selectedConnectionId === connectionId && current.activeTabId === tab.id && current.activeDetailId === undefined && current.detailFocus === undefined
+        ? current
+        : { ...current, selectedConnectionId: connectionId, activeTabId: tab.id, activeDetailId: undefined, detailFocus: undefined }
+    ))
+    if (changed) {
+      deps.ui.setOverlay(undefined)
+      deps.persist()
+    }
+    return true
+  }
 
   const insertTab = (draft: NewTab, select: boolean): string => {
     const target = draft.connection === undefined ? undefined : targetFromConnection(draft.connection, deps.drivers())
@@ -123,6 +176,7 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
       ...(draft.connection === undefined ? {} : { selectedConnectionId: draft.connection.id }),
     }))
     if (select) {
+      if (target !== undefined) lastSqlTabByConnection.set(target.connectionId, id)
       deps.ui.setOverlay(undefined)
       deps.ui.dismissNotice()
       if (draft.connection !== undefined) void deps.connect(draft.connection.id)
@@ -132,7 +186,7 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
   }
 
   const pickConnection = (id: string): void => {
-    state.update((current) => (current.selectedConnectionId === id ? current : { ...current, selectedConnectionId: id }))
+    if (!activateConnectionTab(id)) setWorkingConnection(id, false)
   }
   const selectConnection = (id: string): void => {
     pickConnection(id)
@@ -149,14 +203,15 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
       if (tab === undefined) return
       state.update((current) => ({ ...current, activeDetailId: undefined, activeTabId: id, detailFocus: undefined }))
       deps.ui.setOverlay(undefined)
+      rememberTab(tab)
       const connectionId = tab.targetRef?.connectionId
-      if (connectionId !== undefined && deps.connections().some((connection) => connection.id === connectionId)) selectConnection(connectionId)
+      if (connectionId !== undefined && hasConnection(connectionId)) setWorkingConnection(connectionId, true)
     },
     activateDetail: (id) => {
       state.update((current) => ({ ...current, activeDetailId: id, detailFocus: undefined }))
       if (id === undefined) return
       const detail = state.get().detailTabs.find((tab) => tab.id === id)
-      if (detail !== undefined) selectConnection(detail.connectionId)
+      if (detail !== undefined) setWorkingConnection(detail.connectionId, true)
       deps.ui.setOverlay(undefined)
     },
     createTab: (connection) => {
@@ -176,17 +231,23 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
         tabs: rest,
         activeTabId: current.activeTabId === id ? rest[rest.length - 1]?.id ?? null : current.activeTabId,
       }))
+      forgetTab(id)
+      const activeTabId = state.get().activeTabId
+      if (activeTabId !== null) rememberIfActive(activeTabId)
       onTabClosed.emit(id)
       viewStates.delete(id)
       deps.persist()
     },
     bindTarget: (tabId, connection) => {
       if (connection === undefined) {
+        forgetTab(tabId)
         state.update((current) => ({ ...current, tabs: current.tabs.map((tab) => tab.id === tabId ? { ...tab, targetRef: undefined } : tab) }))
         deps.persist()
         return
       }
+      forgetTab(tabId)
       state.update((current) => ({ ...current, tabs: current.tabs.map((tab) => tab.id === tabId ? { ...tab, targetRef: targetFromConnection(connection, deps.drivers()) } : tab) }))
+      rememberIfActive(tabId)
       deps.ui.notify(t('标签已显式重绑到「{name}」rev {revision}。', { name: connection.name, revision: connection.revision }))
       void deps.connect(connection.id, connection.revision)
       deps.persist()
@@ -207,7 +268,9 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
       deps.persist()
     },
     patchTarget: (tabId, target) => {
+      forgetTab(tabId)
       state.update((current) => ({ ...current, tabs: current.tabs.map((tab) => tab.id === tabId ? { ...tab, targetRef: target } : tab) }))
+      rememberIfActive(tabId)
       deps.persist()
     },
     openDetail: (connectionId) => {
@@ -273,6 +336,12 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
         selectedConnectionId: '',
         hydrated: true,
       }
+      lastSqlTabByConnection.clear()
+      for (const tab of tabs) {
+        const connectionId = tab.targetRef?.connectionId
+        if (connectionId !== undefined && connections.some((connection) => connection.id === connectionId)) lastSqlTabByConnection.set(connectionId, tab.id)
+      }
+      if (next.activeDetailId === undefined && next.activeTabId !== null) rememberTab(tabs.find((tab) => tab.id === next.activeTabId))
       // A restored SQL tab keeps its explicit targetRef; the picker must show that connection
       // instead of "选择连接…" while the tab can still execute against it.
       state.set({ ...next, selectedConnectionId: connectionOfActiveEditor(next, connections) })
@@ -300,6 +369,10 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
         // The removed connection was the picked one: fall back to what the active editor targets.
         return { ...next, selectedConnectionId: gone.has(current.selectedConnectionId) ? connectionOfActiveEditor(next, live) : current.selectedConnectionId }
       })
+      for (const id of doomed) forgetTab(id)
+      for (const connection of removed) lastSqlTabByConnection.delete(connection.id)
+      const activeTabId = state.get().activeTabId
+      if (activeTabId !== null) rememberIfActive(activeTabId)
       for (const id of doomed) onTabClosed.emit(id)
       for (const id of doomed) viewStates.delete(id)
       deps.persist()

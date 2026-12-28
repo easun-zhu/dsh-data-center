@@ -86,8 +86,8 @@ docs/design/*.md                             冻结的设计 / 方案文档（�
 
 | 项 | 值 | 出处 |
 |---|---|---|
-| 插件版本 | `0.3.0`（根 `package.json` 与 `packages/data-center/package.json` 必须一致，`check:docs` 会核对） | `package.json` |
-| DSH | `engines.dsh` `>=0.4.0-rc.1`，核心与五个驱动包相同；有 `engines.dsh` 时 DSH 只检查它 | `packages/data-center/package.json`、`packages/driver-*/package.json` |
+| 插件版本 | `0.4.0`（根 `package.json` 与 `packages/data-center/package.json` 必须一致，`check:docs` 会核对） | `package.json` |
+| DSH | `engines.dsh` `>=0.4.0-rc.1`，核心与六个驱动包相同；有 `engines.dsh` 时 DSH 只检查它 | `packages/data-center/package.json`、`packages/driver-*/package.json` |
 | Node | `>=24.0.0`，仅构建需要 | `package.json` |
 | Java | 11+，仅 JDBC 桥 | `packages/driver-jdbc/src/java-detect.ts` |
 | Driver API | `apiVersion 3` | `packages/driver-sdk/src/wire.ts` |

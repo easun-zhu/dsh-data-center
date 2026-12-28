@@ -34,6 +34,7 @@ const LABEL_TITLES = {
   'all-in-one': { en: 'All-in-one', zh: '全家桶' },
   core: { en: 'Core', zh: '核心' },
   mysql: { en: 'MySQL', zh: 'MySQL' },
+  oceanbase: { en: 'OceanBase', zh: 'OceanBase' },
   postgres: { en: 'PostgreSQL', zh: 'PostgreSQL' },
   sqlite: { en: 'SQLite', zh: 'SQLite' },
   oracle: { en: 'Oracle', zh: 'Oracle' },

@@ -16,13 +16,13 @@
 | 项 | 要求 | 怎么确认 |
 |---|---|---|
 | npm 账号 | 已 `npm login`；作用域 `@dsh-data-center` 需要在 npm 上建同名 org（免费）并把自己加为 owner | `npm whoami`、`npm org ls dsh-data-center` |
-| 版本 | 根 `package.json`、`packages/data-center`、`packages/bundle-all` 三者 `version` 一致（`check:docs` 核对根与核心）；五个驱动包各有版本，全家桶 `dependencies` 钉的必须等于它们（`check:manifest` 核对） | `npm run check && npm run check:docs` |
-| 产物 | `npm run stage` 产出七个目录；staged `package.json` 已剥离 `@dsh-data-center/driver-sdk` 工作区依赖，`LICENSE`、`README.md`、`docs/DETAIL.md` 齐全 | 在任一 `stage/` 目录 `npm pack --dry-run` 看文件清单 |
+| 版本 | 根 `package.json`、`packages/data-center`、`packages/bundle-all` 三者 `version` 一致（`check:docs` 核对根与核心）；六个驱动包各有版本，全家桶 `dependencies` 钉的必须等于它们（`check:manifest` 核对） | `npm run check && npm run check:docs` |
+| 产物 | `npm run stage` 产出八个目录；staged `package.json` 已剥离 `@dsh-data-center/driver-sdk` 与 `@dsh-data-center/database-kit` 工作区依赖，`LICENSE`、`README.md`、`docs/DETAIL.md` 齐全 | 在任一 `stage/` 目录 `npm pack --dry-run` 看文件清单 |
 | 发版验证 | `npm run verify:release` 通过并留下冻结记录 | [发布验证流程](../verification/release-verification.md) |
 
 ## 发布顺序
 
-全家桶 `dsh-data-center-all` 的 `dependencies` 精确钉住核心与五个驱动，所以顺序固定：核心 → 驱动 → 全家桶。`npm run publish` 一条命令完成：先 `stage`，再从 `stage/` 逐包 `npm publish`（不从 `packages/` 出，后者的 manifest 还带着 SDK 工作区依赖），顺序由脚本固定，`npm publish` 继承你的终端所以浏览器 2FA 正常弹出：
+全家桶 `dsh-data-center-all` 的 `dependencies` 精确钉住核心与六个驱动，所以顺序固定：核心 → 驱动 → 全家桶。`npm run publish` 一条命令完成：先 `stage`，再从 `stage/` 逐包 `npm publish`（不从 `packages/` 出，后者的 manifest 还带着 SDK 与 database-kit 工作区依赖），顺序由脚本固定，`npm publish` 继承你的终端所以浏览器 2FA 正常弹出：
 
 ```bash
 npm run build            # 产物有变时；stage 只镜像已构建的 lib/
@@ -32,10 +32,11 @@ npm run publish --dry-run   # 不需要登录：只跑 stage + npm publish --dry
 
 脚本 [publish.mjs](../../scripts/publish.mjs) 对每个包先 `npm view <name>@<version>`，注册表上已有该版本就跳过，所以中途失败（含 2FA 超时）后重跑同一条命令即从断点继续。
 
-- 七个包的 `engines.dsh` 都是 `>=0.4.0-rc.1`，DSH 安装时据此拒绝旧版本（`incompatible-version`）。
-- 五个驱动的作用域包 `@dsh-data-center/*` 在 `package.json` 里声明了 `publishConfig.access: public`：npm 的作用域包默认按 restricted 发布，免费账号会被拒。
-- 刚发布的版本可能被 pnpm 的 `minimumReleaseAge` 冷却期拦住：让用户钉版本安装（`dsh plugin --profile <name> add dsh-data-center-all@0.3.0`），过一段时间再放开。
+- 八个包的 `engines.dsh` 都是 `>=0.4.0-rc.1`，DSH 安装时据此拒绝旧版本（`incompatible-version`）。
+- 六个驱动的作用域包 `@dsh-data-center/*` 在 `package.json` 里声明了 `publishConfig.access: public`：npm 的作用域包默认按 restricted 发布，免费账号会被拒。
+- 刚发布的版本可能被 pnpm 的 `minimumReleaseAge` 冷却期拦住：让用户钉版本安装（`dsh plugin --profile <name> add dsh-data-center-all@0.4.0`），过一段时间再放开。
 - 已发布的版本不可覆盖：改了内容就升版本号（在对应包目录 `npm version`），全家桶与核心同版本。
+- `@dsh-data-center/database-kit` 是私有工作区包，不发布到 npm、也不进插件索引；构建时它被编进引用它的驱动 bundle，staged `package.json` 里不保留这条依赖。
 - `@dsh-data-center/driver-sdk` 不在全家桶里，也不进索引（它不是 bundle）。要让第三方驱动作者直接 `npm install`，可以从 `packages/driver-sdk` 单独 `npm publish`（`files` 为 `lib`、`docs`、`examples`，需先 `npm run build`）；届时同步修改 [DriverPack 接入指南](../../packages/driver-sdk/docs/DRIVER-PACK-GUIDE.md) 里「SDK 没有发布到 npm」的说明。
 
 ## 生成插件索引

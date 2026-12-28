@@ -22,10 +22,10 @@
 | chunk | 内容 | 预算 hard / warn | 当前字节 | 何时加载 |
 |---|---|---:|---:|---|
 | `client.js` | ModuleLoader 外壳 + 槽位入口 + 工具卡 / SQL 围栏层 | 136 / 124 KiB | 74,407 | 随 profile 加载 |
-| `client.workbench.js` | `Workbench.tsx`：工作台全部视图、store、commands | 384 / 360 KiB | 353,062 | `main` 槽位首次挂载（`MainEntry` 的 `useChunk('workbench')`） |
+| `client.workbench.js` | `Workbench.tsx`：工作台全部视图、store、commands | 384 / 360 KiB | 354,338 | `main` 槽位首次挂载（`MainEntry` 的 `useChunk('workbench')`） |
 | `client.settings.js` | `SettingsDialogs.tsx`：五个设置弹框 + JDBC 配置 | 112 / 100 KiB | 93,710 | 工作台头部首次打开任一设置弹框（`useChunk('settings', settingsOpen)`） |
 | `client.editor.js` | `SqlEditor.tsx`：CodeMirror | 512 / 480 KiB | 473,299 | 第一个 SQL 标签可见时（`EditorArea` 的 `useChunk('editor', …)`） |
-| `client.i18n-en.js` | `chunks/i18n-en.ts`：英文源句字典 | 128 / 120 KiB | 114,341 | `apply` 绑定词典之前（`ensureEnglishDictionary`） |
+| `client.i18n-en.js` | `chunks/i18n-en.ts`：英文源句字典 | 128 / 120 KiB | 114,231 | `apply` 绑定词典之前（`ensureEnglishDictionary`） |
 
 「当前字节」是写本页时 `packages/data-center/lib/` 里的值，下次构建会变。预算由 `scripts/check-manifest.mjs` 检查：超过 hard 即失败，超过 warn 只打印警告。没有 `exporters` chunk，导出代码在 workbench chunk 里。
 

@@ -1,6 +1,6 @@
 {
     "name":  "@dsh-data-center/driver-postgres",
-    "version":  "1.0.0",
+    "version":  "1.1.0",
     "description":  "PostgreSQL DriverPack for dsh-data-center.",
     "license":  "MIT",
     "keywords":  ["dsh", "deepseek-harness", "dsh-plugin", "dsh-data-center", "driverpack", "database", "postgresql", "postgres"],

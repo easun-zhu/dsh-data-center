@@ -263,6 +263,32 @@ test('the real bridge keeps every budgeted row and preserves BIGINT / DECIMAL bo
     assert.ok(pages > 1, 'the byte budget split the result into more than one frame')
     assert.deepEqual(pageIds, Array.from({ length: 30 }, (_, index) => index + 1), 'every row arrives once, in order')
 
+    // pgjdbc-style cursor transaction: the bridge owns a read transaction while the cursor is
+    // open, hides it from status, and commits / restores autocommit when the cursor ends.
+    let wrapped = await bridge.request({
+      kind: 'execute', sessionId: 'raw', sql: 'SELECT id FROM page_t ORDER BY id', params: [],
+      maxRows: 5, fetchSize: 5, continuable: true, cursorTransaction: true,
+    })
+    assert.equal(wrapped.frame['ok'], true, JSON.stringify(wrapped.frame))
+    const wrappedCursor = wrapped.frame['cursorId']
+    assert.equal(typeof wrappedCursor, 'number')
+    assert.equal((await bridge.request({ kind: 'status', sessionId: 'raw' })).frame['autoCommit'], true, 'the internal read transaction is invisible to the caller')
+    while (wrapped.frame['hasMore'] === true) {
+      wrapped = await bridge.request({ kind: 'fetch', sessionId: 'raw', cursorId: wrappedCursor, maxRows: 20, fetchSize: 20 })
+      assert.equal(wrapped.frame['ok'], true, JSON.stringify(wrapped.frame))
+    }
+    assert.equal((await bridge.request({ kind: 'status', sessionId: 'raw' })).frame['autoCommit'], true, 'autocommit is restored after the cursor is exhausted')
+    const early = await bridge.request({
+      kind: 'execute', sessionId: 'raw', sql: 'SELECT id FROM page_t ORDER BY id', params: [],
+      maxRows: 5, fetchSize: 5, continuable: true, cursorTransaction: true,
+    })
+    const earlyCursor = early.frame['cursorId']
+    assert.equal(typeof earlyCursor, 'number')
+    assert.equal((await bridge.request({ kind: 'cursorClose', sessionId: 'raw', cursorId: earlyCursor })).frame['ok'], true)
+    assert.equal((await bridge.request({ kind: 'status', sessionId: 'raw' })).frame['autoCommit'], true, 'autocommit is restored after closing a cursor early')
+    const stillUsable = await bridge.request({ kind: 'execute', sessionId: 'raw', sql: 'SELECT COUNT(*) AS n FROM page_t', params: [], maxRows: 1, fetchSize: 1, continuable: false })
+    assert.equal(stillUsable.frame['ok'], true, `the session remains usable: ${JSON.stringify(stillUsable.frame)}`)
+
     const numbers = await bridge.request({
       kind: 'execute', sessionId: 'raw',
       sql: "SELECT CAST('-9223372036854775808' AS BIGINT), CAST('9223372036854775807' AS BIGINT), CAST('9007199254740992' AS BIGINT), CAST('100000000000000001' AS DECIMAL(38,0)), CAST('12.50' AS DECIMAL(20,2))",

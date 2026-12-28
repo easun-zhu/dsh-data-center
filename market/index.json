@@ -36,6 +36,12 @@
           "zh": "MySQL"
         }
       },
+      "oceanbase": {
+        "title": {
+          "en": "OceanBase",
+          "zh": "OceanBase"
+        }
+      },
       "oracle": {
         "title": {
           "en": "Oracle",
@@ -70,8 +76,8 @@
         "zh": "数据库工作台（全部驱动）"
       },
       "description": {
-        "en": "One install for the whole workbench: the core bundle plus every first-party driver pack (MySQL / OceanBase, PostgreSQL, SQLite, Oracle, JDBC). Install dsh-data-center with single @dsh-data-center/driver-* packs when you need only some of them; choose one of the two, not both.",
-        "zh": "一次装齐整个工作台：核心包加全部第一方驱动包（MySQL / OceanBase、PostgreSQL、SQLite、Oracle、JDBC）。只需要其中几个时，改装 dsh-data-center 与对应的 @dsh-data-center/driver-* 包；两种装法二选一。"
+        "en": "One install for the whole workbench: the core bundle plus every first-party driver pack (MySQL, OceanBase, PostgreSQL, SQLite, Oracle, JDBC). Install dsh-data-center with single @dsh-data-center/driver-* packs when you need only some of them; choose one of the two, not both.",
+        "zh": "一次装齐整个工作台：核心包加全部第一方驱动包（MySQL、OceanBase、PostgreSQL、SQLite、Oracle、JDBC）。只需要其中几个时，改装 dsh-data-center 与对应的 @dsh-data-center/driver-* 包；两种装法二选一。"
       },
       "icon": "icons/dsh-data-center-all.svg",
       "author": "easun-zhu",
@@ -92,6 +98,7 @@
           "workbench",
           "dba",
           "mysql",
+          "oceanbase",
           "postgresql",
           "sqlite",
           "oracle",
@@ -101,12 +108,23 @@
           "all-in-one",
           "jdbc",
           "mysql",
+          "oceanbase",
           "oracle",
           "postgres",
           "sqlite"
         ]
       },
       "versions": [
+        {
+          "version": "0.4.0",
+          "publishTimestamp": 1798447467,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.4.0-rc.1"
+          }
+        },
         {
           "version": "0.3.0",
           "publishTimestamp": 1798427753,
@@ -148,6 +166,7 @@
           "workbench",
           "dba",
           "mysql",
+          "oceanbase",
           "postgresql",
           "sqlite",
           "oracle",
@@ -158,6 +177,16 @@
         ]
       },
       "versions": [
+        {
+          "version": "0.4.0",
+          "publishTimestamp": 1798447786,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.4.0-rc.1"
+          }
+        },
         {
           "version": "0.3.0",
           "publishTimestamp": 1798427675,
@@ -205,6 +234,16 @@
       },
       "versions": [
         {
+          "version": "1.1.0",
+          "publishTimestamp": 1798447402,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.4.0-rc.1"
+          }
+        },
+        {
           "version": "1.0.0",
           "publishTimestamp": 1798427684,
           "source": {
@@ -219,12 +258,12 @@
     {
       "name": "@dsh-data-center/driver-mysql",
       "title": {
-        "en": "MySQL / OceanBase driver",
-        "zh": "MySQL / OceanBase 数据库驱动"
+        "en": "MySQL driver",
+        "zh": "MySQL 数据库驱动"
       },
       "description": {
-        "en": "DriverPack for MySQL and OceanBase MySQL connections, execution, catalog, plans, sessions and parameterised edits.",
-        "zh": "为数据库工作台提供 MySQL 与 OceanBase MySQL 的连接、执行、目录、查询计划、会话与参数化编辑能力。"
+        "en": "Native MySQL connectivity, execution, catalog, plans, sessions and parameterised edits.",
+        "zh": "为数据库工作台提供原生 MySQL 的连接、执行、目录、查询计划、会话与参数化编辑能力。"
       },
       "icon": "icons/dsh-data-center--driver-mysql.svg",
       "author": "easun-zhu",
@@ -242,14 +281,23 @@
           "dsh-data-center",
           "driverpack",
           "database",
-          "mysql",
-          "oceanbase"
+          "mysql"
         ],
         "labels": [
           "mysql"
         ]
       },
       "versions": [
+        {
+          "version": "2.0.0",
+          "publishTimestamp": 1798447410,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.4.0-rc.1"
+          }
+        },
         {
           "version": "1.0.0",
           "publishTimestamp": 1798427726,
@@ -263,14 +311,59 @@
       ]
     },
     {
-      "name": "@dsh-data-center/driver-oracle",
+      "name": "@dsh-data-center/driver-oceanbase",
       "title": {
-        "en": "Oracle / OceanBase driver",
-        "zh": "Oracle / OceanBase 数据库驱动"
+        "en": "OceanBase driver",
+        "zh": "OceanBase 数据库驱动"
       },
       "description": {
-        "en": "DriverPack for Oracle Thin and OceanBase Oracle connections, cursors, catalog, plans, sessions and parameterised edits.",
-        "zh": "为数据库工作台提供 Oracle Thin 与 OceanBase Oracle 的连接、游标续取、目录、计划、会话与参数化编辑能力。"
+        "en": "Native OBServer and ODP connectivity for OceanBase MySQL mode, including execution, catalog, plans, sessions and parameterised edits.",
+        "zh": "为数据库工作台提供 OceanBase MySQL 模式的原生 OBServer / ODP 连接、执行、目录、查询计划、会话与参数化编辑能力。"
+      },
+      "icon": "icons/dsh-data-center--driver-oceanbase.svg",
+      "author": "easun-zhu",
+      "homepage": "https://github.com/easun-zhu/dsh-data-center#readme",
+      "repository": {
+        "url": "https://github.com/easun-zhu/dsh-data-center",
+        "directory": "packages/driver-oceanbase"
+      },
+      "metadata": {
+        "category": "database",
+        "keywords": [
+          "dsh",
+          "deepseek-harness",
+          "dsh-plugin",
+          "dsh-data-center",
+          "driverpack",
+          "database",
+          "oceanbase"
+        ],
+        "labels": [
+          "oceanbase"
+        ]
+      },
+      "versions": [
+        {
+          "version": "1.0.0",
+          "publishTimestamp": 1798447419,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.4.0-rc.1"
+          }
+        }
+      ]
+    },
+    {
+      "name": "@dsh-data-center/driver-oracle",
+      "title": {
+        "en": "Oracle driver",
+        "zh": "Oracle 数据库驱动"
+      },
+      "description": {
+        "en": "Native Oracle Thin connectivity, cursors, catalog, plans, sessions and parameterised edits.",
+        "zh": "为数据库工作台提供原生 Oracle Thin 的连接、游标续取、目录、计划、会话与参数化编辑能力。"
       },
       "icon": "icons/dsh-data-center--driver-oracle.svg",
       "author": "easun-zhu",
@@ -288,14 +381,23 @@
           "dsh-data-center",
           "driverpack",
           "database",
-          "oracle",
-          "oceanbase"
+          "oracle"
         ],
         "labels": [
           "oracle"
         ]
       },
       "versions": [
+        {
+          "version": "2.0.0",
+          "publishTimestamp": 1798447455,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.4.0-rc.1"
+          }
+        },
         {
           "version": "1.0.0",
           "publishTimestamp": 1798427884,
@@ -342,6 +444,16 @@
         ]
       },
       "versions": [
+        {
+          "version": "1.1.0",
+          "publishTimestamp": 1798447522,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.4.0-rc.1"
+          }
+        },
         {
           "version": "1.0.0",
           "publishTimestamp": 1798427830,

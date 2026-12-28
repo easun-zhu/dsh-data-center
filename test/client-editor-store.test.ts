@@ -72,15 +72,94 @@ test('removeConnections: deleting the picked connection falls back to the active
   assert.equal(store.store.get().selectedConnectionId, '')
 })
 
-test('pickConnection: selecting a row only highlights it; the dial waits for an explicit action', () => {
+test('pickConnection: selecting a connection resumes its SQL tab without dialing; selectConnection also dials', () => {
   const live = [connection('a'), connection('b')]
   const { store, connected } = harness(live)
+  const tabA = store.createTab(connection('a'))
+  const tabB = store.createTab(connection('b'))
+  connected.length = 0
+  assert.equal(store.store.get().activeTabId, tabB)
   store.pickConnection('a')
   assert.equal(store.store.get().selectedConnectionId, 'a')
+  assert.equal(store.store.get().activeTabId, tabA)
   assert.deepEqual(connected, [], 'picking a connection must not dial it')
-  // The explicit select still dials, as the context menu's "连接" relies on.
-  store.selectConnection('a')
-  assert.deepEqual(connected, ['a'])
+  // The explicit select still dials, as the toolbar picker and context menu's "连接" rely on.
+  store.selectConnection('b')
+  assert.equal(store.store.get().selectedConnectionId, 'b')
+  assert.equal(store.store.get().activeTabId, tabB)
+  assert.deepEqual(connected, ['b'])
+})
+
+test('pickConnection: a connection without a SQL tab changes only the working connection; no tab is created or rebound', () => {
+  const live = [connection('a'), connection('b')]
+  const { store, connected } = harness(live)
+  const tabA = store.createTab(connection('a'))
+  connected.length = 0
+  store.pickConnection('b')
+  const state = store.store.get()
+  assert.equal(state.selectedConnectionId, 'b')
+  assert.equal(state.activeTabId, tabA)
+  assert.equal(state.tabs.length, 1, 'switching does not create a tab')
+  assert.equal(store.tabOf(tabA)?.targetRef?.connectionId, 'a', 'the active tab keeps its explicit target')
+  assert.deepEqual(connected, [])
+})
+
+test('switching connections resumes the last active SQL tab per connection and falls back after it closes', () => {
+  const live = [connection('a'), connection('b')]
+  const { store } = harness(live)
+  const a1 = store.createTab(connection('a'))
+  const a2 = store.createTab(connection('a'))
+  const b1 = store.createTab(connection('b'))
+  store.activateTab(a1)
+  store.activateTab(b1)
+  store.pickConnection('a')
+  assert.equal(store.store.get().activeTabId, a1, 'the last active tab of a is resumed, not simply the rightmost one')
+  store.activateTab(a2)
+  store.pickConnection('b')
+  assert.equal(store.store.get().activeTabId, b1)
+  store.pickConnection('a')
+  assert.equal(store.store.get().activeTabId, a2)
+  store.closeTab(a2)
+  store.pickConnection('b')
+  store.pickConnection('a')
+  assert.equal(store.store.get().activeTabId, a1, 'a closed remembered tab falls back to the remaining SQL tab')
+})
+
+test('restore: switching back to a connection resumes its restored active tab, or its rightmost restored SQL tab', () => {
+  const live = [connection('a'), connection('b'), connection('c')]
+  const { store } = harness(live)
+  store.restore({
+    schemaVersion: 1,
+    tabs: [
+      { id: 'a-1', title: 'A1', text: 'SELECT 1', targetRef: { connectionId: 'a' as ConnectionView['id'], expectedRevision: 1 }, createdAt: 0 },
+      { id: 'a-2', title: 'A2', text: 'SELECT 2', targetRef: { connectionId: 'a' as ConnectionView['id'], expectedRevision: 1 }, createdAt: 0 },
+      { id: 'b-1', title: 'B1', text: 'SELECT 3', targetRef: { connectionId: 'b' as ConnectionView['id'], expectedRevision: 1 }, createdAt: 0 },
+      { id: 'c-1', title: 'C1', text: 'SELECT 4', targetRef: { connectionId: 'c' as ConnectionView['id'], expectedRevision: 1 }, createdAt: 0 },
+      { id: 'c-2', title: 'C2', text: 'SELECT 5', targetRef: { connectionId: 'c' as ConnectionView['id'], expectedRevision: 1 }, createdAt: 0 },
+    ],
+    activeTabId: 'a-1', detailTabs: [], activeDetailId: null,
+  }, live)
+  assert.equal(store.store.get().selectedConnectionId, 'a')
+  assert.equal(store.store.get().activeTabId, 'a-1')
+  store.pickConnection('b')
+  assert.equal(store.store.get().activeTabId, 'b-1')
+  store.pickConnection('a')
+  assert.equal(store.store.get().activeTabId, 'a-1', 'the restored active tab is remembered for its connection')
+  store.pickConnection('c')
+  assert.equal(store.store.get().activeTabId, 'c-2', 'a connection without a remembered tab uses its rightmost restored SQL tab')
+})
+
+test('connection detail activation stays on the detail tab instead of bouncing to that connection SQL tab', () => {
+  const live = [connection('a')]
+  const { store } = harness(live)
+  store.createTab(connection('a'))
+  store.openDetail('a')
+  const detailId = store.store.get().activeDetailId
+  assert.ok(detailId !== undefined)
+  store.activateTab(store.store.get().tabs[0]!.id)
+  store.activateDetail(detailId)
+  assert.equal(store.store.get().activeDetailId, detailId)
+  assert.equal(store.store.get().selectedConnectionId, 'a')
 })
 
 test('setScriptPath: binds the tab to its file and renames it; the binding reaches the persisted document', () => {

@@ -1,0 +1,5 @@
+# First-party OceanBase DriverPack: the native path is the MySQL-compatible
+# OBServer/ODP transport. Oracle-mode tenants use the OceanBase JDBC preset.
+- insert:
+    - id: dc-driver-oceanbase
+      name: '@dsh-data-center/driver-oceanbase'

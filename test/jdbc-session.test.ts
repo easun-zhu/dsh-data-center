@@ -17,7 +17,8 @@ import { jdbcValueCodec } from '../packages/driver-jdbc/src/values.ts'
 import { createJdbcProvider } from '../packages/driver-jdbc/src/provider.ts'
 import { JvmManager } from '../packages/driver-jdbc/src/jvm.ts'
 import { createGenericCatalogFacet } from '../packages/driver-jdbc/src/catalog-generic.ts'
-import { createJdbcRuntime } from '../packages/driver-jdbc/src/runtime.ts'
+import { createJdbcRuntime, oceanBaseBaseUserOf, oceanBaseUserOf } from '../packages/driver-jdbc/src/runtime.ts'
+import { oracleFacets, positionalOracleBinds } from '../packages/driver-jdbc/src/adapters.ts'
 import { JdbcSession } from '../packages/driver-jdbc/src/session.ts'
 import type { JvmGroup } from '../packages/driver-jdbc/src/jvm.ts'
 import { jdbcPreset } from '../packages/driver-jdbc/src/presets.ts'
@@ -144,7 +145,7 @@ test('concurrent opens for one connection use distinct bridge session ids and cl
   }
 })
 
-test('every preset yields a manifest the Host accepts; MySQL, PostgreSQL and Oracle reuse their native-pack depth', () => {
+test('every preset yields a manifest the Host accepts; MySQL, PostgreSQL, Oracle and OceanBase reuse their native-pack depth', () => {
   const catalog = new DriverCatalog(createFeatureRegistry())
   for (const [id, preset] of Object.entries(JDBC_PRESETS)) {
     const familyId = JDBC_FAMILIES.find((family) => family.presetId === id)?.id ?? id
@@ -153,23 +154,43 @@ test('every preset yields a manifest the Host accepts; MySQL, PostgreSQL and Ora
     assert.deepEqual(catalog.registrationIssues(manifest), [], `${id}: ${JSON.stringify(catalog.registrationIssues(manifest))}`)
     const product = manifest.products[0]!
     assert.equal(product.id, familyId, 'the family id matches the native product id so the connection form can group them')
-    // MySQL, PostgreSQL and Oracle reuse their native pack's knowledge; generic stops at the generic depth.
-    const deep = id === 'mysql' || id === 'postgresql' || id === 'oracle'
+    // MySQL, PostgreSQL, Oracle and OceanBase's two modes reuse their native pack's knowledge; generic stops at the generic depth.
+    const deep = id === 'mysql' || id === 'postgresql' || id === 'oracle' || id === 'oceanbase-mysql' || id === 'oceanbase-oracle'
+    const language = id === 'oceanbase-mysql' ? 'mysql' : id === 'oceanbase-oracle' ? 'oracle' : id
     assert.equal(product.features['catalog.ddl'] !== undefined, deep, `${id}: ddl follows the native-pack reuse`)
     assert.equal(product.features['planner.estimated'] !== undefined, deep)
     assert.equal(product.features['session.kill'] !== undefined, deep)
-    if (deep) assert.equal(product.authoring.editorLanguageId, id, "the native pack's lexical profile, verbatim")
+    if (deep) assert.equal(product.authoring.editorLanguageId, language, "the native pack's lexical profile, verbatim")
     assert.equal((product.features['query.cancel'] as unknown as { limits: { mode: string } }).limits.mode, 'protocol')
     assert.equal((product.features['result.continue'] as unknown as { limits: { nextResultSet?: boolean } }).limits.nextResultSet, true)
     assert.equal(product.secretSlots[0]?.key, 'password')
-    assert.ok(product.fields.some((field) => field.key === 'host') && product.fields.some((field) => field.key === 'port' && field.default === (preset.defaultPort ?? undefined)))
+    const portField = product.fields.find((field) => field.key === 'port')
+    assert.ok(product.fields.some((field) => field.key === 'host') && portField !== undefined)
+    if (id === 'oceanbase-mysql' || id === 'oceanbase-oracle') {
+      assert.equal(portField.default, undefined, `${id}: OceanBase derives the omitted port from the selected access mode`)
+      assert.equal(product.fields.find((field) => field.key === 'access')?.default, 'observer')
+    } else {
+      assert.equal(portField.default, preset.defaultPort ?? undefined)
+    }
     assert.ok(product.namespaces.length === (id === 'postgresql' || config.urlTemplate.includes('{database}') ? 1 : 0), `${id}: namespaces follow the preset`)
     const databaseField = product.fields.find((field) => field.key === 'database')
-    if (databaseField !== undefined) assert.equal(databaseField.required === true, id !== 'mysql' && id !== 'postgresql', `${id}: only MySQL and PostgreSQL may omit the database`)
-    if (id === 'mysql') assert.equal(product.namespaces[0]?.required, true, 'a SQL tab must pick a database before running when the connection has none')
+    const optionalDatabase = id === 'mysql' || id === 'postgresql' || id === 'oceanbase-mysql' || id === 'oceanbase-oracle'
+    if (databaseField !== undefined) assert.equal(databaseField.required === true, !optionalDatabase, `${id}: only MySQL-family connections may omit the database`)
+    if (id === 'mysql' || id === 'oceanbase-mysql') assert.equal(product.namespaces[0]?.required, true, 'a SQL tab must pick a database before running when the connection has none')
     if (id === 'postgresql') {
       assert.deepEqual(product.namespaces, [{ key: 'schema', label: { zh: '模式', en: 'Schema' } }], 'PostgreSQL namespaces are schemas, as in the native pack')
       assert.equal(product.fields.find((field) => field.key === 'schema')?.default, 'public')
+    }
+    if (id === 'oceanbase-mysql' || id === 'oceanbase-oracle') {
+      assert.equal(product.authoring.editorLanguageId, id === 'oceanbase-mysql' ? 'mysql' : 'oracle')
+      assert.ok(['tenant', 'cluster', 'service'].every((key) => product.fields.some((field) => field.key === key)), `${id}: OceanBase routing fields are declared`)
+      assert.equal(manifest.products[0]?.id, id)
+      assert.equal((product.label as { zh: string }).zh.includes('OceanBase'), true)
+    }
+    if (id === 'oceanbase-oracle') {
+      assert.deepEqual(product.namespaces, [{ key: 'database', label: { zh: '模式', en: 'Schema' } }], 'OceanBase Oracle mode exposes its schema namespace')
+      assert.equal((product.fields.find((field) => field.key === 'database')?.label as { zh: string }).zh, '默认 Schema')
+      assert.deepEqual((product.features['session.kill'] as unknown as { limits: { modes: string[] } }).limits.modes, ['terminate'])
     }
   }
   const deep = manifestFor(jdbcConfig({ presetId: 'postgresql', familyId: 'postgresql' }), JDBC_PRESETS.postgresql, { reuse: { catalogDdl: true, planner: true, sessions: true } })
@@ -255,6 +276,104 @@ test('MySQL JDBC refuses a connection when its live sql_mode cannot be read', as
   )
 })
 
+test('OceanBase connection identity: tenant / cluster / SERVICE composition and form validation', async () => {
+  assert.equal(oceanBaseUserOf({ access: 'odp-cluster', user: 'app', tenant: 'tenant_a', cluster: 'cluster_a' }), 'app@tenant_a#cluster_a')
+  assert.equal(oceanBaseUserOf({ access: 'observer', user: 'app', tenant: 'tenant_a' }), 'app@tenant_a')
+  assert.equal(oceanBaseUserOf({ access: 'odp-service', user: 'app', service: 'ob_svc' }), 'app@SERVICE:ob_svc')
+  assert.equal(oceanBaseUserOf({ access: 'raw-observer', user: 'cluster_a:tenant_a:app' }), 'cluster_a:tenant_a:app', 'a complete username is passed through')
+  assert.equal(oceanBaseBaseUserOf('app@tenant_a#cluster_a'), 'app')
+  assert.equal(oceanBaseBaseUserOf('cluster_a:tenant_a:app'), 'app')
+
+  const preset = JDBC_PRESETS['oceanbase-oracle']
+  const config = jdbcConfig({
+    id: 'jdbc-ob-validate', familyId: 'oceanbase-oracle', presetId: 'oceanbase-oracle', driverClass: 'com.oceanbase.jdbc.Driver',
+    urlTemplate: preset.urlTemplate, defaultPort: 2881, properties: {},
+  })
+  const runtime = createJdbcRuntime(config, preset, { manager: {} as never, context: CONTEXT, manifest: manifestFor(config, preset) })
+  const issues = (options: Record<string, unknown>) => runtime.validateConnection({
+    driverId: config.id as never, productId: config.familyId as never, options: { host: 'h', ...options }, readOnly: false,
+  })
+  assert.deepEqual((await issues({})).map((issue) => issue.path).sort(), ['tenant', 'user'])
+  assert.deepEqual((await issues({ access: 'observer', user: 'app', tenant: 't' })).map((issue) => issue.path), [])
+  assert.deepEqual((await issues({ access: 'odp-cluster', user: 'app', tenant: 't', cluster: 'c' })).map((issue) => issue.path), [])
+  assert.deepEqual((await issues({ access: 'odp-cluster', user: 'app', tenant: 't' })).map((issue) => issue.path), ['cluster'])
+  assert.deepEqual((await issues({ access: 'odp-service', user: 'app', tenant: 't', service: 's' })).map((issue) => issue.path), [])
+  assert.deepEqual((await issues({ access: 'raw-observer', user: 'app@t#c', cluster: 'ignored' })).map((issue) => issue.path), [], 'a complete username bypasses the component checks')
+})
+
+test('OceanBase Oracle knowledge binds positionally with the OceanBase profile and an Oracle-semantics edit facet', async () => {
+  assert.deepEqual(
+    positionalOracleBinds("SELECT ':1' AS literal, x FROM t WHERE owner = :1 AND name = :2 AND owner2 = :1", ['APP', 'T']),
+    { sql: "SELECT ':1' AS literal, x FROM t WHERE owner = ? AND name = ? AND owner2 = ?", binds: ['APP', 'T', 'APP'] },
+  )
+  const port = { query: async () => ({ columns: [], rows: [] }) } as never
+  const oceanbase = oracleFacets(port, { defaultSchema: 'APP', profile: 'oceanbase-oracle' })
+  assert.ok(oceanbase.edit !== undefined)
+  assert.equal(oceanbase.dialect.placeholder(1), '?')
+  assert.equal(oceanbase.authoring.editorLanguageId, 'oracle')
+  const idColumn = { name: 'ID', ordinal: 1, nativeType: 'NUMBER', logicalType: 'decimal' as const, nullable: false, editable: true, generated: false, identity: false }
+  const plan = await oceanbase.edit.build({
+    table: { namespace: ['APP'], name: 'T' }, columns: [idColumn], rowIdentity: { columns: ['ID'], kind: 'primary-key' },
+    operation: { kind: 'insert', values: { ID: { kind: 'decimal', value: '1', scale: 0 } } },
+  })
+  assert.equal(plan.statements[0]?.sql.includes('?'), true)
+  assert.equal(plan.statements[0]?.sql.includes(':1'), false)
+  const oracle = oracleFacets(port, { defaultSchema: 'APP' })
+  assert.ok(oracle.edit !== undefined)
+  assert.equal(oracle.dialect.placeholder(1), ':1')
+})
+
+test('OceanBase JDBC connections send tenant / cluster / SERVICE usernames, cursor-fetch defaults and their own dialect', async () => {
+  const log = join(tmpdir(), `dsh-dc-jdbc-oceanbase-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.log`)
+  const previous = process.env.FAKE_BRIDGE_LOG
+  process.env.FAKE_BRIDGE_LOG = log
+  const frames = (): Record<string, unknown>[] => readFileSync(log, 'utf8').split(/\r?\n/).filter((line) => line.trim() !== '').map((line) => JSON.parse(line) as Record<string, unknown>)
+  try {
+    const oracle = await connectFake({
+      presetId: 'oceanbase-oracle', namespace: ['HR'],
+      options: { access: 'odp-cluster', user: 'app', tenant: 'prod', cluster: 'obcluster', database: '', schema: '', port: undefined },
+      config: { urlTemplate: JDBC_PRESETS['oceanbase-oracle'].urlTemplate, defaultPort: 2881, properties: {}, driverClass: 'com.oceanbase.jdbc.Driver' },
+    })
+    try {
+      assert.equal(oracle.session.authoring.editorLanguageId, 'oracle')
+      assert.equal(oracle.session.dialect.placeholder(1), '?')
+      assert.deepEqual((await oracle.session.facets.catalog!.namespaces(new AbortController().signal)).map((info) => info.path), [['HR']])
+    } finally {
+      await oracle.session.close()
+      await oracle.manager.closeAll()
+    }
+    const oracleOpen = frames().filter((frame) => frame.kind === 'open')[0]
+    assert.equal(oracleOpen?.url, 'jdbc:oceanbase://db.example:2883/HR', 'ODP cluster routing supplies the 2883 default port and the picked schema opens as the URL schema')
+    assert.equal(oracleOpen?.user, 'app@prod#obcluster')
+    assert.equal((oracleOpen?.properties as Record<string, string>).useCursorFetch, 'true')
+    assert.equal((oracleOpen?.properties as Record<string, string>).useServerPrepStmts, 'true')
+
+    const mysql = await connectFake({
+      presetId: 'oceanbase-mysql',
+      options: { access: 'odp-service', user: 'root', service: 'ob_svc', database: 'app', port: undefined },
+      config: { urlTemplate: JDBC_PRESETS['oceanbase-mysql'].urlTemplate, defaultPort: 2881, properties: {}, driverClass: 'com.oceanbase.jdbc.Driver' },
+    })
+    try {
+      assert.equal(mysql.session.authoring.editorLanguageId, 'mysql')
+      assert.equal(mysql.session.dialect.placeholder(1), '?')
+      const probed = await mysql.session.probe(new AbortController().signal)
+      assert.equal(probed.features['planner.analyze']?.state, 'unavailable', 'the OceanBase MySQL probe reports unsupported EXPLAIN ANALYZE instead of advertising it')
+    } finally {
+      await mysql.session.close()
+      await mysql.manager.closeAll()
+    }
+    const mysqlOpen = frames().filter((frame) => frame.kind === 'open').at(-1)
+    assert.equal(mysqlOpen?.url, 'jdbc:oceanbase://db.example:2883/app')
+    assert.equal(mysqlOpen?.user, 'root@SERVICE:ob_svc')
+    assert.equal((mysqlOpen?.properties as Record<string, string>).useCursorFetch, 'true')
+    assert.equal((mysqlOpen?.properties as Record<string, string>).useServerPrepStmts, 'true')
+  } finally {
+    if (previous === undefined) delete process.env.FAKE_BRIDGE_LOG
+    else process.env.FAKE_BRIDGE_LOG = previous
+    rmSync(log, { force: true })
+  }
+})
+
 test('dialects: quoting, placeholders the user writes, literals per product, URL rendering', () => {
   const pg = dialectFor(JDBC_PRESETS.postgresql)
   assert.equal(pg.quoteIdentifier('a"b'), '"a""b"')
@@ -272,6 +391,14 @@ test('dialects: quoting, placeholders the user writes, literals per product, URL
   assert.equal(ora.placeholder(1), ':1', 'the native Oracle dialect spells positional binds :n')
   assert.equal(ora.literal({ kind: 'bytes', base64: 'AQI=', length: 2 }), "HEXTORAW('0102')")
   assert.equal(ora.literal({ kind: 'opaque', typeName: 'XMLTYPE', display: '<x/>' }), undefined)
+  const obMysql = dialectFor(JDBC_PRESETS['oceanbase-mysql'])
+  assert.equal(obMysql.quoteIdentifier('a`b'), '`a``b`')
+  assert.equal(obMysql.placeholder(1), '?')
+  const obOracle = dialectFor(JDBC_PRESETS['oceanbase-oracle'])
+  assert.equal(obOracle.quoteIdentifier('a"b'), '"a""b"')
+  assert.equal(obOracle.placeholder(1), '?', 'OceanBase Connector/J binds positionally even in Oracle mode')
+  assert.equal(obOracle.literal({ kind: 'bool', value: true }), '1')
+  assert.equal(obOracle.literal({ kind: 'bytes', base64: 'AQI=', length: 2 }), "HEXTORAW('0102')")
   assert.equal(dialectFor(JDBC_PRESETS.generic).literal({ kind: 'null' }), 'NULL')
   assert.equal(renderJdbcUrl('jdbc:postgresql://{host}:{port}/{database}', { host: 'h', port: 5432, database: 'app', service: undefined, user: undefined }), 'jdbc:postgresql://h:5432/app')
   assert.equal(renderJdbcUrl('jdbc:oracle:thin:@//{host}:{port}/{service}', { host: 'h', port: 1521, database: undefined, service: 'ORCL', user: undefined }), 'jdbc:oracle:thin:@//h:1521/ORCL')
@@ -288,6 +415,9 @@ test('bridge failures are classified by class name, SQLSTATE and the preset vend
   assert.equal(classifyJdbcError(reply({ message: "Table 'app.t' doesn't exist", className: 'SQLException', sqlState: '42S02', vendorCode: 1146 }), 'mysql').kind, 'not-found')
   assert.equal(classifyJdbcError(reply({ message: 'ER_DUP_ENTRY', className: 'SQLException', sqlState: null, vendorCode: 1062 }), 'mysql').kind, 'constraint')
   assert.equal(classifyJdbcError(reply({ message: 'ORA-00942: table or view does not exist', className: 'SQLException', sqlState: '42000', vendorCode: 942 }), 'oracle').kind, 'not-found')
+  assert.equal(classifyJdbcError(reply({ message: 'ORA-00942: table or view does not exist', className: 'SQLException', sqlState: '42000', vendorCode: 942 }), 'oceanbase-oracle').kind, 'not-found')
+  assert.equal(classifyJdbcError(reply({ message: 'ORA-01013: user requested cancel', className: 'SQLException', sqlState: null, vendorCode: 1013 }), 'oceanbase-oracle').kind, 'timeout')
+  assert.equal(classifyJdbcError(reply({ message: 'Duplicate entry', className: 'SQLIntegrityConstraintViolationException', sqlState: '23000', vendorCode: 1062 }), 'oceanbase-mysql').kind, 'constraint')
   assert.equal(classifyJdbcError(reply({ message: 'current transaction is aborted', className: 'PSQLException', sqlState: '25P02', vendorCode: 0 }), 'postgresql').kind, 'data')
   assert.equal(classifyJdbcError(reply({ message: 'canceling statement due to user request', className: 'PSQLException', sqlState: '57014', vendorCode: 7 })).kind, 'cancelled')
   assert.equal(classifyJdbcError(reply({ message: 'syntax error at or near "FROM" at character 1', className: 'PSQLException', sqlState: '42601', vendorCode: 0 })).kind, 'syntax')
@@ -452,6 +582,52 @@ test('PostgreSQL JDBC: the database is optional, the namespace is the schema, an
     } finally {
       await opened.session.close()
       await opened.manager.closeAll()
+    }
+  } finally {
+    if (previous === undefined) delete process.env.FAKE_BRIDGE_LOG
+    else process.env.FAKE_BRIDGE_LOG = previous
+    rmSync(log, { force: true })
+  }
+})
+
+test('custom JDBC connections pick a known driver cursor strategy: pgjdbc reads in a cursor transaction and Connector/J gets cursor fetch properties', async () => {
+  const log = join(tmpdir(), `dsh-dc-jdbc-streaming-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.log`)
+  const previous = process.env.FAKE_BRIDGE_LOG
+  process.env.FAKE_BRIDGE_LOG = log
+  const frames = (): Record<string, unknown>[] => readFileSync(log, 'utf8').split(/\r?\n/).filter((line) => line.trim() !== '').map((line) => JSON.parse(line) as Record<string, unknown>)
+  try {
+    const pg = await connectFake({
+      config: { driverClass: 'org.postgresql.Driver', urlTemplate: 'jdbc:postgresql://{host}:{port}/{database}', properties: {} },
+    })
+    try {
+      const signal = new AbortController().signal
+      const first = await pg.session.execute({ sql: 'SELECT i FROM CURSOR_TABLE', maxRows: 2, fetchSize: 2, offset: 0, continuable: true, signal })
+      assert.equal(first.results[0]?.kind === 'rows' && first.results[0].hasMore, true)
+      await pg.session.facets.continuation!.close()
+      await pg.session.execute({ sql: 'UPDATE t SET a = 1', maxRows: 1, fetchSize: 1, offset: 0, continuable: true, signal })
+      await pg.session.execute({ sql: 'SELECT 1 AS n', maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal })
+    } finally {
+      await pg.session.close()
+      await pg.manager.closeAll()
+    }
+    const pgExecutes = frames().filter((frame) => frame.kind === 'execute')
+    assert.deepEqual(
+      pgExecutes.map((frame) => [frame.sql, frame.cursorTransaction]),
+      [['SELECT i FROM CURSOR_TABLE', true], ['UPDATE t SET a = 1', undefined], ['SELECT 1 AS n', undefined]],
+      'only a continuable read gets the bridge-owned transaction; DML and non-continuable statements do not',
+    )
+
+    const mysql = await connectFake({
+      config: { driverClass: 'com.mysql.cj.jdbc.Driver', urlTemplate: 'jdbc:mysql://{host}:{port}/{database}', properties: {} },
+    })
+    try {
+      const open = frames().filter((frame) => frame.kind === 'open').at(-1)
+      const properties = open?.properties as Record<string, string> | undefined
+      assert.equal(properties?.useCursorFetch, 'true', 'Connector/J would otherwise buffer the entire result set despite setFetchSize')
+      assert.equal(properties?.useServerPrepStmts, 'true')
+    } finally {
+      await mysql.session.close()
+      await mysql.manager.closeAll()
     }
   } finally {
     if (previous === undefined) delete process.env.FAKE_BRIDGE_LOG

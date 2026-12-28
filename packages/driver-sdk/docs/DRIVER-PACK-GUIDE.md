@@ -8,7 +8,7 @@
 
 | 概念 | 是什么 |
 |---|---|
-| **DriverPack** | 一个 npm 包 = 一个 Cordis 插件 = 一份 `DriverManifest`。一个包可以声明多个**产品**（例如 MySQL 与 OceanBase-MySQL 共用一个包） |
+| **DriverPack** | 一个 npm 包 = 一个 Cordis 插件 = 一份 `DriverManifest`。一个包可以声明多个产品；供应商差异大时应独立成包，例如 OceanBase 使用自己的 `driver-oceanbase` |
 | **Product** | 一种可连接的数据库。连接字段、命名空间层级、方言词法、能力清单都声明在这一层 |
 | `DriverContribution` | 插件向核心注册的东西：`manifest` + `load(productId)` |
 | `ProductRuntime` | 产品级无状态对象：连接校验、（可选）认证交换、`connect`、值编解码、错误分类。**方言不在这一层** |
@@ -20,13 +20,14 @@ DriverPack 是**进程内可信代码**，不是沙箱：它和 Host 跑在同�
 
 ### 参考实现
 
-四个首批驱动各有一份实现说明（包内 `README.md`，均已按 v3 改写），写新驱动时按能力对照：
+五个原生驱动各有一份实现说明（包内 `README.md`，均已按 v3 改写），写新驱动时按能力对照；JDBC 驱动另见 [JDBC 桥内部](../../../docs/drivers/jdbc-bridge.md)：
 
 | 驱动 | 产品 | 续取 | 取消 | 执行计划 | 说明 |
 |---|---|---|---|---|---|
-| driver-mysql | MySQL / OceanBase-MySQL | `offset`：`LIMIT n+1 OFFSET k` 重查；`CALL` 多结果集经 `next()` 从内存给出 | `protocol`：第二条连接核对 `PROCESSLIST.INFO` 后 `KILL QUERY` | `EXPLAIN FORMAT=JSON` / `EXPLAIN ANALYZE` | [实现说明](../../driver-mysql/README.md) |
+| driver-mysql | MySQL | `offset`：`LIMIT n+1 OFFSET k` 重查；`CALL` 多结果集经 `next()` 从内存给出 | `protocol`：第二条连接核对 `PROCESSLIST.INFO` 后 `KILL QUERY` | `EXPLAIN FORMAT=JSON` / `EXPLAIN ANALYZE` | [实现说明](../../driver-mysql/README.md) |
+| driver-oceanbase | OceanBase MySQL | 同 MySQL；OBServer / ODP 共用共享内核 | 同 MySQL；ODP 能力由探针确认 | 同 MySQL；计划实测门禁 | [实现说明](../../driver-oceanbase/README.md) |
 | driver-postgres | PostgreSQL ≥ 12 | `cursor`：命名 portal（pg-cursor），不提供 `nextResultSet` | `protocol`：第二条连接 md5 比对后 `pg_cancel_backend` | `EXPLAIN (FORMAT JSON)` / `EXPLAIN (ANALYZE, FORMAT JSON)` | [实现说明](../../driver-postgres/README.md) |
-| driver-oracle | Oracle ≥ 12c / OceanBase-Oracle | `cursor`：`resultSet` 游标 | `protocol`：忙连接自身 `break()` | `EXPLAIN PLAN` + `DBMS_XPLAN` / `FETCH FIRST 1000` 包装真跑 | [实现说明](../../driver-oracle/README.md) |
+| driver-oracle | Oracle ≥ 12c | `cursor`：`resultSet` 游标 | `protocol`：忙连接自身 `break()` | `EXPLAIN PLAN` + `DBMS_XPLAN` / `FETCH FIRST 1000` 包装真跑 | [实现说明](../../driver-oracle/README.md) |
 | driver-sqlite | SQLite | `cursor`：runner 子进程里暂停的迭代器 | `destroy-session`：杀 runner 子进程 | 不提供 | [实现说明](../../driver-sqlite/README.md) |
 
 每包还有两张合约样本表 `test/drivers/<name>-samples.ts`（错误样本 → 期望 kind；词法样本 → 切分结果），新驱动照抄结构（§10）。
@@ -542,7 +543,7 @@ buildBatch?(requests: readonly EditBuildRequest[]): Promise<EditPlan>   // 多�
 
 sidecar（`runtime` 子路径的 `sidecar.ts`）：驱动与「拥有数据库库的辅助进程」（SQLite 的 `node:sqlite` runner、JDBC 桥 JVM）之间的唯一通道。JSON lines：请求一行 `{ id, ...payload }`，回复一行 `{ id, ok: true, ...body }` 或 `{ id, ok: false, error }`。`SidecarClient({ spawn, maxFrameBytes?, idleMs?, label?, shutdownRequest? })`：`start()` 拨号失败 → `disconnect`；`request(payload, { timeoutMs?, signal? })` 超时 → `timeout`（进程留着，驱动决定杀不杀）、信号 → `cancelled`；帧超过 `maxFrameBytes`（默认 64 MiB）或非 JSON → `protocol` 并断开；进程意外退出 → 所有挂起请求 `disconnect`；`kill(error)` 立即杀、`close(graceMs)` 先发 `shutdownRequest` 再杀。TypeScript 写的 sidecar 用 `serveSidecar(input, output, handle, { onShutdown })`。线上只有 JSON：int64 以十进制文本、bytes 以 base64。
 
-DriverPack 只能 import：`node:*`、包内相对路径、`@dsh-data-center/driver-sdk` 的 `wire` `cells` `runtime` `contract` `sql` 五个子路径（架构检查 R3 的正则精确到这五个）。**不能** import 核心（`dsh-data-center`）、其它驱动、任何 `@deepseek-ai/dsh-*` Host / Client 实现——`package.json` 的 dependencies 同样检查。反过来，核心代码里也不得出现产品名 / 数据库库名（R1）：产品词汇只在 DriverPack 里。
+DriverPack 只能 import：`node:*`、包内相对路径、`@dsh-data-center/driver-sdk` 的 `wire` `cells` `runtime` `contract` `sql` 五个子路径，以及工作区共享的 `@dsh-data-center/database-kit`（`mysql` / `mysql-knowledge` / `oracle` / `oceanbase`；构建时打入 bundle）；`driver-jdbc` 额外允许 `@dsh-data-center/driver-postgres/knowledge`（架构检查 R3 精确放行这些子路径）。**不能** import 核心（`dsh-data-center`）、其它驱动、任何 `@deepseek-ai/dsh-*` Host / Client 实现——`package.json` 的 dependencies 同样检查。反过来，核心代码里也不得出现产品名 / 数据库库名（R1）：产品词汇只在 DriverPack 里。
 
 ## 10. 测试
 
@@ -660,7 +661,7 @@ dsh plugin --profile desktop add /absolute/path/to/stage/dsh-data-center-driver-
 6. **LOB 截断切了多字节字符**：`maxCellBytes` 按 UTF-8 字节计，截断点落在字符中间会产生非法 UTF-8；按字符边界回退，整格不超限就不截。Oracle 的 CLOB 按 UCS-2 码元、SQLite runner 在协议层按字节停。
 7. **`literal()` 对不可渲染值抛错**：契约是 `string | undefined`；抛 `TypeError` 到了 Host 会变成内部错误。用 `literalOrUndefined(cell, renderer, column)` 收口：`opaque`、截断值（含嵌套 array 内）、非有限 number、renderer 抛错都返回 `undefined`；MySQL 没有的 NaN 不拼非法字面量。
 8. **产品名出现在核心代码里（R1）**：`mysql` `pg` `sqlite` `oracledb` `oceanbase` `sql server` 这些词在 `packages/data-center/src/host | shared | client` 里出现即架构检查失败（唯一例外：Client 的 `editor-dialects.ts` 按 id 注册 CodeMirror 方言）。产品词汇只能在自己的 DriverPack 里。
-9. **驱动 import 了核心或 Host 包（R3）**：只允许 `node:*`、包内相对路径（不含 `../../`）和 SDK 的 `wire / cells / runtime / contract / sql` 五个子路径；import `dsh-data-center`、另一个 `driver-*`、`@deepseek-ai/dsh-{storage,tools,typert,client,credentials,storage-domain}` 都直接失败，`package.json` 的 dependencies 同样检查。
+9. **驱动 import 了核心或 Host 包（R3）**：只允许 `node:*`、包内相对路径（不含 `../../`）、SDK 的 `wire / cells / runtime / contract / sql` 五个子路径与共享的 `@dsh-data-center/database-kit` 子路径（`driver-jdbc` 另允许 `driver-postgres/knowledge`）；import `dsh-data-center`、另一个 `driver-*`、`@deepseek-ai/dsh-{storage,tools,typert,client,credentials,storage-domain}` 都直接失败，`package.json` 的 dependencies 同样检查。
 10. **`load()` 里建连接 / 模块顶层 import 数据库库**：包一被 dsh 加载就会执行，拖慢启动还可能报错。永远动态 import。
 11. **借用别人的 `editorLanguageId`**（如给 SQL Server 填 `mysql`）：高亮、补全、关键字全是错的。
 12. **把可能写的语句归 `read`**：`PRAGMA`、`SELECT … INTO`、`COPY`、带副作用函数的 `SELECT`、`FOR UPDATE` 会被 AI 的 `db_read` 和「执行计划」当只读放行。归 `maintain` / `read-lock` / `unknown`，或给 `lockingReadPatterns` / `writingReadPatterns`。

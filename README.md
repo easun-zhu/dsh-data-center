@@ -4,7 +4,7 @@
 
 **多数据库工作台 + 带审批门的 AI DBA 工具，嵌在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) Web UI 里。**
 
-![version](https://img.shields.io/badge/version-0.3.0-4D6BFE)
+![version](https://img.shields.io/badge/version-0.4.0-4D6BFE)
 ![dsh](https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D%200.4.0--rc.1-4D6BFE)
 ![drivers](https://img.shields.io/badge/products-MySQL%20%C2%B7%20OceanBase%20%C2%B7%20PostgreSQL%20%C2%B7%20SQLite%20%C2%B7%20Oracle-8A5BE8)
 ![ai](https://img.shields.io/badge/AI%20tools-4%20%C2%B7%20approval%20gate-green)
@@ -16,7 +16,7 @@
 
 一个 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（dsh）插件，在 Web UI 侧栏加一个 **数据库** 面板：
 
-- **🗄️ 多数据库连接** — 连接表单完全由已安装驱动的 manifest 渲染，核心不认识任何数据库产品。MySQL / OceanBase-MySQL、PostgreSQL、SQLite、Oracle / OceanBase-Oracle 各自是独立 DriverPack，按需安装；凭据进 DSH credentials，不落连接记录。
+- **🗄️ 多数据库连接** — 连接表单完全由已安装驱动的 manifest 渲染，核心不认识任何数据库产品。MySQL、OceanBase、PostgreSQL、SQLite、Oracle、JDBC 各自是独立 DriverPack，按需安装；凭据进 DSH credentials，不落连接记录。OceanBase 的 OBServer / ODP 路由由独立驱动和 JDBC 共用。
 - **📝 SQL 工作台** — CodeMirror 6 编辑器（高亮 / 补全 / 当前语句高亮）、流式结果网格（首批 200 行、「下一页」续取）、Host 持有的事务、实际执行计划、7 种格式的后台导出任务、带乐观并发的表数据编辑、本机历史。
 - **🤖 AI DBA 工具** — `database-dba` 预设挂载 `db_inspect / db_read / db_explain / db_execute` 四个工具。模型只能用用户 `@` 绑定到当前会话的连接；写语句逐条过策略开关，再经 DSH 标准审批卡；审批时冻结清单，SQL / 目标 / 策略有任何漂移都拒绝执行。
 - **🌐 中英双语** — 界面默认跟随 DSH 语言，也可在工作台页头「常规」设置里切换 中文 / English。
@@ -85,7 +85,7 @@ dsh plugin --profile desktop add @dsh-data-center/driver-jdbc   # 需要 JDBC �
 # …其余驱动按需
 ```
 
-刚发布的版本可能被 pnpm 的 `minimumReleaseAge` 冷却期拦住，钉版本安装即可（如 `dsh-data-center-all@0.3.0`）。
+刚发布的版本可能被 pnpm 的 `minimumReleaseAge` 冷却期拦住，钉版本安装即可（如 `dsh-data-center-all@0.4.0`）。
 
 首次从 npm 安装全家桶（或单独装 Oracle 驱动）时，pnpm 会拦下 `oracledb` 的构建脚本并以 `ERR_PNPM_IGNORED_BUILDS` 退出：在 Plugins 页 / Discover 安装时点「允许这些脚本并重试」；用命令行时给该 profile 的 `pnpm-workspace.yaml` 加 `allowBuilds: { oracledb: true }`，再 `dsh plugin … remove` 后重新 `add`（直接重跑 `add` 只会得到 “Already up to date”，bundle 不会被选中）。这个脚本只准备可选的 Thick 模式原生库，工作台用的是 Thin 模式；不装 Oracle 驱动或从源码 / stage 目录安装不会触发它。
 
@@ -104,10 +104,11 @@ npm install
 npm run stage
 # 产出可安装目录：
 #   stage/dsh-data-center                     核心包（Host + Client + DBA 预设工具）
-#   stage/dsh-data-center-driver-mysql        MySQL / OceanBase-MySQL
+#   stage/dsh-data-center-driver-mysql        MySQL
+#   stage/dsh-data-center-driver-oceanbase    OceanBase MySQL 模式（OBServer / ODP）
 #   stage/dsh-data-center-driver-postgres     PostgreSQL
 #   stage/dsh-data-center-driver-sqlite       SQLite
-#   stage/dsh-data-center-driver-oracle       Oracle Thin / OceanBase-Oracle
+#   stage/dsh-data-center-driver-oracle       Oracle Thin
 #   stage/dsh-data-center-driver-jdbc         JDBC 桥（本地 jar 在 Java sidecar 里运行）
 #   stage/dsh-data-center-all                 全家桶：一条命令装齐核心 + 全部驱动
 ```
@@ -133,12 +134,12 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 
 - **核心不打包任何数据库库**，每个 DriverPack 只打包自己的（`mysql2` / `pg` + `pg-cursor` / `oracledb`；SQLite 用 Node 内置 `node:sqlite`；JDBC 桥是零依赖 Java，随 `driver-jdbc` 提交 `bridge/dc-jdbc-bridge.jar`）。只装你用的驱动即可，或直接装全家桶；一个驱动都不装核心也能启动，连接列表照常可读，界面提示「需安装驱动」。
 - 本地路径安装是链接（junction）：之后再跑 `npm run stage` 产物原地更新——**Host 侧改动要重启 dsh**，纯 Client 改动刷新页面即可。
-- 核心包的 `cordis.patch.yml` 只往 profile 加一行 `dsh-data-center`；全家桶 `dsh-data-center-all` 加六行（核心 + 五个驱动），每行都从全家桶自己的依赖里解析。`database-dba` 预设不写成静态行——DSH 从安装目录解析预设子插件，profile 里的包够不着，而且预设列表要跟着「AI 策略」设置弹框的开关走——由 Host 读策略后向 `agentPresets` 注册（`host/preset/registrar.ts`），`db_*` 工具在该预设的 agent 创建时挂载（`host/agent-tools-mount.ts`）。
+- 核心包的 `cordis.patch.yml` 只往 profile 加一行 `dsh-data-center`；全家桶 `dsh-data-center-all` 加七行（核心 + 六个驱动），每行都从全家桶自己的依赖里解析。`database-dba` 预设不写成静态行——DSH 从安装目录解析预设子插件，profile 里的包够不着，而且预设列表要跟着「AI 策略」设置弹框的开关走——由 Host 读策略后向 `agentPresets` 注册（`host/preset/registrar.ts`），`db_*` 工具在该预设的 agent 创建时挂载（`host/agent-tools-mount.ts`）。
 
 ## 🚀 快速上手
 
 1. **新建连接** — 侧栏「新建」：产品下拉列出已安装驱动，表单字段（主机 / 端口 / 用户 / 库 / TLS…）由该驱动的 manifest 渲染，默认值不写死在界面里。可填「环境」标签（prod / uat / dev，会出现在审批卡第一行）和颜色，可勾「只读」。密码进 DSH credentials。「测试连接」只探测，不保存。
-2. **打开 SQL 标签** — 选中连接后新建 SQL 标签。标签持有**显式目标**（连接 + 库 + 连接版本），之后切连接选择器不影响它；连接被改名 / 改凭据 / 卸载驱动后，标签保留文本并提示「目标已变更」，由你显式重绑。MySQL 连接的 `database` 可留空，此时在工具栏的库下拉选一个库才能执行。
+2. **打开 SQL 标签** — 选中连接后新建 SQL 标签。标签持有**显式目标**（连接 + 库 + 连接版本）：点击左侧连接或切换工具栏连接选择器时，如果该连接已有 SQL 标签，会自动切到它最近使用的那个；没有则保持当前编辑页不变，也不会改写现有标签的目标。连接被改名 / 改凭据 / 卸载驱动后，标签保留文本并提示「目标已变更」，由你显式重绑。MySQL 连接的 `database` 可留空，此时在工具栏的库下拉选一个库才能执行。
 3. **执行与查看** — `Ctrl/Cmd+Enter`（或 `Alt+Enter`）执行选中 / 光标所在语句，「执行全部」按分号逐条跑。结果首批 200 行，底部「下一页」续取（或「查看全部」取到预算上限）；一条语句多个结果集时各有标签，DML / DDL 显示命令标签卡片，`CALL` 的 OUT 参数在摘要里；服务器消息（PG NOTICE、MySQL warning、PL/SQL 编译警告）和报错一样显示在结果标签原地。网格右键有排序 / 过滤 / 列显隐 / 固定列，双击单元格打开值查看器，双击列头自适应宽度。
 4. **导出** — 结果区「导出」下拉选格式，创建 Host 后台任务流式重跑 SQL，整表落成文件，可离开页面，在「任务」标签下载。
 5. **问 AI** — 右侧 AI 面板是绑定到当前连接的完整 dsh 对话（`database-dba` 预设）。让它「看看 orders 表为什么慢」，它会 `db_inspect` → `db_explain` → 给建议；要改数据时会先弹审批卡。
@@ -148,7 +149,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 | 区域 | 内容 |
 |---|---|
 | **连接侧栏**（左） | 「搜索连接与对象」框（输入 ≥ 2 个字符搜当前连接的对象，命中直达）；连接列表（键盘 ↑↓ / Home / End / 菜单键，右键：连接 / 断开 / 刷新 / 打开对象浏览 / 新建 SQL 标签 / 编辑 / 删除）、「导出 / 导入」连接文件；下方 **SQL 脚本树**：选一个文件夹，里面的 `.sql` 按树展示，点开即进 SQL 标签，`Ctrl+S` 或标签栏按钮保存 |
-| **工具栏**（两行 + 事务条） | 第一行：连接选择器（决定**新建**标签继承谁）· 库下拉 · ▶ 执行当前 · ▶ 执行全部 · ■ 停止 · 「遇错继续」· 运行状态；第二行：执行计划 · 格式化 · ⤴ 发给 AI · 自动提交 / 手动提交 · 提交 · 回滚 · 事务状态；手动提交时下方多一条**事务条**（隔离级别 / 只读 / 保存点 / 中止标记） |
+| **工具栏**（两行 + 事务条） | 第一行：连接选择器（切换当前工作连接；有对应 SQL 标签时自动恢复，新建标签继承它）· 库下拉 · ▶ 执行当前 · ▶ 执行全部 · ■ 停止 · 「遇错继续」· 运行状态；第二行：执行计划 · 格式化 · ⤴ 发给 AI · 自动提交 / 手动提交 · 提交 · 回滚 · 事务状态；手动提交时下方多一条**事务条**（隔离级别 / 只读 / 保存点 / 中止标记） |
 | **编辑区**（中） | SQL 标签与对象浏览标签共用一条标签栏；标签栏右侧有「历史」「任务」按钮。CodeMirror 6：语法高亮、关键字 / 表名补全、当前语句高亮、括号匹配、搜索 |
 | **结果区**（下） | 标签条：结果 1 / 结果 2 …（多结果集按语句编号）· 命令标签卡（DML / DDL）· 执行计划 · 消息 · 历史 · 任务，每个都带 × 可关；历史 / 任务关掉后由标签栏右侧同名按钮重新列出并选中 |
 | **状态栏** | 当前连接与地址 · 事务状态 / 错误 · 运行状态 · 耗时 · 已取回行数 · 截断提示 |
@@ -206,7 +207,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 
 ## 🌲 执行计划
 
-工具栏只有一个「执行计划」按钮，始终请求**实际执行计划**（真正执行语句），因此只接受判定为只读的 SQL：MySQL / OceanBase-MySQL 用 `EXPLAIN ANALYZE`（树形文本解析成树），PostgreSQL 用 `EXPLAIN (ANALYZE, FORMAT JSON)`；Oracle / OceanBase-Oracle 没有对应语句，驱动把语句包成 `FETCH FIRST 1000 ROWS ONLY` 真跑一遍，再用 `GATHER_PLAN_STATISTICS` + `DBMS_XPLAN.DISPLAY_CURSOR` 读回运行时统计（需要 `V$` 目录权限，没有则按钮禁用并说明）。SQLite 不提供执行计划。结果区「执行计划」标签显示归一化的 **计划树**（估计行 / 实际行 / 实际耗时 / 成本）和原始文本，可「发给 AI」。
+工具栏只有一个「执行计划」按钮，始终请求**实际执行计划**（真正执行语句），因此只接受判定为只读的 SQL：MySQL / OceanBase-MySQL 用 `EXPLAIN ANALYZE` 或实际探针支持的版本，PostgreSQL 用 `EXPLAIN (ANALYZE, FORMAT JSON)`；Oracle 与本仓库内的 OceanBase Oracle JDBC 兼容层把语句包成 `FETCH FIRST 1000 ROWS ONLY` 真跑一遍，再用 `GATHER_PLAN_STATISTICS` + `DBMS_XPLAN.DISPLAY_CURSOR` 读回运行时统计（需要 `V$` 目录权限，没有则按钮禁用并说明）。SQLite 不提供执行计划。结果区「执行计划」标签显示归一化的 **计划树**（估计行 / 实际行 / 实际耗时 / 成本）和原始文本，可「发给 AI」。
 
 界面不提供估计计划；**AI 工具 `db_explain` 默认拿估计计划**（不执行语句，不需要审批），`analyze: true` 才走实际计划并过审批。
 
@@ -306,7 +307,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 
 ✅ 可用 · 🔍 可用但按版本 / 权限 / 只读模式探测门禁 · ❌ 不支持。完整说明见 [支持矩阵 §1](./docs/drivers/support-matrix.md)。
 
-| 能力 | MySQL / OB-MySQL | PostgreSQL ≥ 12 | SQLite | Oracle ≥ 12c / OB-Oracle |
+| 能力 | MySQL / OceanBase-MySQL | PostgreSQL ≥ 12 | SQLite | Oracle ≥ 12c |
 |---|---|---|---|---|
 | 查询 · 取消 · 事务 | ✅ | ✅ | ✅（杀 runner 子进程） | ✅ |
 | 结果续取 | ✅ offset | ✅ 游标（命名 portal） | ✅ 游标 | ✅ 游标 |
@@ -320,7 +321,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 | 手动事务 limits | 4 档隔离 / 保存点 / 只读 | 3 档隔离 / 保存点 / 只读 | `serializable`，无保存点 | 2 档隔离 / 保存点 / 只读 / ROWID 编辑 |
 | 会话取消 / 断开 | 两者 | 两者 | — | 仅断开（需 `ALTER SYSTEM` 权限） |
 
-连接字段：MySQL `host · port(3306) · user · database(可空) · tls`（默认 `verify-full`，5 档含 `verify-ca`）；PostgreSQL `host · port(5432) · user · database(可空，默认按用户名) · ssl`（默认 `verify-full`，`disabled / prefer / require / verify-full`）；SQLite `path`（`:memory:` 或文件）· `busyTimeoutMs`；Oracle `host · port(1521) · user · service(必填) · tls`（默认 `require`；OB-Oracle 的 user 可填 `user@tenant#cluster`）。TLS 语义统一 libpq：`require` 只加密不校验证书，`verify-full` 校验证书链与主机名（`sslCa` 留空用系统信任库）；`disabled` 明文发送凭据，仅限明确可信的本机测试。
+连接字段：MySQL `host · port(3306) · user · database(可空) · tls`；OceanBase `host · port(可空) · access · user · tenant / cluster / service · database(可空) · tls`，接入方式决定 `user@tenant`、`user@tenant#cluster` 或 `user@SERVICE:name`，端口按直连 2881 / ODP 2883 推导；PostgreSQL `host · port(5432) · user · database(可空，默认按用户名) · ssl`；SQLite `path`（`:memory:` 或文件）· `busyTimeoutMs`；Oracle `host · port(1521) · user · service(必填) · tls`。所有支持 TLS/SSL 的内置产品，新建连接默认 `disabled`（不协商 TLS，凭据明文传输）；生产或不可信网络请显式选择 `verify-full` / `require` 等模式。OceanBase Oracle 模式由 JDBC / Connector/J 连接，不在原生 Oracle 包中伪装为 Oracle Net。
 
 ### 通过 JDBC 接入（`driver-jdbc` bundle）
 
@@ -332,7 +333,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 | 服务器会话列表 / 结束 | — | ✅ 复用原生包 |
 | 表数据编辑 | ✅ 主键 / 唯一键 | ✅ + 批量 INSERT |
 
-MySQL、PostgreSQL 与 Oracle 的 JDBC 连接都与各自的原生包对齐（词法 profile、方言、目录 / 计划 / 会话 facet、错误表都来自原生包的 `./knowledge` 入口）。JDBC 驱动的 jar 是任意代码：识别只读、测试加载在信任之后、运行的是数据目录里的快照。取消走 `Statement.cancel()`：PostgreSQL 与 Oracle 上会话可继续使用；Connector/J 开启服务器端游标（预设默认 `useCursorFetch=true`）时驱动会关闭连接，本次会话如实报 `disconnect`，重连即可；Oracle 的 OUT 标量返回文本。
+MySQL、PostgreSQL、Oracle 与 OceanBase（MySQL / Oracle 两种模式）的 JDBC 连接都与各自的原生产品知识对齐（共享 `database-kit` 的兼容内核与 PostgreSQL 的 `./knowledge` 入口：词法 profile、方言、目录 / 计划 / 会话 facet、错误表）。JDBC 驱动的 jar 是任意代码：识别只读、测试加载在信任之后、运行的是数据目录里的快照。取消走 `Statement.cancel()`：PostgreSQL 与 Oracle 上会话可继续使用；Connector/J 开启服务器端游标（预设默认 `useCursorFetch=true`）时驱动会关闭连接，本次会话如实报 `disconnect`，重连即可；Oracle 的 OUT 标量返回文本。
 
 ## 🧱 架构概览
 
@@ -347,7 +348,7 @@ SessionRuntime / GenerationReaper ─ LeaseTable（唯一租约账本）/ Runtim
    │
 DriverCatalog ── DriverContribution.manifest + 懒加载 ProductRuntime
    │  Driver SDK apiVersion 3
-driver-{mysql,postgres,sqlite,oracle,jdbc}（独立 bundle）
+driver-{mysql,oceanbase,postgres,sqlite,oracle,jdbc}（独立 bundle）
    │  driver-jdbc：JdbcProvider ──(dataCenterJdbc slot)──▶ Host JdbcRegistry（配置 / ticket / 快照 / 注册）
    ▼  JvmManager：每个驱动组一个 java 进程 ─ JSON lines ─▶ dc-jdbc-bridge.jar ─▶ JDBC 驱动 jar
 ```
@@ -386,18 +387,18 @@ driver-{mysql,postgres,sqlite,oracle,jdbc}（独立 bundle）
 
 环境：Node ≥ 24、DSH ≥ 0.4.0-rc.1、npm workspaces。
 
-**想接入一个新数据库？** 看 [DriverPack 接入指南](./packages/driver-sdk/docs/DRIVER-PACK-GUIDE.md)（随 `@dsh-data-center/driver-sdk` 发布）：包骨架、manifest 每个字段、13 个能力 id、会话 / facet 契约、错误表、合约测试与构建安装步骤；配套一个受 typecheck 约束的最小示例 [`examples/minimal-driver.ts`](./packages/driver-sdk/examples/minimal-driver.ts)。四个首批驱动各有一份实现说明（下表「项目结构」里每个驱动包的 README），按能力对照着写。
+**想接入一个新数据库？** 看 [DriverPack 接入指南](./packages/driver-sdk/docs/DRIVER-PACK-GUIDE.md)（随 `@dsh-data-center/driver-sdk` 发布）：包骨架、manifest 每个字段、13 个能力 id、会话 / facet 契约、错误表、合约测试与构建安装步骤；配套一个受 typecheck 约束的最小示例 [`examples/minimal-driver.ts`](./packages/driver-sdk/examples/minimal-driver.ts)。六个第一方驱动各有一份实现说明（下表「项目结构」里每个驱动包的 README），按能力对照着写。
 
 ```sh
 npm install
 npm run generate      # 从 packages/data-center/src/shared/api.ts 生成 Host/Client RPC 绑定
-npm run build         # SDK → 五个驱动 → 核心 Host/Client/tools（报告写入 build-report.json）
+npm run build         # SDK → 六个驱动 → 核心 Host/Client/tools（报告写入 build-report.json）
 npm run typecheck     # 全工作区 strict TypeScript
 npm test              # SDK / Host / Client 单元、合约与状态机测试；未设数据库环境变量时真库用例显式 skip
 npm run check         # 架构规则 R1–R20 + manifest / loader 契约 / 体积预算 + JDBC 桥 jar 与源码一致
 npm run build:bridge  # 重新编译 JDBC 桥（需要 JDK：javac --release 11 → bridge/dc-jdbc-bridge.jar，改了 Bridge.java 后运行并提交）
 npm run check:preset-drift  # Standard 预设模板是否与安装目录一致、每行恰好归一个能力开关（找不到 DSH 安装时跳过）
-npm run stage         # 可安装 folder：stage/dsh-data-center 及五个驱动
+npm run stage         # 可安装 folder：stage/dsh-data-center 及六个驱动（连同全家桶共八个目录）
 npm run verify        # build + typecheck + test + check
 npm run verify:release # 要求 MySQL/PG14/PG17/Oracle URL；全套验证 + 浏览器 E2E（缺必需环境直接失败）
 npm run test:e2e:browser   # 真实无头 Chromium/Edge E2E（不计入默认 npm test）
@@ -413,14 +414,14 @@ Client 按入口拆包并各有硬预算：`lib/client.js`（ModuleLoader 外壳
 - RPC 方法、参数 / 返回 schema、Client descriptor 全部由 `shared/api.ts` 生成，生成物过期即构建失败。
 - cordis Service 子类（Remote 控制器）不得声明 `#` 私有成员（Proxy `this` 会触发 V8 品牌检查），用 TypeScript `private`。
 - 含顶层可变状态的模块只能属于一个 Client chunk（shell 与懒加载 chunk 各自打包，模块级状态互不相通），R6b 以 import 闭包检查。
-- 唯一的驱动包间例外：`driver-jdbc` 可以 import `driver-{postgres,oracle,mysql}/knowledge`（产品知识入口：facet 工厂、方言、词法、错误表，不含数据库库），经 tsconfig `paths` 从源码打包，不产生构建顺序或运行时依赖。
+- 共享兼容内核：驱动包可以依赖工作区内的 `@dsh-data-center/database-kit`（`mysql` / `mysql-knowledge` / `oracle` / `oceanbase`，构建时打进各自的 bundle，不从 npm 安装）；唯一的跨驱动包例外是 `driver-jdbc` 可以 import `@dsh-data-center/driver-postgres/knowledge`（产品知识入口：facet 工厂、方言、词法、错误表，不含数据库库），经 tsconfig `paths` 从源码打包，不产生构建顺序或运行时依赖。
 
 ### 测试
 
 - `test/runtime-*.test.ts`：假驱动 / 内存存储验证提前退流、取消宽限、超时、generation 失效、事务 FIFO、结果续取、表编辑 digest 重放、凭据轮换、导出任务等；`runtime-longrun.test.ts` 是并发 / 配额 / 内存长跑回归。
 - `test/query-rules.test.ts` 钉住共用切分器与分类规则；`test/edit.test.ts` 覆盖乐观并发；`test/agent-tools.test.ts` 覆盖审批门端到端；`test/remote-receiver.test.ts` 守护 cordis Proxy `this`。
 - 每个 DriverPack 接入 SDK 的 `runContractSuite`（声明的每个能力必须有对应 facet，返回值逐项 zod 校验）；SQLite 测试直接用真实 `node:sqlite` 子进程。
-- **真库矩阵**由环境变量门控：`DC_MYSQL_URL` · `DC_PG14_URL` · `DC_PG17_URL` · `DC_ORACLE_URL` · `DC_OB_URL` · `DC_OB_ORACLE_URL`；未设置的用例显式 skip（原因写明变量名），默认 `npm test` 不依赖任何真实库。
+- **真库矩阵**由环境变量门控：`DC_MYSQL_URL` · `DC_PG14_URL` · `DC_PG17_URL` · `DC_ORACLE_URL` · `DC_OB_URL` · `DC_OB_ODP_URL`；未设置的用例显式 skip（原因写明变量名），默认 `npm test` 不依赖任何真实库。
 - **浏览器 E2E**（`test/e2e/browser-e2e.ts`）：不引入 Playwright / Puppeteer，用 Node 内置 WebSocket 直连本机无头 Chrome / Edge（`DC_E2E_BROWSER` 可覆盖），按 dsh 真实路由形态服务 chunk，验证按需加载、真实 Workbench + CodeMirror 渲染、控制面失效刷新与事件 resync。
 - **JDBC**：`test/jdbc-*.test.ts` 覆盖 Host 注册表（ticket / 快照 / 重放 / 卸载关闭 JVM）、jar 识别与 Java 探测、JvmManager 与会话（一个 Node 写的假桥接进程，`test/helpers/fake-bridge.ts`）、MySQL 知识入口的复用；`test/jdbc-bridge.test.ts` 用提交的桥接 jar 在本机 JDK 上跑 H2 内存库走通真实链路（首次从 Maven Central 下载 H2 到 `node_modules/.cache`；无 JDK / 无网时跳过）。`test/integration/jdbc-matrix.integration.test.ts` 用真 MySQL / PostgreSQL 17 / Oracle 与厂商 JAR 走通 execute、CALL 多结果与 OUT、游标、事务、目录、计划、取消与会话管理：设置对应的数据库 URL 与 `DC_JDBC_MYSQL_JAR` / `DC_JDBC_PG_JAR` / `DC_JDBC_ORACLE_JAR`（JAR 未提交；缺省查 `node_modules/.cache/dsh-dc/` 下的同名缓存），否则显式 skip。
 
@@ -433,10 +434,12 @@ Client 按入口拆包并各有硬预算：`lib/client.js`（ModuleLoader 外壳
 | 路径 | 作用 |
 |---|---|
 | `packages/driver-sdk/` | 公开边界：`./wire`（JSON-safe DTO / schema）、`./cells`（唯一 `CellValue` 操作层）、`./runtime`（Host / 驱动接口、manifest 校验、所有驱动共用的纯工具：错误分类、abort 竞速、有界关闭、标识符引用、事务效果、计划归一化、能力 / 行身份派生、编辑 DML 构造）、`./contract`（`runContractSuite`）、`./sql`（Host 与 Client 共用的唯一语句切分器）· `docs/DRIVER-PACK-GUIDE.md`（接入指南）· `examples/minimal-driver.ts`（最小示例） |
-| `packages/driver-mysql/` | MySQL / OceanBase-MySQL DriverPack（`mysql2`）· [实现说明](./packages/driver-mysql/README.md) |
+| `packages/database-kit/` | 传输无关的 MySQL / Oracle 兼容内核与 OceanBase 接入路由规则；由原生驱动和 JDBC 共同打包 |
+| `packages/driver-mysql/` | MySQL DriverPack（`mysql2`）· [实现说明](./packages/driver-mysql/README.md) |
+| `packages/driver-oceanbase/` | OceanBase DriverPack（OBServer / ODP，原生 MySQL 模式）· [实现说明](./packages/driver-oceanbase/README.md) |
 | `packages/driver-postgres/` | PostgreSQL DriverPack（`pg` + `pg-cursor` 命名 portal）· [实现说明](./packages/driver-postgres/README.md) |
 | `packages/driver-sqlite/` | SQLite DriverPack（`node:sqlite`，可杀死的 runner 子进程）· [实现说明](./packages/driver-sqlite/README.md) |
-| `packages/driver-oracle/` | Oracle Thin / OceanBase-Oracle DriverPack（`oracledb`）· [实现说明](./packages/driver-oracle/README.md) |
+| `packages/driver-oracle/` | Oracle Thin DriverPack（`oracledb`）· [实现说明](./packages/driver-oracle/README.md) |
 | `packages/driver-jdbc/` | JDBC DriverPack：`bridge/`（零依赖 Java 桥 `Bridge.java` + 提交的 `dc-jdbc-bridge.jar`）· `src/jvm.ts`（每驱动组一个 JVM）· `src/session.ts`（DriverSession）· `src/adapters.ts`（复用原生包知识）· `src/presets.ts`（数据库 / 兼容模式）· `src/jar-inspect.ts` · `src/java-detect.ts` · [内部说明](./docs/drivers/jdbc-bridge.md) · [设计记录](./docs/design/2026-12-27-jdbc-driver-integration.md) |
 | `packages/data-center/src/shared/` | `api.ts`（RPC 唯一来源）· `types.ts` · `schemas/` · `features.ts`（13 个能力 id）· `error-codes.ts`（41 个错误码）· `preset-capabilities.ts`（11 组预设能力开关）· `tool-presentation.ts` |
 | `packages/data-center/src/host/` | `kernel.ts` 内核 · `agent-tools.ts` 四个 `db_*` 工具 · `tools.ts` 工具入口 · `agent-tools-mount.ts`（`agent/created` 时按预设挂工具）· `preset/`（`registrar.ts` 按开关注册预设 · `capabilities.ts` 开关→行 · `persona.ts` DBA 人设 · `standard-template.ts` 生成的 Standard 模板）· `config.ts`（`CONFIG_RANGES`）· `jdbc-slot.ts` + `application/jdbc-drivers.ts`（JDBC 配置 / ticket / 快照 / 注册）· `application/`（query / connections / bindings / catalog / edit / explain / transactions / query-rules / capabilities / execution-guard）· `runtime/`（session-runtime · execution-supervisor · lease-table · result-sources · transactions · export-writer · task-center · generation-reaper）· `remote/`（生成控制器 + 审计）· `storage/`（四域 spec / repositories）· `features/` |
@@ -448,7 +451,7 @@ Client 按入口拆包并各有硬预算：`lib/client.js`（ModuleLoader 外壳
 
 ## 📄 许可证
 
-仓库尚未声明许可证（无 `LICENSE` 文件，`package.json` 无 `license` 字段）。对外发布前请补上。
+MIT，见 [LICENSE](./LICENSE)。
 
 ---
 

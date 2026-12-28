@@ -1,6 +1,6 @@
 # dsh-data-center-all
 
-Database workbench for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) in one install: the core bundle plus every first-party driver pack (MySQL / OceanBase, PostgreSQL, SQLite, Oracle, JDBC).
+Database workbench for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) in one install: the core bundle plus every first-party driver pack (MySQL, OceanBase, PostgreSQL, SQLite, Oracle, JDBC).
 
 ```sh
 dsh plugin --profile <profile> add dsh-data-center-all

@@ -59,6 +59,8 @@ for (const { dir, dest } of packages) {
     staged.dependencies = { ...staged.dependencies }
     // SDK code is compiled into each Host bundle; the workspace link is build-time only.
     delete staged.dependencies['@dsh-data-center/driver-sdk']
+    // First-party compatibility kernels are bundled into each DriverPack as well.
+    delete staged.dependencies['@dsh-data-center/database-kit']
   }
   let changed = writeIfChanged(join(dest, 'package.json'), JSON.stringify(staged, null, 2) + '\n') ? 1 : 0
   // The root LICENSE is mirrored into every staged package (npm includes it in the tarball), and a

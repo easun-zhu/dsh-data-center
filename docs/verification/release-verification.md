@@ -13,7 +13,7 @@
 | `DC_PG17_URL` | 是 | PostgreSQL 17 |
 | `DC_ORACLE_URL` | 是 | Oracle |
 | `DC_OB_URL` | 否 | OceanBase MySQL：未设只打印 `check-release-env: optional DC_OB_URL not set (its preview/commercial matrix stays skipped)` |
-| `DC_OB_ORACLE_URL` | 否 | OceanBase Oracle：商业预览版，不要求；未设同上 |
+| `DC_OB_ODP_URL` / `DC_OB_CLUSTER` | 否 | OceanBase MySQL 经 ODP 的真实路由回归；`DC_OB_CLUSTER` 未设时默认 `obcluster` |
 
 必需变量去空白后为空即失败（退出 1），错误信息列出全部缺失项：
 

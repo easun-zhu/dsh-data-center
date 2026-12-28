@@ -8,7 +8,7 @@ import { ZipReader, ZipFormatError } from '../packages/driver-jdbc/src/zip-reade
 import { inspectJars, inspectionVersion, jdbcPackDigest, parseManifest, pickDriverClass, serviceLoaderClasses } from '../packages/driver-jdbc/src/jar-inspect.ts'
 import { commonJavaHomes, detectJava, javaExecutableOf, javaOnPath, parseJavaVendor, parseJavaVersion } from '../packages/driver-jdbc/src/java-detect.ts'
 import { createJdbcProvider } from '../packages/driver-jdbc/src/provider.ts'
-import { JDBC_COMPAT_MODES, JDBC_FAMILIES, jdbcPreset } from '../packages/driver-jdbc/src/presets.ts'
+import { JDBC_COMPAT_MODES, JDBC_FAMILIES, jdbcPreset, streamingFor, withStreamingProperties } from '../packages/driver-jdbc/src/presets.ts'
 import { jdbcPackDigest as coreJdbcPackDigest } from '../packages/data-center/src/host/application/jdbc-drivers.ts'
 import { jdbcSettingsViewSchema } from '../packages/data-center/src/shared/schemas/jdbc.ts'
 import { writeDriverJar, writeZip } from './helpers/zip-writer.ts'
@@ -17,7 +17,7 @@ import { writeDriverJar, writeZip } from './helpers/zip-writer.ts'
  * driver-jdbc（Step 2）：最小 ZIP 读取器读 stored / deflate 条目；JAR 只读识别读出
  * ServiceLoader 驱动类与折行的 manifest（标题 / 版本），每个 jar 算 SHA-256，包摘要与核心算法一致；
  * Java 探测按 手动目录 → JAVA_HOME → PATH → 常见目录 的顺序，`java -version` 解析主版本（≥ 11）与厂商；
- * 预设给出三种内置数据库与四种兼容模式。
+ * 预设给出五种内置数据库家族（MySQL / PostgreSQL / Oracle / OceanBase MySQL / OceanBase Oracle）与四种兼容模式。
  */
 const BANNER_17 = 'openjdk version "17.0.13" 2024-10-15\nOpenJDK Runtime Environment Temurin-17.0.13+11 (build 17.0.13+11)\nOpenJDK 64-Bit Server VM Temurin-17.0.13+11 (build 17.0.13+11, mixed mode)\n'
 
@@ -178,7 +178,7 @@ test('the provider exposes the presets and wires inspection, detection and contr
   const provider = createJdbcProvider({
     java: { platform: 'linux', env: {}, exists: () => false, run: async () => ({ stdout: '', stderr: '' }) },
   })
-  assert.deepEqual(provider.families.map((family) => family.id), ['mysql', 'postgres', 'oracle'], 'family ids match the native product ids')
+  assert.deepEqual(provider.families.map((family) => family.id), ['mysql', 'postgres', 'oracle', 'oceanbase-mysql', 'oceanbase-oracle'], 'family ids match the native product ids')
   assert.ok(provider.families.every((family) => family.builtIn && family.badge !== undefined && family.driverClasses.length > 0))
   assert.deepEqual(provider.compatModes.map((mode) => mode.id), ['generic', 'mysql', 'postgresql', 'oracle'])
   assert.equal(provider.compatModes[0]?.urlTemplate, '')
@@ -193,7 +193,16 @@ test('the provider exposes the presets and wires inspection, detection and contr
   assert.equal(checked.success, true, checked.success ? '' : JSON.stringify(checked.error.issues))
   assert.deepEqual(checked.data?.compatModes, provider.compatModes, 'compatibility modes have no family-only presetId')
   assert.equal(JDBC_FAMILIES[0]?.propertyDefaults.useCursorFetch, 'true')
+  assert.equal(JDBC_FAMILIES.find((family) => family.id === 'mysql')?.propertyDefaults.sslMode, 'DISABLED')
+  assert.equal(JDBC_FAMILIES.find((family) => family.id === 'postgres')?.propertyDefaults.sslmode, 'disable')
+  assert.equal(JDBC_COMPAT_MODES.find((mode) => mode.id === 'mysql')?.propertyDefaults.sslMode, 'DISABLED')
+  assert.equal(JDBC_COMPAT_MODES.find((mode) => mode.id === 'postgresql')?.propertyDefaults.sslmode, 'disable')
   assert.equal(JDBC_COMPAT_MODES[3]?.defaultPort, 1521)
+  assert.equal(JDBC_FAMILIES.find((family) => family.id === 'oceanbase-mysql')?.defaultPort, 2881)
+  assert.equal(JDBC_FAMILIES.find((family) => family.id === 'oceanbase-oracle')?.driverClasses[0], 'com.oceanbase.jdbc.Driver')
+  assert.equal(JDBC_FAMILIES.find((family) => family.id === 'oceanbase-oracle')?.propertyDefaults.useCursorFetch, 'true')
+  assert.equal(JDBC_FAMILIES.find((family) => family.id === 'oceanbase-mysql')?.propertyDefaults.useSSL, 'false')
+  assert.equal(JDBC_FAMILIES.find((family) => family.id === 'oceanbase-oracle')?.propertyDefaults.useSSL, 'false')
   assert.deepEqual(await provider.javaRuntime({ mode: 'auto', maxHeapMb: 512, idleMinutes: 5 }), { source: 'none', ok: false, problem: 'not-found' })
   await assert.rejects(() => provider.inspectJars(['C:\\a.jar'], 'unknown-preset'), /preset/i)
   // The Java-bound halves (test load, JVMs, sessions) are covered with the fake bridge in test/jdbc-jvm.test.ts and test/jdbc-session.test.ts.
@@ -209,4 +218,32 @@ test('the provider exposes the presets and wires inspection, detection and contr
   assert.throws(() => provider.createContribution({ ...base, familyId: 'x', presetId: 'nope' }, { javaSettings: () => ({ mode: 'auto', maxHeapMb: 512, idleMinutes: 5 }) }), /Unknown JDBC preset/)
   await provider.shutdown?.()
   assert.deepEqual(provider.jvms(), [])
+})
+
+test('streaming strategy: generic connections use a known driver cursor and Connector/J gets its cursor properties by default', () => {
+  const generic = jdbcPreset('generic')
+  assert.equal(streamingFor(generic, 'com.mysql.cj.jdbc.Driver'), 'mysql-cursor')
+  assert.equal(streamingFor(generic, 'com.mysql.jdbc.Driver'), 'mysql-cursor')
+  assert.equal(streamingFor(generic, 'com.oceanbase.jdbc.Driver'), 'mysql-cursor')
+  assert.equal(streamingFor(generic, 'org.postgresql.Driver'), 'postgres-tx-cursor')
+  assert.equal(streamingFor(generic, 'dm.jdbc.driver.DmDriver'), 'plain', 'an unknown driver keeps the plain setFetchSize strategy')
+  assert.equal(streamingFor(jdbcPreset('mysql'), 'com.mysql.cj.jdbc.Driver'), 'mysql-cursor')
+  assert.equal(streamingFor(jdbcPreset('postgresql'), 'org.postgresql.Driver'), 'postgres-tx-cursor')
+  assert.equal(streamingFor(jdbcPreset('oracle'), 'oracle.jdbc.OracleDriver'), 'plain')
+  assert.equal(streamingFor(jdbcPreset('oceanbase-mysql'), 'com.oceanbase.jdbc.Driver'), 'mysql-cursor')
+  assert.equal(streamingFor(jdbcPreset('oceanbase-oracle'), 'com.oceanbase.jdbc.Driver'), 'mysql-cursor')
+
+  assert.deepEqual(withStreamingProperties('mysql-cursor', {}), { useCursorFetch: 'true', useServerPrepStmts: 'true' })
+  assert.deepEqual(
+    withStreamingProperties('mysql-cursor', { useCursorFetch: 'false' }),
+    { useCursorFetch: 'false' },
+    'an explicit opt-out is not overwritten with the other cursor switch',
+  )
+  assert.deepEqual(
+    withStreamingProperties('mysql-cursor', {}, 'jdbc:mysql://db/app?useCursorFetch=false'),
+    {},
+    'a URL opt-out is respected as a whole',
+  )
+  assert.deepEqual(withStreamingProperties('postgres-tx-cursor', {}), {}, 'pgjdbc needs no connection-level properties')
+  assert.deepEqual(withStreamingProperties('plain', { a: 'b' }), { a: 'b' })
 })

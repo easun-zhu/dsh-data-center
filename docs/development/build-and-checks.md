@@ -18,9 +18,9 @@
 | [check-architecture.mjs](../../scripts/check-architecture.mjs) | `npm run check`（第一步） | 剥注释后按 R1–R20 扫描源码文本，同时跑 `generate-api --check` 并读已构建的 `lib/index.js` 核对 `DatabaseController` 参数名 | 无 | 任一规则违反；`lib/index.js` 缺失（先 build） |
 | [check-manifest.mjs](../../scripts/check-manifest.mjs) | `npm run check`（第二步） | 核对每个包的 `package.json`：`name` / `version`、`exports` 指向存在的已构建文件（不得指向 `./src/`）、`files` 条目存在、`dsh.bundle.patch` 存在且插入本包名；每个 DriverPack 的 `cordis.patch.yml` 含 `dc-driver-` 行、`lib/driver.js` 与声明的额外入口已构建；全家桶 `packages/bundle-all` 另有自己的契约——patch 插入的行必须恰好是核心行加每个驱动自己 patch 里的行（id 与包名一致），每个被插入的包都在 `dependencies` 里以该包当前版本精确声明，`engines.dsh` 与核心相同，`locale/{zh,en}.json` 含 `meta`、`docs/DETAIL.md` 存在；`locale/{zh,en}.json` 含 `meta`；`packages/data-center/docs/DETAIL.md` 存在；Client shell 与 chunk 的 banner / footer 契约且不引用 Host 专属包；体积预算（见下） | 无 | 任一项不符；超过硬预算 |
 | [check-docs.mjs](../../scripts/check-docs.mjs) | `npm run check:docs` | 文档门，见下文「文档门 check:docs」 | 无 | 版本不一致、过期声明、断链、DETAIL 或支持矩阵缺关键句 |
-| [stage.mjs](../../scripts/stage.mjs) | `npm run stage`（= `build` + `stage`） | 把核心、每个 DriverPack 与全家桶的 `files` 条目镜像到 `stage/`：只写字节有变化的文件（运行中的 DSH 在 Windows 上可能占着未变的 sidecar JAR），删除构建不再产出的顶层条目，但保留每个 `files` 条目的顶层目录（`docs/DETAIL.md` 保住 `docs`），并在末尾断言每个 `files` 条目确实存在于产物里；staged `package.json` 去掉 `@dsh-data-center/driver-sdk` 工作区依赖（SDK 已编进每个 Host bundle）；根目录 `LICENSE` 与包内 `README.md` 一并镜像（npm 会把它们收进 tarball）；全家桶目录下再建 `node_modules/<包名>` junction 指向兄弟 stage 目录（只在 `stage/` 内部指向），重现 pnpm 安装后的依赖形状 | `stage/dsh-data-center`、`stage/dsh-data-center-driver-{jdbc,mysql,oracle,postgres,sqlite}`、`stage/dsh-data-center-all`，各含 `LICENSE` | `files` 条目缺失（先 build）；全家桶的某个依赖没有对应的 staged 包；`node_modules/` 下本该是 junction 的位置是真实目录；staging 后某个 `files` 条目不在产物里 |
+| [stage.mjs](../../scripts/stage.mjs) | `npm run stage`（= `build` + `stage`） | 把核心、每个 DriverPack 与全家桶的 `files` 条目镜像到 `stage/`：只写字节有变化的文件（运行中的 DSH 在 Windows 上可能占着未变的 sidecar JAR），删除构建不再产出的顶层条目，但保留每个 `files` 条目的顶层目录（`docs/DETAIL.md` 保住 `docs`），并在末尾断言每个 `files` 条目确实存在于产物里；staged `package.json` 去掉 `@dsh-data-center/driver-sdk` 与 `@dsh-data-center/database-kit` 工作区依赖（都已编进每个 Host bundle）；根目录 `LICENSE` 与包内 `README.md` 一并镜像（npm 会把它们收进 tarball）；全家桶目录下再建 `node_modules/<包名>` junction 指向兄弟 stage 目录（只在 `stage/` 内部指向），重现 pnpm 安装后的依赖形状 | `stage/dsh-data-center`、`stage/dsh-data-center-driver-{jdbc,mysql,oceanbase,oracle,postgres,sqlite}`、`stage/dsh-data-center-all`，各含 `LICENSE` | `files` 条目缺失（先 build）；全家桶的某个依赖没有对应的 staged 包；`node_modules/` 下本该是 junction 的位置是真实目录；staging 后某个 `files` 条目不在产物里 |
 | [market-index.mjs](../../scripts/market-index.mjs) | `npm run market:index`（`--offline` 不访问 npm） | 从全家桶、核心与每个 DriverPack 的 `package.json` 与 `locale` meta 生成 Discover 页的 format-1 索引 `market/index.json`，图标拷到 `market/icons/`，版本与 `publishTimestamp` 来自 `npm view <name> time`；写完用桌面版自带的 `@deepseek-ai/dsh-plugin-market-index` 校验（普通 Node 读不到 `app.asar` 时用 `DSH_NODE_EXECUTABLE` 重跑自己，找不到安装则 skipped） | `market/index.json`、`market/icons/*.svg` | `npm view` 失败；索引无效（带 JSON 路径） |
-| [publish.mjs](../../scripts/publish.mjs) | `npm run publish`（`--dry-run` 不需要登录） | 先跑 `stage.mjs`，再按「核心 → 每个 DriverPack → 全家桶」的顺序在各自 `stage/` 目录里 `npm publish`（继承终端，浏览器 2FA 可用）；每个包先 `npm view <name>@<version>`，已发布则跳过，失败即停 | npm 上的七个包 | staging 失败；某个 `npm publish` 非零退出（重跑同一命令从断点继续） |
+| [publish.mjs](../../scripts/publish.mjs) | `npm run publish`（`--dry-run` 不需要登录） | 先跑 `stage.mjs`，再按「核心 → 每个 DriverPack → 全家桶」的顺序在各自 `stage/` 目录里 `npm publish`（继承终端，浏览器 2FA 可用）；每个包先 `npm view <name>@<version>`，已发布则跳过，失败即停 | npm 上的八个包 | staging 失败；某个 `npm publish` 非零退出（重跑同一命令从断点继续） |
 | [packages.mjs](../../scripts/packages.mjs) | — | `discoverDriverDirs()`：`packages/` 下以 `driver-` 开头、排除 `driver-sdk` 的目录名排序；`discoverDrivers()`：去掉前缀 | — | — |
 
 ## 构建顺序与产物
@@ -41,23 +41,24 @@
 | 产物 | 硬预算 | 警告线 | 当前字节 |
 |---|---:|---:|---:|
 | `lib/client.js`（ModuleLoader 外壳 + 槽位入口） | 136 KiB | 124 KiB | 74,407 |
-| `lib/client.workbench.js` | 384 KiB | 360 KiB | 353,062 |
+| `lib/client.workbench.js` | 384 KiB | 360 KiB | 354,338 |
 | `lib/client.settings.js`（五个设置弹框 + JDBC 配置） | 112 KiB | 100 KiB | 93,710 |
 | `lib/client.editor.js`（CodeMirror） | 512 KiB | 480 KiB | 473,299 |
-| `lib/client.i18n-en.js` | 128 KiB | 120 KiB | 114,341 |
-| `lib/index.js`（核心 Host） | 3,200 KiB | 3,000 KiB | 672,454 |
+| `lib/client.i18n-en.js` | 128 KiB | 120 KiB | 114,231 |
+| `lib/index.js`（核心 Host） | 3,200 KiB | 3,000 KiB | 675,771 |
 | `lib/tools.js`（`db_*` 工具入口） | 160 KiB | 128 KiB | 92,638 |
 
 每个 DriverPack 在自己的 `package.json#dshDataCenter.budgetBytes` 声明预算（字节，`warn ≤ hard` 的整数），`check-manifest.mjs` 汇总后一并检查：
 
 | DriverPack 产物 | 硬预算 | 警告线 | 当前字节 |
 |---|---:|---:|---:|
-| `driver-mysql/lib/driver.js` | 4,194,304 | 3,584,000 | 1,748,761 |
-| `driver-postgres/lib/driver.js` | 2,097,152 | 1,638,400 | 428,055 |
+| `driver-mysql/lib/driver.js` | 4,194,304 | 3,584,000 | 1,749,346 |
+| `driver-oceanbase/lib/driver.js` | 4,194,304 | 3,584,000 | 1,758,735 |
+| `driver-postgres/lib/driver.js` | 2,097,152 | 1,638,400 | 428,207 |
 | `driver-sqlite/lib/driver.js` | 524,288 | 393,216 | 180,047 |
 | `driver-sqlite/lib/sqlite-runner.js` | 131,072 | 98,304 | 88,115 |
-| `driver-oracle/lib/driver.js` | 8,388,608 | 7,340,032 | 1,306,724 |
-| `driver-jdbc/lib/driver.js` | 2,097,152 | 1,572,864 | 449,440 |
+| `driver-oracle/lib/driver.js` | 8,388,608 | 7,340,032 | 1,305,051 |
+| `driver-jdbc/lib/driver.js` | 2,097,152 | 1,572,864 | 461,377 |
 
 三个原生包的 `knowledge.js` 入口没有单独预算，只出现在 `build-report.json` 里。「当前字节」是写本页时 `build-report.json` 的值，下次构建会变。
 
@@ -110,7 +111,7 @@ JDBC 桥是零依赖 Java，源码在 `packages/driver-jdbc/bridge/dev/dsh/datac
 
 ## stage 与安装
 
-`npm run stage` 先 `build`，再把 `packages/data-center`、每个 DriverPack 与全家桶 `packages/bundle-all` 的 `files` 条目镜像到 `stage/`。它只写字节变化的文件（运行中的 DSH 在 Windows 上可能占着未变的 sidecar JAR），删除构建不再产出的文件，并且从不触碰任何 DSH profile。全家桶没有自己的构建产物，stage 为它在 `stage/dsh-data-center-all/node_modules/` 下建六个 junction 指向兄弟 stage 目录（只在 `stage/` 内部指向），与 pnpm 从 npm 安装后的兄弟包布局一致，DSH 因此能从全家桶自己的目录解析出它插入的六行。按 [安装](../user/install.md) 用本地路径把 `stage/dsh-data-center*` 装进 profile 时，DSH 建的是链接（junction）：之后再跑 `npm run stage`，产物原地更新——Host 侧改动要重启 dsh，纯 Client 改动刷新页面即可。
+`npm run stage` 先 `build`，再把 `packages/data-center`、每个 DriverPack 与全家桶 `packages/bundle-all` 的 `files` 条目镜像到 `stage/`。它只写字节变化的文件（运行中的 DSH 在 Windows 上可能占着未变的 sidecar JAR），删除构建不再产出的文件，并且从不触碰任何 DSH profile。全家桶没有自己的构建产物，stage 为它在 `stage/dsh-data-center-all/node_modules/` 下建七个 junction 指向兄弟 stage 目录（只在 `stage/` 内部指向），与 pnpm 从 npm 安装后的兄弟包布局一致，DSH 因此能从全家桶自己的目录解析出它插入的七行。按 [安装](../user/install.md) 用本地路径把 `stage/dsh-data-center*` 装进 profile 时，DSH 建的是链接（junction）：之后再跑 `npm run stage`，产物原地更新——Host 侧改动要重启 dsh，纯 Client 改动刷新页面即可。
 
 ## verify 与 verify:release
 

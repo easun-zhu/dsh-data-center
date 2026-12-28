@@ -20,7 +20,7 @@
 
 | 症状 | 原因 | 处理 | 详见 |
 |---|---|---|---|
-| 安装核心包被拒：`incompatible-version`，附 `runtimeVersion` | 运行中的 DSH 低于包里声明的 `engines.dsh`（`>=0.4.0-rc.1`）；DSH 只检查这一个字段，核心与五个驱动包声明相同 | 升级 DSH 到 `0.4.0-rc.1` 或更高，再重新安装 | [安装](install.md)、[DSH 版本兼容](../development/compatibility.md) |
+| 安装核心包被拒：`incompatible-version`，附 `runtimeVersion` | 运行中的 DSH 低于包里声明的 `engines.dsh`（`>=0.4.0-rc.1`）；DSH 只检查这一个字段，核心与六个驱动包声明相同 | 升级 DSH 到 `0.4.0-rc.1` 或更高，再重新安装 | [安装](install.md)、[DSH 版本兼容](../development/compatibility.md) |
 | 核心包被拒后，驱动包一直没有就位 | 驱动包是各自独立的 bundle，依赖核心；核心被拒或未激活时它们不会生效 | 先修核心，再逐个重新启用驱动包并重启 dsh | [安装](install.md)、[驱动与数据库](../drivers/README.md) |
 | 侧栏没有「数据库」面板 | bundle 没有注册进 profile（`package.json` 的 `dsh.profile.bundles` 与 `link:` 依赖），或在 DSH 插件列表里被停用；核心那一行在 bundle 自带的 `cordis.patch.yml` 里，不在 profile 的用户 `cordis.patch.yml` 里 | 重新执行 `dsh plugin … add`，在 DSH 插件列表里确认已启用，然后重启 dsh | [安装](install.md) |
 | 跑完 `npm run stage`，界面没有变化 | 本地安装是链接（junction），产物原地更新；但 Host 半边只在加载时读一次，已打开的页面还拿着旧的 client | Host 侧改动重启 dsh，重启后再把打开的页面刷新一次；纯 Client 改动只需刷新页面 | [安装](install.md) |
@@ -33,7 +33,7 @@
 
 | 症状 | 原因 | 处理 | 详见 |
 |---|---|---|---|
-| 「测试连接」报证书链或主机名校验失败 | MySQL / OceanBase-MySQL 的 `tls` 与 PostgreSQL 的 `ssl` 默认 `verify-full`：校验证书链与主机名；自签证书、证书主机名与你填的不符、用私网 IP 直连都会被拒 | 在「CA 证书」（`sslCa`）填签发服务器证书的 PEM（留空用系统信任库），证书里的主机名要与填的主机一致；MySQL 可降到 `verify-ca`（只校验链不校验主机名），或 `require`（只加密不校验）；`disabled` 明文发送凭据，仅限可信本机测试 | [连接管理](connections.md)、[连接字段与 TLS](../drivers/README.md#连接字段与-tls) |
+| 显式启用 TLS 校验后，「测试连接」报证书链或主机名校验失败 | 新建连接默认 `disabled`（明文）；选择 `verify-full` 后会校验证书链与主机名，自签证书、证书主机名与填写不符或用私网 IP 直连都会被拒 | 在「CA 证书」（`sslCa`）填签发服务器证书的 PEM（留空用系统信任库），证书里的主机名要与填的主机一致；MySQL / OceanBase 可降到 `verify-ca`（只校验链不校验主机名），或 `require`（只加密不校验）；`disabled` 会明文发送凭据，生产或不可信网络不要使用 | [连接管理](connections.md)、[连接字段与 TLS](../drivers/README.md#连接字段与-tls) |
 | 某个连接行显示「需安装驱动」 | 该连接的产品来自未安装（或已卸载）的驱动包；Host 对这类目标返回 `database/driver-unavailable`，驱动缺失时连接选项与秘密都不能改 | 装回对应驱动包并重启 | [连接管理](connections.md) |
 | MySQL 连接的 `database` 留空，工具栏状态停在「选择库…」，执行 / 计划 / 导出不可用 | MySQL 的 `database` 层级标为 `required`：物理连接以该库打开，没有库就无法确定目标 | 在工具栏的库下拉选一个库；SQL 标签继承这个显式目标 | [SQL 编辑器](sql-editor.md)、[连接管理](connections.md) |
 | 保存或连接时报 `database/secret-missing`（`Secret slot "password" is not configured`） | 密码槽留空且没有显式绑定环境变量；记录绑定不会去猜环境变量名，引用的变量在 Host 进程环境里不存在也算未配置 | 在表单填密码（进 DSH credentials，不落连接记录），或绑定一个 Host 确实能读到的环境变量名 | [连接管理](connections.md)、[安全与信任](../architecture/security-and-trust.md) |

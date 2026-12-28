@@ -1,1 +1,1 @@
-{ "meta": { "title": "Oracle / OceanBase driver", "description": "DriverPack for Oracle Thin and OceanBase Oracle connections, cursors, catalog, plans, sessions and parameterised edits." } }
+{ "meta": { "title": "Oracle driver", "description": "Native Oracle Thin connectivity, cursors, catalog, plans, sessions and parameterised edits." } }

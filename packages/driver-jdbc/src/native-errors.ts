@@ -5,8 +5,8 @@
  */
 import type { DriverErrorDetails, DriverErrorKind } from '@dsh-data-center/driver-sdk/wire'
 import { kindForSqlState as pgKindForSqlState, pgErrorDetails } from '@dsh-data-center/driver-postgres/knowledge'
-import { kindForOracleNumber, oracleErrorDetails } from '@dsh-data-center/driver-oracle/knowledge'
-import { errorDetails as mysqlErrorDetails, kindForMysqlError } from '@dsh-data-center/driver-mysql/knowledge'
+import { kindForOracleNumber, oracleErrorDetails } from '@dsh-data-center/database-kit/oracle'
+import { errorDetails as mysqlErrorDetails, kindForMysqlError } from '@dsh-data-center/database-kit/mysql-knowledge'
 
 export interface NativeReplyFacts {
   readonly sqlState?: string | null
@@ -22,10 +22,10 @@ export function nativeErrorRefinement(presetId: string, reply: NativeReplyFacts)
       details: pgErrorDetails({ code: reply.sqlState, message: reply.message, ...(position === null ? {} : { position: Number(position[1]) }) }) ?? undefined,
     }
   }
-  if (presetId === 'oracle' && typeof reply.vendorCode === 'number') {
+  if ((presetId === 'oracle' || presetId === 'oceanbase-oracle') && typeof reply.vendorCode === 'number') {
     return { kind: kindForOracleNumber(reply.vendorCode), details: oracleErrorDetails(reply.vendorCode, reply.message, undefined) ?? undefined }
   }
-  if (presetId === 'mysql' && typeof reply.vendorCode === 'number') {
+  if ((presetId === 'mysql' || presetId === 'oceanbase-mysql') && typeof reply.vendorCode === 'number') {
     const kind = kindForMysqlError(reply.vendorCode, reply.sqlState ?? undefined, reply.message)
     const details = mysqlErrorDetails(reply.vendorCode, reply.message)
     return { ...(kind === undefined ? {} : { kind }), ...(details === undefined ? {} : { details }) }

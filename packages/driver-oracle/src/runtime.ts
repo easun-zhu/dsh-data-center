@@ -3,10 +3,10 @@ import { raceAbort } from '@dsh-data-center/driver-sdk/runtime'
 import type { OraConnection, OracleModule } from './oracledb-types.ts'
 import { oracle as oracledb } from './oracledb.ts'
 import { connectStringFor, readOracleConfig, tlsProtocols, validateOracleConnection, type OracleConnectionConfig } from './config.ts'
-import { classifyOracleError, fault, isMissingSchemaError, oraNumber } from './errors.ts'
-import { profileOf, type OracleProfile } from './profile.ts'
-import { currentSchemaStatement, upperCasedSchema } from './schema.ts'
-import { oracleValueCodec } from './values.ts'
+import {
+  classifyOracleError, currentSchemaStatement, fault, isMissingSchemaError, oracleValueCodec, oraNumber, profileOf, upperCasedSchema,
+  type OracleProfile,
+} from '@dsh-data-center/database-kit/oracle'
 import { OracleSession } from './session.ts'
 
 function connectTimeoutMs(value: number): number {
@@ -185,6 +185,7 @@ function createRuntime(profile: OracleProfile, deps: OracleRuntimeDeps): Product
 }
 
 export function createOracleRuntime(productId: string, deps: OracleRuntimeDeps = {}): ProductRuntime {
+  if (productId !== 'oracle') throw new Error(`The native Oracle DriverPack serves only product "oracle", not "${productId}".`)
   const profile = profileOf(productId)
   if (profile === undefined) throw new Error(`The Oracle DriverPack has no product "${productId}".`)
   return createRuntime(profile, deps)

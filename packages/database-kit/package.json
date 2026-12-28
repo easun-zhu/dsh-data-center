@@ -1,0 +1,18 @@
+{
+  "name": "@dsh-data-center/database-kit",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Transport-independent SQL compatibility kernels shared by the first-party database drivers.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    "./mysql": "./src/mysql/index.ts",
+    "./mysql-knowledge": "./src/mysql/knowledge.ts",
+    "./oracle": "./src/oracle/index.ts",
+    "./oceanbase": "./src/oceanbase/index.ts"
+  },
+  "dependencies": {
+    "@dsh-data-center/driver-sdk": "1.0.0",
+    "mysql2": "^3.27.0"
+  }
+}

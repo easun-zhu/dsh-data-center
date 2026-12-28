@@ -120,6 +120,10 @@ reader.on('line', (line) => {
     case 'cursorClose': ok(id, {}); return
     case 'query': {
       const sql = String(request.sql ?? '')
+      if (/^\s*EXPLAIN\s+ANALYZE\b/i.test(sql)) {
+        fail(id, 'SQLSyntaxErrorException', 'You have an error in your SQL syntax near EXPLAIN ANALYZE', { sqlState: '42000', vendorCode: 1064 })
+        return
+      }
       if (sql.includes('@@sql_mode')) {
         if (mode === 'fail-sql-mode') { fail(id, 'SQLException', 'sql_mode is unavailable'); return }
         ok(id, { columns: ['sql_mode'], rows: [[sqlMode]] })

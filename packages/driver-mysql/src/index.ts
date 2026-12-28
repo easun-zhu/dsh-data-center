@@ -1,6 +1,6 @@
 /**
- * Cordis plugin entry for the MySQL / OceanBase-MySQL DriverPack. Registers one contribution; the
- * product runtime (and with it mysql2) is imported only when a product is loaded, so listing the
+ * Cordis plugin entry for the native MySQL DriverPack. Registers one contribution; the product
+ * runtime (and with it mysql2) is imported only when a product is loaded, so listing the
  * manifest never loads the database library.
  */
 import type { DriverContribution, DriverRegistrar, ProductRuntime } from '@dsh-data-center/driver-sdk/runtime'

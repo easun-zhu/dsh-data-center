@@ -9,22 +9,24 @@
  */
 import { DriverFault, SidecarReplyError, type CatalogFacet, type DialectRuntime, type PlannerFacet, type SessionAdminFacet } from '@dsh-data-center/driver-sdk/runtime'
 import type { SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
+import { scanLexicalRun } from '@dsh-data-center/driver-sdk/sql'
 import {
   createCatalogFacet as postgresCatalog, createPlannerFacet as postgresPlanner, createSessionAdminFacet as postgresSessions,
   postgresDialect, postgresAuthoring, type QueryRunner,
 } from '@dsh-data-center/driver-postgres/knowledge'
 import {
   createCatalogFacet as oracleCatalog, createSessionsFacet as oracleSessions, createPlannerFacet as oraclePlanner,
-  oracleDialect, oracleEditFacet, oracleAuthoring, ORACLE_PROFILES, type OracleQuery, type OracleQueryContext,
-} from '@dsh-data-center/driver-oracle/knowledge'
+  oracleDialect, oracleEditFacet, createOracleEditFacet, oracleAuthoring, ORACLE_PROFILES, type OracleQuery, type OracleQueryContext,
+} from '@dsh-data-center/database-kit/oracle'
 import {
   createCatalogFacet as mysqlCatalog, createPlannerFacet as mysqlPlanner, createSessionAdminFacet as mysqlSessions,
   mysqlDialect, mysqlAuthoring, type MysqlQueryRunner,
-} from '@dsh-data-center/driver-mysql/knowledge'
+} from '@dsh-data-center/database-kit/mysql-knowledge'
 import type { EditFacet } from '@dsh-data-center/driver-sdk/runtime'
 import type { EncodedParam, QueryReply } from './protocol.ts'
 import { classifyJdbcError } from './errors.ts'
 import { plainValueOf } from './values.ts'
+import { oceanbaseOracleDialect } from './dialect.ts'
 
 export interface QueryPort {
   /** Runs one read-only query through the bridge and answers its plain rows. */
@@ -69,11 +71,45 @@ function pgQueryRunner(port: QueryPort): QueryRunner {
   }
 }
 
-function oracleQuery(port: QueryPort): OracleQuery {
+/**
+ * Oracle's native facets bind with `:1`, `:2`; OceanBase Connector/J's standard prepared-statement
+ * markers are positional `?`. Rewrite only placeholders outside literals / comments and reorder
+ * the binds to match their appearance, the same rule the PostgreSQL `$n` path uses.
+ */
+export function positionalOracleBinds(sql: string, binds: readonly unknown[]): { readonly sql: string; readonly binds: readonly unknown[] } {
+  let out = ''
+  let index = 0
+  const ordered: unknown[] = []
+  while (index < sql.length) {
+    const lexical = scanLexicalRun(oracleAuthoring, sql, index)
+    if (lexical !== undefined) {
+      const end = Math.max(index + 1, lexical.end)
+      out += sql.slice(index, end)
+      index = end
+      continue
+    }
+    const match = sql[index] === ':' ? /^:(\d+)/.exec(sql.slice(index)) : null
+    if (match !== null) {
+      const position = Number(match[1])
+      if (Number.isSafeInteger(position) && position >= 1 && position <= binds.length) {
+        out += '?'
+        ordered.push(binds[position - 1])
+        index += match[0].length
+        continue
+      }
+    }
+    out += sql[index]!
+    index += 1
+  }
+  return { sql: out, binds: ordered }
+}
+
+function oracleQuery(port: QueryPort, positional = false): OracleQuery {
   return async (sql: string, binds: readonly unknown[] = [], signal?: AbortSignal, maxRows?: number) => {
+    const converted = positional ? positionalOracleBinds(sql, binds) : { sql, binds }
     // Oracle's `oracledb` spells "unlimited" as maxRows = 0; the bridge reads 0 as one row, so only
     // a positive limit is sent (the bridge's own default caps the read).
-    const reply = await port.query(sql, binds.map(encodedParamOf), {
+    const reply = await port.query(converted.sql, converted.binds.map(encodedParamOf), {
       signal, ...(maxRows !== undefined && maxRows > 0 ? { maxRows: Math.max(1, Math.floor(maxRows)) } : {}),
     })
     return reply.rows.map((row) => Object.fromEntries(reply.columns.map((column, index) => [column, plainValueOf(row[index]!)])))
@@ -108,17 +144,26 @@ export async function postgresCurrentPid(port: QueryPort): Promise<number> {
   return typeof value === 'number' ? value : Number(value ?? 0)
 }
 
-/** Oracle through JDBC: the native catalog / session facets and planner, the dialect and edit facet. */
-export function oracleFacets(port: QueryPort, deps: { readonly defaultSchema: string; readonly selfSid?: number }): NativeFacets {
-  const query = oracleQuery(port)
-  const context: OracleQueryContext = { profile: ORACLE_PROFILES.oracle, defaultSchema: deps.defaultSchema, ...(deps.selfSid === undefined ? {} : { selfSid: deps.selfSid }), query }
+/**
+ * Oracle through JDBC: the native catalog / session facets and planner, the dialect and edit facet.
+ * OceanBase Oracle mode shares those facets through its own profile — DDL fallback, NLS setup,
+ * maintained-schema list and `SHOW CREATE` differences — and binds positionally.
+ */
+export function oracleFacets(port: QueryPort, deps: { readonly defaultSchema: string; readonly selfSid?: number; readonly profile?: 'oracle' | 'oceanbase-oracle' }): NativeFacets {
+  const profile = deps.profile ?? 'oracle'
+  const positional = profile === 'oceanbase-oracle'
+  const query = oracleQuery(port, positional)
+  const context: OracleQueryContext = {
+    profile: ORACLE_PROFILES[profile], defaultSchema: deps.defaultSchema,
+    ...(deps.selfSid === undefined ? {} : { selfSid: deps.selfSid }), query,
+  }
   return {
     catalog: oracleCatalog(context),
     planner: oraclePlanner({ query }),
     sessions: oracleSessions(context),
-    dialect: oracleDialect,
+    dialect: positional ? oceanbaseOracleDialect : oracleDialect,
     authoring: oracleAuthoring,
-    edit: oracleEditFacet,
+    edit: positional ? createOracleEditFacet(() => '?') : oracleEditFacet,
   }
 }
 

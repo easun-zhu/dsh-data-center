@@ -98,6 +98,12 @@ export interface ExecuteRequest extends SessionRequest {
   readonly maxRows: number
   readonly fetchSize: number
   readonly continuable: boolean
+  /**
+   * The bridge may wrap this read in a transaction while its cursor is open so drivers such as
+   * pgjdbc fetch by `fetchSize` instead of buffering the whole result set. The caller still sees
+   * autocommit semantics; the transaction is committed or rolled back when the cursor ends.
+   */
+  readonly cursorTransaction?: boolean
   readonly maxCellBytes?: number
   readonly maxBytes?: number
 }

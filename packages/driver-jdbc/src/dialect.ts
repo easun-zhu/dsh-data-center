@@ -12,8 +12,8 @@ import type { CellValue, ObjectRef, SqlAuthoringProfile, StatementCategory } fro
 import { dataError } from './errors.ts'
 import type { JdbcPreset } from './presets.ts'
 import { postgresDialect, postgresAuthoring } from '@dsh-data-center/driver-postgres/knowledge'
-import { oracleDialect, oracleAuthoring } from '@dsh-data-center/driver-oracle/knowledge'
-import { dialectForSqlMode, mysqlDialect, mysqlAuthoring } from '@dsh-data-center/driver-mysql/knowledge'
+import { oracleDialect, oracleAuthoring } from '@dsh-data-center/database-kit/oracle'
+import { dialectForSqlMode, mysqlDialect, mysqlAuthoring } from '@dsh-data-center/database-kit/mysql-knowledge'
 
 const CATEGORIES: Readonly<Record<string, StatementCategory>> = {
   SELECT: 'read', VALUES: 'read', TABLE: 'read', SHOW: 'read', DESCRIBE: 'read', DESC: 'read', WITH: 'read', EXPLAIN: 'explain',
@@ -97,10 +97,21 @@ function literalString(text: string, preset: JdbcPreset): string {
 
 function hexOf(base64: string): string { return Buffer.from(base64, 'base64').toString('hex').toUpperCase() }
 
+/**
+ * OceanBase Oracle mode speaks Oracle's SQL literal and quoting rules, but OceanBase Connector/J's
+ * prepared statements use positional `?` markers (the bridge binds parameters by position).
+ */
+export const oceanbaseOracleDialect: DialectRuntime = {
+  quoteIdentifier: oracleDialect.quoteIdentifier,
+  qualify: oracleDialect.qualify,
+  placeholder: () => '?',
+  literal: oracleDialect.literal,
+}
+
 /** The dialect the session exposes: the preset's quoting and placeholders, with literals spelled the product's way. */
 export function dialectFor(preset: JdbcPreset, mysqlSqlMode?: string): DialectRuntime {
   if (preset.reuse === 'postgres') return postgresDialect
-  if (preset.reuse === 'oracle') return oracleDialect
+  if (preset.reuse === 'oracle') return preset.id === 'oceanbase-oracle' ? oceanbaseOracleDialect : oracleDialect
   if (preset.reuse === 'mysql') return mysqlSqlMode === undefined ? mysqlDialect : dialectForSqlMode(mysqlSqlMode)
   const quote = '"'
   return {

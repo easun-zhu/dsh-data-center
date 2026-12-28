@@ -4,7 +4,7 @@
 
 ## 声明范围
 
-`engines.dsh` 在根 `package.json`、`packages/data-center/package.json` 与五个 `packages/driver-*/package.json` 里都是 `>=0.4.0-rc.1`。DSH 加载插件时只看 `engines.dsh`（存在时忽略 `peerDependencies`），比较规则是 semver：比较符里带预发布后缀时，该预发布版本本身也能匹配。用 DSH 自带的 semver 7.8.6 核实过：
+`engines.dsh` 在根 `package.json`、`packages/data-center/package.json` 与六个 `packages/driver-*/package.json` 里都是 `>=0.4.0-rc.1`。DSH 加载插件时只看 `engines.dsh`（存在时忽略 `peerDependencies`），比较规则是 semver：比较符里带预发布后缀时，该预发布版本本身也能匹配。用 DSH 自带的 semver 7.8.6 核实过：
 
 | 运行中的 DSH | `>=0.4.0-rc.1` |
 |---|---|

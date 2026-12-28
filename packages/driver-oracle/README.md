@@ -1,14 +1,14 @@
 # @dsh-data-center/driver-oracle 实现说明
 
-> 两个产品 `oracle` / `oceanbase-oracle`，node-oracledb 6.10 Thin 模式（`lib` 已构建，不改 SDK），Easy Connect `host:port/service`，Oracle 最低 12c。Oracle 路径已在 **Oracle 23ai Free（23.26.3.0.0，`gvenzl/oracle-free:23-slim`）** 真库验证（`test/integration/oracle-matrix.integration.test.ts`，`DC_ORACLE_URL`）；**OceanBase Oracle 模式没有真机**，与 Oracle 共用实现、按 profile 启用，OB 相关分支只由单元测试覆盖（伪造 NJS / ORA 错误），见「待真机验证」。接口概念见 [DriverPack 接入指南](../driver-sdk/docs/DRIVER-PACK-GUIDE.md)。
+> 原生 Oracle 产品 `oracle`，node-oracledb 6.10 Thin 模式（`lib` 已构建，不改 SDK），Easy Connect `host:port/service`，Oracle 最低 12c。已在 **Oracle 23ai Free（23.26.3.0.0，`gvenzl/oracle-free:23-slim`）** 真库验证。OceanBase Oracle 不再注册为 Oracle Thin 产品：它使用 OceanBase 自己的协议和驱动，归属 `driver-jdbc` 的 `oceanbase-oracle` 预设。SQL 目录、计划、类型、错误和方言内核已经迁到 `database-kit/oracle`，仍由 JDBC 复用。接口概念见 [DriverPack 接入指南](../driver-sdk/docs/DRIVER-PACK-GUIDE.md)。
 
-驱动 id `oracledb`、版本 `1.0.0`、Cordis 插件名 `dc-driver-oracle`；`oracledb` 打进 bundle，预算 hard 8 MiB / warn 7 MiB。
+驱动 id `oracledb`、版本 `2.0.0`、Cordis 插件名 `dc-driver-oracle`；`oracledb` 打进 bundle，预算 hard 8 MiB / warn 7 MiB。`catalog.ts` 等旧路径在本包内只保留指向共享内核的薄重导出，实际实现和测试见 [database-kit/oracle](../database-kit/src/oracle)。
 
 ## 文件
 
 | 文件 | 职责 |
 |---|---|
-| `manifest.ts` / `profile.ts` | 能力声明、SQL 词法 profile、两产品差异表 |
+| `manifest.ts` / `profile.ts` | 能力声明与 SQL 词法 profile；知识内核来自 `database-kit/oracle` |
 | `runtime.ts` / `config.ts` / `schema.ts` | 连接：校验、拨号、NLS、`CURRENT_SCHEMA`（小写名大写重试） |
 | `session.ts` | 执行、游标续取、取消、事务镜像、编译诊断、`setNamespace` |
 | `oracledb.ts` / `oracledb-types.ts` | node-oracledb 的窄接口与模块级 fetch 设置 |
@@ -138,12 +138,12 @@ Oracle 对编译失败的 `CREATE OR REPLACE PROCEDURE/FUNCTION/PACKAGE [BODY]/T
 - `test/drivers/oracle-samples.ts`：`errorSamples` 含真实 node-oracledb 改写后的 `NJS-500 + 旧 errorNum` 样本（→ disconnect）与真实 `NJS-045` 文案（→ unsupported）；另有 ORA / PLS / NJS 错误 → kind、retryable、details，及 97 条 `lexicalSamples`（`q'[a;b]'`、`nq'…'`、`'it''s'`、带 `;` 的引号标识符、嵌套注释、`--`、匿名块、嵌套子程序、前向声明、CREATE PROCEDURE/FUNCTION/TRIGGER/PACKAGE [BODY]/TYPE [BODY]、`/` 终止符、MERGE、WITH、GRANT、`COMMENT ON … IS 'a;b'`、仅注释、无尾随 `;`、连续 `;`、CRLF）。`test/drivers/oracle.test.ts` 用 `checkErrorSamples` / `checkLexicalSamples` 与合约套件跑它们。
 - `test/drivers/oracle.test.ts`（63 项）：假 `oracledb`（`FakeConnection`/`FakeResultSet`/`FakeLob`），除原覆盖外新增：`NUMBER(4,5)`/负 scale、纳秒 INTERVAL、Oracle float 常量 literal、具名 END 的 Host 切分→wire、NJS 改写优先级、LOB abort/错误关闭与在途跟踪、请求级 timeout 恢复、迟到 break 吸收、ALTER SESSION 真源与 DDL/手写 COMMIT 后 autocommit、MV describe/ddl、search kinds 下推、复合 CHECK、owner 约束缓存、quoted schema 编译归属、参数化 EXPLAIN 的 unsupported、宽容 NLS 不吞超时、`edit.buildBatch` 多行占位符。
 - `test/integration/oracle-matrix.integration.test.ts`（16 项，`DC_ORACLE_URL`）：夹具重建；全类型往返；LOB 截断；事务矩阵（真实 ALTER SESSION 保持 open、DDL 后同租约 autocommit、再 begin）；PL/SQL 编译诊断；错误分类矩阵（约束 details、位置、取消、callTimeout 超时、死锁 ORA-00060）；会话管理（等待事件、阻塞者、kill 的权限拒绝）；目录（新类型、describe 全项、MV describe/ddl、同义词链、例程、search kinds+limit=1）；ROWID 编辑；计划（估计/实际/锁读/歧义）；`setNamespace` + ping/reset；续取；**新增真库回归**：具名 END 的 PROCEDURE/FUNCTION/PACKAGE [BODY]/TRIGGER 实际创建并调用、`NUMBER(4,5)`/负 scale、9 位纳秒 INTERVAL、Oracle NaN/Inf 字面量、真实多行 buildBatch INSERT、请求级 `timeoutMs=300` 打断 SLEEP 且连接恢复；清理。
-- `test/integration/driver-matrix.integration.test.ts` 的 Oracle 两项（`DC_ORACLE_URL`、`DC_OB_ORACLE_URL`）保持不变。
+- `test/integration/driver-matrix.integration.test.ts` 只保留原生 Oracle 目标；OceanBase Oracle 由 JDBC 集成测试覆盖。
 
 ## 限制与待真机验证
 
 - **微秒 / DB 侧时区**：Thin 模式 `Date` 路径只有毫秒，`timestamptz` 用本地偏移渲染；需要微秒请 `TO_CHAR`。
-- **OceanBase Oracle 模式**：无真机。NJS/ORA 分类、`SET TRANSACTION` 回退、`SHOW CREATE` 回退、静态维护 schema 列表、`EVENT/BLOCKING_SESSION` 缺列的基本查询回退只由单元测试覆盖；OB 的 `EXPLAIN`/`V$` 可用性、`DBMS_METADATA` 是否存在待真机复核。
+- **OceanBase Oracle**：不在本包提供原生连接。Oracle 兼容内核保留 `oceanbase-oracle` profile 供 JDBC 适配器使用；真实企业版租户的协议与类型验证属于 JDBC 线路，不以社区版 MySQL 租户替代。
 - `DC-PLAN-AMBIGUOUS` 的真库用例需要两个 schema 下的同名表：`dc`（DB_DEVELOPER_ROLE）不能 `CREATE USER`，矩阵里该用例在权限不足时跳过，由单元测试覆盖。
 - `ALTER SYSTEM KILL SESSION` 需 ALTER SYSTEM 权限；开发者账号得到 `permission`。
 - CHAR 保留 Oracle 的空格填充；JSON 列拿到的是服务器重新序列化后的文本（非用户原文）。

@@ -117,12 +117,8 @@ async function sessionEnv(target: Target): Promise<SessionEnv> {
     id: `jdbc-it-${target.kind}`, familyId: target.familyId, presetId: target.presetId,
     driverClass: inspected.candidate.driverClass, driverVersion: inspected.candidate.driverVersion, driverTitle: inspected.candidate.title,
     jars: inspected.jars, urlTemplate: preset.urlTemplate, defaultPort: preset.defaultPort,
-    properties: {
-      ...preset.propertyDefaults,
-      // The local Docker fixtures use plaintext PostgreSQL and the MySQL image's self-signed
-      // certificate. Production defaults remain verify-full; this local matrix opts out explicitly.
-      ...(target.kind === 'mysql' ? { sslMode: 'DISABLED' } : target.kind === 'postgresql' ? { sslmode: 'disable' } : {}),
-    },
+    // The local Docker fixtures use plaintext; the JDBC presets disable TLS by default.
+    properties: { ...preset.propertyDefaults },
     jvmOptions: [], enabled: true, createdAt: 0,
   }
   const contribution = provider.createContribution(config, context)

@@ -49,8 +49,9 @@ export function ConnectionList({ query, cursorId, onCursor }: {
   // default target is a catalog problem shown as a warning beside the name, never as "连接失败".
   const stateOf = (item: ConnectionView): ConnectionState => connectionStateOf(item, { sessions, connecting, errors })
   const catalogProblemOf = (item: ConnectionView): UiError | undefined => catalogProblemOfConnection(item, { sessions, connecting, errors }, snapshotErrors, drivers)
-  // Click, keyboard and right-click only pick the row (new tabs inherit it); the dial waits for an explicit
-  // action — the menu's "连接", opening the object browser, or running SQL.
+  // Click, keyboard and right-click pick the row (new tabs inherit it) and resume that connection's
+  // existing SQL tab, if any. The dial waits for an explicit action — the menu's "连接", opening the
+  // object browser, or running SQL.
   const select = (item: ConnectionView): void => { editor.pickConnection(item.id); onCursor(item.id) }
 
   const rowKeyDown = (event: ReactKeyboardEvent<HTMLElement>, item: ConnectionView, index: number): void => {

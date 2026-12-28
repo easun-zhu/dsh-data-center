@@ -1,8 +1,9 @@
 /**
  * The old two-row toolbar: target/run/link on row one; statement tools and the tab transaction on
  * row two. Execute / explain are gated by `executeDisabledReason` (dead target, running tab, missing
- * capability) and transaction buttons by `transaction.managed`; the connection picker only decides
- * what NEW tabs inherit — an existing tab keeps its explicit target until the user rebinds it.
+ * capability) and transaction buttons by `transaction.managed`; the connection picker makes a
+ * connection current for new tabs and activates that connection's last-used SQL tab when one is
+ * open. Existing tabs keep their explicit target until the user rebinds them.
  */
 import { useMemo, type ReactNode } from 'react'
 import { toUiError } from '../api.ts'
@@ -114,8 +115,8 @@ export function Toolbar(): ReactNode {
   }
 
   const pickConnection = (id: string): void => {
-    // v2 target rule: this selector is the working connection for new tabs only. Existing tabs keep
-    // their explicit targetRef until the user presses the explicit rebind button shown above.
+    // The picker changes the working connection and resumes an existing SQL tab for it, if any.
+    // Without one the active editor stays put; an existing tab's explicit targetRef is never rewritten.
     if (connectionList.some((item) => item.id === id)) editor.selectConnection(id)
   }
   const pickNamespace = (value: string): void => {
@@ -132,7 +133,7 @@ export function Toolbar(): ReactNode {
   return (
     <div className="dc-toolbar" data-dc-toolbar="">
       <div className="dc-toolbar-row" data-dc-toolbar-row="target">
-        <select className="dc-input" style={{ ...picker, width: 200 }} value={selectedConnectionId} data-dc-connection-pick="" aria-label={t('工具栏连接（新建标签继承）')}
+        <select className="dc-input" style={{ ...picker, width: 200 }} value={selectedConnectionId} data-dc-connection-pick="" aria-label={t('工具栏连接')}
           onChange={(event) => pickConnection(event.target.value)} disabled={connectionList.length === 0}>
           {connectionList.length === 0 && <option value="">{t('还没有连接')}</option>}
           {connectionList.length > 0 && selectedConnectionId === '' && <option value="">{t('选择连接…')}</option>}
@@ -143,7 +144,7 @@ export function Toolbar(): ReactNode {
           <span className="dc-warn" title={t('内存数据库：会话关闭、连接断开或插件卸载后数据会丢失')} data-dc-memory-hint="">{t('内存库：断开后数据丢失')}</span>
         )}
         {capsule !== undefined && target !== undefined && (
-          <span className="dc-pill" data-dc-tab-target="" data-dc-tab-target-problem={binding.kind} title={t('这个 SQL 标签的目标已失效或已变更；连接选择器只影响新建标签，不会悄悄改写它。')} style={{ color: 'var(--dsw-alias-state-warn-primary)' }}>{capsule} · {targetConnection?.name ?? target.connectionId} · rev {target.expectedRevision ?? '?'}</span>
+          <span className="dc-pill" data-dc-tab-target="" data-dc-tab-target-problem={binding.kind} title={t('这个 SQL 标签的目标已失效或已变更；连接选择器不会悄悄改写它，请按提示重绑。')} style={{ color: 'var(--dsw-alias-state-warn-primary)' }}>{capsule} · {targetConnection?.name ?? target.connectionId} · rev {target.expectedRevision ?? '?'}</span>
         )}
         {canBindUntargeted && workingConnection !== undefined && (
           <button type="button" className="dc-btn dc-btn-primary" style={button} onClick={rebind} title={t('这个标签还没有目标。把它绑定到当前连接选择器里的连接版本。')} data-dc-bind="">{t('绑定到当前连接')}</button>
@@ -151,7 +152,7 @@ export function Toolbar(): ReactNode {
         {showRebind && workingConnection !== undefined && (
           <>
             {capsule === undefined && target !== undefined && (
-              <span className="dc-pill" data-dc-tab-target="" title={t('连接选择器只影响新建标签；这个 SQL 标签的运行目标由显式 targetRef 固定，不会悄悄漂移。')} style={{ color: 'var(--dsw-alias-state-warn-primary)' }}>{t('标签仍绑定：{name} · rev {revision}', { name: targetConnection?.name ?? target.connectionId, revision: target.expectedRevision ?? '?' })}</span>
+              <span className="dc-pill" data-dc-tab-target="" title={t('连接选择器不会悄悄改写这个 SQL 标签的目标；它的运行目标由显式 targetRef 固定。')} style={{ color: 'var(--dsw-alias-state-warn-primary)' }}>{t('标签仍绑定：{name} · rev {revision}', { name: targetConnection?.name ?? target.connectionId, revision: target.expectedRevision ?? '?' })}</span>
             )}
             <button type="button" className="dc-btn" style={button} onClick={rebind} title={t('把这个 SQL 标签的 targetRef 改为当前连接选择器中的连接版本')} data-dc-rebind="">{t('重绑到当前连接')}</button>
           </>

@@ -9,16 +9,14 @@ import type { CellValue, ColumnMetadata, Diagnostic, FeatureState } from '@dsh-d
 import type { OraConnection, OraLob, OraMetaData, OraResultSet } from './oracledb-types.ts'
 import { isOraLob } from './oracledb-types.ts'
 import type { OracleConnectionConfig } from './config.ts'
-import type { OracleProfile } from './profile.ts'
+import {
+  classifyOracleError, columnMetadataFromOracleMeta, compileDiagnostics, compileErrorsSql, compileTargetOf,
+  createCatalogFacet, createPlannerFacet, createSessionsFacet, currentSchemaStatement, cutText, explainOracleActualPlan,
+  fault, featureFault, IMPLICIT_COMMIT_KEYWORDS, isMissingSchemaError, isUnknownStatementError, oracleAuthoring, oracleDialect,
+  oracleEditFacet, oracleValueCodec, oraNumber, rowValue, upperCasedSchema, wireSqlOf,
+  type DecodeLimits, type OracleProfile, type OracleQuery, type OracleQueryContext, type OracleRow,
+} from '@dsh-data-center/database-kit/oracle'
 import { lobFetchHandler, oracle as oracledb } from './oracledb.ts'
-import { classifyOracleError, fault, featureFault, isMissingSchemaError, isUnknownStatementError, oraNumber } from './errors.ts'
-import { columnMetadataFromOracleMeta, cutText, oracleValueCodec, type DecodeLimits } from './values.ts'
-import { currentSchemaStatement, upperCasedSchema } from './schema.ts'
-import { oracleDialect, oracleEditFacet } from './dialect.ts'
-import { createCatalogFacet, createSessionsFacet, rowValue, type OracleQuery, type OracleQueryContext, type OracleRow } from './catalog.ts'
-import { createPlannerFacet, explainOracleActualPlan } from './planner.ts'
-import { compileDiagnostics, compileErrorsSql, compileTargetOf, wireSqlOf } from './compile.ts'
-import { IMPLICIT_COMMIT_KEYWORDS, oracleAuthoring, oracleManifest } from './manifest.ts'
 
 export interface OracleSessionEnvironment {
   readonly profile: OracleProfile
@@ -791,10 +789,8 @@ export class OracleSession implements DriverSession {
       overrides['session.list'] = unavailableState
       overrides['session.kill'] = unavailableState
     }
-    const product = oracleManifest.products.find((entry) => entry.id === profile.id)
-    if (product === undefined) throw fault('protocol', 'DC-PRODUCT-MISMATCH', `No manifest product matches profile "${profile.id}".`)
     return {
-      serverVersion, features: deriveFeatureStates(product, overrides),
+      serverVersion, features: deriveFeatureStates({ features: profile.features }, overrides),
       facts: { readOnlyEnforcement: 'policy-only', stringEscapes: 'standard', thin: true, cancelMode: 'protocol', statementTimeout: this.#env.statementTimeout ?? 'host' },
     }
   }

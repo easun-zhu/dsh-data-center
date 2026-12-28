@@ -6,7 +6,7 @@ import { driverId, productBadgeIcon, productId } from '@dsh-data-center/driver-s
 
 export const DRIVER_ID = 'postgres'
 export const PRODUCT_ID = 'postgres'
-export const DRIVER_VERSION = '1.0.0'
+export const DRIVER_VERSION = '1.1.0'
 export const MIN_SERVER_VERSION = '12'
 /** The TLS modes the `ssl` field offers, in libpq's meaning (see `runtime.ts` `SslMode`). */
 export const SSL_MODES: readonly SslModeId[] = ['disabled', 'prefer', 'require', 'verify-full']
@@ -30,7 +30,7 @@ const fields: readonly FieldSpec[] = [
     },
   },
   {
-    key: 'ssl', label: { zh: 'SSL 模式', en: 'SSL mode' }, kind: 'enum', default: 'verify-full',
+    key: 'ssl', label: { zh: 'SSL 模式', en: 'SSL mode' }, kind: 'enum', default: 'disabled',
     options: [
       { value: 'disabled', label: { zh: '禁用（明文传输凭据，不安全）', en: 'Disabled (plaintext credentials, unsafe)' } },
       { value: 'prefer', label: { zh: '优先（不校验证书，失败回退明文）', en: 'Prefer (no certificate verification, falls back to plaintext)' } },
@@ -38,8 +38,8 @@ const fields: readonly FieldSpec[] = [
       { value: 'verify-full', label: { zh: '要求并校验证书与主机名', en: 'Verify certificate chain and host name' } },
     ],
     help: {
-      zh: '默认 verify-full：校验证书链与主机名（sslCa 留空时用系统信任库）。prefer 会回退明文；disabled 会明文发送凭据，仅限明确可信的本机测试。',
-      en: 'Defaults to verify-full: verifies the certificate chain and host name (system trust store when sslCa is empty). prefer can fall back to plaintext; disabled sends credentials in plaintext and is only for explicitly trusted local tests.',
+      zh: '默认 disabled：连接与凭据以明文传输。生产或不可信网络建议改选 verify-full（校验证书链与主机名，sslCa 留空时用系统信任库）；require 只加密不校验证书，prefer 会回退明文。',
+      en: 'Defaults to disabled: the connection and credentials are sent in plaintext. For production or untrusted networks choose verify-full (verifies the certificate chain and host name, using the system trust store when sslCa is empty); require encrypts without verification and prefer can fall back to plaintext.',
     },
   },
   tlsFileField('sslCa', 'CA 证书', 'CA certificate', {

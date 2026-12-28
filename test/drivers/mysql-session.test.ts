@@ -6,6 +6,7 @@ import type { MysqlConnectConfig } from '../../packages/driver-mysql/src/config.
 import { dialectRuntime } from '../../packages/driver-mysql/src/dialect.ts'
 import { DriverFault, classifyMysqlError } from '../../packages/driver-mysql/src/errors.ts'
 import { MYSQL_PROFILES } from '../../packages/driver-mysql/src/profiles.ts'
+import { OCEANBASE_MYSQL_PROFILE } from '../../packages/driver-oceanbase/src/profiles.ts'
 import { createProductRuntime } from '../../packages/driver-mysql/src/runtime.ts'
 import { foldForeignKeys, foldIndexes, MysqlSession, normalizeSignature, parseRoutineRef, signatureOfParameters } from '../../packages/driver-mysql/src/session.ts'
 import { isDriverError } from '@dsh-data-center/driver-sdk/runtime'
@@ -316,6 +317,7 @@ test('session initialize: MySQL bounds SELECT statements with max_execution_time
   const version = (fake: FakeMysql): FakeMysql => {
     fake.respond((options) => {
       if (options.sql.startsWith('SELECT VERSION()')) return [[{ version: '8.0.36' }], []]
+      if (options.sql.startsWith('SELECT @@ob_compatibility_mode')) return [[{ compatibility_mode: 'MYSQL' }], []]
       if (options.sql.startsWith('SELECT @@sql_mode')) return [[{ sql_mode: 'STRICT_TRANS_TABLES' }], []]
       if (options.sql.startsWith('SELECT @@transaction_isolation')) return [[{ v: 'REPEATABLE-READ' }], []]
       return [[], []]
@@ -331,7 +333,7 @@ test('session initialize: MySQL bounds SELECT statements with max_execution_time
 
   // OceanBase: the timeout variable is in microseconds per its manual; the statement is best effort, not verified on a tenant.
   const oceanbase = version(new FakeMysql())
-  const obSession = new MysqlSession(oceanbase as never, { ...CONFIG, statementMs: 60_000 }, MYSQL_PROFILES['oceanbase-mysql'], {} as never)
+  const obSession = new MysqlSession(oceanbase as never, { ...CONFIG, statementMs: 60_000 }, OCEANBASE_MYSQL_PROFILE, {} as never)
   await obSession.initialize(signal)
   assert.ok(sqls(oceanbase).includes('SET SESSION ob_query_timeout = 60000000'), sqls(oceanbase).join(', '))
   assert.equal((await obSession.probe(signal)).facts.statementTimeout, 'server')
@@ -341,7 +343,7 @@ test('session initialize: MySQL bounds SELECT statements with max_execution_time
     if (options.sql.startsWith('SET SESSION ob_query_timeout')) throw Object.assign(new Error("Unknown system variable 'ob_query_timeout'"), { errno: 1193, code: 'ER_UNKNOWN_SYSTEM_VARIABLE' })
     return inner(options)
   })
-  const obRefused = new MysqlSession(obRefusing as never, { ...CONFIG, statementMs: 60_000 }, MYSQL_PROFILES['oceanbase-mysql'], {} as never)
+  const obRefused = new MysqlSession(obRefusing as never, { ...CONFIG, statementMs: 60_000 }, OCEANBASE_MYSQL_PROFILE, {} as never)
   await obRefused.initialize(signal)
   assert.equal((await obRefused.probe(signal)).facts.statementTimeout, 'host', 'a refusal leaves the Host timer as the only bound')
 
@@ -953,7 +955,7 @@ test('session probe: version, sql_mode fact, plan gates (version for MySQL, prob
   assert.equal(auroraProbe.facts.auroraVersion, '3.04.0')
   assert.equal(auroraProbe.features['planner.analyze']?.state, 'unavailable', 'Aurora is probed, not gated by its MySQL version prefix')
   assert.equal(auroraProbe.features['planner.analyze']?.state === 'unavailable' && auroraProbe.features['planner.analyze'].reason, 'unsupported')
-  const oceanbase = new MysqlSession(make('5.7.25-OceanBase_CE-v4.2.1.0', { analyzeRefused: true }) as never, CONFIG, MYSQL_PROFILES['oceanbase-mysql'], {} as never)
+  const oceanbase = new MysqlSession(make('5.7.25-OceanBase_CE-v4.2.1.0', { analyzeRefused: true }) as never, CONFIG, OCEANBASE_MYSQL_PROFILE, {} as never)
   const obProbe = await oceanbase.probe(signal)
   assert.equal(obProbe.features['planner.analyze']?.state === 'unavailable' && obProbe.features['planner.analyze'].reason, 'unsupported')
   // Without the ROUTINES privilege the routines feature is unavailable with the privilege reason.

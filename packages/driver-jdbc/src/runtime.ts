@@ -20,9 +20,10 @@ import {
   mysqlCurrentConnectionId, mysqlFacets, oracleFacets, oracleSelfSid, postgresFacets, postgresCurrentPid, type QueryPort,
 } from './adapters.ts'
 import type { JdbcPreset } from './presets.ts'
-import { reuseOf } from './presets.ts'
+import { isOceanBasePreset, reuseOf, streamingFor, withStreamingProperties } from './presets.ts'
 import type { JvmGroup, JvmManager } from './jvm.ts'
 import type { DriverSessionFacets } from '@dsh-data-center/driver-sdk/runtime'
+import { oceanBaseBaseUserOf as sharedOceanBaseBaseUserOf, resolveOceanBaseIdentity, validateOceanBaseIdentity } from '@dsh-data-center/database-kit/oceanbase'
 
 export interface JdbcRuntimeDeps {
   readonly manager: JvmManager
@@ -55,11 +56,25 @@ export function propertiesOf(raw: unknown): Record<string, string> {
   return properties
 }
 
+/**
+ * The effective OceanBase username. OceanBase Connector/J encodes tenant, cluster and SERVICE
+ * routing in the username (`user@tenant#cluster`, `user@SERVICE:name`); a username that already
+ * contains those separators is an advanced form and is passed through untouched.
+ */
+export function oceanBaseUserOf(options: JsonObject): string {
+  return resolveOceanBaseIdentity(options).identity?.loginUser ?? ''
+}
+
+/** The login user without its tenant / cluster / SERVICE suffix; Oracle mode's default schema falls back to it. */
+export function oceanBaseBaseUserOf(user: string): string {
+  return sharedOceanBaseBaseUserOf(user)
+}
+
 function validate(preset: JdbcPreset, config: JdbcDriverConfig, options: JsonObject): ConnectionIssue[] {
   const issues: ConnectionIssue[] = []
   const template = config.urlTemplate
   if (template.includes('{host}') && text(options, 'host') === '') issues.push({ path: 'host', message: 'Host is required.', code: 'required' })
-  if (template.includes('{port}')) {
+  if (template.includes('{port}') && !isOceanBasePreset(preset)) {
     const port = text(options, 'port') || (config.defaultPort === undefined ? '' : String(config.defaultPort))
     const numeric = Number(port)
     if (port === '' || !Number.isInteger(numeric) || numeric < 1 || numeric > 65_535) issues.push({ path: 'port', message: 'Port must be an integer between 1 and 65535.', code: 'invalid' })
@@ -67,6 +82,14 @@ function validate(preset: JdbcPreset, config: JdbcDriverConfig, options: JsonObj
   if (template.includes('{database}') && preset.databaseOptional !== true && text(options, 'database') === '') issues.push({ path: 'database', message: 'Database is required.', code: 'required' })
   if (template.includes('{service}') && text(options, 'service') === '') issues.push({ path: 'service', message: 'Service name is required.', code: 'required' })
   if (template.includes('{user}') && text(options, 'user') === '') issues.push({ path: 'user', message: 'User is required by the URL template.', code: 'required' })
+  if (isOceanBasePreset(preset)) {
+    const access = validateOceanBaseIdentity(options)
+    const seen = new Set(issues.map((issue) => `${issue.path}\u0000${issue.message}`))
+    for (const issue of access) {
+      const key = `${issue.path}\u0000${issue.message}`
+      if (!seen.has(key)) { seen.add(key); issues.push(issue) }
+    }
+  }
   if (preset.propertyAllowlist.length > 0) {
     for (const key of Object.keys(propertiesOf(options['properties']))) {
       if (!preset.propertyAllowlist.includes(key)) issues.push({ path: 'properties', message: `Connection property "${key}" is not in the preset's allowlist.`, code: 'not-allowed' })
@@ -102,23 +125,35 @@ export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, 
       const issues = validate(preset, config, request.options)
       if (issues.length > 0) throw new DriverFault('data', `The connection is incomplete: ${issues.map((issue) => `${issue.path}: ${issue.message}`).join('; ')}`, { driverCode: 'DC_JDBC_CONNECTION_INVALID' })
       const group = await deps.manager.acquire(config, deps.context.javaSettings())
-      const user = text(request.options, 'user')
+      const rawUser = text(request.options, 'user')
+      const oceanbaseIdentity = isOceanBasePreset(preset) ? resolveOceanBaseIdentity(request.options).identity : undefined
+      if (isOceanBasePreset(preset) && oceanbaseIdentity === undefined) {
+        throw new DriverFault('data', 'OceanBase login routing could not be resolved.', { driverCode: 'DC_OCEANBASE_CONNECTION_INVALID' })
+      }
+      const user = oceanbaseIdentity?.loginUser ?? rawUser
+      const baseUser = oceanbaseIdentity?.baseUser ?? rawUser
       const namespace = request.namespace?.[0]
-      // MySQL's database is selectable per target: the namespace picked in the toolbar opens that
-      // database on a fresh session. With neither selected nor configured, the connection stays at
-      // the server level (the native MySQL pack behaves the same way). PostgreSQL's namespace is a
-      // schema, so it never overrides the database in the URL.
-      const database = preset.namespaceIsDatabase === true && namespace !== undefined && namespace !== ''
+      // MySQL's database and OceanBase Oracle mode's schema are selectable per target: the
+      // namespace picked in the toolbar opens that database / schema on a fresh session. With
+      // neither selected nor configured, MySQL stays at the server level and OceanBase uses its
+      // login default. PostgreSQL's namespace is beside the database and never enters its URL.
+      const namespaceSelectsDatabase = preset.namespaceIsDatabase === true || preset.id === 'oceanbase-oracle'
+      const database = namespaceSelectsDatabase && namespace !== undefined && namespace !== ''
         ? namespace
         : text(request.options, 'database')
       const url = renderJdbcUrl(config.urlTemplate, {
         host: text(request.options, 'host') || 'localhost',
-        port: Number(text(request.options, 'port') || config.defaultPort || 0) || undefined,
+        port: oceanbaseIdentity?.port ?? (Number(text(request.options, 'port') || config.defaultPort || 0) || undefined),
         database,
         service: text(request.options, 'service'),
         user,
       })
-      const properties = { ...config.properties, ...propertiesOf(request.options['properties']) }
+      const streaming = streamingFor(preset, config.driverClass)
+      const properties = withStreamingProperties(
+        streaming,
+        { ...config.properties, ...propertiesOf(request.options['properties']) },
+        url,
+      )
       // One ConnectionResolver target has several physical leases at once: the pinned browse
       // session, capability probes, runs, transactions and explicit-namespace catalog reads.
       // Every open needs its own bridge identity; reusing connectionId made closing a probe close
@@ -155,7 +190,7 @@ export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, 
             })
           },
         }
-        const mysqlSqlMode = preset.id === 'mysql' ? await mysqlSqlModeOf(port, request.signal) : undefined
+        const mysqlSqlMode = preset.reuse === 'mysql' ? await mysqlSqlModeOf(port, request.signal) : undefined
         // PostgreSQL's target schema is where unqualified names resolve, exactly as in the native
         // pack: set the session search_path before any user statement runs.
         const postgresSchema = preset.id === 'postgresql'
@@ -168,10 +203,10 @@ export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, 
         }
         const defaultSchema = preset.namespaceIsDatabase === true
           ? database || text(request.options, 'schema') || undefined
-          : text(request.options, 'schema') || database || user || undefined
+          : text(request.options, 'schema') || database || (preset.id === 'oceanbase-oracle' ? baseUser.toUpperCase() : baseUser) || undefined
         const effectiveNamespace = postgresSchema === undefined ? request.namespace : (postgresSchema === '' ? [] : [postgresSchema])
         return new JdbcSession({
-          group, sessionId, config, preset, manifest: deps.manifest, open, access: request.access,
+          group, sessionId, config, preset, manifest: deps.manifest, open, access: request.access, streaming,
           statementTimeoutMs: request.timeouts.statementMs, defaultSchema,
           ...(mysqlSqlMode === undefined ? {} : { mysqlSqlMode }),
           facets: await facetsFor(preset, port, group.client, sessionId, defaultSchema, effectiveNamespace),
@@ -203,7 +238,7 @@ async function facetsFor(preset: JdbcPreset, port: QueryPort, client: JvmGroup['
       const native = postgresFacets(port, { defaultNamespace: namespace, currentPid })
       return { catalog: native.catalog, planner: native.planner, sessions: native.sessions }
     }
-    if (preset.id === 'mysql') {
+    if (preset.reuse === 'mysql') {
       const selfId = await mysqlCurrentConnectionId(port)
       const native = mysqlFacets(port, {
         ...(defaultSchema === undefined ? {} : { defaultDatabase: defaultSchema }),
@@ -212,8 +247,14 @@ async function facetsFor(preset: JdbcPreset, port: QueryPort, client: JvmGroup['
       return { catalog: native.catalog, planner: native.planner, sessions: native.sessions, edit: native.edit ?? undefined }
     }
     const selfSid = await oracleSelfSid(port)
-    const native = oracleFacets(port, { defaultSchema: defaultSchema ?? '', selfSid })
-    return { catalog: native.catalog, planner: native.planner, sessions: native.sessions, edit: native.edit }
+    const native = oracleFacets(port, {
+      defaultSchema: defaultSchema ?? '', selfSid,
+      ...(preset.id === 'oceanbase-oracle' ? { profile: 'oceanbase-oracle' as const } : {}),
+    })
+    return {
+      catalog: native.catalog, planner: native.planner, sessions: native.sessions,
+      ...(native.edit === undefined ? {} : { edit: native.edit }),
+    }
   } catch (error) {
     return { catalog: generic() }
   }

@@ -510,7 +510,7 @@ async function main(): Promise<void> {
   state.checks.jdbcTableListed = document.querySelectorAll('[data-dc-jdbc-driver]').length === 4
     && [...jdbcTable.querySelectorAll('thead th')].map((cell) => cell.textContent).join('|') === 'Database|Native|JDBC driver|Status|'
     && document.querySelector('[data-dc-jdbc-disconnected]') === null && jdbcText('[data-dc-jdbc-java-summary]') !== ''
-    && document.querySelectorAll('[data-dc-jdbc-add]').length === 5 && document.querySelectorAll('[data-dc-jdbc-unload]').length === 4
+    && document.querySelectorAll('[data-dc-jdbc-add]').length === 7 && document.querySelectorAll('[data-dc-jdbc-unload]').length === 4
     && jdbcText('[data-dc-jdbc-status="needs-confirm"]') === 'Needs re-confirmation' && document.querySelectorAll('[data-dc-jdbc-status="ready"]').length === 3
     && jdbcText('[data-dc-jdbc-summary]') === '4 JDBC driver(s) configured · 2 JVM(s) running'
     && jdbcText('[data-dc-jdbc-java-summary]') === '2 JVM(s) running · 175 MB in total'

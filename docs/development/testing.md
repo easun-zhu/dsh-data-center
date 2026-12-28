@@ -61,7 +61,7 @@ npm run test:e2e:browser
 
 ## 真库矩阵
 
-真库用例都在 `test/integration/`，每个目标在对应变量未设置或为空时显式 skip，skip 原因写变量名（例如 `DC_PG17_URL is not set`）。URL 形式：`mysql://user:pass@host:port/db`、`postgres://user:pass@host:port/db`、`oracle://user:pass@host:port/service`。
+真库用例都在 `test/integration/`，每个目标在对应变量未设置或为空时显式 skip，skip 原因写变量名（例如 `DC_PG17_URL is not set`）。URL 形式：`mysql://user:pass@host:port/db`、`postgres://user:pass@host:port/db`、`oracle://user:pass@host:port/service`；OceanBase MySQL 的租户写在用户名里，例如 `mysql://root@test@127.0.0.1:2881/test`（`root@test` 为用户名，租户为 `test`）。
 
 | 环境变量 | 数据库 | 文件 |
 |---|---|---|
@@ -69,11 +69,13 @@ npm run test:e2e:browser
 | `DC_PG14_URL` | PostgreSQL 14 | `driver-matrix` |
 | `DC_PG17_URL` | PostgreSQL 17 | `driver-matrix`（PG 17 深矩阵只由它门控）、`jdbc-matrix` |
 | `DC_ORACLE_URL` | Oracle | `driver-matrix`、`oracle-matrix`、`jdbc-matrix` |
-| `DC_OB_URL` | OceanBase MySQL | `driver-matrix` |
-| `DC_OB_ORACLE_URL` | OceanBase Oracle | `driver-matrix` |
+| `DC_OB_URL` | OceanBase MySQL 直连 OBServer | `driver-matrix`、`oceanbase-native`、`oceanbase-jdbc` |
+| `DC_OB_ODP_URL` | OceanBase MySQL 经 ODP | `oceanbase-native` |
+| `DC_OB_CLUSTER` | ODP 集群路由名，未设时用 `obcluster` | `oceanbase-native` |
 | `DC_JDBC_MYSQL_JAR` / `DC_JDBC_PG_JAR` / `DC_JDBC_ORACLE_JAR` | 厂商 JDBC JAR 路径 | `jdbc-matrix`；未设时查 `node_modules/.cache/dsh-dc/` 下的 `mysql-connector-j-8.4.0.jar`、`postgresql-42.7.4.jar`、`ojdbc11-23.5.0.24.07.jar` |
+| `DC_OB_JDBC_JAR` | OceanBase Connector/J JAR 路径 | `oceanbase-jdbc`；未设时查 `node_modules/.cache/dsh-dc/oceanbase-client-2.4.18.jar` |
 
-文件名均以 `.integration.test.ts` 结尾。`driver-matrix` 对六个目标跑 SDK 合约套件；`mysql-matrix`、`oracle-matrix` 与 PG 17 深矩阵按产品跑更深的场景；`jdbc-matrix` 用提交的桥加厂商 JAR 走通 execute、CALL 多结果与 OUT、游标、事务、目录、计划、取消与会话管理。JAR 因许可证不提交。`npm run verify:release` 要求前四个 URL 必须存在，缺则直接失败，见 [发布验证流程](../verification/release-verification.md)。
+文件名均以 `.integration.test.ts` 结尾。`driver-matrix` 对原生目标跑 SDK 合约套件；`mysql-matrix`、`oracle-matrix` 与 PG 17 深矩阵按产品跑更深场景；`jdbc-matrix` 用提交的桥加厂商 JAR 走通 execute、CALL 多结果与 OUT、游标、事务、目录、计划、取消与会话管理；`oceanbase-native` 验证 `driver-oceanbase` 直连 OBServer 与经 ODP 的 `tenant#cluster` 路由；`oceanbase-jdbc` 对 OceanBase MySQL 模式用提交的桥、`oceanbase-client` 与 96 MB JVM 堆走通游标续取、目录 / 计划 / 编辑 / 事务 / 取消 / 会话管理以及 10 万行流式结果。JAR 因许可证不提交。`npm run verify:release` 要求前四个基础 URL 必须存在，缺则直接失败，见 [发布验证流程](../verification/release-verification.md)。
 
 ## 写新测试的约定
 

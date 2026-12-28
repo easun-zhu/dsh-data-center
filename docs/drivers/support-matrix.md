@@ -27,7 +27,7 @@
 
 `query.execute` · `query.cancel` · `transaction.managed` 是必需能力（`REQUIRED_FEATURE_IDS`），每个产品都必须声明。
 
-| 能力 | MySQL（`mysql`） | OceanBase-MySQL（`oceanbase-mysql`） | PostgreSQL（`postgres`） | SQLite（`sqlite`） | Oracle（`oracle`） | OceanBase-Oracle（`oceanbase-oracle`） |
+| 能力 | MySQL（`mysql`） | OceanBase-MySQL（`oceanbase-mysql` 原生） | PostgreSQL（`postgres`） | SQLite（`sqlite`） | Oracle（`oracle`） | OceanBase-Oracle（`oceanbase-oracle`，JDBC） |
 |---|---|---|---|---|---|---|
 | `query.execute` | ✅ | ✅ | ✅ 🔍 最低 12（低于则 `unavailable(version)`） | ✅ | ✅ 🔍 最低 12c（`minimumMajor: 12`） | ✅ |
 | `query.cancel` | ✅ `protocol` | ✅ `protocol` | ✅ `protocol` | ✅ `destroy-session`（杀 runner 子进程后重开） | ✅ `protocol`（`break()`） | ✅ `protocol` |
@@ -43,7 +43,7 @@
 | `session.kill` | ✅ `cancel` + `terminate` | ✅ `cancel` + `terminate` | ✅ `cancel` + `terminate` | ❌ | ✅ `terminate`（`ALTER SYSTEM KILL SESSION` 需 `ALTER SYSTEM` 权限） | ✅ `terminate` |
 | `data.edit` | ✅ | ✅ 同 MySQL | ✅ 🔍 最低 12 | ✅ `rowid` 或 `INTEGER PRIMARY KEY` 为行身份 | ✅ `rowidAliases: ['ROWID']`（无主键堆表按 ROWID 编辑） | ✅ 同 Oracle |
 
-**JDBC（`driver-jdbc`）** 不在上表占列：每个保存的 JDBC 配置是一个产品，能力由预设（`src/manifest.ts` `featuresFor`）决定。通用深度对任何驱动都声明：`query.execute`（`paramModes: in / out / inout`）· `query.cancel`（`protocol`）· `result.continue`（`cursor` + `nextResultSet`）· `transaction.managed`（隔离档 / 保存点 / 只读 begin 取自预设）· `catalog.browse` · `catalog.search` · `catalog.routines` · `data.edit`（MySQL 兼容模式加 `batchInsert`）；MySQL / PostgreSQL / Oracle 兼容模式复用原生包知识，再加 `catalog.ddl` · `planner.estimated` / `planner.analyze`（`params: true`）· `session.list` / `session.kill`（Oracle 仅 `terminate`）。通用模式没有执行计划、会话管理与 DDL。
+**JDBC（`driver-jdbc`）** 每个保存的 JDBC 配置是一个产品，能力由预设（`src/manifest.ts` `featuresFor`）决定；上表的 OceanBase-Oracle 列表示该内置 JDBC 预设，不是原生 `driver-oracle` 产品。通用深度对任何驱动都声明：`query.execute`（`paramModes: in / out / inout`）· `query.cancel`（`protocol`）· `result.continue`（`cursor` + `nextResultSet`）· `transaction.managed`（隔离档 / 保存点 / 只读 begin 取自预设）· `catalog.browse` · `catalog.search` · `catalog.routines` · `data.edit`（MySQL 兼容模式加 `batchInsert`）；MySQL / PostgreSQL / Oracle / OceanBase MySQL / OceanBase Oracle 复用 `database-kit` 的共享知识，再加 `catalog.ddl` · `planner.estimated` / `planner.analyze`（`params: true`）· `session.list` / `session.kill`（Oracle 与 OceanBase Oracle 仅 `terminate`）。OceanBase 两个预设使用 `com.oceanbase.jdbc.Driver`、`jdbc:oceanbase://` 与 `useCursorFetch=true` / `useServerPrepStmts=true`；接入方式显式选择 OBServer、ODP 集群、ODP SERVICE 或完整登录名，端口按接入方式推导。通用模式没有执行计划、会话管理与 DDL。
 
 ### limits 一览
 
@@ -68,23 +68,23 @@
 - **声明 vs 探测**：manifest 回答「产品理论上能否」，`probe()` 回答「此版本、此账号、此只读模式、此刻能否」。`CapabilityService` 把二者合并为 `EffectiveCapabilities`：未声明 → 永远 `unavailable(unsupported)`；已声明且 probe 给出结果 → 以 probe 为准；probe 未覆盖 → 按声明。
 - **PostgreSQL 版本门禁**：`minServerVersion: '12'` 写在 `query.execute / query.cancel / result.continue / transaction.managed` 之外的全部声明上；probe 低于 12 时所有已声明能力统一 `unavailable(version)`。
 - **MySQL 5.7**：`planner.analyze` 对 < 8.0.18 报 `unavailable(version)`，其余能力照常。
-- **TLS 语义统一 libpq**：`require` = 强制加密不校验证书；`verify-ca`（MySQL）校验证书链不校验主机名；`verify-full` 校验证书链 + 主机名（`sslCa` 可指定信任锚，否则系统信任库）。PostgreSQL 取值为 `disabled / prefer / require / verify-full`（没有 `verify-ca`）；MySQL / OceanBase-MySQL 为 `disabled / prefer / require / verify-ca / verify-full`；Oracle / OceanBase-Oracle 为 `disabled / prefer / require`；SQLite 无 TLS。MySQL、PostgreSQL 默认 `verify-full`，Oracle 默认 `require`（没有 `verify-full`）；`disabled` 明确标注会明文发送凭据，仅用于可信本机测试。MySQL / PostgreSQL 的证书字段只在 TLS 未禁用时显示。
+- **TLS 语义统一 libpq**：`require` = 强制加密不校验证书；`verify-ca`（MySQL）校验证书链不校验主机名；`verify-full` 校验证书链 + 主机名（`sslCa` 可指定信任锚，否则系统信任库）。PostgreSQL 取值为 `disabled / prefer / require / verify-full`（没有 `verify-ca`）；MySQL / OceanBase-MySQL 为 `disabled / prefer / require / verify-ca / verify-full`；Oracle / OceanBase-Oracle 为 `disabled / prefer / require`；SQLite 无 TLS。所有支持 TLS/SSL 的内置产品，新建连接默认 `disabled`（不协商 TLS，凭据明文传输；Oracle 即明文 TCP），生产或不可信网络应显式启用 TLS；MySQL / PostgreSQL 的证书字段只在 TLS 未禁用时显示。JDBC 预设同样默认关闭 TLS：MySQL `sslMode=DISABLED`、PostgreSQL `sslmode=disable`、OceanBase `useSSL=false`，Oracle Thin 使用明文 TCP URL。
 - **Oracle `BEGIN / DECLARE`**：分类为 `maintain`（PL/SQL 匿名块可能写），不是事务控制；`anonymousBlock: true` 使整个块作为一条语句。
 - **续取**：`hasMore` 是唯一续取开关（数据事实）；游标只在 `continuable` 时留在 continuation facet 上。PostgreSQL 用 `pg-cursor` 命名 portal（首读多取一行前瞻、续取同一 portal、不重查）；MySQL 按 `offset` 重查；Oracle / SQLite 用游标；MySQL 的结果续取路径还支持 `nextResultSet`（`CALL` 多结果集）。JDBC 一律 `cursor` + `nextResultSet`。
 - **只读强制（`facts.readOnlyEnforcement`）**：MySQL `SET SESSION TRANSACTION READ ONLY` → `server`；PostgreSQL 读 `transaction_read_only` 实况 → `server` / `policy-only`；SQLite 以 `readOnly` 打开文件 → `server`；Oracle 无会话级只读 → 恒为 `policy-only`；JDBC 只读连接 → `server`。
-- **OceanBase 两个兼容模式**：OceanBase-MySQL 只有单元测试（本机社区版镜像可跑 MySQL 租户）；OceanBase-Oracle 属商业企业版能力，按 Oracle 模式启用，**待真机租户复核**（`DC_OB_ORACLE_URL` 未设置即跳过）。
+- **OceanBase**：原生 `driver-oceanbase` 只提供 MySQL 模式的 OBServer / ODP 内嵌连接，已在 OceanBase CE 4.4.2.1 直连 OBServer 与 ODP 4.3.5 上闭环；Oracle 模式只由 JDBC / Connector/J 预设连接，商业企业版租户的真实协议与类型验证仍与社区版 MySQL 租户分开。
 - **Oracle `ALTER SYSTEM KILL SESSION`**：本机测试账号无 `ALTER SYSTEM` 权限，只验证到拒绝分支；`session.kill` 的真库用例在有权限的账号下才能完整通过。
 
 ## 命名空间、连接字段与词法事实
 
 | 产品 | `namespaces` | `fields`（key · role · 默认） | `secretSlots` | 标识符引用 | `supportsDollarQuote` | `supportsQQuote` | `anonymousBlock` |
 |---|---|---|---|---|---|---|---|
-| MySQL | `database`（一级，required） | host(localhost) · port(3306) · user · database（可选） · tls（默认 `verify-full`，5 档） · sslCa / sslCert / sslKey（path，仅启用 TLS 时显示） | `password`（可选） | `` ` `` | ✗ | ✗ | ✗ |
-| OceanBase-MySQL | 同 MySQL | 同 MySQL | 同 MySQL | 同 | | | |
-| PostgreSQL | `schema` | host(localhost) · port(5432) · user · database（可空） · ssl（默认 `verify-full`，4 档） · sslCa / sslCert / sslKey（仅启用 TLS 时显示） | `password`（可选） | `"` | ✓ | ✗ | ✗ |
+| MySQL | `database`（一级，required） | host(localhost) · port(3306) · user · database（可选） · tls（默认 `disabled`，5 档） · sslCa / sslCert / sslKey（path，仅启用 TLS 时显示） | `password`（可选） | `` ` `` | ✗ | ✗ | ✗ |
+| OceanBase-MySQL | `database`（一级，required） | host(localhost) · port（可空，直连 2881 / ODP 2883） · access · user · tenant / cluster / service · database（可选） · tls（默认 `disabled`，5 档） · sslCa / sslCert / sslKey | `password`（可选） | `` ` `` | ✗ | ✗ | ✗ |
+| PostgreSQL | `schema` | host(localhost) · port(5432) · user · database（可空） · ssl（默认 `disabled`，4 档） · sslCa / sslCert / sslKey（仅启用 TLS 时显示） | `password`（可选） | `"` | ✓ | ✗ | ✗ |
 | SQLite | `database`（实际只有 `main`） | path（必填，`:memory:` 或文件） · busyTimeoutMs | （无；只读由连接记录 `access` 控制） | `"` | ✗ | ✗ | ✗ |
-| Oracle | `schema` | host(localhost) · port(1521) · user · service（**必填**，Easy Connect 名） · tls（默认 `require`，`disabled / prefer / require`） | `password`（可选） | `"` | ✗ | ✓ | ✓ |
-| OceanBase-Oracle | 同 Oracle | 同 Oracle（user 可填 `user@tenant#cluster`） | 同 Oracle | 同 | | | |
+| Oracle | `schema` | host(localhost) · port(1521) · user · service（**必填**，Easy Connect 名） · tls（默认 `disabled`，`disabled / prefer / require`） | `password`（可选） | `"` | ✗ | ✓ | ✓ |
+| OceanBase-Oracle（JDBC） | `database`（模式） | host · port（可空，直连 2881 / ODP 2883） · access · user · tenant / cluster / service · database（默认 Schema） · properties | `password`（可选） | `"` | ✗ | ✓ | ✓ |
 | JDBC（按 URL 模板生成） | PostgreSQL 兼容：`schema`；MySQL 兼容：`database`（required）；模板无 `{database}` 时无命名空间 | host · port · service · database · user · schema（仅 PostgreSQL 兼容，默认 `public`）· properties（keyValue，取自预设白名单） | `password`（可选） | 取自预设复用的原生包（通用模式 ANSI `"`） | 同预设 | 同预设 | 同预设 |
 
 **`target.namespace` 作用于运行连接**（不只是目录过滤）：
@@ -260,7 +260,8 @@
 | 文件 | 变量 | 目标 |
 |---|---|---|
 | `driver-matrix.integration.test.ts`（PG17 组） | `DC_PG17_URL` | PostgreSQL 17 |
-| `driver-matrix.integration.test.ts`（通用组） | `DC_MYSQL_URL` / `DC_PG14_URL` / `DC_PG17_URL` / `DC_ORACLE_URL` / `DC_OB_URL` / `DC_OB_ORACLE_URL` | 连接、probe 与一次简单读 |
+| `driver-matrix.integration.test.ts`（通用组） | `DC_MYSQL_URL` / `DC_PG14_URL` / `DC_PG17_URL` / `DC_ORACLE_URL` / `DC_OB_URL` | 连接、probe 与一次简单读；OceanBase 目标使用独立原生包 |
+| `oceanbase-native.integration.test.ts` | `DC_OB_URL`；可选 `DC_OB_ODP_URL` / `DC_OB_CLUSTER` | 原生 MySQL 模式直连 OBServer 与经 ODP 的 `tenant#cluster` 路由、分页、目录、计划与事务 |
 | `mysql-matrix.integration.test.ts` | `DC_MYSQL_URL` | MySQL 8.4（`dc_s4` 里的测试对象） |
 | `oracle-matrix.integration.test.ts` | `DC_ORACLE_URL` | Oracle 23ai（`S5_` 前缀对象） |
 | `integration/jdbc-matrix.integration.test.ts` | `DC_MYSQL_URL` / `DC_PG17_URL` / `DC_ORACLE_URL` + `DC_JDBC_MYSQL_JAR` / `DC_JDBC_PG_JAR` / `DC_JDBC_ORACLE_JAR` | 厂商 JAR 走通 execute、CALL 多结果与 OUT、游标、事务、目录、计划、取消与会话管理；JAR 未提交，缺省查 `node_modules/.cache/dsh-dc/`，否则显式 skip |
@@ -275,9 +276,9 @@
 - **PostgreSQL 17**：aborted 事务 commit 返回 ROLLBACK、保存点恢复、隔离与只读 begin；NOTICE / WARNING → warnings；`WITH … SELECT` 与 DML `RETURNING` 穿透同一 portal、命令标签原样；时间精度 / IEEE 特殊值 / raw JSON / 用户类型；错误分类矩阵（22P02、23505、42P01、42501、40001、57014、25P02、0A000、28P01）；会话管理（cancel / terminate、wait event、blockers、self guard）；目录（触发器、序列、类型、分区、继承表；describe 的 CHECK / 触发器 / FK 动作 / 注释 / 默认值）。
 - **Oracle 23ai**：全部类型的规范解码（bool、raw JSON、毫秒时间戳 + 本地偏移、interval 文本、精确 NUMBER、IEEE 特殊值）；LOB 不截断 / 截断（`maxCellBytes`）；事务（隔离、只读 begin、保存点、DDL 隐式提交、服务器 flag）；PL/SQL 编译错误与编译警告（→ diagnostics）；错误分类矩阵（constraint details、syntax position、not-found、data、cancel、timeout）；会话管理（wait event / blockers、`ALTER SYSTEM KILL SESSION` 权限分支）；目录（序列 / 触发器 / 同义词 / 类型 details、物化视图、identity、注释、默认值、CHECK、触发器、分区、FK 规则）；ROWID 身份编辑；计划（estimated / analyze、owner 归一化、同名歧义）；SET CURRENT_SCHEMA 与大小写重试；游标续取。
 
-**未配置环境变量时的全量 `npm run verify`**：build、strict typecheck、单元/合约/状态机测试、R1–R20 架构门禁、manifest / 体积预算与 JDBC 桥 jar 一致性检查全部通过；未设置数据库 URL 的真库用例逐条显式 skip。**`npm run verify:release`** 先要求 `DC_MYSQL_URL` / `DC_PG14_URL` / `DC_PG17_URL` / `DC_ORACLE_URL` 全部存在，再连续两轮运行 `verify`、文档检查和浏览器 E2E；任一失败、必要真库缺失或第二轮出现 timer/listener/session 泄漏时序问题都会失败。OceanBase 两项是可选的预览/商业矩阵，只有显式配置 URL 时才运行。
+**未配置环境变量时的全量 `npm run verify`**：build、strict typecheck、单元/合约/状态机测试、R1–R20 架构门禁、manifest / 体积预算与 JDBC 桥 jar 一致性检查全部通过；未设置数据库 URL 的真库用例逐条显式 skip。**`npm run verify:release`** 先要求 `DC_MYSQL_URL` / `DC_PG14_URL` / `DC_PG17_URL` / `DC_ORACLE_URL` 全部存在，再连续两轮运行 `verify`、文档检查和浏览器 E2E；任一失败、必要真库缺失或第二轮出现 timer/listener/session 泄漏时序问题都会失败。OceanBase 是可选真库矩阵，配置 `DC_OB_URL` / `DC_OB_ODP_URL` 时运行。
 
-**待真机复核**：OceanBase 两个兼容模式（MySQL 模式只有单元测试；Oracle 模式属商业企业版，公开社区版镜像无法创建 Oracle 租户）与 Oracle `ALTER SYSTEM KILL SESSION`（当前测试账号无 `ALTER SYSTEM` 权限）。
+**待真机复核**：OceanBase 企业版 Oracle 租户与 ODP SERVICE 名路由；Oracle `ALTER SYSTEM KILL SESSION`（当前测试账号无 `ALTER SYSTEM` 权限）。OceanBase MySQL 模式的 OBServer 直连与 ODP 集群路由已在 OceanBase CE 4.4.2.1 / ODP 4.3.5 上验证，详情见 [原生驱动说明](../../packages/driver-oceanbase/README.md)。
 
 ## 体积预算
 
@@ -286,14 +287,14 @@ Client 按入口拆包并各有硬预算（`scripts/check-manifest.mjs`，`npm r
 | bundle | 硬预算 | 警告线 | 当前 |
 |---|---:|---:|---:|
 | `client.js` | 136 KiB | 124 KiB | 74,407 B |
-| `client.workbench.js` | 384 KiB | 360 KiB | 353,062 B |
+| `client.workbench.js` | 384 KiB | 360 KiB | 354,338 B |
 | `client.settings.js` | 112 KiB | 100 KiB | 93,710 B |
 | `client.editor.js` | 512 KiB | 480 KiB | 473,299 B |
-| `client.i18n-en.js` | 128 KiB | 120 KiB | 114,341 B |
-| `index.js`（Host） | 3,200 KiB | 3,000 KiB | 672,454 B |
+| `client.i18n-en.js` | 128 KiB | 120 KiB | 114,231 B |
+| `index.js`（Host） | 3,200 KiB | 3,000 KiB | 675,771 B |
 | `tools.js`（db_* 工具入口） | 160 KiB | 128 KiB | 92,638 B |
 
-DriverPack 在自己的 `package.json` 用 `dshDataCenter.budgetBytes` 声明预算：`driver-jdbc` 的 `driver` 为 hard 2,097,152 B（2 MiB）/ warn 1,572,864 B（1.5 MiB），当前 `lib/driver.js` 449,440 B；`driver-oracle` 为 hard 8 MiB / warn 7 MiB。超过 hard 即 `npm run check` 失败，超过 warn 只告警。
+DriverPack 在自己的 `package.json` 用 `dshDataCenter.budgetBytes` 声明预算：`driver-mysql` 与 `driver-oceanbase` 为 hard 4 MiB / warn 3,584,000 B（当前 `lib/driver.js` 1,749,346 B / 1,758,735 B）；`driver-postgres` 为 hard 2 MiB / warn 1,638,400 B（当前 428,207 B）；`driver-jdbc` 为 hard 2 MiB / warn 1.5 MiB（当前 461,377 B）；`driver-oracle` 为 hard 8 MiB / warn 7 MiB（当前 1,305,051 B）；`driver-sqlite` 为 `driver` 512 KiB / 384 KiB（当前 180,047 B）、`sqlite-runner` 128 KiB / 96 KiB（当前 88,115 B）。超过 hard 即 `npm run check` 失败，超过 warn 只告警。
 
 ## 相关页面
 

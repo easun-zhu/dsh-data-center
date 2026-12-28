@@ -1,5 +1,5 @@
 /**
- * MySQL product knowledge that does not need a `mysql2` connection (design: docs/JDBC驱动接入设计
+ * MySQL knowledge that does not need a `mysql2` connection (design: docs/JDBC驱动接入设计
  * §6.7, §8.1): the catalog, planner and session-admin facets, parameterised over a plain
  * `run(sql, values, signal) → rows` callback. The native `MysqlSession` passes its own prepared
  * statement runner (behaviour is unchanged); the JDBC pack passes the bridge's `query` frame, so

@@ -30,11 +30,11 @@ const text = (value: string): CellValue => ({ kind: 'text', value })
 const int64 = (value: string): CellValue => ({ kind: 'int64', value })
 const dec = (value: string): CellValue => ({ kind: 'decimal', value })
 
-test('manifest: first-party Oracle DriverPack with both products', () => {
+test('manifest: first-party Oracle DriverPack owns only the native Oracle product', () => {
   assert.equal(oracleManifest.apiVersion, 3)
   assert.equal(oracleManifest.id, 'oracledb')
-  assert.equal(oracleManifest.version, '1.0.0')
-  assert.deepEqual(oracleManifest.products.map((product) => product.id), ['oracle', 'oceanbase-oracle'])
+  assert.equal(oracleManifest.version, '2.0.0')
+  assert.deepEqual(oracleManifest.products.map((product) => product.id), ['oracle'])
   const known = new Set(oracleManifest.products.flatMap((product) => Object.keys(product.features)))
   assert.deepEqual(validateManifest(oracleManifest, known), [])
   for (const product of oracleManifest.products) {
@@ -66,7 +66,7 @@ test('manifest: first-party Oracle DriverPack with both products', () => {
     assert.equal(fields.service?.required, true)
     assert.equal(fields.schema?.role, 'database')
     assert.equal(fields.schema?.required, false)
-    assert.equal(fields.tls?.default, 'require')
+    assert.equal(fields.tls?.default, 'disabled')
     assert.deepEqual(fields.tls?.options?.map((option) => option.value), ['disabled', 'prefer', 'require'])
     const disabledTls = fields.tls?.options?.find((option) => option.value === 'disabled')?.label
     assert.match(String(typeof disabledTls === 'object' && disabledTls !== null ? disabledTls.zh : disabledTls), /明文|不安全/)
@@ -111,9 +111,7 @@ test('manifest: first-party Oracle DriverPack with both products', () => {
     assert.ok(!['read', 'insert', 'update', 'delete', 'create', 'alter', 'drop', 'grant', 'call', 'explain', 'transaction'].includes(a.statementCategories.BEGIN!))
   }
   assert.equal(oracleManifest.products[0]?.features['planner.estimated']?.available, true)
-  assert.equal(oracleManifest.products[1]?.features['planner.estimated']?.available, true)
   assert.equal(oracleManifest.products[0]?.features['planner.analyze']?.available, true)
-  assert.equal(oracleManifest.products[1]?.features['planner.analyze']?.available, true)
 })
 
 test('plugin entry registers through dataCenterDrivers and loads lazily', async () => {
@@ -141,6 +139,7 @@ test('plugin entry registers through dataCenterDrivers and loads lazily', async 
 
 test('connection validation rejects protocol injection and accepts defaults', () => {
   assert.deepEqual(readOracleConfig({ host: 'localhost', user: 'scott', service: 'XEPDB1' }).issues, [])
+  assert.equal(readOracleConfig({ host: 'localhost', user: 'scott', service: 'XEPDB1' }).config?.tls, 'disabled')
   const good = readOracleConfig({ host: 'db.example.com', port: 1522, user: 'scott', service: 'pdb.example.com', tls: 'require' }, { password: 'secret' })
   assert.deepEqual(good.issues, [])
   assert.deepEqual(good.config, { host: 'db.example.com', port: 1522, user: 'scott', service: 'pdb.example.com', tls: 'require', password: 'secret' })
@@ -1633,15 +1632,11 @@ test('driver contract suite: both products honour their manifest, the shared Ora
     errorSamples,
     lexicalSamples,
   })
-  assert.deepEqual(report.map((entry) => entry.productId), ['oracle', 'oceanbase-oracle'])
+  assert.deepEqual(report.map((entry) => entry.productId), ['oracle'])
   const oracle = report[0]!.features
-  const oceanbase = report[1]!.features
   assert.equal(oracle.find((feature) => feature.id === 'planner.analyze')?.probeState, 'supported')
   assert.equal(oracle.find((feature) => feature.id === 'planner.estimated')?.probeState, 'supported')
   assert.equal(oracle.find((feature) => feature.id === 'planner.estimated')?.exercised, true)
-  assert.equal(oceanbase.find((feature) => feature.id === 'planner.estimated')?.probeState, 'supported')
-  assert.equal(oceanbase.find((feature) => feature.id === 'planner.estimated')?.exercised, true)
-  assert.equal(oceanbase.find((feature) => feature.id === 'planner.analyze')?.probeState, 'supported')
   assert.equal(oracle.find((feature) => feature.id === 'planner.analyze')?.exercised, true)
   for (const product of report) {
     assert.equal(product.features.length, 13, product.productId)
@@ -2131,16 +2126,6 @@ test('planner: parameterised EXPLAIN is refused as unsupported instead of silent
   await session.close()
 })
 
-test('runtime: tolerant OceanBase NLS setup does not swallow its own timeout', async () => {
-  const conn = new FakeConnection()
-  conn.handler = (sql) => sql.startsWith('ALTER SESSION') ? new Promise<OraResult>(() => undefined) : { rows: [] }
-  const runtime = createOracleRuntime('oceanbase-oracle', { getConnection: async () => conn })
-  const connecting = runtime.connect({
-    connectionId: 'c-timeout', revision: 1, driverId: driverId('oracledb'), productId: productId('oceanbase-oracle'), namespace: [],
-    access: 'read-write', signal: new AbortController().signal,
-    options: { host: 'localhost', port: 1521, user: 'scott', service: 'XEPDB1', tls: 'disabled' }, secrets: { password: 'tiger' },
-    timeouts: { connectMs: 25, statementMs: 1000 },
-  })
-  await assert.rejects(connecting, (error: unknown) => isDriverError(error) && error.kind === 'timeout' && error.driverCode === 'DC-CONNECT-TIMEOUT')
-  assert.equal(conn.closes, 1)
+test('runtime: the native Oracle pack refuses OceanBase Oracle; that transport belongs to JDBC', () => {
+  assert.throws(() => createOracleRuntime('oceanbase-oracle'), /serves only product "oracle"/)
 })

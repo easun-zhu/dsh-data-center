@@ -1,9 +1,9 @@
 {
     "name":  "@dsh-data-center/driver-oracle",
-    "version":  "1.0.0",
-    "description":  "Oracle Thin and OceanBase Oracle DriverPack for dsh-data-center.",
+    "version":  "2.0.0",
+    "description":  "Native Oracle Thin DriverPack for dsh-data-center.",
     "license":  "MIT",
-    "keywords":  ["dsh", "deepseek-harness", "dsh-plugin", "dsh-data-center", "driverpack", "database", "oracle", "oceanbase"],
+    "keywords":  ["dsh", "deepseek-harness", "dsh-plugin", "dsh-data-center", "driverpack", "database", "oracle"],
     "homepage":  "https://github.com/easun-zhu/dsh-data-center#readme",
     "repository":  {
                         "type":  "git",
@@ -51,6 +51,7 @@
                     "build":  "node ../../scripts/build-driver.mjs oracle"
                 },
     "dependencies":  {
+                         "@dsh-data-center/database-kit":  "1.0.0",
                          "@dsh-data-center/driver-sdk":  "1.0.0",
                          "oracledb":  "^6.10.0"
                      },
