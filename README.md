@@ -84,9 +84,16 @@ npm run stage
 #   stage/dsh-data-center-driver-sqlite       SQLite
 #   stage/dsh-data-center-driver-oracle       Oracle Thin / OceanBase-Oracle
 #   stage/dsh-data-center-driver-jdbc         JDBC 桥（本地 jar 在 Java sidecar 里运行）
+#   stage/dsh-data-center-all                 全家桶：一条命令装齐核心 + 全部驱动
 ```
 
-把核心和需要的驱动作为 bundle 装进 profile（`desktop` / `web` 换成你的 profile 名）：
+把产出的目录作为 bundle 装进 profile（`desktop` / `web` 换成你的 profile 名）。两种装法二选一——**一次装齐**：
+
+```sh
+dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-data-center-all
+```
+
+或**按需挑选**核心与需要的驱动：
 
 ```sh
 dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-data-center
@@ -99,9 +106,9 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 
 几点说明：
 
-- **核心不打包任何数据库库**，每个 DriverPack 只打包自己的（`mysql2` / `pg` + `pg-cursor` / `oracledb`；SQLite 用 Node 内置 `node:sqlite`；JDBC 桥是零依赖 Java，随 `driver-jdbc` 提交 `bridge/dc-jdbc-bridge.jar`）。只装你用的驱动即可；一个驱动都不装核心也能启动，连接列表照常可读，界面提示「需安装驱动」。
+- **核心不打包任何数据库库**，每个 DriverPack 只打包自己的（`mysql2` / `pg` + `pg-cursor` / `oracledb`；SQLite 用 Node 内置 `node:sqlite`；JDBC 桥是零依赖 Java，随 `driver-jdbc` 提交 `bridge/dc-jdbc-bridge.jar`）。只装你用的驱动即可，或直接装全家桶；一个驱动都不装核心也能启动，连接列表照常可读，界面提示「需安装驱动」。
 - 本地路径安装是链接（junction）：之后再跑 `npm run stage` 产物原地更新——**Host 侧改动要重启 dsh**，纯 Client 改动刷新页面即可。
-- `cordis.patch.yml` 只往 profile 加一行：`dsh-data-center`（核心）。`database-dba` 预设不写成静态行——DSH 从安装目录解析预设子插件，profile 里的包够不着，而且预设列表要跟着「AI 策略」设置弹框的开关走——由 Host 读策略后向 `agentPresets` 注册（`host/preset/registrar.ts`），`db_*` 工具在该预设的 agent 创建时挂载（`host/agent-tools-mount.ts`）。
+- 核心包的 `cordis.patch.yml` 只往 profile 加一行 `dsh-data-center`；全家桶 `dsh-data-center-all` 加六行（核心 + 五个驱动），每行都从全家桶自己的依赖里解析。`database-dba` 预设不写成静态行——DSH 从安装目录解析预设子插件，profile 里的包够不着，而且预设列表要跟着「AI 策略」设置弹框的开关走——由 Host 读策略后向 `agentPresets` 注册（`host/preset/registrar.ts`），`db_*` 工具在该预设的 agent 创建时挂载（`host/agent-tools-mount.ts`）。
 
 ## 🚀 快速上手
 

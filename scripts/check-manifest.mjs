@@ -4,7 +4,10 @@ import { join } from 'node:path'
 import { discoverDriverDirs } from './packages.mjs'
 
 const problems = []
-const packages = ['packages/data-center', 'packages/driver-sdk', ...discoverDriverDirs().map((dir) => `packages/${dir}`)]
+// The all-in-one bundle (packages/bundle-all) inserts the core and every DriverPack instead of a row
+// of its own; its contract is checked below the generic loop.
+const ALL_IN_ONE = 'packages/bundle-all'
+const packages = ['packages/data-center', 'packages/driver-sdk', ...discoverDriverDirs().map((dir) => `packages/${dir}`), ALL_IN_ONE]
 const core = JSON.parse(readFileSync('packages/data-center/package.json', 'utf8'))
 const kib = (n) => n * 1024
 
@@ -26,7 +29,7 @@ for (const dir of packages) {
   if (dir !== 'packages/driver-sdk') {
     const patch = pkg.dsh?.bundle?.patch
     if (typeof patch !== 'string' || !existsSync(join(dir, patch))) problems.push(`${dir}: dsh.bundle.patch is missing`)
-    else if (!new RegExp(`name:\\s*['"]?${pkg.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"]?`).test(readFileSync(join(dir, patch), 'utf8'))) problems.push(`${dir}: patch does not insert ${pkg.name}`)
+    else if (dir !== ALL_IN_ONE && !new RegExp(`name:\\s*['"]?${pkg.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"]?`).test(readFileSync(join(dir, patch), 'utf8'))) problems.push(`${dir}: patch does not insert ${pkg.name}`)
   }
 }
 
@@ -38,6 +41,44 @@ for (const dir of discoverDriverDirs()) {
   for (const output of Object.keys(pkg.dshDataCenter?.entries ?? {})) {
     if (!existsSync(`packages/${dir}/lib/${output}.js`)) problems.push(`${dir}: declared entry ${output} was not built`)
   }
+}
+
+// ---- the all-in-one bundle ---------------------------------------------------------------------
+// Its patch must insert exactly the core row and every DriverPack row, with the id each pack's own
+// patch uses; every inserted package must be declared under `dependencies` at that package's exact
+// current version, so a registry install resolves the rows and the pins cannot drift from the sources.
+/** Rows of a patch file: the `id` / `name` pair of every `- id:` entry. */
+function patchRows(file) {
+  return [...readFileSync(file, 'utf8').matchAll(/- id:\s*['"]?([\w-]+)['"]?\s*\n\s*name:\s*['"]?([^'"\s]+)['"]?/g)]
+    .map((match) => ({ id: match[1], name: match[2] }))
+}
+const sameRow = (a, b) => a.id === b.id && a.name === b.name
+const allInOne = JSON.parse(readFileSync(`${ALL_IN_ONE}/package.json`, 'utf8'))
+const allInOnePatch = `${ALL_IN_ONE}/${allInOne.dsh?.bundle?.patch ?? ''}`
+if (!existsSync(allInOnePatch)) problems.push(`${ALL_IN_ONE}: dsh.bundle.patch is missing`)
+else {
+  const expected = [
+    { id: 'database', name: core.name },
+    ...discoverDriverDirs().flatMap((dir) => patchRows(`packages/${dir}/cordis.patch.yml`)),
+  ]
+  const actual = patchRows(allInOnePatch)
+  for (const row of expected) if (!actual.some((other) => sameRow(row, other))) problems.push(`${allInOnePatch}: missing row ${row.id} → ${row.name}`)
+  for (const row of actual) if (!expected.some((other) => sameRow(row, other))) problems.push(`${allInOnePatch}: unexpected row ${row.id} → ${row.name}`)
+  const declared = allInOne.dependencies ?? {}
+  for (const { name } of expected) if (!(name in declared)) problems.push(`${ALL_IN_ONE}/package.json: inserted package ${name} is not declared under dependencies`)
+  for (const [name, range] of Object.entries(declared)) {
+    const owner = packages.find((dir) => JSON.parse(readFileSync(`${dir}/package.json`, 'utf8')).name === name)
+    if (owner === undefined) { problems.push(`${ALL_IN_ONE}/package.json: dependency ${name} is not a workspace package`); continue }
+    const current = JSON.parse(readFileSync(`${owner}/package.json`, 'utf8')).version
+    if (range !== current) problems.push(`${ALL_IN_ONE}/package.json: ${name} is pinned to ${range}, the workspace package is ${current}`)
+  }
+  if (allInOne.engines?.dsh !== core.engines.dsh) problems.push(`${ALL_IN_ONE}/package.json: engines.dsh must equal the core's ${core.engines.dsh}`)
+  for (const locale of ['zh', 'en']) {
+    const file = `${ALL_IN_ONE}/locale/${locale}.json`
+    if (!existsSync(file)) problems.push(`missing locale ${file}`)
+    else if (!readFileSync(file, 'utf8').includes('meta')) problems.push(`${file}: missing meta metadata`)
+  }
+  if (!existsSync(`${ALL_IN_ONE}/docs/DETAIL.md`)) problems.push(`missing ${ALL_IN_ONE}/docs/DETAIL.md`)
 }
 
 for (const locale of ['zh', 'en']) {

@@ -51,6 +51,8 @@ stage: stage/dsh-data-center-driver-mysql (4 file entries, … updated)
 stage: stage/dsh-data-center-driver-oracle (4 file entries, … updated)
 stage: stage/dsh-data-center-driver-postgres (4 file entries, … updated)
 stage: stage/dsh-data-center-driver-sqlite (4 file entries, … updated)
+stage: stage/dsh-data-center-all (4 file entries, … updated)
+stage: stage/dsh-data-center-all linked 6 dependencies to the staged packages
 ```
 
 | 目录 | 内容 |
@@ -61,12 +63,21 @@ stage: stage/dsh-data-center-driver-sqlite (4 file entries, … updated)
 | `stage/dsh-data-center-driver-sqlite` | SQLite（Node 内置 `node:sqlite`），文件同上 |
 | `stage/dsh-data-center-driver-oracle` | Oracle Thin / OceanBase-Oracle（`oracledb`），文件同上 |
 | `stage/dsh-data-center-driver-jdbc` | JDBC 桥（零依赖 Java）：`lib/`、`cordis.patch.yml`、`bridge/`（含提交的 `dc-jdbc-bridge.jar`）、`package.json` |
+| `stage/dsh-data-center-all` | 全家桶：没有自己的代码，只有 `cordis.patch.yml`（插入核心行与五个驱动行）、`locale/`、`icon.svg`、`docs/DETAIL.md`、`package.json`；`node_modules/` 下是指向兄弟 stage 目录的 junction，重现 pnpm 安装后的依赖形状 |
 
-每个 staged `package.json` 都去掉了 `@dsh-data-center/driver-sdk` 依赖：SDK 代码已编进每个 Host bundle，工作区里的链接只在构建时存在。核心不打包任何数据库库，每个驱动包 (DriverPack) 只打包自己的；只装你用的驱动即可。
+每个 staged `package.json` 都去掉了 `@dsh-data-center/driver-sdk` 依赖：SDK 代码已编进每个 Host bundle，工作区里的链接只在构建时存在。核心不打包任何数据库库，每个驱动包 (DriverPack) 只打包自己的；只装你用的驱动即可，或直接装全家桶。
 
 ## 装进 profile
 
-profile 是 DSH 的启动单元：`$DSH_HOME/profiles/<name>` 下的一叠 bundle patch 层加你自己的覆盖；bundle 是 `package.json` 里声明了 `dsh.bundle.patch` 的包，每个 `stage/*` 目录都是一个 bundle。把核心和需要的驱动装进你在用的 profile（`desktop` / `web` 换成你的 profile 名）：
+profile 是 DSH 的启动单元：`$DSH_HOME/profiles/<name>` 下的一叠 bundle patch 层加你自己的覆盖；bundle 是 `package.json` 里声明了 `dsh.bundle.patch` 的包，每个 `stage/*` 目录都是一个 bundle。两种装法二选一，装进你在用的 profile（`desktop` / `web` 换成你的 profile 名）。
+
+**一次装齐**（核心 + 全部五个驱动）：
+
+```bash
+dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-data-center-all
+```
+
+**按需挑选**（核心 + 需要的驱动）：
 
 ```bash
 dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-data-center
@@ -77,7 +88,9 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 
 `dsh plugin` 把剩余参数原样转发给 profile 目录里的 pnpm（`add <pkg>` / `remove <pkg>` / `why <pkg>`）。本地目录安装是链接：profile `package.json` 的 `dependencies` 里出现 `link:<绝对路径>`（Windows 上是 junction）。因此之后再跑 `npm run stage`，产物原地更新，不必重新 `add`——Host 侧改动要重启 DSH，纯 Client 改动刷新页面即可。
 
-装完后 profile `package.json` 的 `dsh.profile.bundles` 多出 `dsh-data-center` 与每个驱动的包名；核心 bundle 自带的 `cordis.patch.yml` 只往 profile 插入一行：
+全家桶 `dsh-data-center-all` 自己没有代码：它的 `cordis.patch.yml` 插入核心行与五个驱动行，`package.json` 把这六个包都声明在 `dependencies` 里并精确钉版本。DSH 的规则是 bundle 插入的行按「该 bundle 自己的 import 方式」解析，所以这六行都从全家桶的目录加载：从 npm 安装时六个包由 pnpm 作为兄弟包装进来，stage 目录则用 `node_modules/` 下的 junction 指向兄弟 stage 目录。两种装法不要同时用：DSH 对同一个行 id 只挂载一个实例、以最后装的层为准，并存不会跑出两个核心，但同一组行会在两个 bundle 下各列一遍，更新也要做两次。
+
+装完后 profile `package.json` 的 `dsh.profile.bundles` 多出 `dsh-data-center-all`（按需挑选时是 `dsh-data-center` 与每个驱动的包名）；核心 bundle 自带的 `cordis.patch.yml` 只往 profile 插入一行：
 
 ```yaml
 - insert:
@@ -108,6 +121,8 @@ npm run stage
 卸载要对每个 bundle 调一次 `remove`（`dsh plugin` 转发给 pnpm remove），然后重启 DSH：
 
 ```bash
+dsh plugin --profile desktop remove dsh-data-center-all
+# 按需挑选的装法则逐个卸：
 dsh plugin --profile desktop remove dsh-data-center
 dsh plugin --profile desktop remove @dsh-data-center/driver-mysql
 # …其余驱动同理
@@ -117,7 +132,7 @@ dsh plugin --profile desktop remove @dsh-data-center/driver-mysql
 
 ## 验证安装
 
-- DSH 插件管理器（Plugins）里 `dsh-data-center` 与装过的 `@dsh-data-center/driver-*` 显示为已启用 / active。
+- DSH 插件管理器（Plugins）里全家桶 `dsh-data-center-all` 显示为已启用 / active，名下六行（`database` 与五个 `dc-driver-*`）；按需挑选时则是 `dsh-data-center` 与装过的 `@dsh-data-center/driver-*`。
 - `dsh --profile <name> --dump-config` 打印合成后的 profile，能看到 `id: database` / `name: dsh-data-center` 这一行。
 - 工作台页头打开「诊断」弹框：运行状态、生效 Config 与来源、驱动目录与版本。
 - 插件管理器若报 `incompatible-version`（带 `runtimeVersion`），说明运行中的 DSH 低于 `engines.dsh` 的下界，见 [DSH 版本兼容](../development/compatibility.md)。
@@ -127,6 +142,7 @@ dsh plugin --profile desktop remove @dsh-data-center/driver-mysql
 - 侧栏没有「数据库」：确认包在 profile 的 `dsh.profile.bundles` 里、`database` 行没被禁用，Host 侧改动后重启 DSH；逐项排查见 [故障排查](troubleshooting.md)。
 - 插件管理器报 `incompatible-version`：运行中的 DSH 低于 `>=0.4.0-rc.1`，升级 DSH；见 [DSH 版本兼容](../development/compatibility.md)。
 - 连接列表显示「需安装驱动」：该连接的驱动包没装进当前 profile，按上文 `dsh plugin … add` 补装对应驱动。
+- 全家桶和单装同时装了：不会出两个核心（同一行 id 只挂一个实例，以最后装的层为准），但同一组行在两个 bundle 下各列一遍；卸掉其中一种再重启 DSH。
 - `npm run stage` 失败：Node 低于 24，或 `generate-api.mjs --check` 报 RPC 生成物过期（先 `npm run generate`）；见 [构建与检查门](../development/build-and-checks.md)。
 - JDBC：「驱动」弹框找不到 Java（顺序见上文）或 jar 测试加载失败；见 [JDBC 桥内部](../drivers/jdbc-bridge.md) 与 [故障排查](troubleshooting.md)。
 

@@ -11,6 +11,8 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 const rootDocs = [
   'README.md',
   'packages/data-center/docs/DETAIL.md',
+  'packages/bundle-all/README.md',
+  'packages/bundle-all/docs/DETAIL.md',
   'packages/driver-sdk/README.md',
   'packages/driver-sdk/docs/DRIVER-PACK-GUIDE.md',
   'packages/driver-mysql/README.md',

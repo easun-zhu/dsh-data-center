@@ -1,0 +1,21 @@
+# dsh-data-center-all: one bundle that inserts the core row and every first-party DriverPack row.
+#
+# Each package named below is also declared under this package's `dependencies`, so DSH resolves every
+# row as an import of this bundle (app-boot, "Bundle plugin rows") instead of searching the profile's
+# node_modules. A registry install receives the packs as sibling packages from pnpm; the staged copy
+# gets the same shape through junctions (scripts/stage.mjs). Row ids equal the ones the separate
+# bundles insert, so install either this bundle or the separate packs, never both. check-manifest.mjs
+# keeps this file, the pinned versions and each pack's own patch in agreement.
+- insert:
+    - id: database
+      name: dsh-data-center
+    - id: dc-driver-mysql
+      name: '@dsh-data-center/driver-mysql'
+    - id: dc-driver-postgres
+      name: '@dsh-data-center/driver-postgres'
+    - id: dc-driver-sqlite
+      name: '@dsh-data-center/driver-sqlite'
+    - id: dc-driver-oracle
+      name: '@dsh-data-center/driver-oracle'
+    - id: dc-driver-jdbc
+      name: '@dsh-data-center/driver-jdbc'

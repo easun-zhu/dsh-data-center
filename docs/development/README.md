@@ -28,6 +28,7 @@
 | `packages/data-center/src/host/` | `index.ts` 插件入口 · `kernel.ts` 内核 · `agent-tools.ts` 四个 `db_*` 工具 · `tools.ts` 工具入口 · `agent-tools-mount.ts` · `preset/`（`registrar.ts` · `capabilities.ts` · `persona.ts` · 生成的 `standard-template.ts`）· `config.ts` · `jdbc-slot.ts` · `application/` · `runtime/` · `remote/`（生成控制器 + 审计）· `storage/` · `features/` | [架构概览](../architecture/README.md) |
 | `packages/data-center/src/client/` | `index.tsx`（shell）· `shell-bindings.ts` · `workbench/`（`Workbench.tsx` 只做组合，其余视图、`settings/`、`AiPanel`、`mentions` 等）· `store/`（九个 feature store）· `chunks/`（`i18n-en.ts`）· `i18n*.ts` | [Client 模块](../architecture/client-modules.md) |
 | `packages/data-center/cordis.patch.yml` | profile 插入行：只有核心 bundle；预设由 Host 注册 | — |
+| `packages/bundle-all/` | 全家桶 bundle `dsh-data-center-all`：没有自己的代码，`cordis.patch.yml` 插入核心行与五个驱动行，`dependencies` 精确钉住六个包的版本，一条 `dsh plugin add` 装完 | [安装](../user/install.md#装进-profile) |
 | `scripts/` | 构建、生成、检查与打包脚本 | [构建与检查门](./build-and-checks.md) |
 | `test/` | 单元 / 运行时 / 合约 / 集成 / E2E 测试 | [测试](./testing.md) |
 | `docs/` | 用户、架构、驱动、开发与验证文档 | [文档索引](../README.md) |

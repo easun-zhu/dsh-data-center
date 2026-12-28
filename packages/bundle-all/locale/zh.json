@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "数据库工作台（全部驱动）",
+    "description": "一次装齐整个工作台：核心包加全部第一方驱动包（MySQL / OceanBase、PostgreSQL、SQLite、Oracle、JDBC）。只需要其中几个时，改装 dsh-data-center 与对应的 @dsh-data-center/driver-* 包；两种装法二选一。",
+    "detail": "docs/DETAIL.md"
+  }
+}

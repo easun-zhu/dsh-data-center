@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Database workbench (all drivers)",
+    "description": "One install for the whole workbench: the core bundle plus every first-party driver pack (MySQL / OceanBase, PostgreSQL, SQLite, Oracle, JDBC). Install dsh-data-center with single @dsh-data-center/driver-* packs when you need only some of them; choose one of the two, not both.",
+    "detail": "docs/DETAIL.md"
+  }
+}

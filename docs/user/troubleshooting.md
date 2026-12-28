@@ -26,6 +26,7 @@
 | 跑完 `npm run stage`，界面没有变化 | 本地安装是链接（junction），产物原地更新；但 Host 半边只在加载时读一次，已打开的页面还拿着旧的 client | Host 侧改动重启 dsh，重启后再把打开的页面刷新一次；纯 Client 改动只需刷新页面 | [安装](install.md) |
 | 重启后 dsh 报 bundle 目录不存在 | junction 记录的是绝对路径，仓库目录被移动或改名后链接失效 | 用新路径重新执行 `dsh plugin … add` | [安装](install.md) |
 | 「驱动」或「诊断」弹框显示「没有已安装的驱动」，连接行显示「需安装驱动」 | 一个驱动包都没装；核心不打包任何数据库库，没有驱动也能启动，连接列表照常可读 | 装对应驱动包（DriverPack）并重启 | [安装](install.md)、[驱动与数据库](../drivers/README.md) |
+| 全家桶 `dsh-data-center-all` 与单装的核心 / 驱动同时装了 | DSH 对同一个行 id 只挂一个实例、以最后装的层为准，所以不会出两个核心；但同一组行在两个 bundle 下各列一遍，更新也要做两次 | 卸掉其中一种（`dsh plugin … remove`）后重启 dsh | [安装](install.md#装进-profile) |
 
 ## 连接
 

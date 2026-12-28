@@ -1,0 +1,28 @@
+{
+  "name": "dsh-data-center-all",
+  "version": "0.3.0",
+  "description": "Database workbench for DeepSeek Harness in one install: the core bundle plus every first-party DriverPack (MySQL / OceanBase, PostgreSQL, SQLite, Oracle, JDBC).",
+  "type": "module",
+  "exports": {
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": ["cordis.patch.yml", "locale", "icon.svg", "docs/DETAIL.md"],
+  "engines": {
+    "dsh": ">=0.4.0-rc.1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "dsh-data-center": "0.3.0",
+    "@dsh-data-center/driver-mysql": "1.0.0",
+    "@dsh-data-center/driver-postgres": "1.0.0",
+    "@dsh-data-center/driver-sqlite": "1.0.0",
+    "@dsh-data-center/driver-oracle": "1.0.0",
+    "@dsh-data-center/driver-jdbc": "1.0.0"
+  }
+}

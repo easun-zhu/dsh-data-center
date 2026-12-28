@@ -615,6 +615,7 @@ dsh plugin --profile desktop add /absolute/path/to/stage/dsh-data-center-driver-
 
 - 构建（[build-driver.mjs](../../../scripts/build-driver.mjs)）：esbuild 打成单文件 ESM `lib/driver.js`，`platform: node`、`target: node22`、`zod` external；顶部带 `createRequire` 垫片，所以依赖里调用 `require()` 的 CJS / 原生模块也能用。sidecar 入口（`dshDataCenter.entries`）各打一个 bundle。
 - `npm run stage` 产出的是链接（junction）：之后再 stage，产物原地更新，但**驱动改动要重启 dsh**。
+- 第一方驱动之外的 DriverPack 不在全家桶 `dsh-data-center-all` 里：无论 profile 装的是全家桶还是单装的核心，第三方驱动都像上面这样单独 `add`，两者可以并存。
 - 验证点：工作台页头「诊断」弹框能看到驱动与版本；新建连接的产品下拉出现新产品；注册失败时插件加载失败，manifest 问题清单在 dsh 日志里。
 - 顺手更新 [README](../../../README.md) 的「支持的数据库」表和 [支持矩阵](../../../docs/drivers/support-matrix.md)。
 
