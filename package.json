@@ -19,6 +19,7 @@
     "check:release-env": "node scripts/check-release-env.mjs",
     "check:docs": "node scripts/check-docs.mjs",
     "market:index": "node scripts/market-index.mjs",
+    "publish": "node scripts/publish.mjs",
     "verify:release": "npm run check:release-env && node scripts/verify-release.mjs",
     "test:e2e:browser": "npm run build && node --no-warnings --test --experimental-strip-types --test-timeout=90000 test/e2e/browser-e2e.ts",
     "build:bridge": "node scripts/build-bridge.mjs",

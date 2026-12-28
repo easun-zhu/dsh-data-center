@@ -22,24 +22,15 @@
 
 ## 发布顺序
 
-全家桶 `dsh-data-center-all` 的 `dependencies` 精确钉住核心与五个驱动，所以顺序固定：核心 → 驱动 → 全家桶。从 `stage/` 出包，不从 `packages/` 出（后者的 manifest 还带着 SDK 工作区依赖）：
+全家桶 `dsh-data-center-all` 的 `dependencies` 精确钉住核心与五个驱动，所以顺序固定：核心 → 驱动 → 全家桶。`npm run publish` 一条命令完成：先 `stage`，再从 `stage/` 逐包 `npm publish`（不从 `packages/` 出，后者的 manifest 还带着 SDK 工作区依赖），顺序由脚本固定，`npm publish` 继承你的终端所以浏览器 2FA 正常弹出：
 
 ```bash
-npm run stage
-for dir in stage/dsh-data-center stage/dsh-data-center-driver-{jdbc,mysql,oracle,postgres,sqlite} stage/dsh-data-center-all; do
-  (cd "$dir" && npm publish)
-done
+npm run build            # 产物有变时；stage 只镜像已构建的 lib/
+npm run publish          # = stage → 逐包 npm publish；每个包弹一次浏览器 2FA
+npm run publish --dry-run   # 不需要登录：只跑 stage + npm publish --dry-run
 ```
 
-PowerShell：
-
-```powershell
-npm run stage
-$dirs = 'stage/dsh-data-center', 'stage/dsh-data-center-driver-jdbc', 'stage/dsh-data-center-driver-mysql',
-        'stage/dsh-data-center-driver-oracle', 'stage/dsh-data-center-driver-postgres', 'stage/dsh-data-center-driver-sqlite',
-        'stage/dsh-data-center-all'
-foreach ($dir in $dirs) { Push-Location $dir; npm publish; Pop-Location }
-```
+脚本 [publish.mjs](../../scripts/publish.mjs) 对每个包先 `npm view <name>@<version>`，注册表上已有该版本就跳过，所以中途失败（含 2FA 超时）后重跑同一条命令即从断点继续。
 
 - 七个包的 `engines.dsh` 都是 `>=0.4.0-rc.1`，DSH 安装时据此拒绝旧版本（`incompatible-version`）。
 - 五个驱动的作用域包 `@dsh-data-center/*` 在 `package.json` 里声明了 `publishConfig.access: public`：npm 的作用域包默认按 restricted 发布，免费账号会被拒。
