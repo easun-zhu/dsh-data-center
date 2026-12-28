@@ -41,6 +41,7 @@
 | 理解凭据、审批门、jar 信任链、owner-only Remote 这些安全边界 | [安全与信任边界](architecture/security-and-trust.md) |
 | 在本机开发：构建、检查、测试、版本兼容 | [开发概览](development/README.md) · [构建与检查门](development/build-and-checks.md) · [测试](development/testing.md) · [DSH 版本兼容](development/compatibility.md) |
 | 发版前怎么验证 | [发布验证流程](verification/release-verification.md) |
+| 发到 npm、生成 Discover 页的插件索引、提交到社区市场 | [发布与上架](development/publishing.md) |
 | 看功能走读与截图，或 DSH 插件详情页的英文说明 | [仓库 README](../README.md) · [DETAIL.md](../packages/data-center/docs/DETAIL.md) |
 | 翻旧设计稿或旧验证记录 | [验证记录索引](verification/README.md) · [设计记录索引](design/README.md) |
 
@@ -73,6 +74,7 @@ docs/development/README.md                   开发概览
 docs/development/build-and-checks.md         构建与检查门
 docs/development/testing.md                  测试
 docs/development/compatibility.md            DSH 版本兼容
+docs/development/publishing.md               发布与上架：npm 发布顺序、插件索引、GitHub Pages、awesome-dsh-plugin
 docs/verification/README.md                  验证记录索引（历史）
 docs/verification/release-verification.md    发布验证流程
 docs/verification/records/                   冻结的验证记录（历史）

@@ -15,9 +15,10 @@
   "exports": {
     ".": "./lib/driver.js",
     "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
-  "files": ["lib", "cordis.patch.yml", "bridge", "package.json"],
+  "files": ["lib", "cordis.patch.yml", "bridge", "locale", "icon.svg", "package.json"],
   "engines": { "dsh": ">=0.4.0-rc.1", "node": ">=24.0.0" },
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
   "dshDataCenter": { "budgetBytes": { "driver": { "hard": 2097152, "warn": 1572864 } } },

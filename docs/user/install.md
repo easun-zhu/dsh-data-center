@@ -62,7 +62,7 @@ stage: stage/dsh-data-center-all linked 6 dependencies to the staged packages
 | `stage/dsh-data-center-driver-postgres` | PostgreSQL（`pg` + `pg-cursor`），文件同上 |
 | `stage/dsh-data-center-driver-sqlite` | SQLite（Node 内置 `node:sqlite`），文件同上 |
 | `stage/dsh-data-center-driver-oracle` | Oracle Thin / OceanBase-Oracle（`oracledb`），文件同上 |
-| `stage/dsh-data-center-driver-jdbc` | JDBC 桥（零依赖 Java）：`lib/`、`cordis.patch.yml`、`bridge/`（含提交的 `dc-jdbc-bridge.jar`）、`package.json` |
+| `stage/dsh-data-center-driver-jdbc` | JDBC 桥（零依赖 Java）：`lib/`、`cordis.patch.yml`、`bridge/`（含提交的 `dc-jdbc-bridge.jar`）、`locale/`、`icon.svg`、`package.json` |
 | `stage/dsh-data-center-all` | 全家桶：没有自己的代码，只有 `cordis.patch.yml`（插入核心行与五个驱动行）、`locale/`、`icon.svg`、`docs/DETAIL.md`、`package.json`；`node_modules/` 下是指向兄弟 stage 目录的 junction，重现 pnpm 安装后的依赖形状 |
 
 每个 staged `package.json` 都去掉了 `@dsh-data-center/driver-sdk` 依赖：SDK 代码已编进每个 Host bundle，工作区里的链接只在构建时存在。核心不打包任何数据库库，每个驱动包 (DriverPack) 只打包自己的；只装你用的驱动即可，或直接装全家桶。

@@ -1,0 +1,1 @@
+{ "meta": { "title": "JDBC 驱动", "description": "把本地 JDBC jar 运行在 Java sidecar 里的驱动包，每组驱动一个 JVM；在工作台里配置的每个驱动都会成为一个产品。" } }

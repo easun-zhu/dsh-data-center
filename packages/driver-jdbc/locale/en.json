@@ -1,0 +1,1 @@
+{ "meta": { "title": "JDBC driver", "description": "DriverPack that runs local JDBC JARs in a Java sidecar, one JVM per driver group; every driver configured in the workbench becomes a product." } }
