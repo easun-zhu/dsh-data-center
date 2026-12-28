@@ -11,12 +11,12 @@ import type {
   RowsChunk, StatementOutcome, TransactionBeginOptions, TransactionFacet, TransactionStatus, ValueCodec,
 } from '@dsh-data-center/driver-sdk/runtime'
 import { deriveFeatureStates, DriverFault, SidecarReplyError } from '@dsh-data-center/driver-sdk/runtime'
-import type { CellValue, ColumnMetadata, DriverManifest, ResultSet, SqlAuthoringProfile, TransactionDisposition } from '@dsh-data-center/driver-sdk/wire'
+import type { CellValue, ColumnMetadata, DriverManifest, FeatureState, ResultSet, SqlAuthoringProfile, TransactionDisposition } from '@dsh-data-center/driver-sdk/wire'
 import type { JdbcDriverConfig } from '@dsh-data-center/driver-sdk/wire'
 import type {
   CursorCloseReply, ExecuteReply, FetchReply, NextReply, OpenReply, PingReply, QueryReply, RawCell, RawColumn, RawWarning, TransactionStatusReply,
 } from './protocol.ts'
-import { jdbcValueCodec, columnMetadataOf } from './values.ts'
+import { jdbcValueCodec, columnMetadataOf, plainValueOf } from './values.ts'
 import {
   cancellationError, classifyJdbcError, disconnectedError, noCursorError, protocolError, sessionClosedError, timeoutError, unsupportedTransactionOption,
 } from './errors.ts'
@@ -25,6 +25,8 @@ import { createEditFacet } from './edit.ts'
 import { streamingFor, type JdbcPreset, type JdbcStreaming } from './presets.ts'
 import type { JvmGroup } from './jvm.ts'
 import { mayChangeSqlMode } from '@dsh-data-center/database-kit/mysql-knowledge'
+import { explainOracleActualPlan, type OracleQuery } from '@dsh-data-center/database-kit/oracle'
+import { encodedParamOf, positionalOracleBinds } from './adapters.ts'
 
 export type JdbcExecuteRequest = ExecuteRequest
 export interface JdbcContinuationFacet extends ContinuationFacet {
@@ -72,6 +74,17 @@ function positiveLimit(value: unknown): number | undefined {
 
 function isTimeoutReason(reason: unknown): boolean {
   return typeof reason === 'object' && reason !== null && (reason as { name?: unknown }).name === 'TimeoutError'
+}
+
+function vendorCodeOf(error: unknown): number | undefined {
+  if (error instanceof SidecarReplyError) {
+    const value = (error.reply as { vendorCode?: unknown }).vendorCode
+    if (typeof value === 'number' && Number.isFinite(value) && value !== 0) return value
+  }
+  const driverCode = typeof error === 'object' && error !== null ? (error as { driverCode?: unknown }).driverCode : undefined
+  if (typeof driverCode !== 'string') return undefined
+  const match = /(?:^|:)(\d+)$/.exec(driverCode)
+  return match === null ? undefined : Number(match[1])
 }
 
 function checkedSavepointName(name: string): string {
@@ -493,7 +506,7 @@ export class JdbcSession implements DriverSession {
     }
   }
 
-  async probe(): Promise<ProbeResult> {
+  async probe(signal: AbortSignal = new AbortController().signal): Promise<ProbeResult> {
     this.#throwIfUnusable()
     const product = this.#manifest.products[0]
     const features = product === undefined ? {} : deriveFeatureStates(product)
@@ -502,16 +515,81 @@ export class JdbcSession implements DriverSession {
     // pack does, so an older OceanBase does not advertise a command it rejects as a syntax error.
     if (this.#preset.id === 'oceanbase-mysql' && features['planner.analyze']?.state === 'supported') {
       try {
-        await this.#request<QueryReply>({ kind: 'query', sql: 'EXPLAIN ANALYZE SELECT 1', params: [] })
+        await this.#request<QueryReply>({ kind: 'query', sql: 'EXPLAIN ANALYZE SELECT 1', params: [] }, signal)
       } catch (error) {
-        if (this.#state !== 'open') throw error
+        if (this.#state !== 'open' || signal.aborted) throw error
         features['planner.analyze'] = {
           state: 'unavailable', reason: 'unsupported',
           message: { zh: '当前 OceanBase 版本不支持 EXPLAIN ANALYZE。', en: 'This OceanBase version does not support EXPLAIN ANALYZE.' },
         }
       }
     }
+    if (this.#preset.reuse === 'oracle') await this.#probeOracle(features, signal)
     return { serverVersion: this.#open.productVersion || this.#open.driverVersion, facts: this.facts, features }
+  }
+
+  /** Probes the Oracle dictionary / plan path instead of advertising privileges the tenant lacks. */
+  async #probeOracle(features: Record<string, FeatureState>, signal: AbortSignal): Promise<void> {
+    const query = this.#oracleProbeQuery()
+    if (features['planner.estimated']?.state === 'supported') {
+      try {
+        await query('SELECT 1 AS ok FROM plan_table WHERE ROWNUM = 1', [], signal, 1)
+      } catch (error) {
+        features['planner.estimated'] = this.#oracleProbeFailure(
+          error, signal, 'PLAN_TABLE is not usable for EXPLAIN PLAN', 'Estimated plans are not usable on this server',
+        )
+      }
+    }
+    if (features['planner.analyze']?.state === 'supported') {
+      try {
+        await explainOracleActualPlan(query, 'SELECT 1 AS ok FROM dual', signal)
+      } catch (error) {
+        features['planner.analyze'] = this.#oracleProbeFailure(
+          error, signal,
+          'Actual plans need readable V$ views for DBMS_XPLAN.DISPLAY_CURSOR',
+          'Actual plans are not usable on this server',
+        )
+      }
+    }
+    if (features['session.list']?.state === 'supported' || features['session.kill']?.state === 'supported') {
+      try {
+        await query('SELECT 1 AS ok FROM v$session WHERE ROWNUM = 1', [], signal, 1)
+      } catch (error) {
+        const unavailable = this.#oracleProbeFailure(error, signal, 'V$SESSION is not readable', 'V$SESSION is not usable on this server')
+        features['session.list'] = unavailable
+        features['session.kill'] = unavailable
+      }
+    }
+  }
+
+  #oracleProbeFailure(error: unknown, signal: AbortSignal, privilegePrefix: string, failedPrefix: string): FeatureState {
+    if (signal.aborted) throw error
+    const classified = classifyJdbcError(error, this.#preset.id)
+    if (classified.kind === 'disconnect' || classified.kind === 'cancelled' || classified.kind === 'protocol') throw error
+    const vendor = vendorCodeOf(error)
+    const privilege = classified.kind === 'permission' || vendor === 942 || vendor === 1031 || vendor === 1039
+    return {
+      state: 'unavailable',
+      reason: privilege ? 'privilege' : 'probe-failed',
+      message: `${privilege ? privilegePrefix : failedPrefix}: ${classified.message}`,
+    }
+  }
+
+  /** The native Oracle planner's query contract over the bridge's typed one-shot query frames. */
+  #oracleProbeQuery(): OracleQuery {
+    const positional = this.#preset.id === 'oceanbase-oracle'
+    return async (sql, binds = [], signal, maxRows) => {
+      const converted = positional ? positionalOracleBinds(sql, binds) : { sql, binds }
+      const reply = await this.#request<QueryReply>({
+        kind: 'query',
+        sql: converted.sql,
+        params: converted.binds.map(encodedParamOf),
+        ...(maxRows !== undefined && maxRows > 0 ? { maxRows: Math.max(1, Math.floor(maxRows)) } : {}),
+      }, signal)
+      return reply.rows.map((row) => Object.fromEntries(
+        reply.columns.map((column, index) => [column, plainValueOf(row[index] ?? null)]),
+      ))
+    }
   }
 
   async ping(): Promise<void> {

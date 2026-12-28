@@ -1,8 +1,10 @@
 /**
- * Real OceanBase (MySQL mode) through the JDBC DriverPack, OceanBase Connector/J and the committed
- * Java bridge. Skipped with an explicit reason unless a URL and the driver JAR are available:
+ * Real OceanBase through the JDBC DriverPack, OceanBase Connector/J and the committed Java bridge.
+ * MySQL mode and Oracle mode have separate opt-in URLs and are skipped unless their URL and the
+ * driver JAR are available:
  *
  *   DC_OB_URL=mysql://root@test@127.0.0.1:2881/test
+ *   DC_OB_ORACLE_URL=oracle://app@oracle_tenant@127.0.0.1:2881/APP
  *   DC_OB_JDBC_JAR  (optional; default node_modules/.cache/dsh-dc/oceanbase-client-2.4.18.jar)
  *
  * The URL username decodes to `root@test`; the test feeds it back as the separate `user` / `tenant`
@@ -28,6 +30,7 @@ import { createJdbcRuntime } from '../../packages/driver-jdbc/src/runtime.ts'
 const CACHE_DIR = fileURLToPath(new URL('../../node_modules/.cache/dsh-dc/', import.meta.url))
 const URL_VALUE = process.env['DC_OB_URL'] ?? ''
 const ODP_URL = process.env['DC_OB_ODP_URL'] ?? ''
+const ORACLE_URL = process.env['DC_OB_ORACLE_URL'] ?? ''
 const JAR_PATH = process.env['DC_OB_JDBC_JAR'] || `${CACHE_DIR}oceanbase-client-2.4.18.jar`
 const SKIP: string | false = URL_VALUE === ''
   ? 'DC_OB_URL is not set'
@@ -36,6 +39,11 @@ const SKIP: string | false = URL_VALUE === ''
     : false
 const ODP_SKIP: string | false = ODP_URL === ''
   ? 'DC_OB_ODP_URL is not set'
+  : !existsSync(JAR_PATH)
+    ? `DC_OB_JDBC_JAR is not set and ${JAR_PATH} is missing`
+    : false
+const ORACLE_SKIP: string | false = ORACLE_URL === ''
+  ? 'DC_OB_ORACLE_URL is not set'
   : !existsSync(JAR_PATH)
     ? `DC_OB_JDBC_JAR is not set and ${JAR_PATH} is missing`
     : false
@@ -320,5 +328,125 @@ test('real JDBC OceanBase MySQL through ODP: tenant#cluster routing, browsing an
   } finally {
     await session.close()
     await manager.closeAll()
+  }
+})
+
+test('real JDBC OceanBase Oracle: no ALL_MVIEWS dependency, Oracle types, ROWID editing and transaction state recovery', { skip: ORACLE_SKIP, timeout: 120_000 }, async () => {
+  const parsed = new URL(ORACLE_URL)
+  const decodedUser = decodeURIComponent(parsed.username)
+  const at = decodedUser.indexOf('@')
+  const user = at >= 0 ? decodedUser.slice(0, at) : decodedUser
+  const tenant = at >= 0 ? decodedUser.slice(at + 1) : (process.env['DC_OB_TENANT'] ?? 'oracle')
+  const password = decodeURIComponent(parsed.password)
+  const port = Number(parsed.port || 2881)
+  const database = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''))
+  const schema = database || user.toUpperCase()
+  const signal = (): AbortSignal => new AbortController().signal
+
+  const inspected = await inspectJars([JAR_PATH], 'oceanbase-oracle')
+  assert.equal(inspected.candidate.driverClass, 'com.oceanbase.jdbc.Driver')
+  const preset = JDBC_PRESETS['oceanbase-oracle']
+  const config: JdbcDriverConfig = {
+    id: 'jdbc-it-oceanbase-oracle', familyId: 'oceanbase-oracle', presetId: 'oceanbase-oracle',
+    driverClass: inspected.candidate.driverClass, driverVersion: inspected.candidate.driverVersion, driverTitle: inspected.candidate.title,
+    jars: inspected.jars, urlTemplate: preset.urlTemplate, defaultPort: preset.defaultPort,
+    properties: { ...preset.propertyDefaults }, jvmOptions: [], enabled: true, createdAt: 0,
+  }
+  const settings: JavaSettings = { mode: 'auto', maxHeapMb: 128, idleMinutes: 5 }
+  const manager = new JvmManager()
+  const runtime = createJdbcRuntime(config, preset, { manager, context: { javaSettings: () => settings }, manifest: manifestFor(config, preset) })
+  const session = await runtime.connect({
+    connectionId: 'ob-oracle-jdbc', revision: 1, driverId: config.id as never, productId: config.familyId as never,
+    options: { access: 'observer', host: parsed.hostname, port, database, user, tenant },
+    secrets: password === '' ? {} : { password }, namespace: [], access: 'read-write',
+    timeouts: { connectMs: 30_000, statementMs: 30_000 }, signal: signal(),
+  })
+  const table = `DC_OB_ORA_${Math.random().toString(36).slice(2, 8)}`.toUpperCase()
+  try {
+    const probe = await session.probe(signal())
+    assert.equal(probe.facts.driverClass, 'com.oceanbase.jdbc.Driver')
+    assert.equal(probe.features['query.execute']?.state, 'supported')
+    assert.notEqual(probe.features['planner.estimated']?.state, 'unknown')
+    assert.notEqual(probe.features['planner.analyze']?.state, 'unknown')
+    assert.notEqual(probe.features['session.list']?.state, 'unknown')
+
+    // Catalog browsing must work on releases before ALL_MVIEWS existed; only ALL_OBJECTS is used.
+    const catalog = session.facets.catalog!
+    await catalog.objects([schema], {}, signal())
+
+    await session.execute({
+      sql: `CREATE TABLE ${table} (name VARCHAR2(64), bf BINARY_FLOAT, bd BINARY_DOUBLE, tstz TIMESTAMP(6) WITH TIME ZONE, tslz TIMESTAMP(6) WITH LOCAL TIME ZONE)`,
+      maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal: signal(),
+    })
+    await session.execute({
+      sql: `INSERT INTO ${table} (name, bf, bd, tstz, tslz) VALUES (?, ?, ?, ?, ?)`,
+      params: [
+        { kind: 'text', value: 'one' },
+        { kind: 'number', value: 1.25 },
+        { kind: 'number', value: -2.5 },
+        { kind: 'temporal', subtype: 'timestamptz', value: '2025-01-02T03:04:05.123456+08:00' },
+        { kind: 'temporal', subtype: 'timestamptz', value: '2025-01-02T03:04:05.654321+08:00' },
+      ],
+      maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal: signal(),
+    })
+
+    const selected = await session.execute({
+      sql: `SELECT name, bf, bd, tstz, tslz, ROWID AS rid FROM ${table}`,
+      maxRows: 10, fetchSize: 10, offset: 0, continuable: false, signal: signal(),
+    })
+    const selectedRows = selected.results[0]
+    assert.ok(selectedRows?.kind === 'rows')
+    assert.deepEqual(selectedRows.columns.slice(0, 6).map((column) => column.logicalType), ['text', 'number', 'number', 'timestamptz', 'timestamptz', 'text'])
+    const firstRow = selectedRows.rows[0]!
+    assert.equal(firstRow[0]?.kind, 'text')
+    assert.equal(firstRow[1]?.kind, 'number')
+    assert.equal(firstRow[2]?.kind, 'number')
+    assert.equal(firstRow[3]?.kind, 'temporal')
+    assert.equal(firstRow[4]?.kind, 'temporal')
+    assert.equal(firstRow[5]?.kind, 'text', 'ROWID is readable text, not an opaque cell')
+    const rowid = firstRow[5]!
+    assert.ok(rowid.kind === 'text' && rowid.value !== '')
+
+    const described = await catalog.describe({ namespace: [schema], name: table }, signal())
+    assert.deepEqual(described.rowIdentity, { columns: ['ROWID'], kind: 'rowid' })
+    const ridColumn = described.columns.find((column) => column.name.toUpperCase() === 'ROWID')
+    assert.equal(ridColumn?.logicalType, 'text')
+    assert.equal(ridColumn?.generated, true)
+    const plan = await session.facets.edit!.build({
+      table: { namespace: [schema], name: table }, columns: described.columns, rowIdentity: described.rowIdentity,
+      operation: { kind: 'update', key: { ROWID: rowid }, values: { NAME: { kind: 'text', value: 'two' } } },
+    })
+    await session.execute({
+      sql: plan.statements[0]!.sql, params: plan.statements[0]!.params,
+      maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal: signal(),
+    })
+    const updated = await session.execute({
+      sql: `SELECT name FROM ${table} WHERE ROWID = ?`, params: [rowid],
+      maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal: signal(),
+    })
+    assert.deepEqual(rowsOf(updated.results[0]), [['two']])
+
+    // A read-only serializable transaction must reject writes, then commit/rollback restores the
+    // lease default so the next begin() is read-write and read-committed again.
+    const tx = session.facets.transaction!
+    await tx.begin(signal(), { isolation: 'serializable', readOnly: true })
+    const readOnlyStatus = await tx.status()
+    assert.deepEqual(readOnlyStatus, { state: 'open', aborted: false, isolation: 'serializable', readOnly: true })
+    await assert.rejects(() => session.execute({
+      sql: `INSERT INTO ${table} (name) VALUES ('blocked')`,
+      maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal: signal(),
+    }), (error: unknown) => runtime.classifyError(error).kind !== 'protocol')
+    await tx.rollback(signal())
+    await tx.begin(signal(), { isolation: 'read-committed' })
+    assert.deepEqual(await tx.status(), { state: 'open', aborted: false, isolation: 'read-committed', readOnly: false })
+    await session.execute({
+      sql: `INSERT INTO ${table} (name) VALUES ('written')`,
+      maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal: signal(),
+    })
+    assert.equal((await tx.commit(signal())).commandTag, 'COMMIT')
+  } finally {
+    await session.execute({ sql: `DROP TABLE ${table} PURGE`, maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal: signal() }).catch(() => undefined)
+    await session.close().catch(() => undefined)
+    await manager.closeAll().catch(() => undefined)
   }
 })

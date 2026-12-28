@@ -14,6 +14,13 @@ let cursorRows: number[][] = []
 let statementResults: unknown[] = []
 let inTransaction = false
 let sqlMode = process.env.FAKE_BRIDGE_SQL_MODE ?? 'STRICT_TRANS_TABLES'
+const ORACLE_ACTUAL_PLAN = [
+  '---------------------------------------------',
+  '| Id | Operation | Name | E-Rows | A-Rows | A-Time | Cost (%CPU) |',
+  '---------------------------------------------',
+  '| 0 | SELECT STATEMENT | | 1 | 1 | 00:00:00.01 | 2 (0) |',
+  '---------------------------------------------',
+].join('\n')
 
 function send(frame: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(frame)}\n`)
@@ -120,6 +127,35 @@ reader.on('line', (line) => {
     case 'cursorClose': ok(id, {}); return
     case 'query': {
       const sql = String(request.sql ?? '')
+      const oracleProbe = /\bplan_table\b|\bv\$|\bDBMS_XPLAN\b/i.test(sql)
+      if (mode === 'oracle-probe-privilege' && oracleProbe) {
+        fail(id, 'SQLException', 'ORA-00942: table or view does not exist', { sqlState: '42000', vendorCode: 942 })
+        return
+      }
+      if (/SELECT\s+1\s+AS\s+ok\s+FROM\s+plan_table\b/i.test(sql)) {
+        ok(id, { columns: ['OK'], rows: [[1]] })
+        return
+      }
+      if (/GATHER_PLAN_STATISTICS/i.test(sql)) {
+        ok(id, { columns: ['OK'], rows: [[1]] })
+        return
+      }
+      if (/\bprev_sql_id\b/i.test(sql)) {
+        ok(id, { columns: ['SQL_ID', 'CHILD_NUMBER'], rows: [['fake-plan-sql', 0]] })
+        return
+      }
+      if (/\bFROM\s+v\$sql_plan\b/i.test(sql)) {
+        ok(id, { columns: ['OBJECT_OWNER', 'OBJECT_NAME'], rows: [] })
+        return
+      }
+      if (/DBMS_XPLAN\.DISPLAY_CURSOR/i.test(sql)) {
+        ok(id, { columns: ['P'], rows: [[ORACLE_ACTUAL_PLAN]] })
+        return
+      }
+      if (/\bFROM\s+v\$session\s+WHERE\s+ROWNUM\s*=\s*1\b/i.test(sql)) {
+        ok(id, { columns: ['OK'], rows: [[1]] })
+        return
+      }
       if (/^\s*EXPLAIN\s+ANALYZE\b/i.test(sql)) {
         fail(id, 'SQLSyntaxErrorException', 'You have an error in your SQL syntax near EXPLAIN ANALYZE', { sqlState: '42000', vendorCode: 1064 })
         return

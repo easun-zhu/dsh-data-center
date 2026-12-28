@@ -87,7 +87,7 @@ OceanBase Oracle 不在原生 Oracle 表中占列，只通过 OceanBase JDBC / C
 | 服务器会话列表 / 结束 | — | ✅ 复用原生包 |
 | 表数据编辑 | ✅ 主键 / 唯一键 | ✅ + 批量 INSERT |
 
-取消走 `Statement.cancel()`：PostgreSQL 与 Oracle 上会话可继续使用；Connector/J 与 OceanBase Connector/J 开启服务器端游标（预设默认 `useCursorFetch=true`）时驱动可能关闭连接，本次会话如实报 `disconnect`，重连即可。Oracle 的 OUT 标量返回文本。OceanBase 两种模式都默认启用 `useCursorFetch=true` + `useServerPrepStmts=true`，Oracle 模式复用 OceanBase 专用 profile 并使用 `?` 位置绑定。JDBC 预设同样默认关闭 TLS：MySQL `sslMode=DISABLED`、PostgreSQL `sslmode=disable`、OceanBase `useSSL=false`，Oracle Thin 使用明文 TCP URL；需要加密时在连接属性（Oracle 为 URL 协议）中显式开启。操作步骤见 [连接管理](../user/connections.md)；分组、信任链、JVM 生命周期与构建见 [JDBC 桥内部](jdbc-bridge.md)。
+取消走 `Statement.cancel()`：PostgreSQL 与 Oracle 上会话可继续使用；Connector/J 与 OceanBase Connector/J 开启服务器端游标（预设默认 `useCursorFetch=true`）时驱动可能关闭连接，本次会话如实报 `disconnect`，重连即可。Oracle 的 OUT 标量返回文本。OceanBase 两种模式都默认启用 `useCursorFetch=true` + `useServerPrepStmts=true`，Oracle 模式复用 OceanBase 专用 profile 并使用 `?` 位置绑定；共享桥接层在每笔托管事务后恢复物理连接的初始只读与隔离级别，并把 Connector/J Oracle 模式的专有数值、时区时间和 `ROWID` 类型映射到标准单元格。JDBC 预设同样默认关闭 TLS：MySQL `sslMode=DISABLED`、PostgreSQL `sslmode=disable`、OceanBase `useSSL=false`，Oracle Thin 使用明文 TCP URL；需要加密时在连接属性（Oracle 为 URL 协议）中显式开启。操作步骤见 [连接管理](../user/connections.md)；分组、信任链、JVM 生命周期与构建见 [JDBC 桥内部](jdbc-bridge.md)。
 
 ## 接入一个新数据库
 

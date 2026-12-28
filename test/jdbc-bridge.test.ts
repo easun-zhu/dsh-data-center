@@ -363,3 +363,113 @@ test('a slow or cancelled JDBC connect runs off the reader thread and a late con
     rmSync(work, { recursive: true, force: true })
   }
 })
+
+test('the real bridge exposes OceanBase Oracle types as typed values and resets connection options after every transaction', { timeout: 120_000 }, async (t) => {
+  const java = await detectJava({ mode: 'auto', maxHeapMb: 256, idleMinutes: 1 })
+  if (!java.ok || java.javaHome === undefined) { t.skip(`no Java 11+ runtime: ${java.problem ?? java.source}`); return }
+  const javac = join(java.javaHome, 'bin', process.platform === 'win32' ? 'javac.exe' : 'javac')
+  if (!existsSync(javac)) { t.skip('no javac to compile the JDBC contract-driver fixture'); return }
+  const work = mkdtempSync(join(tmpdir(), 'dsh-dc-contract-driver-'))
+  const classes = join(work, 'classes')
+  mkdirSync(classes, { recursive: true })
+  const source = fileURLToPathCompat(new URL('./fixtures/jdbc-contract-driver/dev/dsh/test/ContractDriver.java', import.meta.url))
+  const compiled = spawnSync(javac, ['--release', '11', '-encoding', 'UTF-8', '-d', classes, source], { encoding: 'utf8', windowsHide: true })
+  if (compiled.status !== 0) {
+    rmSync(work, { recursive: true, force: true })
+    t.skip(`could not compile the contract-driver fixture: ${compiled.stderr}`)
+    return
+  }
+  const bridge = await rawBridge(java.javaHome, join(work, 'unused-h2.jar'), { classpath: [classes] })
+  const ok = (reply: RawReply): Record<string, unknown> => {
+    assert.equal(reply.frame['ok'], true, JSON.stringify(reply.frame))
+    return reply.frame
+  }
+  try {
+    assert.equal(ok(await bridge.request({ kind: 'hello', driverClass: 'dev.dsh.test.ContractDriver' }))['driverClass'], 'dev.dsh.test.ContractDriver')
+    const opened = ok(await bridge.request({ kind: 'open', sessionId: 'normal', url: 'jdbc:contract:normal', user: 'app' }))
+    assert.deepEqual(
+      { autoCommit: opened['autoCommit'], isolation: opened['isolation'], readOnly: opened['readOnly'] },
+      { autoCommit: true, isolation: 2, readOnly: false },
+    )
+    ok(await bridge.request({
+      kind: 'query', sessionId: 'normal', sql: "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS'",
+      params: [], command: true,
+    }))
+
+    const typed = ok(await bridge.request({
+      kind: 'execute', sessionId: 'normal', sql: 'SELECT ORACLE_TYPES', params: [], maxRows: 10, fetchSize: 10, continuable: false,
+    }))
+    const result = typed['result'] as { readonly columns: readonly Record<string, unknown>[]; readonly rows: readonly unknown[][] }
+    assert.deepEqual(
+      result.columns.map((column) => [column['name'], column['nativeType'], column['logicalType']]),
+      [
+        ['BF', 'BINARY_FLOAT', 'number'],
+        ['BD', 'BINARY_DOUBLE', 'number'],
+        ['TSTZ', 'TIMESTAMP WITH TIME ZONE', 'timestamptz'],
+        ['TSLTZ', 'TIMESTAMP WITH LOCAL TIME ZONE', 'timestamptz'],
+        ['RID', 'ROWID', 'text'],
+        ['BF_NAN', 'BINARY_FLOAT', 'number'],
+        ['BD_INFINITY', 'BINARY_DOUBLE', 'number'],
+      ],
+    )
+    assert.deepEqual(result.rows[0], [
+      1.25,
+      -2.5,
+      { $temporal: 'timestamptz', value: '2025-01-02 03:04:05.123456 +08:00' },
+      { $temporal: 'timestamptz', value: '2025-01-02 03:04:05.654321' },
+      'AAJ+ContractRowId',
+      { $float: 'NaN' },
+      { $float: 'Infinity' },
+    ])
+    ok(await bridge.request({
+      kind: 'execute', sessionId: 'normal', sql: 'INSERT TZ VALUES (?, ?, ?, ?)',
+      params: [
+        { $temporal: 'date', value: '2025-01-02 03:04:05' },
+        { $temporal: 'timestamp', value: '2025-01-02T03:04:05.123' },
+        { $temporal: 'timestamptz', value: '2025-01-02 03:04:05.123456 +08:00' },
+        { $temporal: 'timestamptz', value: '2025-01-02 03:04:05 Asia/Shanghai' },
+      ],
+      maxRows: 1, fetchSize: 1, continuable: false,
+    }))
+
+    const begin = ok(await bridge.request({ kind: 'transaction', sessionId: 'normal', action: 'begin', isolation: 'serializable', readOnly: true }))
+    assert.deepEqual({ autoCommit: begin['autoCommit'], isolation: begin['isolation'], readOnly: begin['readOnly'] }, { autoCommit: false, isolation: 8, readOnly: true })
+    const again = await bridge.request({ kind: 'transaction', sessionId: 'normal', action: 'begin' })
+    assert.equal(again.frame['ok'], false)
+    assert.match(String((again.frame['error'] as { message?: string }).message), /already open/)
+    const committed = ok(await bridge.request({ kind: 'transaction', sessionId: 'normal', action: 'commit' }))
+    assert.deepEqual(
+      { autoCommit: committed['autoCommit'], isolation: committed['isolation'], readOnly: committed['readOnly'], outcome: committed['outcome'] },
+      { autoCommit: true, isolation: 2, readOnly: false, outcome: 'commit' },
+    )
+
+    const implicit = ok(await bridge.request({ kind: 'transaction', sessionId: 'normal', action: 'begin' }))
+    assert.deepEqual({ autoCommit: implicit['autoCommit'], isolation: implicit['isolation'], readOnly: implicit['readOnly'] }, { autoCommit: false, isolation: 2, readOnly: false })
+    const rolled = ok(await bridge.request({ kind: 'transaction', sessionId: 'normal', action: 'rollback' }))
+    assert.deepEqual({ autoCommit: rolled['autoCommit'], isolation: rolled['isolation'], readOnly: rolled['readOnly'] }, { autoCommit: true, isolation: 2, readOnly: false })
+
+    ok(await bridge.request({ kind: 'transaction', sessionId: 'normal', action: 'begin', isolation: 'serializable', readOnly: true }))
+    const aborted = await bridge.request({ kind: 'execute', sessionId: 'normal', sql: 'ABORT', params: [], maxRows: 1, fetchSize: 1, continuable: false })
+    assert.equal(aborted.frame['ok'], false)
+    assert.equal((aborted.frame['error'] as Record<string, unknown>)['sqlState'], '25P02')
+    assert.equal(ok(await bridge.request({ kind: 'status', sessionId: 'normal' }))['aborted'], true)
+    const recovered = ok(await bridge.request({ kind: 'transaction', sessionId: 'normal', action: 'commit' }))
+    assert.deepEqual(
+      { autoCommit: recovered['autoCommit'], isolation: recovered['isolation'], readOnly: recovered['readOnly'], outcome: recovered['outcome'] },
+      { autoCommit: true, isolation: 2, readOnly: false, outcome: 'rollback' },
+    )
+
+    const readOnlyOpen = ok(await bridge.request({ kind: 'open', sessionId: 'readonly', url: 'jdbc:contract:normal', user: 'app', readOnly: true }))
+    assert.equal(readOnlyOpen['readOnly'], true)
+    const writable = ok(await bridge.request({ kind: 'transaction', sessionId: 'readonly', action: 'begin', readOnly: false }))
+    assert.equal(writable['readOnly'], false)
+    const restored = ok(await bridge.request({ kind: 'transaction', sessionId: 'readonly', action: 'commit' }))
+    assert.equal(restored['readOnly'], true, 'commit restores the lease initial read-only state')
+    const defaultMode = ok(await bridge.request({ kind: 'transaction', sessionId: 'readonly', action: 'begin' }))
+    assert.equal(defaultMode['readOnly'], true, 'an omitted readOnly option uses the lease initial state')
+    ok(await bridge.request({ kind: 'transaction', sessionId: 'readonly', action: 'rollback' }))
+  } finally {
+    await bridge.close()
+    rmSync(work, { recursive: true, force: true })
+  }
+})

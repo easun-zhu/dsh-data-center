@@ -26,6 +26,10 @@ import java.sql.SQLWarning;
 import java.sql.Statement;
 import java.sql.Types;
 import java.time.OffsetDateTime;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.temporal.ChronoField;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
@@ -69,6 +73,22 @@ public final class Bridge {
   /** Per-cell byte budget when the request names none. */
   static final long HARD_CELL_BUDGET = 16L * 1024 * 1024;
   static final long SAFE_INTEGER = 9007199254740991L;
+  /**
+   * Oracle and OceanBase Connector/J report these SQL type codes outside java.sql.Types.
+   * BINARY_FLOAT / BINARY_DOUBLE are numeric values, the two negative timestamp codes carry a
+   * zone, and ROWID is a text row locator that editing binds back as a string.
+   */
+  static final int ORACLE_BINARY_FLOAT = 100;
+  static final int ORACLE_BINARY_DOUBLE = 101;
+  static final int ORACLE_TIMESTAMP_WITH_TIMEZONE = -101;
+  static final int ORACLE_TIMESTAMP_WITH_LOCAL_TIMEZONE = -102;
+  /** Oracle's NLS_TIMESTAMP_TZ_FORMAT text, including a numeric offset or a session region name. */
+  static final DateTimeFormatter ORACLE_TIMESTAMP_WITH_ZONE = new DateTimeFormatterBuilder()
+      .appendPattern("uuuu-MM-dd HH:mm:ss")
+      .optionalStart().appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true).optionalEnd()
+      .optionalStart().appendLiteral(' ').optionalEnd()
+      .appendZoneOrOffsetId()
+      .toFormatter();
 
   private final PrintStream out;
   private final Object writeLock = new Object();
@@ -357,6 +377,10 @@ public final class Bridge {
     final Map<Integer, Cursor> cursors = new HashMap<>();
     final Map<Integer, Statement> statements = new HashMap<>();
     final Map<String, Savepoint> savepoints = new HashMap<>();
+    /** Connection defaults captured after open, before any managed transaction changes them. */
+    private final boolean initialAutoCommit;
+    private final boolean initialReadOnly;
+    private final int initialIsolation;
     volatile Statement current;
     volatile long currentOperation = -1;
     volatile boolean aborted;
@@ -369,9 +393,12 @@ public final class Bridge {
     private int nextId = 1;
     private boolean closed;
 
-    Session(String id, Connection connection) {
+    Session(String id, Connection connection) throws SQLException {
       this.id = id;
       this.connection = connection;
+      this.initialAutoCommit = connection.getAutoCommit();
+      this.initialReadOnly = connection.isReadOnly();
+      this.initialIsolation = connection.getTransactionIsolation();
       String sessionId = id;
       this.executor = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "dc-jdbc-session-" + sessionId);
@@ -511,6 +538,59 @@ public final class Bridge {
       try { endImplicitTransaction(false); } catch (SQLException cleanup) { primary.addSuppressed(cleanup); }
     }
 
+    /**
+     * Ends a managed transaction and restores every connection option the bridge owns. A driver
+     * can retain read-only and isolation on the physical Connection after commit; without this
+     * reset, a later begin() that leaves the options unspecified would inherit the previous
+     * transaction's mode.
+     */
+    private boolean finishManagedTransaction(boolean commit) throws SQLException {
+      boolean rolledBack = !commit || aborted;
+      SQLException failure = null;
+      try {
+        if (!connection.getAutoCommit()) {
+          if (rolledBack) connection.rollback(); else connection.commit();
+        }
+      } catch (SQLException e) {
+        failure = e;
+        try {
+          if (!connection.getAutoCommit()) connection.rollback();
+        } catch (SQLException cleanup) {
+          e.addSuppressed(cleanup);
+        }
+      }
+      try {
+        restoreConnectionDefaults();
+      } catch (SQLException e) {
+        if (failure == null) failure = e; else failure.addSuppressed(e);
+      }
+      aborted = false;
+      savepoints.clear();
+      if (failure != null) throw failure;
+      return rolledBack;
+    }
+
+    /** Restores one lease's original autocommit, read-only and isolation state, reporting every failure. */
+    private void restoreConnectionDefaults() throws SQLException {
+      SQLException failure = null;
+      try {
+        if (connection.getAutoCommit() != initialAutoCommit) connection.setAutoCommit(initialAutoCommit);
+      } catch (SQLException e) {
+        failure = e;
+      }
+      try {
+        connection.setReadOnly(initialReadOnly);
+      } catch (SQLException e) {
+        if (failure == null) failure = e; else failure.addSuppressed(e);
+      }
+      try {
+        connection.setTransactionIsolation(initialIsolation);
+      } catch (SQLException e) {
+        if (failure == null) failure = e; else failure.addSuppressed(e);
+      }
+      if (failure != null) throw failure;
+    }
+
     private void transaction(long id, Map<String, Object> request) throws SQLException {
       String action = str(request, "action");
       String isolation = str(request, "isolation");
@@ -520,30 +600,33 @@ public final class Bridge {
         if (implicitTransaction) endImplicitTransaction(false);
         switch (action == null ? "" : action) {
           case "begin":
-            if (!connection.getAutoCommit()) connection.setAutoCommit(true);
-            if (isolation != null) connection.setTransactionIsolation(isolationOf(isolation));
-            if (readOnly != null) connection.setReadOnly(readOnly);
-            connection.setAutoCommit(false);
+            if (!connection.getAutoCommit()) throw failure("protocol", "a transaction is already open");
+            int targetIsolation = isolation == null ? initialIsolation : isolationOf(isolation);
+            boolean targetReadOnly = readOnly == null ? initialReadOnly : readOnly;
+            try {
+              connection.setReadOnly(targetReadOnly);
+              connection.setTransactionIsolation(targetIsolation);
+              connection.setAutoCommit(false);
+            } catch (SQLException e) {
+              try { restoreConnectionDefaults(); } catch (SQLException cleanup) { e.addSuppressed(cleanup); }
+              throw e;
+            }
             aborted = false;
             savepoints.clear();
             break;
           case "commit": {
             if (connection.getAutoCommit()) throw failure("protocol", "no transaction is open");
-            boolean rolledBack = aborted;
-            connection.commit();
-            connection.setAutoCommit(true);
-            aborted = false;
-            savepoints.clear();
-            reply(id, Json.obj("autoCommit", Boolean.TRUE, "isolation", (long) connection.getTransactionIsolation(), "readOnly", connection.isReadOnly(), "aborted", Boolean.FALSE, "outcome", rolledBack ? "rollback" : "commit"));
+            boolean rolledBack = finishManagedTransaction(true);
+            reply(id, Json.obj(
+                "autoCommit", connection.getAutoCommit(),
+                "isolation", (long) connection.getTransactionIsolation(),
+                "readOnly", connection.isReadOnly(),
+                "aborted", Boolean.FALSE,
+                "outcome", rolledBack ? "rollback" : "commit"));
             return;
           }
           case "rollback":
-            if (!connection.getAutoCommit()) {
-              connection.rollback();
-              connection.setAutoCommit(true);
-            }
-            aborted = false;
-            savepoints.clear();
+            finishManagedTransaction(false);
             break;
           case "savepoint":
             if (connection.getAutoCommit()) throw failure("protocol", "no transaction is open");
@@ -897,12 +980,34 @@ public final class Bridge {
       List<Object> params = list(request, "params");
       int maxRows = Math.max(1, intOf(request, "maxRows", 10_000));
       Limits limits = Limits.of(request);
+      boolean command = Boolean.TRUE.equals(request.get("command"));
+      if (command && params.isEmpty()) {
+        // Session setup (ALTER SESSION) and administration commands are not DML. In particular,
+        // Connector/J's Oracle mode otherwise attempts a server-side prepare of the ALTER and can
+        // reject it before the server ever sees the statement.
+        try (Statement statement = connection.createStatement()) {
+          current = statement;
+          statement.setFetchSize(Math.min(maxRows, 1000));
+          if (limits.timeoutMs > 0) statement.setQueryTimeout(Math.max(1, (limits.timeoutMs + 999) / 1000));
+          statement.execute(sql);
+          Map<String, Object> body = new LinkedHashMap<>();
+          body.put("columns", new ArrayList<>());
+          body.put("rows", new ArrayList<>());
+          reply(id, body);
+          return;
+        } catch (SQLException e) {
+          noteAbort(e);
+          throw e;
+        } finally {
+          current = null;
+        }
+      }
       try (PreparedStatement statement = connection.prepareStatement(sql)) {
         current = statement;
         statement.setFetchSize(Math.min(maxRows, 1000));
         if (limits.timeoutMs > 0) statement.setQueryTimeout(Math.max(1, (limits.timeoutMs + 999) / 1000));
         bind(connection, statement, params);
-        if (Boolean.TRUE.equals(request.get("command"))) {
+        if (command) {
           // A facet statement without a result set (KILL QUERY / KILL for session administration).
           statement.execute();
           Map<String, Object> body = new LinkedHashMap<>();
@@ -1096,10 +1201,13 @@ public final class Bridge {
         String value = String.valueOf(tag.get("value"));
         try {
           switch (String.valueOf(tag.get("$temporal"))) {
-            case "date": return java.sql.Date.valueOf(value);
+            case "date":
+              // Oracle DATE carries a time component and our NLS_DATE_FORMAT renders it as
+              // yyyy-MM-dd HH:mm:ss; binding it as java.sql.Date would reject or truncate it.
+              return value.indexOf(':') >= 0 ? java.sql.Timestamp.valueOf(dateTimeText(value)) : java.sql.Date.valueOf(value);
             case "time": return java.sql.Time.valueOf(value);
-            case "timestamp": return java.sql.Timestamp.valueOf(value);
-            case "timestamptz": return OffsetDateTime.parse(value);
+            case "timestamp": return java.sql.Timestamp.valueOf(dateTimeText(value));
+            case "timestamptz": return offsetDateTimeOf(value);
             default: return value;
           }
         } catch (IllegalArgumentException | java.time.DateTimeException e) {
@@ -1109,6 +1217,22 @@ public final class Bridge {
       throw failure("data", "unsupported parameter shape " + tag.keySet());
     }
     throw failure("data", "unsupported parameter " + encoded.getClass().getSimpleName());
+  }
+
+  /** ISO and Oracle NLS timestamps both use a space; java.sql.Timestamp only accepts the former. */
+  private static String dateTimeText(String value) {
+    return value.length() > 10 && (value.charAt(10) == 'T' || value.charAt(10) == 't')
+        ? value.substring(0, 10) + ' ' + value.substring(11)
+        : value;
+  }
+
+  /** Accepts ISO offsets and Oracle's `... +08:00` / `... Asia/Shanghai` getString rendering. */
+  private static OffsetDateTime offsetDateTimeOf(String value) {
+    try {
+      return OffsetDateTime.parse(value);
+    } catch (java.time.DateTimeException isoFailure) {
+      return ZonedDateTime.parse(value, ORACLE_TIMESTAMP_WITH_ZONE).toOffsetDateTime();
+    }
   }
 
   /** Whether an encoded input is numeric (what an Oracle INOUT fallback needs to register as). */
@@ -1153,6 +1277,11 @@ public final class Bridge {
     String lower = typeName == null ? "" : typeName.toLowerCase();
     if (lower.contains("json")) return "json";
     if (lower.contains("interval")) return "interval";
+    if (type == ORACLE_BINARY_FLOAT || type == ORACLE_BINARY_DOUBLE
+        || lower.contains("binary_float") || lower.contains("binary_double")) return "number";
+    if (type == ORACLE_TIMESTAMP_WITH_TIMEZONE || type == ORACLE_TIMESTAMP_WITH_LOCAL_TIMEZONE
+        || (lower.contains("timestamp") && lower.contains("time zone"))) return "timestamptz";
+    if (type == Types.ROWID || lower.equals("rowid") || lower.equals("urowid")) return "text";
     switch (type) {
       case Types.BIT:
       case Types.BOOLEAN: return "bool";
@@ -1178,7 +1307,6 @@ public final class Bridge {
       case Types.OTHER:
       case Types.JAVA_OBJECT:
       case Types.STRUCT:
-      case Types.ROWID:
       case Types.SQLXML:
       case Types.DISTINCT: return "unknown";
       default: return "text";
@@ -1198,6 +1326,23 @@ public final class Bridge {
       String value = rs.getString(column);
       return rs.wasNull() ? null : Json.obj("$json", truncate(value, maxCell));
     }
+    if (type == ORACLE_BINARY_FLOAT || lower.contains("binary_float")) {
+      float value = rs.getFloat(column);
+      return rs.wasNull() ? null : floatingValue(value);
+    }
+    if (type == ORACLE_BINARY_DOUBLE || lower.contains("binary_double")) {
+      double value = rs.getDouble(column);
+      return rs.wasNull() ? null : floatingValue(value);
+    }
+    if (type == ORACLE_TIMESTAMP_WITH_TIMEZONE || type == ORACLE_TIMESTAMP_WITH_LOCAL_TIMEZONE
+        || (lower.contains("timestamp") && lower.contains("time zone"))) {
+      String value = rs.getString(column);
+      return rs.wasNull() ? null : Json.obj("$temporal", "timestamptz", "value", value);
+    }
+    if (type == Types.ROWID || lower.equals("rowid") || lower.equals("urowid")) {
+      String value = rs.getString(column);
+      return rs.wasNull() ? null : textValue(value, false, maxCell);
+    }
     switch (type) {
       case Types.BIT:
       case Types.BOOLEAN: {
@@ -1216,10 +1361,7 @@ public final class Bridge {
       case Types.FLOAT:
       case Types.DOUBLE: {
         double value = rs.getDouble(column);
-        if (rs.wasNull()) return null;
-        if (Double.isNaN(value)) return Json.obj("$float", "NaN");
-        if (Double.isInfinite(value)) return Json.obj("$float", value > 0 ? "Infinity" : "-Infinity");
-        return value;
+        return rs.wasNull() ? null : floatingValue(value);
       }
       case Types.NUMERIC:
       case Types.DECIMAL: {
@@ -1268,7 +1410,6 @@ public final class Bridge {
       case Types.OTHER:
       case Types.JAVA_OBJECT:
       case Types.STRUCT:
-      case Types.ROWID:
       case Types.SQLXML:
       case Types.ARRAY: {
         String display = null;
@@ -1282,6 +1423,12 @@ public final class Bridge {
         return textValue(value, false, maxCell);
       }
     }
+  }
+
+  private static Object floatingValue(double value) {
+    if (Double.isNaN(value)) return Json.obj("$float", "NaN");
+    if (Double.isInfinite(value)) return Json.obj("$float", value > 0 ? "Infinity" : "-Infinity");
+    return value;
   }
 
   private static Object integerValue(long value) {

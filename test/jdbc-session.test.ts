@@ -13,7 +13,7 @@ import { manifestFor } from '../packages/driver-jdbc/src/manifest.ts'
 import { JDBC_FAMILIES, JDBC_PRESETS } from '../packages/driver-jdbc/src/presets.ts'
 import { bindJdbcSql, toJdbcSql, renderJdbcUrl, dialectFor, leadingKeywordOf } from '../packages/driver-jdbc/src/dialect.ts'
 import { classifyJdbcError, jdbcError } from '../packages/driver-jdbc/src/errors.ts'
-import { jdbcValueCodec } from '../packages/driver-jdbc/src/values.ts'
+import { jdbcValueCodec, logicalTypeForJdbcType } from '../packages/driver-jdbc/src/values.ts'
 import { createJdbcProvider } from '../packages/driver-jdbc/src/provider.ts'
 import { JvmManager } from '../packages/driver-jdbc/src/jvm.ts'
 import { createGenericCatalogFacet } from '../packages/driver-jdbc/src/catalog-generic.ts'
@@ -194,6 +194,14 @@ test('every preset yields a manifest the Host accepts; MySQL, PostgreSQL, Oracle
       assert.deepEqual(product.namespaces, [{ key: 'database', label: { zh: '模式', en: 'Schema' } }], 'OceanBase Oracle mode exposes its schema namespace')
       assert.equal((product.fields.find((field) => field.key === 'database')?.label as { zh: string }).zh, '默认 Schema')
       assert.deepEqual((product.features['session.kill'] as unknown as { limits: { modes: string[] } }).limits.modes, ['terminate'])
+      assert.deepEqual(product.features['data.edit'], { available: true, limits: { batchInsert: true, rowidAliases: ['ROWID'] } })
+      assert.deepEqual(
+        (product.features['transaction.managed'] as unknown as { limits: Record<string, unknown> }).limits,
+        { isolations: ['read-committed', 'serializable'], savepoints: true, readOnlyBegin: true },
+      )
+    }
+    if (id === 'oceanbase-mysql') {
+      assert.equal((product.features['transaction.managed'] as unknown as { limits: { readOnlyBegin: boolean } }).limits.readOnlyBegin, true)
     }
   }
   const deep = manifestFor(jdbcConfig({ presetId: 'postgresql', familyId: 'postgresql' }), JDBC_PRESETS.postgresql, { reuse: { catalogDdl: true, planner: true, sessions: true } })
@@ -341,6 +349,10 @@ test('OceanBase JDBC connections send tenant / cluster / SERVICE usernames, curs
       assert.equal(oracle.session.authoring.editorLanguageId, 'oracle')
       assert.equal(oracle.session.dialect.placeholder(1), '?')
       assert.deepEqual((await oracle.session.facets.catalog!.namespaces(new AbortController().signal)).map((info) => info.path), [['HR']])
+      const probed = await oracle.session.probe(new AbortController().signal)
+      assert.equal(probed.features['planner.estimated']?.state, 'supported')
+      assert.equal(probed.features['planner.analyze']?.state, 'supported')
+      assert.equal(probed.features['session.list']?.state, 'supported')
     } finally {
       await oracle.session.close()
       await oracle.manager.closeAll()
@@ -350,6 +362,15 @@ test('OceanBase JDBC connections send tenant / cluster / SERVICE usernames, curs
     assert.equal(oracleOpen?.user, 'app@prod#obcluster')
     assert.equal((oracleOpen?.properties as Record<string, string>).useCursorFetch, 'true')
     assert.equal((oracleOpen?.properties as Record<string, string>).useServerPrepStmts, 'true')
+    assert.deepEqual(
+      frames().filter((frame) => frame.kind === 'query' && String(frame.sql).startsWith('ALTER SESSION SET NLS_')).map((frame) => frame.sql),
+      [
+        "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS'",
+        "ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF'",
+        "ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM'",
+      ],
+      'OceanBase Oracle sets deterministic NLS text formats before catalog or user work',
+    )
 
     const mysql = await connectFake({
       presetId: 'oceanbase-mysql',
@@ -374,6 +395,26 @@ test('OceanBase JDBC connections send tenant / cluster / SERVICE usernames, curs
     if (previous === undefined) delete process.env.FAKE_BRIDGE_LOG
     else process.env.FAKE_BRIDGE_LOG = previous
     rmSync(log, { force: true })
+  }
+})
+
+test('OceanBase Oracle probe degrades plan and session features when the tenant cannot read Oracle dictionary views', async () => {
+  const opened = await connectFake({
+    presetId: 'oceanbase-oracle', mode: 'oracle-probe-privilege',
+    options: { access: 'observer', user: 'app', tenant: 'prod', database: '', schema: '', port: undefined },
+    config: { urlTemplate: JDBC_PRESETS['oceanbase-oracle'].urlTemplate, defaultPort: 2881, properties: {}, driverClass: 'com.oceanbase.jdbc.Driver' },
+  })
+  try {
+    const probed = await opened.session.probe(new AbortController().signal)
+    assert.deepEqual(
+      [probed.features['planner.estimated'], probed.features['planner.analyze'], probed.features['session.list'], probed.features['session.kill']].map((feature) => feature?.state === 'unavailable' ? feature.reason : feature?.state),
+      ['privilege', 'privilege', 'privilege', 'privilege'],
+    )
+    assert.match(String((probed.features['planner.estimated'] as { message?: unknown }).message), /PLAN_TABLE/)
+    assert.match(String((probed.features['planner.analyze'] as { message?: unknown }).message), /DBMS_XPLAN\.DISPLAY_CURSOR/)
+  } finally {
+    await opened.session.close()
+    await opened.manager.closeAll()
   }
 })
 
@@ -455,6 +496,16 @@ test('wire values ↔ CellValue: typed getters stay typed, int64 / decimal / tem
   assert.throws(() => encode({ kind: 'int64', value: '99999999999999999999' }), /BIGINT range/)
   assert.throws(() => encode({ kind: 'opaque', typeName: 'x', display: '' }), /opaque/)
   assert.throws(() => encode({ kind: 'float-special', value: 'NaN' }), /NaN/)
+})
+
+test('JDBC metadata maps OceanBase Connector/J Oracle type codes without falling back to text or unknown', () => {
+  assert.equal(logicalTypeForJdbcType(100, 'BINARY_FLOAT'), 'number')
+  assert.equal(logicalTypeForJdbcType(101, 'BINARY_DOUBLE'), 'number')
+  assert.equal(logicalTypeForJdbcType(-101, 'TIMESTAMP WITH TIME ZONE'), 'timestamptz')
+  assert.equal(logicalTypeForJdbcType(-102, 'TIMESTAMP WITH LOCAL TIME ZONE'), 'timestamptz')
+  assert.equal(logicalTypeForJdbcType(-8, 'ROWID'), 'text')
+  assert.equal(logicalTypeForJdbcType(1111, 'ROWID'), 'text')
+  assert.equal(logicalTypeForJdbcType(1111, 'TIMESTAMP WITH TIME ZONE'), 'timestamptz')
 })
 
 test('through the fake bridge: connect renders the URL and opens a session; execute, cursors, OUT params and next() follow the facets', async () => {

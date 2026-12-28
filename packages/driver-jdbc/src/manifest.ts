@@ -96,6 +96,7 @@ function namespacesFor(preset: JdbcPreset, config: JdbcDriverConfig): readonly N
 
 /** The features the session implements for the preset; the native-pack reuse adds its own when the adapters exist. */
 export function featuresFor(preset: JdbcPreset, reuse: { readonly catalogDdl: boolean; readonly planner: boolean; readonly sessions: boolean }): NonNullable<ProductManifest['features']> {
+  const oracleRowId = preset.reuse === 'oracle' ? ['ROWID'] : undefined
   return {
     'query.execute': { available: true, limits: { paramModes: ['in', 'out', 'inout'] } },
     'query.cancel': { available: true, limits: { mode: 'protocol' } },
@@ -107,7 +108,13 @@ export function featuresFor(preset: JdbcPreset, reuse: { readonly catalogDdl: bo
     'catalog.browse': { available: true, limits: { namespaces: configHasNamespaces(preset) } },
     'catalog.search': { available: true },
     'catalog.routines': { available: true },
-    'data.edit': { available: true, limits: { batchInsert: preset.features.editBatch === true } },
+    'data.edit': {
+      available: true,
+      limits: {
+        batchInsert: preset.features.editBatch === true,
+        ...(oracleRowId === undefined ? {} : { rowidAliases: oracleRowId }),
+      },
+    },
     ...(reuse.catalogDdl ? { 'catalog.ddl': { available: true } } : {}),
     ...(reuse.planner ? { 'planner.estimated': { available: true, limits: { params: true } }, 'planner.analyze': { available: true, limits: { params: true } } } : {}),
     ...(reuse.sessions ? {

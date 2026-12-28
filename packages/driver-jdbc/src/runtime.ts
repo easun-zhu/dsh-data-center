@@ -24,6 +24,7 @@ import { isOceanBasePreset, reuseOf, streamingFor, withStreamingProperties } fro
 import type { JvmGroup, JvmManager } from './jvm.ts'
 import type { DriverSessionFacets } from '@dsh-data-center/driver-sdk/runtime'
 import { oceanBaseBaseUserOf as sharedOceanBaseBaseUserOf, resolveOceanBaseIdentity, validateOceanBaseIdentity } from '@dsh-data-center/database-kit/oceanbase'
+import { ORACLE_PROFILES } from '@dsh-data-center/database-kit/oracle'
 
 export interface JdbcRuntimeDeps {
   readonly manager: JvmManager
@@ -115,6 +116,27 @@ async function mysqlSqlModeOf(port: QueryPort, signal: AbortSignal): Promise<str
   }
 }
 
+/**
+ * Establishes the Oracle-compatible text formats before any user or catalog query runs. JDBC
+ * exposes DATE / TIMESTAMP through getString, so without this the text depends on the account's
+ * NLS defaults. OceanBase Oracle tolerates an individual ALTER that the tenant rejects;
+ * transport, authentication and permission failures still abort.
+ */
+async function setupOracleSession(port: QueryPort, preset: JdbcPreset, signal: AbortSignal): Promise<void> {
+  if (preset.reuse !== 'oracle') return
+  const profile = ORACLE_PROFILES[preset.id === 'oceanbase-oracle' ? 'oceanbase-oracle' : 'oracle']
+  for (const sql of profile.nlsSetup) {
+    try {
+      await port.query(sql, [], { signal, command: true })
+    } catch (error) {
+      if (signal.aborted || !profile.nlsSetupTolerant) throw error
+      const kind = classifyJdbcError(error, preset.id).kind
+      if (kind === 'syntax' || kind === 'unsupported' || kind === 'data' || kind === 'not-found') continue
+      throw error
+    }
+  }
+}
+
 export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, deps: JdbcRuntimeDeps): ProductRuntime {
   return {
     async validateConnection(input: ConnectionDraft): Promise<ConnectionIssue[]> {
@@ -191,6 +213,7 @@ export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, 
           },
         }
         const mysqlSqlMode = preset.reuse === 'mysql' ? await mysqlSqlModeOf(port, request.signal) : undefined
+        await setupOracleSession(port, preset, request.signal)
         // PostgreSQL's target schema is where unqualified names resolve, exactly as in the native
         // pack: set the session search_path before any user statement runs.
         const postgresSchema = preset.id === 'postgresql'

@@ -125,6 +125,9 @@ export function logicalTypeForJdbcType(code: number, typeName: string): LogicalT
   const lower = (typeName ?? '').toLowerCase()
   if (lower.includes('json')) return 'json'
   if (lower.includes('interval')) return 'interval'
+  if (code === 100 || code === 101 || lower.includes('binary_float') || lower.includes('binary_double')) return 'number'
+  if (code === -101 || code === -102 || (lower.includes('timestamp') && lower.includes('time zone'))) return 'timestamptz'
+  if (code === -8 || lower === 'rowid' || lower === 'urowid') return 'text'
   switch (code) {
     case -7: case 16: return 'bool'                       // BIT, BOOLEAN
     case -6: case 5: case 4: case -5: return 'integer'    // TINYINT, SMALLINT, INTEGER, BIGINT
@@ -136,7 +139,7 @@ export function logicalTypeForJdbcType(code: number, typeName: string): LogicalT
     case 93: return 'timestamp'
     case 2014: return 'timestamptz'
     case 2003: return 'array'
-    case 1111: case 2000: case 2002: case 2001: case -8: case 2009: return 'unknown' // OTHER, JAVA_OBJECT, STRUCT, DISTINCT, ROWID, SQLXML
+    case 1111: case 2000: case 2002: case 2001: case 2009: return 'unknown' // OTHER, JAVA_OBJECT, STRUCT, DISTINCT, SQLXML
     case 1: case 12: case -1: case -15: case -16: case 2005: case 2011: return 'text' // CHAR, VARCHAR, LONGVARCHAR, NCHAR, NVARCHAR, LONGNVARCHAR, CLOB, NCLOB
     default: return 'text'
   }
