@@ -44,15 +44,18 @@ export function oceanBaseCredentialFields(): FieldSpec[] {
       help: zh('结构化接入填基础用户名；完整登录名接入填服务端要求的整串用户名。'),
     },
     {
-      key: 'tenant', label: zh('租户'), kind: 'text',
+      key: 'tenant', label: zh('租户'), kind: 'text', required: true,
+      visibleWhen: { field: 'access', in: ['observer', 'odp-cluster'] },
       help: zh('直连 OBServer 和 ODP 集群路由必填；SERVICE 路由与完整登录名不使用。'),
     },
     {
-      key: 'cluster', label: zh('集群名'), kind: 'text',
+      key: 'cluster', label: zh('集群名'), kind: 'text', required: true,
+      visibleWhen: { field: 'access', equals: 'odp-cluster' },
       help: zh('仅 ODP 集群路由使用，拼成 用户@租户#集群名；直连 OBServer 不使用集群名。'),
     },
     {
-      key: 'service', label: zh('SERVICE 服务名'), kind: 'text',
+      key: 'service', label: zh('SERVICE 服务名'), kind: 'text', required: true,
+      visibleWhen: { field: 'access', equals: 'odp-service' },
       help: zh('仅 ODP SERVICE 路由使用，拼成 用户@SERVICE:服务名；不能与租户、集群混用。'),
     },
   ]

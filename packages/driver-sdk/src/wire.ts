@@ -650,6 +650,7 @@ export interface FieldSpec {
   readonly visibleWhen?:
     | { readonly field: string; readonly equals: JsonValue }
     | { readonly field: string; readonly notEquals: JsonValue }
+    | { readonly field: string; readonly in: readonly JsonValue[] }
 }
 export const fieldSpecSchema: z.ZodType<FieldSpec> = z.object({
   key: z.string().regex(/^[a-z][a-zA-Z0-9]*$/), label: localizedTextSchema, kind: z.enum(['text', 'integer', 'boolean', 'enum', 'path', 'url', 'keyValue']),
@@ -661,6 +662,7 @@ export const fieldSpecSchema: z.ZodType<FieldSpec> = z.object({
   visibleWhen: z.union([
     z.object({ field: z.string(), equals: jsonValueSchema }).strict(),
     z.object({ field: z.string(), notEquals: jsonValueSchema }).strict(),
+    z.object({ field: z.string(), in: z.array(jsonValueSchema).min(1) }).strict(),
   ]).optional(),
 }).strict() as z.ZodType<FieldSpec>
 

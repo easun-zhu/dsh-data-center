@@ -80,11 +80,11 @@
 | 产品 | `namespaces` | `fields`（key · role · 默认） | `secretSlots` | 标识符引用 | `supportsDollarQuote` | `supportsQQuote` | `anonymousBlock` |
 |---|---|---|---|---|---|---|---|
 | MySQL | `database`（一级，required） | host(localhost) · port(3306) · user · database（可选） · tls（默认 `disabled`，5 档） · sslCa / sslCert / sslKey（path，仅启用 TLS 时显示） | `password`（可选） | `` ` `` | ✗ | ✗ | ✗ |
-| OceanBase-MySQL | `database`（一级，required） | host(localhost) · port（可空，直连 2881 / ODP 2883） · access · user · tenant / cluster / service · database（可选） · tls（默认 `disabled`，5 档） · sslCa / sslCert / sslKey | `password`（可选） | `` ` `` | ✗ | ✗ | ✗ |
+| OceanBase-MySQL | `database`（一级，required） | host(localhost) · port（可空，直连 2881 / ODP 2883） · access · user · tenant / cluster / service（按接入方式显示：直连只显示 tenant，ODP 集群显示 tenant / cluster，ODP SERVICE 只显示 service，完整登录名隐藏三者） · database（可选） · tls（默认 `disabled`，5 档） · sslCa / sslCert / sslKey（仅启用 TLS 时显示） | `password`（可选） | `` ` `` | ✗ | ✗ | ✗ |
 | PostgreSQL | `schema` | host(localhost) · port(5432) · user · database（可空） · ssl（默认 `disabled`，4 档） · sslCa / sslCert / sslKey（仅启用 TLS 时显示） | `password`（可选） | `"` | ✓ | ✗ | ✗ |
 | SQLite | `database`（实际只有 `main`） | path（必填，`:memory:` 或文件） · busyTimeoutMs | （无；只读由连接记录 `access` 控制） | `"` | ✗ | ✗ | ✗ |
 | Oracle | `schema` | host(localhost) · port(1521) · user · service（**必填**，Easy Connect 名） · tls（默认 `disabled`，`disabled / prefer / require`） | `password`（可选） | `"` | ✗ | ✓ | ✓ |
-| OceanBase-Oracle（JDBC） | `database`（模式） | host · port（可空，直连 2881 / ODP 2883） · access · user · tenant / cluster / service · database（默认 Schema） · properties | `password`（可选） | `"` | ✗ | ✓ | ✓ |
+| OceanBase-Oracle（JDBC） | `database`（模式） | host · port（可空，直连 2881 / ODP 2883） · access · user · tenant / cluster / service（按接入方式显示：直连只显示 tenant，ODP 集群显示 tenant / cluster，ODP SERVICE 只显示 service，完整登录名隐藏三者） · database（默认 Schema） · properties | `password`（可选） | `"` | ✗ | ✓ | ✓ |
 | JDBC（按 URL 模板生成） | PostgreSQL 兼容：`schema`；MySQL 兼容：`database`（required）；模板无 `{database}` 时无命名空间 | host · port · service · database · user · schema（仅 PostgreSQL 兼容，默认 `public`）· properties（keyValue，取自预设白名单） | `password`（可选） | 取自预设复用的原生包（通用模式 ANSI `"`） | 同预设 | 同预设 | 同预设 |
 
 **`target.namespace` 作用于运行连接**（不只是目录过滤）：

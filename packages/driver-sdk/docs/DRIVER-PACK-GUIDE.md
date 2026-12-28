@@ -173,7 +173,7 @@ Client 只按 `FieldSpec` 渲染表单，Host 负责校验。字段值合并成 
 | `role` | `host` · `port` · `user` · `database` · `service` · `path` · `charset` · `timezone` · `sessionVariables`。只用于通用展示（连接摘要、`@` 提及），**不是**鉴权或路由输入 |
 | `sensitive` | `true` 时值显示为掩码（client key、token）；**不能**替代秘密槽 |
 | `required` `default` `min` `max` `pattern` | 校验与默认值；`enum` 必须给非空 `options: [{ value, label }]` |
-| `visibleWhen` | `{ field, equals }`：门控字段必须是本产品的另一个字段（只能比较单值） |
+| `visibleWhen` | `{ field, equals }` / `{ field, notEquals }` / `{ field, in: [...] }`：门控字段必须是本产品的另一个字段；`equals` / `notEquals` 比较单值，`in` 匹配数组中的任一项。隐藏字段不渲染，也不参与表单与 Host 的必填校验 |
 
 秘密槽 `{ key, label, required, multiline? }`：`key` 正则同字段且不能和字段重名。密码经 DSH credentials 保存，连接记录只带 key；解析后的明文只出现在 `ConnectRequest.secrets[key]`。
 

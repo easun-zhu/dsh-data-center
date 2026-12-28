@@ -184,6 +184,9 @@ test('every preset yields a manifest the Host accepts; MySQL, PostgreSQL, Oracle
     if (id === 'oceanbase-mysql' || id === 'oceanbase-oracle') {
       assert.equal(product.authoring.editorLanguageId, id === 'oceanbase-mysql' ? 'mysql' : 'oracle')
       assert.ok(['tenant', 'cluster', 'service'].every((key) => product.fields.some((field) => field.key === key)), `${id}: OceanBase routing fields are declared`)
+      assert.deepEqual(product.fields.find((field) => field.key === 'tenant')?.visibleWhen, { field: 'access', in: ['observer', 'odp-cluster'] })
+      assert.deepEqual(product.fields.find((field) => field.key === 'cluster')?.visibleWhen, { field: 'access', equals: 'odp-cluster' })
+      assert.deepEqual(product.fields.find((field) => field.key === 'service')?.visibleWhen, { field: 'access', equals: 'odp-service' })
       assert.equal(manifest.products[0]?.id, id)
       assert.equal((product.label as { zh: string }).zh.includes('OceanBase'), true)
     }

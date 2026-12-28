@@ -35,7 +35,7 @@ OceanBase 的兼容模式决定 SQL 方言、类型和字典；“直连 OBServe
 
 `manifest.ts` 只注册 `oceanbase-mysql` 一个产品。字段由公共连接规则与 TLS 字段组成：
 
-- 主机、可空端口、接入方式、用户、租户、集群、SERVICE、可空数据库。
+- 主机、可空端口、接入方式、用户、租户、集群、SERVICE、可空数据库。表单按接入方式显示需要的路由字段：直连 OBServer 只显示租户；ODP 集群显示租户和集群；ODP SERVICE 只显示 SERVICE；完整登录名模式隐藏这三个字段。
 - TLS 使用 MySQL 的 `disabled / prefer / require / verify-ca / verify-full`，新建连接默认 `disabled`（明文，生产或不可信网络建议显式选择 `verify-full`），支持 CA、客户端证书和私钥。
 - `database` 是可空默认命名空间；SQL 标签运行前仍须有数据库。连接新 namespace 时直接以该数据库建立物理会话。
 

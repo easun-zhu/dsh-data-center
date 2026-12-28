@@ -23,7 +23,7 @@
 | 产品 | 字段 | 默认值 | 说明 |
 |---|---|---|---|
 | MySQL | `host` · `port` · `user` · `database` · `tls` | `port` 3306，`tls` `disabled` | `database` 可空；`tls` 五档，含 `verify-ca` |
-| OceanBase（MySQL 模式，原生） | `host` · `port` · `access` · `user` · `tenant` · `cluster` · `service` · `database` · `tls` | `access=observer`；端口随接入方式：OBServer 2881 / ODP 2883；`tls=disabled` | `access` 选择 `observer / odp-cluster / odp-service / raw-observer / raw-odp`；结构化字段与完整登录名规则见下文 |
+| OceanBase（MySQL 模式，原生） | `host` · `port` · `access` · `user` · `tenant` · `cluster` · `service` · `database` · `tls` | `access=observer`；端口随接入方式：OBServer 2881 / ODP 2883；`tls=disabled` | `access` 选择 `observer / odp-cluster / odp-service / raw-observer / raw-odp`；表单按接入方式只显示需要的路由字段（直连显示租户，ODP 集群显示租户和集群，ODP SERVICE 只显示 SERVICE，完整登录名隐藏三者），规则见下文 |
 | PostgreSQL ≥ 12 | `host` · `port` · `user` · `database` · `ssl` | `port` 5432，`ssl` `disabled` | `database` 可空，留空按用户名；`ssl` 为 `disabled / prefer / require / verify-full` |
 | SQLite | `path` · `busyTimeoutMs` | — | `path` 填 `:memory:` 或文件路径 |
 | Oracle ≥ 12c | `host` · `port` · `user` · `service` · `tls` | `port` 1521，`tls` `disabled` | `service` 必填 |
@@ -104,7 +104,7 @@ TLS / SSL 各档语义统一按 libpq：
 - **Java 运行时**：弹框里有一行 Java 目录。检测顺序是：先用在弹框里指定的目录，再依次找 `JAVA_HOME`、`PATH`、常见安装目录。
 - **选路径**：桌面版的 Java 目录经 `__DSH_DIRECTORY_PICKER__` 打开系统文件夹对话框，驱动 jar 经文件选择并由 `__DSH_HOST_PATHS__.pathFor` 换成 Host 侧路径，不必手输。Web 页面没有这两座桥：选择按钮不出现，手输路径是唯一方式。
 - **识别 → 信任 → 测试加载 → 保存**：jar 是任意代码，所以先只读识别（读出数据库类型 / 驱动类），你确认信任后才在一个用完即弃的 JVM 里测试加载，通过后保存为普通驱动包。可信 jar 复制到数据目录的快照里运行；Host 重启时重放已保存的配置，jar 字节变了的标为「需要重新确认」。
-- **内置产品的附加方式**：MySQL / PostgreSQL / Oracle / OceanBase（MySQL 模式、Oracle 模式）的 JDBC 配置复用 `database-kit` 的 SQL 兼容内核（词法、方言、目录 / 计划 / 会话 facet 与错误表），所以对象浏览、执行计划与会话管理照常可用。OceanBase 的驱动类为 `com.oceanbase.jdbc.Driver`，URL 形如 `jdbc:oceanbase://host:port/schema`。原生与 JDBC 共用同一组字段：选择接入方式后，`observer` 拼成 `user@tenant`，`odp-cluster` 拼成 `user@tenant#cluster`，`odp-service` 拼成 `user@SERVICE:service`，完整登录名模式原样传递 `cluster:tenant:user` 等格式。直连 OBServer 不能带集群名；ODP 集群与 SERVICE 二选一。端口留空按接入方式使用 2881 或 2883。OceanBase Oracle 模式没有原生 Thin 产品，使用本节的 JDBC 方式连接。
+- **内置产品的附加方式**：MySQL / PostgreSQL / Oracle / OceanBase（MySQL 模式、Oracle 模式）的 JDBC 配置复用 `database-kit` 的 SQL 兼容内核（词法、方言、目录 / 计划 / 会话 facet 与错误表），所以对象浏览、执行计划与会话管理照常可用。OceanBase 的驱动类为 `com.oceanbase.jdbc.Driver`，URL 形如 `jdbc:oceanbase://host:port/schema`。原生与 JDBC 共用同一组字段，新建与编辑表单也按接入方式显示/隐藏路由字段：选择接入方式后，`observer` 拼成 `user@tenant`，`odp-cluster` 拼成 `user@tenant#cluster`，`odp-service` 拼成 `user@SERVICE:service`，完整登录名模式原样传递 `cluster:tenant:user` 等格式。直连 OBServer 不能带集群名；ODP 集群与 SERVICE 二选一。端口留空按接入方式使用 2881 或 2883。OceanBase Oracle 模式没有原生 Thin 产品，使用本节的 JDBC 方式连接。
 - **自定义数据库**：达梦、TiDB、Kingbase 等选一个兼容模式（MySQL / PostgreSQL / Oracle）。通用模式下对象浏览走 `DatabaseMetaData`，执行计划与服务器会话管理不可用。
 - **运行中的 JVM**：每个驱动组一个 JVM——数据库类型 / 驱动类 / jar 字节 / Java 目录 / JVM 选项全部相同才共用；弹框里列出运行中的 JVM，「卸载」会关闭对应 JVM。
 

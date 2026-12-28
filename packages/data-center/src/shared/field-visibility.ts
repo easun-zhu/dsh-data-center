@@ -1,7 +1,8 @@
 /**
  * Connection-form field visibility, shared by the Host's authoritative validation and the Client's
- * manifest form. A condition compares one gate field with either `equals` or `notEquals`; the gate
- * value is resolved through the same explicit → product default → field default chain as validation.
+ * manifest form. A condition compares one gate field with `equals`, `notEquals` or membership in
+ * `in`; the gate value is resolved through the same explicit → product default → field default chain
+ * as validation.
  */
 import type { FieldSpec, JsonObject, JsonValue, ProductManifest } from '@dsh-data-center/driver-sdk/wire'
 
@@ -17,8 +18,10 @@ export function resolvedFieldValue(manifest: ProductManifest, field: FieldSpec, 
 /** Whether a gate value satisfies a field's visibility condition (no condition means visible). */
 export function visibilityMatches(condition: FieldSpec['visibleWhen'], value: unknown): boolean {
   if (condition === undefined) return true
-  if ('equals' in condition) return JSON.stringify(value) === JSON.stringify(condition.equals)
-  return JSON.stringify(value) !== JSON.stringify(condition.notEquals)
+  const actual = JSON.stringify(value)
+  if ('equals' in condition) return actual === JSON.stringify(condition.equals)
+  if ('notEquals' in condition) return actual !== JSON.stringify(condition.notEquals)
+  return condition.in.some((candidate) => JSON.stringify(candidate) === actual)
 }
 
 /** Whether `field` is shown for these options, resolving the gate field's default. */

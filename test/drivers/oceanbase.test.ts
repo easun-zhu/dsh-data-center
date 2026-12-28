@@ -5,6 +5,7 @@ import { driverId } from '@dsh-data-center/driver-sdk/wire'
 import {
   defaultPortForOceanBase, oceanBaseBaseUserOf, resolveOceanBaseIdentity, validateOceanBaseIdentity,
 } from '../../packages/database-kit/src/oceanbase/access.ts'
+import { fieldVisible } from '../../packages/data-center/src/shared/field-visibility.ts'
 import { manifest, OCEANBASE_DRIVER_ID, OCEANBASE_DRIVER_VERSION } from '../../packages/driver-oceanbase/src/manifest.ts'
 import { loadProduct } from '../../packages/driver-oceanbase/src/runtime.ts'
 
@@ -26,6 +27,20 @@ test('OceanBase manifest: dedicated driver, native MySQL product, routing fields
   assert.deepEqual(fields.get('access')?.options?.map((option) => option.value), [
     'observer', 'odp-cluster', 'odp-service', 'raw-observer', 'raw-odp',
   ])
+  assert.deepEqual(fields.get('tenant')?.visibleWhen, { field: 'access', in: ['observer', 'odp-cluster'] })
+  assert.deepEqual(fields.get('cluster')?.visibleWhen, { field: 'access', equals: 'odp-cluster' })
+  assert.deepEqual(fields.get('service')?.visibleWhen, { field: 'access', equals: 'odp-service' })
+  for (const key of ['tenant', 'cluster', 'service']) assert.equal(fields.get(key)?.required, true, `${key} is required while visible`)
+  const routingFieldsFor = (access: string): string[] => ['tenant', 'cluster', 'service'].filter((key) => {
+    const field = fields.get(key)
+    return field !== undefined && fieldVisible(product, field, { access })
+  })
+  assert.deepEqual(routingFieldsFor('observer'), ['tenant'])
+  assert.deepEqual(routingFieldsFor('odp-cluster'), ['tenant', 'cluster'])
+  assert.deepEqual(routingFieldsFor('odp-service'), ['service'])
+  assert.deepEqual(routingFieldsFor('raw-observer'), [])
+  assert.deepEqual(routingFieldsFor('raw-odp'), [])
+  assert.equal(fieldVisible(product, fields.get('tenant')!, {}), true, 'the default observer access keeps the tenant field visible')
   assert.equal(manifest.products.some((entry) => String(entry.id) === 'oceanbase-oracle'), false)
 })
 
