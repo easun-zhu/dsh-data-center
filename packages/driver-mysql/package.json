@@ -12,6 +12,7 @@
   },
   "type": "module",
   "main": "lib/driver.js",
+  "publishConfig": { "access": "public" },
   "exports": {
     ".": "./lib/driver.js",
     "./knowledge": "./lib/knowledge.js",

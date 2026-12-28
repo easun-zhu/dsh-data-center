@@ -42,6 +42,7 @@ foreach ($dir in $dirs) { Push-Location $dir; npm publish; Pop-Location }
 ```
 
 - 七个包的 `engines.dsh` 都是 `>=0.4.0-rc.1`，DSH 安装时据此拒绝旧版本（`incompatible-version`）。
+- 五个驱动的作用域包 `@dsh-data-center/*` 在 `package.json` 里声明了 `publishConfig.access: public`：npm 的作用域包默认按 restricted 发布，免费账号会被拒。
 - 刚发布的版本可能被 pnpm 的 `minimumReleaseAge` 冷却期拦住：让用户钉版本安装（`dsh plugin --profile <name> add dsh-data-center-all@0.3.0`），过一段时间再放开。
 - 已发布的版本不可覆盖：改了内容就升版本号（在对应包目录 `npm version`），全家桶与核心同版本。
 - `@dsh-data-center/driver-sdk` 不在全家桶里，也不进索引（它不是 bundle）。要让第三方驱动作者直接 `npm install`，可以从 `packages/driver-sdk` 单独 `npm publish`（`files` 为 `lib`、`docs`、`examples`，需先 `npm run build`）；届时同步修改 [DriverPack 接入指南](../../packages/driver-sdk/docs/DRIVER-PACK-GUIDE.md) 里「SDK 没有发布到 npm」的说明。
