@@ -12,7 +12,7 @@
     "./package.json": "./package.json"
   },
   "files": ["lib", "cordis.patch.yml", "locale", "icon.svg", "package.json"],
-  "engines": { "dsh": ">=0.3.0-rc.3", "node": ">=24.0.0" },
+  "engines": { "dsh": ">=0.4.0-rc.1", "node": ">=24.0.0" },
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
   "dshDataCenter": {
     "budgetBytes": { "driver": { "hard": 4194304, "warn": 3584000 } },

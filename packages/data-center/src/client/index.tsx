@@ -209,7 +209,7 @@ export async function apply(ctx: Context): Promise<void> {
   // The OS folder chooser for the SQL script tree. The Desktop preload bridge opens the local dialog
   // when present; otherwise DSH's `remote.directoryPicker` namespace does. Optional: the workbench
   // mounts without it and the sidebar reports the chooser as unavailable.
-  ctx.inject(['remote.directoryPicker'], (pickerCtx: Context) => {
+  ctx.inject(['remote:directoryPicker'], (pickerCtx: Context) => {
     const child = pickerCtx as unknown as ScopeLike
     const desktop = (globalThis as typeof globalThis & { __DSH_DIRECTORY_PICKER__?: { pick(): Promise<string | null> } }).__DSH_DIRECTORY_PICKER__
     if (desktop !== undefined) {
@@ -228,7 +228,7 @@ export async function apply(ctx: Context): Promise<void> {
   // The old page's embedded conversation needs three services to be mounted together: the Remote
   // namespace plus DSH's sessions and uiWorkspace. On a fresh Web start these appear asynchronously;
   // waiting for all three avoids capturing an undefined session service during the first render.
-  ctx.inject(['remote.database', 'sessions', 'uiWorkspace'], (childCtx: Context) => {
+  ctx.inject(['remote:database', 'sessions', 'uiWorkspace'], (childCtx: Context) => {
     const child = childCtx as unknown as ScopeLike
     const api = createDatabaseApi(child.get('remote') as RemoteLike)
     const sessionServices = sessionServicesOf(childCtx)

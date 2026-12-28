@@ -19,7 +19,7 @@
                   "package.json"
               ],
     "engines":  {
-                    "dsh":  "\u003e=0.3.0-rc.3",
+                    "dsh":  "\u003e=0.4.0-rc.1",
                     "node":  "\u003e=24.0.0"
                 },
     "dsh":  {
