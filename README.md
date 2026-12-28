@@ -70,7 +70,30 @@
 
 **前置**：[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) ≥ `0.4.0-rc.1`；Node ≥ 24（仅构建需要）；要用 JDBC 驱动时另需 **Java 11+**（自动检测 `JAVA_HOME` → `PATH` → 常见安装目录，或在「驱动」弹框里指定）。
 
-仓库**不包含编译产物**（`lib/` 与 `stage/` 都在 `.gitignore`），也没有发布到 npm，从源码构建：
+已发布到 npm。**从 npm 安装**（`desktop` / `web` 换成你的 profile 名），两种装法二选一——**一次装齐**（核心 + 全部驱动）：
+
+```sh
+dsh plugin --profile desktop add dsh-data-center-all
+```
+
+或**按需挑选**核心与需要的驱动：
+
+```sh
+dsh plugin --profile desktop add dsh-data-center
+dsh plugin --profile desktop add @dsh-data-center/driver-mysql
+dsh plugin --profile desktop add @dsh-data-center/driver-jdbc   # 需要 JDBC 时
+# …其余驱动按需
+```
+
+刚发布的版本可能被 pnpm 的 `minimumReleaseAge` 冷却期拦住，钉版本安装即可（如 `dsh-data-center-all@0.3.0`）。
+
+**在 Discover 页安装**：Plugins → 实验插件打开 **Custom plugin indexes** → **Discover → Add index source**，填索引地址后点卡片上的 Install：
+
+```text
+https://easun-zhu.github.io/dsh-data-center/market/index.json
+```
+
+**从源码构建**：仓库不包含编译产物（`lib/` 与 `stage/` 都在 `.gitignore`）：
 
 ```sh
 git clone https://github.com/easun-zhu/dsh-data-center.git
@@ -87,7 +110,7 @@ npm run stage
 #   stage/dsh-data-center-all                 全家桶：一条命令装齐核心 + 全部驱动
 ```
 
-把产出的目录作为 bundle 装进 profile（`desktop` / `web` 换成你的 profile 名）。两种装法二选一——**一次装齐**：
+把产出的目录作为 bundle 装进 profile（本地路径安装是链接，之后再 `npm run stage` 原地更新）。**一次装齐**：
 
 ```sh
 dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-data-center-all

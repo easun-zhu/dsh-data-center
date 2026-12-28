@@ -1,0 +1,403 @@
+{
+  "format": 1,
+  "title": {
+    "en": "dsh-data-center plugin index",
+    "zh": "dsh-data-center 插件索引"
+  },
+  "description": {
+    "en": "Database workbench for DeepSeek Harness and its driver packs. Install dsh-data-center-all for everything in one go, or dsh-data-center with single driver packs.",
+    "zh": "DeepSeek Harness 的数据库工作台与驱动包索引。一次装齐选 dsh-data-center-all；只要部分驱动时选 dsh-data-center 加单个驱动包。"
+  },
+  "metadata": {
+    "categories": {
+      "database": {
+        "title": {
+          "en": "Database",
+          "zh": "数据库"
+        }
+      }
+    },
+    "labels": {
+      "all-in-one": {
+        "title": {
+          "en": "All-in-one",
+          "zh": "全家桶"
+        }
+      },
+      "jdbc": {
+        "title": {
+          "en": "JDBC",
+          "zh": "JDBC"
+        }
+      },
+      "mysql": {
+        "title": {
+          "en": "MySQL",
+          "zh": "MySQL"
+        }
+      },
+      "oracle": {
+        "title": {
+          "en": "Oracle",
+          "zh": "Oracle"
+        }
+      },
+      "postgres": {
+        "title": {
+          "en": "PostgreSQL",
+          "zh": "PostgreSQL"
+        }
+      },
+      "sqlite": {
+        "title": {
+          "en": "SQLite",
+          "zh": "SQLite"
+        }
+      },
+      "core": {
+        "title": {
+          "en": "Core",
+          "zh": "核心"
+        }
+      }
+    }
+  },
+  "plugins": [
+    {
+      "name": "dsh-data-center-all",
+      "title": {
+        "en": "Database workbench (all drivers)",
+        "zh": "数据库工作台（全部驱动）"
+      },
+      "description": {
+        "en": "One install for the whole workbench: the core bundle plus every first-party driver pack (MySQL / OceanBase, PostgreSQL, SQLite, Oracle, JDBC). Install dsh-data-center with single @dsh-data-center/driver-* packs when you need only some of them; choose one of the two, not both.",
+        "zh": "一次装齐整个工作台：核心包加全部第一方驱动包（MySQL / OceanBase、PostgreSQL、SQLite、Oracle、JDBC）。只需要其中几个时，改装 dsh-data-center 与对应的 @dsh-data-center/driver-* 包；两种装法二选一。"
+      },
+      "icon": "icons/dsh-data-center-all.svg",
+      "author": "easun-zhu",
+      "homepage": "https://github.com/easun-zhu/dsh-data-center#readme",
+      "repository": {
+        "url": "https://github.com/easun-zhu/dsh-data-center",
+        "directory": "packages/bundle-all"
+      },
+      "metadata": {
+        "category": "database",
+        "keywords": [
+          "dsh",
+          "deepseek-harness",
+          "dsh-plugin",
+          "dsh-data-center",
+          "database",
+          "sql",
+          "workbench",
+          "dba",
+          "mysql",
+          "postgresql",
+          "sqlite",
+          "oracle",
+          "jdbc"
+        ],
+        "labels": [
+          "all-in-one",
+          "jdbc",
+          "mysql",
+          "oracle",
+          "postgres",
+          "sqlite"
+        ]
+      },
+      "versions": [
+        {
+          "version": "0.3.0",
+          "publishTimestamp": 1798427753,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.4.0-rc.1"
+          }
+        }
+      ]
+    },
+    {
+      "name": "dsh-data-center",
+      "title": {
+        "en": "Database workbench",
+        "zh": "数据库工作台"
+      },
+      "description": {
+        "en": "DriverPack-based connections, bounded SQL execution, typed results, transactions and table editing, catalog browsing, export tasks and artifacts, plus a single-approval-gate db_* tool set for the DBA preset.",
+        "zh": "通过 DriverPack 管理数据库连接、执行有界 SQL、查看类型化结果、管理事务与表数据、浏览对象目录、导出任务与产物，并为 DBA 预设提供经过一次审批门的 db_* 工具。"
+      },
+      "icon": "icons/dsh-data-center.svg",
+      "author": "easun-zhu",
+      "homepage": "https://github.com/easun-zhu/dsh-data-center#readme",
+      "repository": {
+        "url": "https://github.com/easun-zhu/dsh-data-center",
+        "directory": "packages/data-center"
+      },
+      "metadata": {
+        "category": "database",
+        "keywords": [
+          "dsh",
+          "deepseek-harness",
+          "dsh-plugin",
+          "dsh-data-center",
+          "database",
+          "sql",
+          "workbench",
+          "dba",
+          "mysql",
+          "postgresql",
+          "sqlite",
+          "oracle",
+          "jdbc"
+        ],
+        "labels": [
+          "core"
+        ]
+      },
+      "versions": [
+        {
+          "version": "0.3.0",
+          "publishTimestamp": 1798427675,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.4.0-rc.1"
+          }
+        }
+      ]
+    },
+    {
+      "name": "@dsh-data-center/driver-jdbc",
+      "title": {
+        "en": "JDBC driver",
+        "zh": "JDBC 驱动"
+      },
+      "description": {
+        "en": "DriverPack that runs local JDBC JARs in a Java sidecar, one JVM per driver group; every driver configured in the workbench becomes a product.",
+        "zh": "把本地 JDBC jar 运行在 Java sidecar 里的驱动包，每组驱动一个 JVM；在工作台里配置的每个驱动都会成为一个产品。"
+      },
+      "icon": "icons/dsh-data-center--driver-jdbc.svg",
+      "author": "easun-zhu",
+      "homepage": "https://github.com/easun-zhu/dsh-data-center#readme",
+      "repository": {
+        "url": "https://github.com/easun-zhu/dsh-data-center",
+        "directory": "packages/driver-jdbc"
+      },
+      "metadata": {
+        "category": "database",
+        "keywords": [
+          "dsh",
+          "deepseek-harness",
+          "dsh-plugin",
+          "dsh-data-center",
+          "driverpack",
+          "database",
+          "jdbc",
+          "java"
+        ],
+        "labels": [
+          "jdbc"
+        ]
+      },
+      "versions": [
+        {
+          "version": "1.0.0",
+          "publishTimestamp": 1798427684,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.4.0-rc.1"
+          }
+        }
+      ]
+    },
+    {
+      "name": "@dsh-data-center/driver-mysql",
+      "title": {
+        "en": "MySQL / OceanBase driver",
+        "zh": "MySQL / OceanBase 数据库驱动"
+      },
+      "description": {
+        "en": "DriverPack for MySQL and OceanBase MySQL connections, execution, catalog, plans, sessions and parameterised edits.",
+        "zh": "为数据库工作台提供 MySQL 与 OceanBase MySQL 的连接、执行、目录、查询计划、会话与参数化编辑能力。"
+      },
+      "icon": "icons/dsh-data-center--driver-mysql.svg",
+      "author": "easun-zhu",
+      "homepage": "https://github.com/easun-zhu/dsh-data-center#readme",
+      "repository": {
+        "url": "https://github.com/easun-zhu/dsh-data-center",
+        "directory": "packages/driver-mysql"
+      },
+      "metadata": {
+        "category": "database",
+        "keywords": [
+          "dsh",
+          "deepseek-harness",
+          "dsh-plugin",
+          "dsh-data-center",
+          "driverpack",
+          "database",
+          "mysql",
+          "oceanbase"
+        ],
+        "labels": [
+          "mysql"
+        ]
+      },
+      "versions": [
+        {
+          "version": "1.0.0",
+          "publishTimestamp": 1798427726,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.4.0-rc.1"
+          }
+        }
+      ]
+    },
+    {
+      "name": "@dsh-data-center/driver-oracle",
+      "title": {
+        "en": "Oracle / OceanBase driver",
+        "zh": "Oracle / OceanBase 数据库驱动"
+      },
+      "description": {
+        "en": "DriverPack for Oracle Thin and OceanBase Oracle connections, cursors, catalog, plans, sessions and parameterised edits.",
+        "zh": "为数据库工作台提供 Oracle Thin 与 OceanBase Oracle 的连接、游标续取、目录、计划、会话与参数化编辑能力。"
+      },
+      "icon": "icons/dsh-data-center--driver-oracle.svg",
+      "author": "easun-zhu",
+      "homepage": "https://github.com/easun-zhu/dsh-data-center#readme",
+      "repository": {
+        "url": "https://github.com/easun-zhu/dsh-data-center",
+        "directory": "packages/driver-oracle"
+      },
+      "metadata": {
+        "category": "database",
+        "keywords": [
+          "dsh",
+          "deepseek-harness",
+          "dsh-plugin",
+          "dsh-data-center",
+          "driverpack",
+          "database",
+          "oracle",
+          "oceanbase"
+        ],
+        "labels": [
+          "oracle"
+        ]
+      },
+      "versions": [
+        {
+          "version": "1.0.0",
+          "publishTimestamp": 1798427884,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.4.0-rc.1"
+          }
+        }
+      ]
+    },
+    {
+      "name": "@dsh-data-center/driver-postgres",
+      "title": {
+        "en": "PostgreSQL driver",
+        "zh": "PostgreSQL 数据库驱动"
+      },
+      "description": {
+        "en": "DriverPack for PostgreSQL connections, execution, catalog, plans, sessions and parameterised edits.",
+        "zh": "为数据库工作台提供 PostgreSQL 的连接、执行、目录、查询计划、会话与参数化编辑能力。"
+      },
+      "icon": "icons/dsh-data-center--driver-postgres.svg",
+      "author": "easun-zhu",
+      "homepage": "https://github.com/easun-zhu/dsh-data-center#readme",
+      "repository": {
+        "url": "https://github.com/easun-zhu/dsh-data-center",
+        "directory": "packages/driver-postgres"
+      },
+      "metadata": {
+        "category": "database",
+        "keywords": [
+          "dsh",
+          "deepseek-harness",
+          "dsh-plugin",
+          "dsh-data-center",
+          "driverpack",
+          "database",
+          "postgresql",
+          "postgres"
+        ],
+        "labels": [
+          "postgres"
+        ]
+      },
+      "versions": [
+        {
+          "version": "1.0.0",
+          "publishTimestamp": 1798427830,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.4.0-rc.1"
+          }
+        }
+      ]
+    },
+    {
+      "name": "@dsh-data-center/driver-sqlite",
+      "title": {
+        "en": "SQLite driver",
+        "zh": "SQLite 数据库驱动"
+      },
+      "description": {
+        "en": "DriverPack with a cancellable standalone SQLite runner, typed results, catalog and parameterised edits.",
+        "zh": "为数据库工作台提供可取消的独立 SQLite runner、类型化结果、目录与参数化编辑能力。"
+      },
+      "icon": "icons/dsh-data-center--driver-sqlite.svg",
+      "author": "easun-zhu",
+      "homepage": "https://github.com/easun-zhu/dsh-data-center#readme",
+      "repository": {
+        "url": "https://github.com/easun-zhu/dsh-data-center",
+        "directory": "packages/driver-sqlite"
+      },
+      "metadata": {
+        "category": "database",
+        "keywords": [
+          "dsh",
+          "deepseek-harness",
+          "dsh-plugin",
+          "dsh-data-center",
+          "driverpack",
+          "database",
+          "sqlite"
+        ],
+        "labels": [
+          "sqlite"
+        ]
+      },
+      "versions": [
+        {
+          "version": "1.0.0",
+          "publishTimestamp": 1798427687,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.4.0-rc.1"
+          }
+        }
+      ]
+    }
+  ]
+}

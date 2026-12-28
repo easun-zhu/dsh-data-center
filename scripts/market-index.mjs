@@ -65,7 +65,7 @@ function publishedVersions(name, local) {
   if (result.status !== 0) throw new Error(`market-index: npm view ${name} time failed: ${result.stderr.trim() || result.stdout.trim()}`)
   const time = JSON.parse(result.stdout)
   return Object.entries(time)
-    .filter(([version]) => /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(version))
+    .filter(([version]) => /^\d+\.\d+\.\d+$/.test(version))
     .map(([version, published]) => ({ version, publishTimestamp: Math.floor(Date.parse(published) / 1000) }))
     .sort((a, b) => b.publishTimestamp - a.publishTimestamp)
 }

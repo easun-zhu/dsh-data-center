@@ -5,6 +5,7 @@
 ## 目录
 
 - [前置条件](#前置条件)
+- [从 npm 安装](#从-npm-安装)
 - [从源码构建](#从源码构建)
 - [装进 profile](#装进-profile)
 - [首次启动](#首次启动)
@@ -31,9 +32,24 @@
 
 JDBC 桥需要一个 Java 11+ 运行时，`driver-jdbc` 按这个顺序找：「驱动」弹框里你指定的目录 → `JAVA_HOME` → `PATH` 上的 `java` → 平台常见安装目录。候选目录要有 `bin/java[.exe]`，且 `java -version` 报告 11 或更高才算数，第一个胜出者被采用；结果不缓存，每次注册表询问时重新校验。桌面版里 Java 目录、驱动 jar、驱动包目录都走系统对话框选择，不必手输路径。
 
+## 从 npm 安装
+
+七个包已发布到 npm：核心 `dsh-data-center@0.3.0`、五个驱动 `@dsh-data-center/driver-{mysql,postgres,sqlite,oracle,jdbc}@1.0.0`、全家桶 `dsh-data-center-all@0.3.0`。两种装法二选一：
+
+```bash
+dsh plugin --profile desktop add dsh-data-center-all          # 一次装齐：核心 + 全部驱动
+# 或按需挑选：
+dsh plugin --profile desktop add dsh-data-center
+dsh plugin --profile desktop add @dsh-data-center/driver-mysql
+```
+
+- 全家桶的 `dependencies` 精确钉住其余六个包，一条命令装完。
+- 刚发布的版本可能被 pnpm 的 `minimumReleaseAge` 冷却期拦住：钉版本安装（`add dsh-data-center-all@0.3.0`），过一段时间再放开。
+- 在 DSH 里用 Discover 页：Plugins → 实验插件打开 **Custom plugin indexes** → **Discover → Add index source**，填 `https://easun-zhu.github.io/dsh-data-center/market/index.json`，在卡片上点 Install。
+
 ## 从源码构建
 
-仓库不包含编译产物（`lib/` 与 `stage/` 都在 `.gitignore`），也没有发布到 npm，从源码构建：
+仓库不包含编译产物（`lib/` 与 `stage/` 都在 `.gitignore`），从源码构建：
 
 ```bash
 git clone https://github.com/easun-zhu/dsh-data-center.git
@@ -110,7 +126,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 
 ## 更新与卸载
 
-更新是 `git pull` 后重新构建，`stage/` 是链接目标，不需要再 `dsh plugin add`；Host 侧有改动就重启 DSH：
+更新（npm 安装）：在 Plugins 页点 Update，或 `dsh plugin --profile desktop add dsh-data-center-all@<新版本>`，重启 DSH。从源码安装的：`git pull` 后重新构建，`stage/` 是链接目标，不需要再 `dsh plugin add`；Host 侧有改动就重启 DSH：
 
 ```bash
 git pull

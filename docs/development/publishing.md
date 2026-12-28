@@ -40,14 +40,14 @@ npm run publish --dry-run   # 不需要登录：只跑 stage + npm publish --dry
 
 ## 生成插件索引
 
-DSH 的 Discover 页读 plugin-market format 1 的 JSON 索引，每个版本 `source: { type: npm }` 即从 npm 装 `name@version`。`npm run market:index` 从工作区生成 `market/index.json`（首次发布后才会提交进仓库；之前只有 `market/icons/` 在版本控制里）：
+DSH 的 Discover 页读 plugin-market format 1 的 JSON 索引，每个版本 `source: { type: npm }` 即从 npm 装 `name@version`。`npm run market:index` 从工作区生成 `market/index.json`（已随首次发布提交进仓库）：
 
 | 来源 | 取什么 |
 |---|---|
 | 各包 `package.json` | `name`、`homepage`、`repository`（含 `directory`）、`keywords`、`engines.dsh` |
 | 各包 `locale/{en,zh}.json` 的 `meta.title` / `meta.description` | 卡片的标题与描述，与 Plugins 页同一来源 |
 | 各包 `icon.svg` | 拷到 `market/icons/<包名>.svg`，索引里写相对路径，Discover 页按索引 URL 解析 |
-| `npm view <name> time --json` | 每个已发布版本的 `publishTimestamp`；没发布的版本不进索引 |
+| `npm view <name> time --json` | 每个已发布的**正式版本**（不带预发布后缀）的 `publishTimestamp`；没发布的版本与 `0.0.0-stage` 这类占位不进索引 |
 | 包目录名 | 标签：全家桶得到 `all-in-one` 与全部驱动标签，核心得到 `core`，每个驱动一个由目录名派生的标签（`driver-mysql` → `mysql`）；分类统一为 `database` |
 
 写完后脚本用桌面版自带的 `@deepseek-ai/dsh-plugin-market-index` 校验：通过 `DSH_INSTALL_DIR` 定位安装；普通 Node 读不到 `app.asar` 时按 [gen-standard-preset.mjs](../../scripts/gen-standard-preset.mjs) 的办法用 `DSH_NODE_EXECUTABLE` 重跑自己；无效索引退出 1，找不到安装则打印 skipped。`--offline` 不访问 npm，把本地版本当作「现在发布」写进索引，用于首次发布前预览。
