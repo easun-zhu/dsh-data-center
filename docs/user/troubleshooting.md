@@ -27,6 +27,7 @@
 | 重启后 dsh 报 bundle 目录不存在 | junction 记录的是绝对路径，仓库目录被移动或改名后链接失效 | 用新路径重新执行 `dsh plugin … add` | [安装](install.md) |
 | 「驱动」或「诊断」弹框显示「没有已安装的驱动」，连接行显示「需安装驱动」 | 一个驱动包都没装；核心不打包任何数据库库，没有驱动也能启动，连接列表照常可读 | 装对应驱动包（DriverPack）并重启 | [安装](install.md)、[驱动与数据库](../drivers/README.md) |
 | 全家桶 `dsh-data-center-all` 与单装的核心 / 驱动同时装了 | DSH 对同一个行 id 只挂一个实例、以最后装的层为准，所以不会出两个核心；但同一组行在两个 bundle 下各列一遍，更新也要做两次 | 卸掉其中一种（`dsh plugin … remove`）后重启 dsh | [安装](install.md#装进-profile) |
+| 从 npm 安装时报 `ERR_PNPM_IGNORED_BUILDS: oracledb@6.10.0` | pnpm 默认拦下未审批的依赖构建脚本；`oracledb` 的 install 脚本准备可选的 Thick 模式原生库（工作台用 Thin 模式），但被拦时整条 `add` 以退出码 1 结束、bundle 未被选中 | 在 Plugins 页 / Discover 安装时点「允许这些脚本并重试」；命令行则在该 profile 的 `pnpm-workspace.yaml` 加 `allowBuilds: { oracledb: true }`，再 `dsh plugin … remove` 后重新 `add`（直接重跑 `add` 只会说 Already up to date，不会选中 bundle） | [安装](install.md#从-npm-安装) |
 
 ## 连接
 

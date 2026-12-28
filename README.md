@@ -87,6 +87,8 @@ dsh plugin --profile desktop add @dsh-data-center/driver-jdbc   # 需要 JDBC �
 
 刚发布的版本可能被 pnpm 的 `minimumReleaseAge` 冷却期拦住，钉版本安装即可（如 `dsh-data-center-all@0.3.0`）。
 
+首次从 npm 安装全家桶（或单独装 Oracle 驱动）时，pnpm 会拦下 `oracledb` 的构建脚本并以 `ERR_PNPM_IGNORED_BUILDS` 退出：在 Plugins 页 / Discover 安装时点「允许这些脚本并重试」；用命令行时给该 profile 的 `pnpm-workspace.yaml` 加 `allowBuilds: { oracledb: true }`，再 `dsh plugin … remove` 后重新 `add`（直接重跑 `add` 只会得到 “Already up to date”，bundle 不会被选中）。这个脚本只准备可选的 Thick 模式原生库，工作台用的是 Thin 模式；不装 Oracle 驱动或从源码 / stage 目录安装不会触发它。
+
 **在 Discover 页安装**：Plugins → 实验插件打开 **Custom plugin indexes** → **Discover → Add index source**，填索引地址后点卡片上的 Install：
 
 ```text

@@ -45,6 +45,7 @@ dsh plugin --profile desktop add @dsh-data-center/driver-mysql
 
 - 全家桶的 `dependencies` 精确钉住其余六个包，一条命令装完。
 - 刚发布的版本可能被 pnpm 的 `minimumReleaseAge` 冷却期拦住：钉版本安装（`add dsh-data-center-all@0.3.0`），过一段时间再放开。
+- 首次从 npm 装全家桶（或单独装 Oracle 驱动）时，pnpm 会拦下 `oracledb` 的构建脚本（`ERR_PNPM_IGNORED_BUILDS`，退出 1，bundle 还没选中）：在 Plugins 页 / Discover 安装时点「允许这些脚本并重试」；用命令行时给该 profile 的 `pnpm-workspace.yaml` 加 `allowBuilds: { oracledb: true }`，再 `dsh plugin … remove` 后重新 `add`。该脚本只准备可选的 Thick 模式原生库，工作台用 Thin 模式。
 - 在 DSH 里用 Discover 页：Plugins → 实验插件打开 **Custom plugin indexes** → **Discover → Add index source**，填 `https://easun-zhu.github.io/dsh-data-center/market/index.json`，在卡片上点 Install。
 
 ## 从源码构建
@@ -159,6 +160,7 @@ dsh plugin --profile desktop remove @dsh-data-center/driver-mysql
 - 插件管理器报 `incompatible-version`：运行中的 DSH 低于 `>=0.4.0-rc.1`，升级 DSH；见 [DSH 版本兼容](../development/compatibility.md)。
 - 连接列表显示「需安装驱动」：该连接的驱动包没装进当前 profile，按上文 `dsh plugin … add` 补装对应驱动。
 - 全家桶和单装同时装了：不会出两个核心（同一行 id 只挂一个实例，以最后装的层为准），但同一组行在两个 bundle 下各列一遍；卸掉其中一种再重启 DSH。
+- `dsh plugin … add` 报 `ERR_PNPM_IGNORED_BUILDS: oracledb`：pnpm 在等构建脚本审批。按上文「从 npm 安装」的说明批准（Plugins 页点「允许这些脚本并重试」，或写 `allowBuilds` 后 remove + add）。
 - `npm run stage` 失败：Node 低于 24，或 `generate-api.mjs --check` 报 RPC 生成物过期（先 `npm run generate`）；见 [构建与检查门](../development/build-and-checks.md)。
 - JDBC：「驱动」弹框找不到 Java（顺序见上文）或 jar 测试加载失败；见 [JDBC 桥内部](../drivers/jdbc-bridge.md) 与 [故障排查](troubleshooting.md)。
 
