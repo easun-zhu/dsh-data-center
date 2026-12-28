@@ -87,7 +87,7 @@ packages/driver-<name>/
     "./package.json": "./package.json"
   },
   "files": ["lib", "cordis.patch.yml", "locale", "icon.svg", "package.json"],
-  "engines": { "dsh": ">=0.3.0-rc.3", "node": ">=24.0.0" },
+  "engines": { "dsh": ">=0.4.0-rc.1", "node": ">=24.0.0" },
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
   "dshDataCenter": { "budgetBytes": { "driver": { "hard": 4194304, "warn": 3584000 } } },
   "scripts": { "build": "node ../../scripts/build-driver.mjs <name>" },
@@ -615,8 +615,8 @@ dsh plugin --profile desktop add /absolute/path/to/stage/dsh-data-center-driver-
 
 - 构建（[build-driver.mjs](../../../scripts/build-driver.mjs)）：esbuild 打成单文件 ESM `lib/driver.js`，`platform: node`、`target: node22`、`zod` external；顶部带 `createRequire` 垫片，所以依赖里调用 `require()` 的 CJS / 原生模块也能用。sidecar 入口（`dshDataCenter.entries`）各打一个 bundle。
 - `npm run stage` 产出的是链接（junction）：之后再 stage，产物原地更新，但**驱动改动要重启 dsh**。
-- 验证点：设置 → 数据库工作台 → 运行状态（诊断）能看到驱动与版本；新建连接的产品下拉出现新产品；注册失败时插件加载失败，manifest 问题清单在 dsh 日志里。
-- 顺手更新 [README](../../../README.md) 的「支持的数据库」表和 [支持矩阵（v3）](../../../docs/数据库管理插件-支持矩阵-v3.md)。
+- 验证点：工作台页头「诊断」弹框能看到驱动与版本；新建连接的产品下拉出现新产品；注册失败时插件加载失败，manifest 问题清单在 dsh 日志里。
+- 顺手更新 [README](../../../README.md) 的「支持的数据库」表和 [支持矩阵](../../../docs/drivers/support-matrix.md)。
 
 ### 仓库外（第三方 DriverPack）
 

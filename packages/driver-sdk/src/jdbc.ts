@@ -1,5 +1,5 @@
 /**
- * JDBC driver contracts (design: docs/JDBC驱动接入设计-2026-12-26.md §2–§4).
+ * JDBC driver contracts (design: docs/design/2026-12-27-jdbc-driver-integration.md §2–§4).
  *
  * The `driver-jdbc` bundle reads JARs, finds a Java runtime and starts JVMs; the core Host
  * persists the configurations, issues trust tickets and registers every saved driver as an

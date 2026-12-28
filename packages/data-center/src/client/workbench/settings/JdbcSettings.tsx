@@ -1,5 +1,5 @@
 /**
- * JDBC groups of the 驱动 dialog (design: docs/JDBC驱动接入设计-2026-12-26.md §2): the shared Java
+ * JDBC groups of the 驱动 dialog (design: docs/design/2026-12-27-jdbc-driver-integration.md §2): the shared Java
  * runtime row that opens the Java-runtime dialog (directory, JVM options, running JVMs), and the
  * JDBC drivers listed by database type with the add / edit / unload flows and the "new custom
  * database" form. Every action goes through `useJdbcSettings`, the headless controller that talks

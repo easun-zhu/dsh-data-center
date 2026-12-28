@@ -1,3 +1,6 @@
+> **历史记录** · 原文件 `docs/dsh-data-center-架构改造方案.md`（dsh-data-center 架构改造方案（v2））· 首次提交 2026-12-21 · 状态：已实施；运行时基础、控制面与 Driver SDK v2 部分被 vNext 实施计划取代，Driver SDK v3、事务状态与结果模型被驱动改造方案修订；§1.3 不变量与 §1.2 非目标仍为现行
+> 本文冻结，不再更新；当前契约见 [架构概览](../architecture/README.md)。索引：[设计记录](README.md) · [验证记录](../verification/README.md)。
+
 # dsh-data-center 架构改造方案（v2）
 
 > 状态：已实施并完成审核整改（v2，提交 `65ed274` 阶段 0–3 → `5bbcbe3` → `b0ee28d` → `6698984` → `7f5c54d` → 审核整改 `1403803` … `a87bf67` 及终审修正）· 2026-12-22

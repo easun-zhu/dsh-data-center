@@ -1,3 +1,6 @@
+> **历史记录** · 原文件 `docs/JDBC驱动接入设计-2026-12-26.md`（JDBC 驱动接入设计（方案 A：Java sidecar，2026-12-26））· 首次提交 2026-12-27 · 状态：已实施（2026-12-27）；部分 RPC 名在实施后演化（loadJdbcDriver → testJdbcDriver + saveJdbcDriver 等）
+> 本文冻结，不再更新；当前契约见 [JDBC 桥内部](../drivers/jdbc-bridge.md)。索引：[设计记录](README.md) · [验证记录](../verification/README.md)。
+
 # JDBC 驱动接入设计（方案 A：Java sidecar，2026-12-26）
 
 > 状态：已实施（2026-12-27）。依据：v3 已留好的接缝（`packages/driver-sdk/src/sidecar.ts`、`DriverCatalog`、`apiVersion 3`）、《[驱动优化改造方案](./驱动优化改造方案-2026-12-24.md)》§6 的预留设计，以及对四个驱动包与 Host 现状的逐文件核对。落地范围：Host `JdbcRegistry` / 持久化 / RPC、`driver-jdbc`（桥接 jar、JvmManager、会话、三类预设）、MySQL / PostgreSQL / Oracle 的 `knowledge` 复用、Client「驱动」弹框；默认测试用假桥接 + H2 真桥接，`test/integration/jdbc-matrix.integration.test.ts` 另以真 MySQL / PostgreSQL / Oracle 与厂商 JDBC JAR 验证（env 门控）。

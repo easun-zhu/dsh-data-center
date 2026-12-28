@@ -1,5 +1,5 @@
 /**
- * JDBC presets (design: docs/JDBC驱动接入设计-2026-12-26.md §2, §6, §7): data, not code. A preset is
+ * JDBC presets (design: docs/design/2026-12-27-jdbc-driver-integration.md §2, §6, §7): data, not code. A preset is
  * what the 「驱动」 dialog shows for one database type (URL template, port, property allowlist, the
  * driver classes to expect) and what a JDBC session later reuses from a native pack (catalog SQL,
  * planner, sessions, dialect, error tables) through the compatibility mode. `generic` is the depth

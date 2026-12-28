@@ -1,7 +1,7 @@
 /**
  * JDBC driver settings: the Java runtime, the driver configurations persisted in
  * `controlState.drivers`, the view the 驱动 dialog renders and the inspection / save requests
- * (design: docs/JDBC驱动接入设计-2026-12-26.md §2–§4). Every type here lives in `types.ts`.
+ * (design: docs/design/2026-12-27-jdbc-driver-integration.md §2–§4). Every type here lives in `types.ts`.
  */
 import { z } from 'zod'
 import { localizedTextSchema } from '@dsh-data-center/driver-sdk/wire'

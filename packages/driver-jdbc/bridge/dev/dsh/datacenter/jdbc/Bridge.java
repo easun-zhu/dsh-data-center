@@ -42,7 +42,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * The JDBC bridge: one JVM per driver group, speaking JSON lines over stdin / stdout with the
- * SDK's sidecar client (design: docs/JDBC驱动接入设计-2026-12-26.md §5).
+ * SDK's sidecar client (design: docs/design/2026-12-27-jdbc-driver-integration.md §5).
  *
  * <pre>
  *   request   one line of JSON on stdin:   { "id": 1, "kind": "execute", ... }

@@ -5,7 +5,7 @@
 **多数据库工作台 + 带审批门的 AI DBA 工具，嵌在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) Web UI 里。**
 
 ![version](https://img.shields.io/badge/version-0.3.0-4D6BFE)
-![dsh](https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D%200.3.0--rc.4-4D6BFE)
+![dsh](https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D%200.4.0--rc.1-4D6BFE)
 ![drivers](https://img.shields.io/badge/products-MySQL%20%C2%B7%20OceanBase%20%C2%B7%20PostgreSQL%20%C2%B7%20SQLite%20%C2%B7%20Oracle-8A5BE8)
 ![ai](https://img.shields.io/badge/AI%20tools-4%20%C2%B7%20approval%20gate-green)
 ![i18n](https://img.shields.io/badge/UI-%E4%B8%AD%E6%96%87%20%7C%20English-blue)
@@ -21,13 +21,11 @@
 - **🤖 AI DBA 工具** — `database-dba` 预设挂载 `db_inspect / db_read / db_explain / db_execute` 四个工具。模型只能用用户 `@` 绑定到当前会话的连接；写语句逐条过策略开关，再经 DSH 标准审批卡；审批时冻结清单，SQL / 目标 / 策略有任何漂移都拒绝执行。
 - **🌐 中英双语** — 界面默认跟随 DSH 语言，也可在工作台页头「常规」设置里切换 中文 / English。
 - **⚙️ 页头设置** — 工作台页头一行五个入口，各开一个弹框：**常规**（语言 / 格式化 / 结果集 / 执行历史）、**AI 策略**（执行策略 + 工作台预设能力）、**驱动**（Java 运行时与 JDBC 驱动按数据库类型配置——识别 jar、测试加载、保存 / 卸载、运行中的 JVM；驱动目录、本地驱动包加载 / 卸载；Java 目录、驱动 jar、驱动包目录在桌面版都走系统对话框选择，不必手输路径）、**高级**（部署配置的全部运行限制与导出默认）、**诊断**（运行状态）。插件不再往 DSH 设置页注册条目。
-- **☕ JDBC 驱动** — 在「驱动」弹框里指定本地 JDBC jar 即可接入一个数据库：内置的 MySQL / PostgreSQL / Oracle 可以附加 JDBC 连接方式（复用原生包的目录 / 计划 / 会话知识），自定义数据库（达梦、TiDB、Kingbase…）选一个兼容模式。jar 只读识别 → 信任后在一个用完即弃的 JVM 里测试加载 → 保存为普通驱动包；每个驱动组一个 JVM（数据库类型 / 驱动类 / jar 字节 / Java 目录 / JVM 选项全同才共用），驱动类只加载一次，可信 jar 复制到数据目录快照运行。设计见 [JDBC 驱动接入设计](./docs/JDBC驱动接入设计-2026-12-26.md)。
+- **☕ JDBC 驱动** — 在「驱动」弹框里指定本地 JDBC jar 即可接入一个数据库：内置的 MySQL / PostgreSQL / Oracle 可以附加 JDBC 连接方式（复用原生包的目录 / 计划 / 会话知识），自定义数据库（达梦、TiDB、Kingbase…）选一个兼容模式。jar 只读识别 → 信任后在一个用完即弃的 JVM 里测试加载 → 保存为普通驱动包；每个驱动组一个 JVM（数据库类型 / 驱动类 / jar 字节 / Java 目录 / JVM 选项全同才共用），驱动类只加载一次，可信 jar 复制到数据目录快照运行。内部机制见 [JDBC 桥内部](./docs/drivers/jdbc-bridge.md)。
 
-核心只认 Driver SDK 的 manifest、能力与运行时 facet，不认识任何具体数据库产品。更深的契约与默认值：[支持矩阵](<docs/数据库管理插件-支持矩阵-v3.md>)（产品 × 能力、Client 能力、Config、RPC、AI 工具）· [DETAIL.md](./docs/DETAIL.md)。
+核心只认 Driver SDK 的 manifest、能力与运行时 facet，不认识任何具体数据库产品。更深的契约与默认值：[支持矩阵](./docs/drivers/support-matrix.md)（产品 × 能力、Client 能力、Config、RPC、AI 工具）· [完整文档](./docs/README.md) · [DETAIL.md](./packages/data-center/docs/DETAIL.md)。
 
 ## 🖼️ 截图
-
-> 截图待补：路径已按 `docs/images/<name>.png` 预留，文件放进去即显示。
 
 面板出现在侧栏的 **数据库**。下图是整体布局：左侧连接侧栏（连接列表 + SQL 脚本树），中间两行工具栏、SQL / 对象浏览标签、结果区与状态栏，右侧 AI 面板。
 
@@ -54,11 +52,11 @@
 <td align="center"><sub>执行计划：归一化计划树 + 原始文本</sub></td>
 </tr>
 <tr>
-<td width="50%"><img src="docs/images/ai-panel.png" alt="右侧 AI 面板：绑定到当前连接的 DBA 对话，@ 提及连接"></td>
+<td width="50%"><img src="docs/images/ai-panel.png" alt="右侧 AI 面板：绑定到当前连接 local 的 DBA 对话，范围「整个连接」，回答里带查询结果表格"></td>
 <td width="50%"><img src="docs/images/tool-card.png" alt="db_execute 审批卡与工具结果表格卡"></td>
 </tr>
 <tr>
-<td align="center"><sub>AI 面板：绑定到当前连接的对话，<code>@连接</code> 绑定</sub></td>
+<td align="center"><sub>AI 面板：绑定到当前连接（<code>local · dev</code>）的对话，右上角选范围，<code>@连接</code> 可再提及其他连接</sub></td>
 <td align="center"><sub>写语句审批卡 + <code>db_*</code> 工具结果表格卡</sub></td>
 </tr>
 </table>
@@ -70,7 +68,7 @@
 
 ## 📦 安装
 
-**前置**：[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) ≥ `0.3.0-rc.4`；Node ≥ 24（仅构建需要）；要用 JDBC 驱动时另需 **Java 11+**（自动检测 `JAVA_HOME` → `PATH` → 常见安装目录，或在「驱动」弹框里指定）。
+**前置**：[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) ≥ `0.4.0-rc.1`；Node ≥ 24（仅构建需要）；要用 JDBC 驱动时另需 **Java 11+**（自动检测 `JAVA_HOME` → `PATH` → 常见安装目录，或在「驱动」弹框里指定）。
 
 仓库**不包含编译产物**（`lib/` 与 `stage/` 都在 `.gitignore`），也没有发布到 npm，从源码构建：
 
@@ -136,7 +134,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 ## 📝 SQL 编辑器
 
 - **执行**：`Ctrl/Cmd+Enter` / `Alt+Enter` 执行选中或光标所在语句；「执行全部」按分号逐条执行。默认遇错即停（后续语句标 `skipped`），勾「遇错继续」则每条语句自己的失败被记录后继续，逐条报告；取消、超时、会话级致命错误仍终止整个 run。
-- **语句切分**只有一份实现（`shared/sql-boundaries.ts`，Host 与 Client 共用）：按括号深度切，Oracle 匿名块、`CREATE <例程>` 体的 `BEGIN…END`、PostgreSQL `$$…$$`、Oracle `q'[…]'` 整体为一条；未闭合注释 / 字面量与全角 `；` fail-closed 报 `database/bad-request`。
+- **语句切分**只有一份实现（`@dsh-data-center/driver-sdk/sql`，Host 与 Client 共用）：按括号深度切，Oracle 匿名块、`CREATE <例程>` 体的 `BEGIN…END`、PostgreSQL `$$…$$`、Oracle `q'[…]'` 整体为一条；未闭合注释 / 字面量与全角 `；` fail-closed 报 `database/bad-request`。
 - **格式化**（工具栏「格式化」按钮）：80 列折行、子句换行、关键字大小写 / 缩进可在设置里调，CASE / 注释保真，幂等。
 - **生成 SQL**：对象浏览里按当前对象生成 SELECT / INSERT / UPDATE / DELETE 骨架到新标签（不自动执行）。
 - **发给 AI**：把光标所在 SQL（有选中则用选区）作为引用放进右侧对话草稿，不自动发送。
@@ -241,7 +239,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-data-center/stage/dsh-dat
 
 ## ⚙️ 设置与配置
 
-dsh **设置 → 数据库工作台** 分七块：
+所有设置都在工作台页头一行五个入口里（**常规 · AI 策略 · 驱动 · 高级 · 诊断**，各开一个弹框；插件不往 DSH 设置页注册条目）。下表按内容分块，弹框与内容的对应见 [设置与配置](./docs/user/settings.md)：
 
 | 块 | 内容 |
 |---|---|
@@ -254,7 +252,7 @@ dsh **设置 → 数据库工作台** 分七块：
 | **运行限制（部署配置）** | 26 项数值限制 + 2 项导出设置（CSV 公式防护、NULL 标记），按数据库连接 / 查询执行 / 数据浏览 / 事务 / 结果集 / 目录缓存 / 后台任务 / 导出分组，每项有中英文名称、一句说明和单位，毫秒 / MB 同时以「15 秒」「1 GB」显示，原始键小字保留以便对照 `cordis.patch.yml`；热字段在下一次操作边界生效 |
 | **运行状态（诊断）** | 运行时指标快照（会话 / 活跃与排队 run / 结果源 / 事务 / 任务队列 / zombie 会话 / 各计数器）、生效 Config 与来源、驱动目录与版本 |
 
-主要默认值（完整范围见 [支持矩阵 §5](<docs/数据库管理插件-支持矩阵-v3.md>)）：
+主要默认值（完整范围见 [支持矩阵 §5](./docs/drivers/support-matrix.md)）：
 
 | 项 | 默认 |
 |---|---:|
@@ -274,7 +272,7 @@ dsh **设置 → 数据库工作台** 分七块：
 
 ## 🗄️ 支持的数据库
 
-✅ 可用 · 🔍 可用但按版本 / 权限 / 只读模式探测门禁 · ❌ 不支持。完整说明见 [支持矩阵 §1](<docs/数据库管理插件-支持矩阵-v3.md>)。
+✅ 可用 · 🔍 可用但按版本 / 权限 / 只读模式探测门禁 · ❌ 不支持。完整说明见 [支持矩阵 §1](./docs/drivers/support-matrix.md)。
 
 | 能力 | MySQL / OB-MySQL | PostgreSQL ≥ 12 | SQLite | Oracle ≥ 12c / OB-Oracle |
 |---|---|---|---|---|
@@ -333,9 +331,28 @@ driver-{mysql,postgres,sqlite,oracle,jdbc}（独立 bundle）
 - **JDBC 是普通 DriverPack**：Host 核心不出现 `jdbc` 分支，只是 `source.kind === 'jdbc'` 的包；Java 相关的一切（读 jar、找 Java、起 JVM、会话）都在 `driver-jdbc` bundle 里，核心经 `dataCenterJdbc` slot 在运行时拿到它的 `JdbcProvider`（核心 Host 永远不 import 驱动包）。每条 JDBC 配置持久化在 `controlState.drivers`，重启重放（jar 变化的标为「需要重新确认」）。
 - **i18n**：约 930 处 `t()`，全部源 key 有英文词条（有覆盖测试）；语言默认跟随 dsh，缺词条回退中文源句。
 
+## 📖 文档
+
+完整文档在 [docs/](./docs/README.md)，按「读什么 / 何时读」索引。常用入口：
+
+| 我想… | 读这个 |
+|---|---|
+| 安装、装进 profile、更新 / 卸载 | [安装与启用](./docs/user/install.md) |
+| 连接管理、凭据、TLS、通过 JDBC 接入 | [连接管理](./docs/user/connections.md) |
+| SQL 编辑器、结果网格、导出 | [SQL 编辑器](./docs/user/sql-editor.md) · [结果网格与导出](./docs/user/results-and-export.md) |
+| 事务、执行计划、对象浏览、历史与任务 | [事务与执行计划](./docs/user/transactions-and-plans.md) · [对象浏览与数据编辑](./docs/user/object-browser-and-editing.md) · [历史与任务](./docs/user/history-and-tasks.md) |
+| 让 AI 查库 / 改库，审批门怎么拦 | [AI DBA 工具与审批门](./docs/user/ai-dba.md) |
+| 五个设置弹框、运行限制与默认值 | [设置与配置](./docs/user/settings.md) |
+| 产品 × 能力矩阵、Config、RPC、AI 工具 | [支持矩阵](./docs/drivers/support-matrix.md) |
+| 接入新数据库（DriverPack） | [DriverPack 接入指南](./packages/driver-sdk/docs/DRIVER-PACK-GUIDE.md) · [支持的数据库与驱动包](./docs/drivers/README.md) |
+| 了解内部：运行时、存储、RPC、Client、安全 | [架构概览](./docs/architecture/README.md) |
+| DSH 版本兼容、构建 / 测试 / 发布验证 | [DSH 版本兼容](./docs/development/compatibility.md) · [开发概览](./docs/development/README.md) · [发布验证流程](./docs/verification/release-verification.md) |
+| 遇到问题 | [故障排查](./docs/user/troubleshooting.md) |
+| 设计决策与验证记录（历史） | [设计记录](./docs/design/README.md) · [验证记录](./docs/verification/README.md) |
+
 ## 🛠️ 开发
 
-环境：Node ≥ 24、DSH ≥ 0.3.0-rc.4、npm workspaces。
+环境：Node ≥ 24、DSH ≥ 0.4.0-rc.1、npm workspaces。
 
 **想接入一个新数据库？** 看 [DriverPack 接入指南](./packages/driver-sdk/docs/DRIVER-PACK-GUIDE.md)（随 `@dsh-data-center/driver-sdk` 发布）：包骨架、manifest 每个字段、13 个能力 id、会话 / facet 契约、错误表、合约测试与构建安装步骤；配套一个受 typecheck 约束的最小示例 [`examples/minimal-driver.ts`](./packages/driver-sdk/examples/minimal-driver.ts)。四个首批驱动各有一份实现说明（下表「项目结构」里每个驱动包的 README），按能力对照着写。
 
@@ -383,19 +400,19 @@ Client 按入口拆包并各有硬预算：`lib/client.js`（ModuleLoader 外壳
 
 | 路径 | 作用 |
 |---|---|
-| `packages/driver-sdk/` | 公开边界：`./wire`（JSON-safe DTO / schema）、`./cells`（唯一 `CellValue` 操作层）、`./runtime`（Host / 驱动接口、manifest 校验、所有驱动共用的纯工具：错误分类、abort 竞速、有界关闭、标识符引用、事务效果、计划归一化、能力 / 行身份派生、编辑 DML 构造）、`./contract`（`runContractSuite`）· `docs/DRIVER-PACK-GUIDE.md`（接入指南）· `examples/minimal-driver.ts`（最小示例） |
+| `packages/driver-sdk/` | 公开边界：`./wire`（JSON-safe DTO / schema）、`./cells`（唯一 `CellValue` 操作层）、`./runtime`（Host / 驱动接口、manifest 校验、所有驱动共用的纯工具：错误分类、abort 竞速、有界关闭、标识符引用、事务效果、计划归一化、能力 / 行身份派生、编辑 DML 构造）、`./contract`（`runContractSuite`）、`./sql`（Host 与 Client 共用的唯一语句切分器）· `docs/DRIVER-PACK-GUIDE.md`（接入指南）· `examples/minimal-driver.ts`（最小示例） |
 | `packages/driver-mysql/` | MySQL / OceanBase-MySQL DriverPack（`mysql2`）· [实现说明](./packages/driver-mysql/README.md) |
 | `packages/driver-postgres/` | PostgreSQL DriverPack（`pg` + `pg-cursor` 命名 portal）· [实现说明](./packages/driver-postgres/README.md) |
 | `packages/driver-sqlite/` | SQLite DriverPack（`node:sqlite`，可杀死的 runner 子进程）· [实现说明](./packages/driver-sqlite/README.md) |
 | `packages/driver-oracle/` | Oracle Thin / OceanBase-Oracle DriverPack（`oracledb`）· [实现说明](./packages/driver-oracle/README.md) |
-| `packages/driver-jdbc/` | JDBC DriverPack：`bridge/`（零依赖 Java 桥 `Bridge.java` + 提交的 `dc-jdbc-bridge.jar`）· `src/jvm.ts`（每驱动组一个 JVM）· `src/session.ts`（DriverSession）· `src/adapters.ts`（复用原生包知识）· `src/presets.ts`（数据库 / 兼容模式）· `src/jar-inspect.ts` · `src/java-detect.ts` · [设计稿](./docs/JDBC驱动接入设计-2026-12-26.md) |
-| `packages/data-center/src/shared/` | `api.ts`（RPC 唯一来源）· `types.ts` · `schemas/` · `features.ts`（13 个能力 id）· `sql-boundaries.ts`（Host / Client 共用切分器）· `tool-presentation.ts` |
+| `packages/driver-jdbc/` | JDBC DriverPack：`bridge/`（零依赖 Java 桥 `Bridge.java` + 提交的 `dc-jdbc-bridge.jar`）· `src/jvm.ts`（每驱动组一个 JVM）· `src/session.ts`（DriverSession）· `src/adapters.ts`（复用原生包知识）· `src/presets.ts`（数据库 / 兼容模式）· `src/jar-inspect.ts` · `src/java-detect.ts` · [内部说明](./docs/drivers/jdbc-bridge.md) · [设计记录](./docs/design/2026-12-27-jdbc-driver-integration.md) |
+| `packages/data-center/src/shared/` | `api.ts`（RPC 唯一来源）· `types.ts` · `schemas/` · `features.ts`（13 个能力 id）· `error-codes.ts`（41 个错误码）· `preset-capabilities.ts`（11 组预设能力开关）· `tool-presentation.ts` |
 | `packages/data-center/src/host/` | `kernel.ts` 内核 · `agent-tools.ts` 四个 `db_*` 工具 · `tools.ts` 工具入口 · `agent-tools-mount.ts`（`agent/created` 时按预设挂工具）· `preset/`（`registrar.ts` 按开关注册预设 · `capabilities.ts` 开关→行 · `persona.ts` DBA 人设 · `standard-template.ts` 生成的 Standard 模板）· `config.ts`（`CONFIG_RANGES`）· `jdbc-slot.ts` + `application/jdbc-drivers.ts`（JDBC 配置 / ticket / 快照 / 注册）· `application/`（query / connections / bindings / catalog / edit / explain / transactions / query-rules / capabilities / execution-guard）· `runtime/`（session-runtime · execution-supervisor · lease-table · result-sources · transactions · export-writer · task-center · generation-reaper）· `remote/`（生成控制器 + 审计）· `storage/`（四域 spec / repositories）· `features/` |
 | `packages/data-center/src/client/` | `index.tsx`（shell：locale · remote mount · slots · `@` 源 · 工具卡 · sql fence）· `shell-bindings.ts` · `workbench/`（`Workbench.tsx` 只做组合；`ConnectionSidebar` · `Toolbar` · `SqlEditor` · `ResultPane` / `ResultGrid` · `ConnectionDetail` · `TableDataEditor` · `HistoryPanel` · `TasksPanel` · `settings/`（五个设置弹框 + JDBC 配置）· `AiPanel` · `mentions` · `DbToolCard` · `SqlFenceLayer` …）· `store/`（九个 feature store）· `i18n*.ts` |
 | `packages/data-center/cordis.patch.yml` | profile 插入行：只有核心 bundle；预设由 Host 注册 |
 | `scripts/` | `build.mjs` · `build-sdk.mjs` · `build-bridge.mjs`（JDBC 桥 jar，`--check` 校验源码未漂移）· `generate-api.mjs` · `gen-standard-preset.mjs`（从安装目录生成 Standard 模板）· `check-architecture.mjs` · `check-manifest.mjs` · `check-preset-drift.mjs` · `stage.mjs` |
 | `test/` | 单元 / 运行时 / 合约测试、`drivers/`、`integration/`（env 门控真库矩阵）、`e2e/`（真实浏览器） |
-| `docs/` | 支持矩阵 · DETAIL · 设计与验证记录 |
+| `docs/` | [完整文档](./docs/README.md)：用户指南 · 驱动与支持矩阵 · 架构 · 开发 · 设计记录（历史）· 验证记录（历史） |
 
 ## 📄 许可证
 
@@ -403,4 +420,4 @@ Client 按入口拆包并各有硬预算：`lib/client.js`（ModuleLoader 外壳
 
 ---
 
-设计 / 边界 / 验证记录见 [docs/](./docs/)。
+完整文档见 [docs/](./docs/README.md)；当前契约由 `npm run check:docs` 守护。

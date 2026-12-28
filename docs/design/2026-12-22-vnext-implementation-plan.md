@@ -1,3 +1,6 @@
+> **历史记录** · 原文件 `docs/dsh-data-center-vNext改造实施计划.md`（dsh-data-center vNext 优化改造实施计划）· 首次提交 2026-12-22 · 状态：已实施（步骤 A–H 全部完成）；其中若干机制后被 v3 重塑（Driver SDK v2 → v3、事务状态、结果源分组）
+> 本文冻结，不再更新；当前契约见 [受管运行时与会话](../architecture/runtime-and-sessions.md)。索引：[设计记录](README.md) · [验证记录](../verification/README.md)。
+
 # dsh-data-center vNext 优化改造实施计划
 
 > 状态：A–H 已完成（本机自动门禁、Chromium E2E 与 MySQL 8.4 / PostgreSQL 14、17 / Oracle 26ai Free / OceanBase CE MySQL 扩展真库矩阵通过；仅 OceanBase Oracle 模式待商业企业版租户复核）
