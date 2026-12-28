@@ -1185,6 +1185,7 @@ test('catalog: namespaces are one-level paths; objects list sequences / triggers
       return { rows: [
         { NAME: 'ITEMS', OBJECT_TYPE: 'TABLE', NUM_ROWS: '120', COMMENTS: 'items' },
         { NAME: 'ITEMS_V', OBJECT_TYPE: 'VIEW', COMMENTS: null },
+        { NAME: 'ITEMS_MV', OBJECT_TYPE: 'TABLE' },
         { NAME: 'ITEMS_MV', OBJECT_TYPE: 'MATERIALIZED VIEW' },
         { NAME: 'S5_SEQ', OBJECT_TYPE: 'SEQUENCE' },
         { NAME: 'S5_TRG', OBJECT_TYPE: 'TRIGGER' },
@@ -1218,7 +1219,9 @@ test('catalog: namespaces are one-level paths; objects list sequences / triggers
   assert.deepEqual(byName.get('S5_SEQ'), { minValue: '1', maxValue: '999', incrementBy: '2', cycle: false, order: true, cacheSize: 5, lastNumber: '11' })
   assert.deepEqual(byName.get('S5_TRG'), { table: 'ITEMS', timing: 'BEFORE', event: 'INSERT, UPDATE', status: 'ENABLED' })
   assert.deepEqual(byName.get('S5_TYPE'), { hasBody: true })
-  assert.ok(conn.calls.find((call) => call.sql.includes('num_rows'))?.sql.includes('NOT (o.object_type = \'TABLE\' AND mv.mview_name IS NOT NULL)'))
+  const objectsSql = conn.calls.find((call) => call.sql.includes('num_rows'))?.sql ?? ''
+  assert.doesNotMatch(objectsSql, /all_mviews/i, 'materialized views are deduplicated from ALL_OBJECTS without requiring ALL_MVIEWS')
+  assert.deepEqual((await session.catalog.objects(['APP'], { kinds: ['table'] }, signal())).map((object) => object.name), ['ITEMS'], 'the TABLE row of a materialized view is hidden even when only tables are requested')
   assert.deepEqual((await session.catalog.objects(['APP'], { kinds: ['view'] }, signal())).map((object) => object.name), ['ITEMS_V'])
   assert.deepEqual((await session.catalog.objects(['APP'], { kinds: ['sequence', 'trigger'] }, signal())).map((object) => object.name), ['S5_SEQ', 'S5_TRG'])
   assert.deepEqual(await session.catalog.objects(['APP'], { kinds: ['package'] }, signal()), [], 'packages are routines, listed by routines()')
@@ -1234,6 +1237,27 @@ test('catalog: namespaces are one-level paths; objects list sequences / triggers
   assert.deepEqual(search.map((object) => [object.schema, object.name, object.kind]), [['APP', 'ITEMS', 'table'], ['APP', 'FN', 'function'], ['APP', 'S5_SYN', 'synonym']])
   assert.deepEqual((await session.catalog.search!('it', ['APP'], 25, { kinds: ['table'] }, signal())).map((object) => object.name), ['ITEMS'])
   assert.equal((conn.calls.find((call) => call.sql.includes('END AS kind'))?.binds as readonly unknown[])[2], 25, 'search binds its limit')
+  await session.close()
+})
+
+test('catalog: OceanBase Oracle without ALL_MVIEWS lists objects from ALL_OBJECTS (ORA-00942 regression)', async () => {
+  const conn = new FakeConnection()
+  conn.handler = (sql) => {
+    // OceanBase Oracle exposes ALL_MVIEWS only from V4.3.0; older tenants answer ORA-00942.
+    if (/all_mviews/i.test(sql)) throw oraError(942, "ORA-00942: table or view 'GAPS.ALL_MVIEWS' does not exist")
+    if (sql.includes('num_rows')) {
+      return { rows: [
+        { NAME: 'ORDERS', OBJECT_TYPE: 'TABLE', NUM_ROWS: '5' },
+        { NAME: 'ORDERS_MV', OBJECT_TYPE: 'TABLE' },
+        { NAME: 'ORDERS_MV', OBJECT_TYPE: 'MATERIALIZED VIEW' },
+      ] }
+    }
+    return { rows: [] }
+  }
+  const session = new OracleSession(conn, { ...baseEnv, profile: ORACLE_PROFILES['oceanbase-oracle'], defaultSchema: 'GAPS' })
+  const objects = await session.catalog.objects(['GAPS'], {}, signal())
+  assert.deepEqual(objects.map((object) => [object.name, object.kind]), [['ORDERS', 'table'], ['ORDERS_MV', 'materialized-view']])
+  assert.equal(conn.calls.some((call) => /all_mviews/i.test(call.sql)), false)
   await session.close()
 })
 

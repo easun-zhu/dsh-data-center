@@ -332,17 +332,22 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
      */
     async objects(namespace: readonly string[], options: CatalogObjectsOptions, signal: AbortSignal): Promise<ObjectInfo[]> {
       const owner = ownerOf(namespace, ctx)
-      const base = 'SELECT o.object_name AS name, o.object_type AS object_type, t.num_rows AS num_rows, c.comments AS comments, '
-        + "CASE WHEN mv.mview_name IS NULL THEN 'N' ELSE 'Y' END AS is_mview "
+      const base = 'SELECT o.object_name AS name, o.object_type AS object_type, t.num_rows AS num_rows, c.comments AS comments '
         + 'FROM all_objects o '
         + 'LEFT JOIN all_tables t ON t.owner = o.owner AND t.table_name = o.object_name '
         + 'LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name '
-        + 'LEFT JOIN all_mviews mv ON mv.owner = o.owner AND mv.mview_name = o.object_name '
         + `WHERE o.owner = :1 AND o.object_type IN ${LISTED_TYPES} AND o.object_name NOT LIKE 'BIN$%' `
-        + "AND NOT (o.object_type = 'TABLE' AND mv.mview_name IS NOT NULL)"
       const rows = await queryWithFallback(ctx,
         `${base}AND (t.nested IS NULL OR t.nested = 'NO') AND (o.generated IS NULL OR o.generated = 'N') ORDER BY o.object_name`,
         `${base}ORDER BY o.object_name`, [owner], signal)
+      // Oracle lists a materialized view as both TABLE and MATERIALIZED VIEW in ALL_OBJECTS.
+      // Deduplicate from that listing instead of joining ALL_MVIEWS, which OceanBase Oracle only
+      // exposes from V4.3.0 (older tenants answer ORA-00942 for GAPS.ALL_MVIEWS).
+      const materializedViews = new Set(rows.flatMap((row) => (
+        String(rowValue(row, 'OBJECT_TYPE') ?? '').toUpperCase() === 'MATERIALIZED VIEW'
+          ? [String(rowValue(row, 'NAME'))]
+          : []
+      )))
       const kinds = new Set(rows.map((row) => kindOfObjectType(rowValue(row, 'OBJECT_TYPE'))))
       const details = new Map<string, JsonObject>()
       if (kinds.has('sequence')) {
@@ -380,6 +385,7 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
       }
       return rows.flatMap((row): ObjectInfo[] => {
         const name = String(rowValue(row, 'NAME'))
+        if (String(rowValue(row, 'OBJECT_TYPE') ?? '').toUpperCase() === 'TABLE' && materializedViews.has(name)) return []
         const kind = kindOfObjectType(rowValue(row, 'OBJECT_TYPE'))
         if (!admitted(options, kind)) return []
         const comment = rowValue(row, 'COMMENTS')
