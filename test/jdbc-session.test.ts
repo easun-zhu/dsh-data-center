@@ -8,6 +8,7 @@ import type { JdbcDriverConfig, JavaSettings, JdbcProviderContext } from '@dsh-d
 import { asDriverError, DriverFault, SidecarReplyError } from '@dsh-data-center/driver-sdk/runtime'
 import { DriverCatalog } from '../packages/data-center/src/host/catalog.ts'
 import { createFeatureRegistry } from '../packages/data-center/src/host/features/index.ts'
+import { splitSql } from '../packages/data-center/src/host/application/query-rules.ts'
 import { manifestFor } from '../packages/driver-jdbc/src/manifest.ts'
 import { JDBC_FAMILIES, JDBC_PRESETS } from '../packages/driver-jdbc/src/presets.ts'
 import { bindJdbcSql, toJdbcSql, renderJdbcUrl, dialectFor, leadingKeywordOf } from '../packages/driver-jdbc/src/dialect.ts'
@@ -185,6 +186,16 @@ test('PostgreSQL placeholders become JDBC `?` outside strings, comments, quoted 
   assert.equal(toJdbcSql('SELECT $$a $1 b$$, $1, $tag$x$tag$', pg), 'SELECT $$a $1 b$$, ?, $tag$x$tag$')
   assert.equal(toJdbcSql('SELECT $1$', pg), 'SELECT $1$', 'a `$` glued to a parameter is part of a longer word, as in PostgreSQL')
   assert.equal(toJdbcSql("SELECT E'\\$1', $1", pg), "SELECT E'\\$1', ?", 'an E-string is still a string')
+  assert.equal(
+    toJdbcSql("SELECT E'it\\'s $1', $1", pg),
+    "SELECT E'it\\'s $1', ?",
+    'a backslash-escaped quote in an E-string must not expose its body as SQL',
+  )
+  assert.equal(
+    toJdbcSql('SELECT /* outer /* inner */ $1 */ $1', pg),
+    'SELECT /* outer /* inner */ $1 */ ?',
+    'PostgreSQL block comments nest',
+  )
   assert.equal(toJdbcSql('SELECT $1', JDBC_PRESETS.mysql), 'SELECT $1', 'other presets are untouched')
   const repeated = bindJdbcSql('SELECT $1::int AS a, $2::text AS b, $1::int AS again', [7, 'x'], pg)
   assert.equal(repeated.sql, 'SELECT ?::int AS a, ?::text AS b, ?::int AS again')
@@ -193,6 +204,12 @@ test('PostgreSQL placeholders become JDBC `?` outside strings, comments, quoted 
   const swapped = bindJdbcSql('SELECT $2::text AS s, $1::int AS n', [7, 'x'], pg)
   assert.deepEqual(swapped.params, ['x', 7], 'parameters follow the placeholder appearance order')
   assert.throws(() => bindJdbcSql('SELECT $2::int', [7], pg), /\$2/)
+  const escaped = bindJdbcSql("SELECT E'it\\'s $1' AS literal, $1 AS real", ['VALUE'], pg)
+  assert.equal(escaped.sql, "SELECT E'it\\'s $1' AS literal, ? AS real")
+  assert.deepEqual(escaped.params, ['VALUE'])
+  const nested = bindJdbcSql('SELECT /* outer /* inner */ $1 */ $1 AS real', ['VALUE'], pg)
+  assert.equal(nested.sql, 'SELECT /* outer /* inner */ $1 */ ? AS real')
+  assert.deepEqual(nested.params, ['VALUE'])
   const untouched = bindJdbcSql('SELECT ?', [7], JDBC_PRESETS.mysql)
   assert.equal(untouched.sql, 'SELECT ?')
   assert.deepEqual(untouched.params, [7])
@@ -200,6 +217,42 @@ test('PostgreSQL placeholders become JDBC `?` outside strings, comments, quoted 
   assert.equal(leadingKeywordOf('  /* c */ WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x'), 'WITH')
   assert.equal(leadingKeywordOf('select 1'), 'SELECT')
   assert.equal(leadingKeywordOf('-- nothing'), '')
+})
+
+test('MySQL JDBC follows the live sql_mode for policy classification, dialect literals and later SET statements', async () => {
+  const { session } = await connectFake({
+    presetId: 'mysql',
+    env: { FAKE_BRIDGE_SQL_MODE: 'NO_BACKSLASH_ESCAPES,ANSI_QUOTES' },
+  })
+  try {
+    assert.equal((await session.probe(new AbortController().signal)).facts.stringEscapes, 'standard')
+    assert.equal(session.authoring.stringEscape, 'standard')
+    assert.deepEqual(session.authoring.extraStringQuotes, [])
+    const attack = "SELECT '\\' INTO OUTFILE '/tmp/dc-audit'; -- '"
+    const slices = splitSql(attack, session.authoring)
+    assert.equal(slices.length, 1)
+    assert.equal(slices[0]!.category, 'read')
+    assert.equal(slices[0]!.risk, 'write', 'the corrected profile must see INTO OUTFILE behind the closed string')
+    assert.equal(session.dialect.literal({ kind: 'text', value: 'a\\b' }), "'a\\b'")
+
+    await session.execute({
+      sql: "SET SESSION sql_mode = ''", params: [], maxRows: 10, fetchSize: 10, offset: 0, continuable: false,
+      signal: new AbortController().signal,
+    })
+    assert.equal(session.authoring.stringEscape, 'backslash')
+    assert.equal((await session.probe(new AbortController().signal)).facts.stringEscapes, 'backslash')
+    assert.deepEqual(session.authoring.extraStringQuotes, ['"'])
+    assert.equal(session.dialect.literal({ kind: 'text', value: 'a\\b' }), "'a\\\\b'")
+  } finally {
+    await session.close()
+  }
+})
+
+test('MySQL JDBC refuses a connection when its live sql_mode cannot be read', async () => {
+  await assert.rejects(
+    () => connectFake({ presetId: 'mysql', mode: 'fail-sql-mode' }),
+    (error: unknown) => error instanceof DriverFault && error.driverCode === 'DC_MYSQL_SQL_MODE_UNKNOWN',
+  )
 })
 
 test('dialects: quoting, placeholders the user writes, literals per product, URL rendering', () => {

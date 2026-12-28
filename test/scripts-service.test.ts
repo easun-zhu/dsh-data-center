@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { ScriptsService } from '../packages/data-center/src/host/application/scripts.ts'
@@ -71,4 +71,29 @@ test('scripts: a missing file is not-found and a directory named like a script i
       return code === 'database/bad-request' || code === 'database/permission-denied'
     })
   } finally { cleanup() }
+})
+
+test('scripts: directories and files reached through a symbolic link or junction never escape the selected folder', async (t) => {
+  const { root, service, cleanup } = fixture()
+  const outside = mkdtempSync(join(tmpdir(), 'dc-scripts-outside-'))
+  try {
+    writeFileSync(join(outside, 'secret.sql'), 'outside secret', 'utf8')
+    try {
+      symlinkSync(outside, join(root, 'linked'), process.platform === 'win32' ? 'junction' : 'dir')
+    } catch (error) {
+      if ((error as { code?: string }).code === 'EPERM' || (error as { code?: string }).code === 'EACCES') {
+        t.skip('this environment cannot create directory links')
+        return
+      }
+      throw error
+    }
+    assert.deepEqual((await service.list()).entries, [], 'the linked directory is absent from the tree')
+    await assert.rejects(service.read('linked/secret.sql'), { code: 'database/bad-request' })
+    await assert.rejects(service.write('linked/created.sql', 'overwritten'), { code: 'database/bad-request' })
+    assert.equal(readFileSync(join(outside, 'secret.sql'), 'utf8'), 'outside secret')
+    assert.equal(existsSync(join(outside, 'created.sql')), false)
+  } finally {
+    rmSync(outside, { recursive: true, force: true })
+    cleanup()
+  }
 })

@@ -75,6 +75,23 @@ function validate(preset: JdbcPreset, config: JdbcDriverConfig, options: JsonObj
   return issues
 }
 
+/** MySQL's escape and quote rules are session state; no safety classifier may guess them. */
+async function mysqlSqlModeOf(port: QueryPort, signal: AbortSignal): Promise<string> {
+  try {
+    const reply = await port.query('SELECT @@sql_mode AS sql_mode', [], { maxRows: 1, signal })
+    const value = reply.rows[0]?.[0]
+    if (typeof value === 'string') return value
+    throw new DriverFault('protocol', 'MySQL did not return a text @@sql_mode value.', {
+      driverCode: 'DC_MYSQL_SQL_MODE_UNKNOWN', retryable: false,
+    })
+  } catch (error) {
+    if (error instanceof DriverFault && error.driverCode === 'DC_MYSQL_SQL_MODE_UNKNOWN') throw error
+    throw new DriverFault('protocol', 'The MySQL JDBC session sql_mode could not be read; reconnect before continuing.', {
+      driverCode: 'DC_MYSQL_SQL_MODE_UNKNOWN', retryable: false, cause: error,
+    })
+  }
+}
+
 export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, deps: JdbcRuntimeDeps): ProductRuntime {
   return {
     async validateConnection(input: ConnectionDraft): Promise<ConnectionIssue[]> {
@@ -138,6 +155,7 @@ export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, 
             })
           },
         }
+        const mysqlSqlMode = preset.id === 'mysql' ? await mysqlSqlModeOf(port, request.signal) : undefined
         // PostgreSQL's target schema is where unqualified names resolve, exactly as in the native
         // pack: set the session search_path before any user statement runs.
         const postgresSchema = preset.id === 'postgresql'
@@ -155,6 +173,7 @@ export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, 
         return new JdbcSession({
           group, sessionId, config, preset, manifest: deps.manifest, open, access: request.access,
           statementTimeoutMs: request.timeouts.statementMs, defaultSchema,
+          ...(mysqlSqlMode === undefined ? {} : { mysqlSqlMode }),
           facets: await facetsFor(preset, port, group.client, sessionId, defaultSchema, effectiveNamespace),
           release: () => deps.manager.sessionClosed(group, config.id),
         })

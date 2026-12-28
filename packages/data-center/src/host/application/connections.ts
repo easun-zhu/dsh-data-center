@@ -359,7 +359,7 @@ export class ConnectionResolver {
     const secrets: Record<string, string> = { ...(input.secrets ?? {}) }
     if (input.id !== undefined) {
       const existing = this.#records.get(input.id)
-      if (existing !== undefined && existing.driverId === input.driverId && existing.productId === input.productId) {
+      if (existing !== undefined && sameEndpoint(existing, input)) {
         for (const slot of loaded.manifest.secretSlots) {
           if (secrets[slot.key] !== undefined) continue
           const binding = existing.secretBindings[slot.key]
@@ -698,6 +698,14 @@ export class ConnectionService {
         const key = stagedCredentialRecordKey(id, slot, this.#randomHex(8))
         nextCredentialKeys[slot] = key
         staged.push({ slot, key, value })
+      }
+      if (endpointChanged) {
+        // A wholesale binding replacement can carry `{ kind: 'record' }` as a placeholder for a
+        // slot whose value was not re-entered. The old key belongs to the old endpoint and will be
+        // revoked below, so do not publish a dangling binding that points at it or at nothing.
+        for (const [slot, binding] of Object.entries(secretBindings)) {
+          if (binding.kind === 'record' && nextCredentialKeys[slot] === undefined) delete secretBindings[slot]
+        }
       }
       const liveKeys = new Set(Object.values(nextCredentialKeys))
       for (const slot of Object.keys(existing?.secretBindings ?? {})) {

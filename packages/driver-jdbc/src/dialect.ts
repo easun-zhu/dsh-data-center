@@ -6,13 +6,14 @@
  * once the facet adapters are attached.
  */
 import type { DialectRuntime } from '@dsh-data-center/driver-sdk/runtime'
-import { quoteIdentifier as sdkQuoteIdentifier, skipLeadingTrivia } from '@dsh-data-center/driver-sdk/runtime'
+import { quoteIdentifier as sdkQuoteIdentifier, skipLeadingTrivia, withSqlLexicalOverrides } from '@dsh-data-center/driver-sdk/runtime'
+import { scanLexicalRun } from '@dsh-data-center/driver-sdk/sql'
 import type { CellValue, ObjectRef, SqlAuthoringProfile, StatementCategory } from '@dsh-data-center/driver-sdk/wire'
 import { dataError } from './errors.ts'
 import type { JdbcPreset } from './presets.ts'
 import { postgresDialect, postgresAuthoring } from '@dsh-data-center/driver-postgres/knowledge'
 import { oracleDialect, oracleAuthoring } from '@dsh-data-center/driver-oracle/knowledge'
-import { mysqlDialect, mysqlAuthoring } from '@dsh-data-center/driver-mysql/knowledge'
+import { dialectForSqlMode, mysqlDialect, mysqlAuthoring } from '@dsh-data-center/driver-mysql/knowledge'
 
 const CATEGORIES: Readonly<Record<string, StatementCategory>> = {
   SELECT: 'read', VALUES: 'read', TABLE: 'read', SHOW: 'read', DESCRIBE: 'read', DESC: 'read', WITH: 'read', EXPLAIN: 'explain',
@@ -57,13 +58,35 @@ const ANSI: SqlAuthoringProfile = {
   },
 }
 
-/** The lexical profile of a preset; `generic` is ANSI. */
-export function authoringOf(preset: JdbcPreset): SqlAuthoringProfile {
+export interface MysqlLexicalMode {
+  readonly stringEscape: 'backslash' | 'standard'
+  readonly ansiQuotes: boolean
+}
+
+/** The two MySQL `sql_mode` flags that change SQL tokenisation. */
+export function mysqlLexicalMode(sqlMode: string): MysqlLexicalMode {
+  const flags = sqlMode.split(',').map((flag) => flag.trim().toUpperCase())
+  return {
+    stringEscape: flags.includes('NO_BACKSLASH_ESCAPES') ? 'standard' : 'backslash',
+    ansiQuotes: flags.includes('ANSI_QUOTES'),
+  }
+}
+
+/** The lexical profile of a preset; `generic` is ANSI and MySQL follows the live `sql_mode`. */
+export function authoringOf(preset: JdbcPreset, mysqlSqlMode?: string): SqlAuthoringProfile {
   // A preset that reuses a native pack takes that pack's profile verbatim, so the editor lexes
-  // a JDBC connection exactly like the native one.
+  // a JDBC connection exactly like the native one. MySQL is the one profile whose quote and
+  // escape meaning is mutable per session, so callers must pass the value read from that session.
   if (preset.reuse === 'postgres') return postgresAuthoring
   if (preset.reuse === 'oracle') return oracleAuthoring
-  if (preset.reuse === 'mysql') return mysqlAuthoring
+  if (preset.reuse === 'mysql') {
+    if (mysqlSqlMode === undefined) return mysqlAuthoring
+    const mode = mysqlLexicalMode(mysqlSqlMode)
+    return withSqlLexicalOverrides(mysqlAuthoring, {
+      stringEscape: mode.stringEscape,
+      extraStringQuotes: mode.ansiQuotes ? [] : mysqlAuthoring.extraStringQuotes,
+    })
+  }
   return ANSI
 }
 
@@ -75,10 +98,10 @@ function literalString(text: string, preset: JdbcPreset): string {
 function hexOf(base64: string): string { return Buffer.from(base64, 'base64').toString('hex').toUpperCase() }
 
 /** The dialect the session exposes: the preset's quoting and placeholders, with literals spelled the product's way. */
-export function dialectFor(preset: JdbcPreset): DialectRuntime {
+export function dialectFor(preset: JdbcPreset, mysqlSqlMode?: string): DialectRuntime {
   if (preset.reuse === 'postgres') return postgresDialect
   if (preset.reuse === 'oracle') return oracleDialect
-  if (preset.reuse === 'mysql') return mysqlDialect
+  if (preset.reuse === 'mysql') return mysqlSqlMode === undefined ? mysqlDialect : dialectForSqlMode(mysqlSqlMode)
   const quote = '"'
   return {
     quoteIdentifier: (name) => sdkQuoteIdentifier(name, quote),
@@ -115,50 +138,18 @@ function rewritePlaceholders(sql: string): { readonly sql: string; readonly orde
   let index = 0
   const n = sql.length
   const order: number[] = []
-  const dollarTag = (): string | undefined => {
-    const match = /^\$[A-Za-z_]*\$/.exec(sql.slice(index))
-    return match === null ? undefined : match[0]
-  }
   while (index < n) {
+    // Use the same PostgreSQL profile as Host statement splitting: E'…' strings (including
+    // backslash-escaped quotes), nested block comments, dollar quotes and quoted identifiers are
+    // opaque lexical runs and can never contain a bind placeholder.
+    const lexical = scanLexicalRun(postgresAuthoring, sql, index)
+    if (lexical !== undefined) {
+      const end = Math.max(index + 1, lexical.end)
+      out += sql.slice(index, end)
+      index = end
+      continue
+    }
     const ch = sql[index]!
-    if (ch === "'" || ch === '"') {
-      const quote = ch
-      let end = index + 1
-      while (end < n) {
-        if (sql[end] === quote) {
-          if (sql[end + 1] === quote) { end += 2; continue }
-          break
-        }
-        end += 1
-      }
-      out += sql.slice(index, Math.min(end + 1, n))
-      index = Math.min(end + 1, n)
-      continue
-    }
-    if (ch === '$') {
-      const tag = dollarTag()
-      if (tag !== undefined) {
-        const close = sql.indexOf(tag, index + tag.length)
-        const end = close < 0 ? n : close + tag.length
-        out += sql.slice(index, end)
-        index = end
-        continue
-      }
-    }
-    if (ch === '-' && sql[index + 1] === '-') {
-      const end = sql.indexOf('\n', index)
-      const stop = end < 0 ? n : end
-      out += sql.slice(index, stop)
-      index = stop
-      continue
-    }
-    if (ch === '/' && sql[index + 1] === '*') {
-      const end = sql.indexOf('*/', index + 2)
-      const stop = end < 0 ? n : end + 2
-      out += sql.slice(index, stop)
-      index = stop
-      continue
-    }
     const parameter = /^\$(\d+)/.exec(sql.slice(index))
     if (parameter !== null && !/[A-Za-z_0-9$]/.test(sql[index + parameter[0].length] ?? '')) {
       out += '?'

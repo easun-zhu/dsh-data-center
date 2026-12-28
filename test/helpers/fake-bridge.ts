@@ -13,6 +13,7 @@ const log = process.env.FAKE_BRIDGE_LOG
 let cursorRows: number[][] = []
 let statementResults: unknown[] = []
 let inTransaction = false
+let sqlMode = process.env.FAKE_BRIDGE_SQL_MODE ?? 'STRICT_TRANS_TABLES'
 
 function send(frame: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(frame)}\n`)
@@ -67,6 +68,13 @@ reader.on('line', (line) => {
     case 'execute': {
       if (mode === 'hang-on-execute') return // never answers: the caller must cancel or time out
       const sql = String(request.sql ?? '')
+      if (/^\s*SET\b[\s\S]*\bsql_mode\b/i.test(sql)) {
+        sqlMode = /NO_BACKSLASH_ESCAPES/i.test(sql)
+          ? `${/ANSI_QUOTES/i.test(sql) ? 'ANSI_QUOTES,' : ''}NO_BACKSLASH_ESCAPES`
+          : ''
+        ok(id, { result: { kind: 'status', affectedRows: 0 }, hasMore: false })
+        return
+      }
       if (sql.includes('THROW_25P02')) { fail(id, 'PSQLException', 'current transaction is aborted', { sqlState: '25P02', vendorCode: 0 }); return }
       if (sql.includes('THROW_TIMEOUT')) { fail(id, 'MySQLTimeoutException', 'Statement cancelled due to timeout', { sqlState: null, vendorCode: 0 }); return }
       if (sql.includes('SLEEP')) { setTimeout(() => ok(id, { result: null, hasMore: false }), 60_000); return }
@@ -111,7 +119,12 @@ reader.on('line', (line) => {
     }
     case 'cursorClose': ok(id, {}); return
     case 'query': {
-      if (String(request.sql ?? '').includes('pg_catalog')) ok(id, { columns: ['nspname'], rows: [['public'], ['pg_catalog']] })
+      const sql = String(request.sql ?? '')
+      if (sql.includes('@@sql_mode')) {
+        if (mode === 'fail-sql-mode') { fail(id, 'SQLException', 'sql_mode is unavailable'); return }
+        ok(id, { columns: ['sql_mode'], rows: [[sqlMode]] })
+      }
+      else if (sql.includes('pg_catalog')) ok(id, { columns: ['nspname'], rows: [['public'], ['pg_catalog']] })
       else ok(id, { columns: ['version'], rows: [['FakeDB 1.0']] })
       return
     }

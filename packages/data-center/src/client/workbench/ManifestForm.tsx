@@ -105,8 +105,14 @@ export function ManifestForm({ editing, onClose }: {
   const secretDraft = secretDraftOf(draft)
   const fresh = editing === undefined
   const existingSecrets = editing?.secretStatus ?? []
-  const secretPlan = manifest === undefined ? undefined : planSecrets(manifest.secretSlots, secretDraft, existingSecrets, fresh)
-  const secretIssues = manifest === undefined || secretPlan === undefined ? [] : secretSlotIssues(manifest.secretSlots, secretDraft, existingSecrets, secretPlan, fresh)
+  const endpointChanged = editing !== undefined && (
+    editing.driverId !== draft.driverId || editing.productId !== draft.productId
+    || JSON.stringify(editing.options) !== JSON.stringify(draft.options)
+  )
+  const secretPlan = manifest === undefined ? undefined : planSecrets(manifest.secretSlots, secretDraft, existingSecrets, fresh, endpointChanged)
+  const secretIssues = manifest === undefined || secretPlan === undefined
+    ? []
+    : secretSlotIssues(manifest.secretSlots, secretDraft, existingSecrets, secretPlan, fresh, endpointChanged)
   const secretIssueOf = (key: string): string | undefined => secretIssues.find((issue) => issue.field === `secret:${key}`)?.message
   const driverMissing = editing !== undefined && editing.driverInstalled === false
   const selectableFields = manifest === undefined ? [] : manifest.fields.filter((field) => fieldVisible(manifest, field, draft.options))

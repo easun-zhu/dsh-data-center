@@ -56,6 +56,25 @@ test('credential rotation changes the generation fingerprint and drains without 
   } finally { await env.close() }
 })
 
+test('testing an edited connection reuses its stored credential only for the same endpoint', async () => {
+  const env = await createTestKernel()
+  try {
+    const saved = await env.kernel.connectionService.save({
+      name: 'endpoint-bound', driverId: 'fake', productId: 'fake', options: { host: 'old.example' }, readOnly: false,
+      secrets: { password: 'OLD-SECRET' },
+    })
+    const same = await env.kernel.resolver.draft({
+      id: saved.id, driverId: saved.driverId, productId: saved.productId, options: saved.options, readOnly: false,
+    })
+    assert.equal(same.definition.secrets.password, 'OLD-SECRET')
+
+    const changed = await env.kernel.resolver.draft({
+      id: saved.id, driverId: saved.driverId, productId: saved.productId, options: { host: 'new.example' }, readOnly: false,
+    })
+    assert.equal('password' in changed.definition.secrets, false, 'changing the target must never attach the old endpoint credential')
+  } finally { await env.close() }
+})
+
 test('missing required secrets fail closed and never fall back to a name-derived env ref', async () => {
   const env = await createTestKernel()
   try {
@@ -241,6 +260,7 @@ test('saving an explicit record placeholder after an endpoint change cannot resu
     assert.equal(edited.id, saved.id)
     assert.equal((await env.kernel.resolver.resolve({ connectionId: saved.id })).secrets.password, undefined)
     assert.equal(await env.credentials.readRecord(oldKey), undefined)
+    assert.equal(env.kernel.records.get(saved.id)?.secretBindings.password, undefined, 'an empty placeholder must not remain as a dangling record binding')
 
     const metadataOnly = await env.kernel.connectionService.save({
       id: saved.id, expectedRevision: edited.revision, name: '改地址', driverId: saved.driverId, productId: saved.productId,

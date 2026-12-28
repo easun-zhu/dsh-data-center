@@ -10,20 +10,21 @@ import type {
   ContinuationFacet, ContinueRequest, Diagnostic, DialectRuntime, DriverSession, DriverSessionFacets, ExecuteRequest, IsolationLevel, ProbeResult,
   RowsChunk, StatementOutcome, TransactionBeginOptions, TransactionFacet, TransactionStatus, ValueCodec,
 } from '@dsh-data-center/driver-sdk/runtime'
-import { deriveFeatureStates, SidecarReplyError } from '@dsh-data-center/driver-sdk/runtime'
+import { deriveFeatureStates, DriverFault, SidecarReplyError } from '@dsh-data-center/driver-sdk/runtime'
 import type { CellValue, ColumnMetadata, DriverManifest, ResultSet, SqlAuthoringProfile, TransactionDisposition } from '@dsh-data-center/driver-sdk/wire'
 import type { JdbcDriverConfig } from '@dsh-data-center/driver-sdk/wire'
 import type {
-  CursorCloseReply, ExecuteReply, FetchReply, NextReply, OpenReply, PingReply, RawCell, RawColumn, RawWarning, TransactionStatusReply,
+  CursorCloseReply, ExecuteReply, FetchReply, NextReply, OpenReply, PingReply, QueryReply, RawCell, RawColumn, RawWarning, TransactionStatusReply,
 } from './protocol.ts'
 import { jdbcValueCodec, columnMetadataOf } from './values.ts'
 import {
   cancellationError, classifyJdbcError, disconnectedError, noCursorError, protocolError, sessionClosedError, timeoutError, unsupportedTransactionOption,
 } from './errors.ts'
-import { authoringOf, bindJdbcSql, dialectFor, leadingKeywordOf } from './dialect.ts'
+import { authoringOf, bindJdbcSql, dialectFor, leadingKeywordOf, mysqlLexicalMode } from './dialect.ts'
 import { createEditFacet } from './edit.ts'
 import type { JdbcPreset } from './presets.ts'
 import type { JvmGroup } from './jvm.ts'
+import { mayChangeSqlMode } from '@dsh-data-center/driver-mysql/knowledge'
 
 export type JdbcExecuteRequest = ExecuteRequest
 export interface JdbcContinuationFacet extends ContinuationFacet {
@@ -41,6 +42,8 @@ export interface JdbcSessionOptions {
   readonly access: 'read-write' | 'read-only'
   readonly statementTimeoutMs: number
   readonly defaultSchema: string | undefined
+  /** The live value read from `@@sql_mode`; required for a MySQL preset. */
+  readonly mysqlSqlMode?: string
   readonly codec?: ValueCodec
   readonly facets?: Partial<DriverSessionFacets>
   /** Runs after the bridge closed the connection (the driver leaves its JVM group). */
@@ -88,7 +91,6 @@ export class JdbcSession implements DriverSession {
   readonly transaction: TransactionFacet
   readonly facets: DriverSessionFacets
   readonly dialect: DialectRuntime
-  readonly authoring: SqlAuthoringProfile
   readonly #group: JvmGroup
   readonly #sessionId: string
   readonly #preset: JdbcPreset
@@ -105,6 +107,7 @@ export class JdbcSession implements DriverSession {
   #activeCursor: { readonly cursorId: number; readonly stmtId: number | undefined; readonly rawColumns: readonly RawColumn[]; readonly columns: readonly ColumnMetadata[]; readonly budget: number | undefined } | undefined
   #activeStatement: { readonly stmtId: number } | undefined
   #statementDeadline: number | undefined
+  #mysqlSqlMode: string | undefined
   /** The request in flight, so `cancel` can abort exactly it. */
   #inflight: { readonly controller: AbortController; readonly timedOut: () => boolean } | undefined
   #lastDisposition: TransactionDisposition | undefined
@@ -121,8 +124,22 @@ export class JdbcSession implements DriverSession {
     this.#codec = options.codec ?? jdbcValueCodec
     this.#statementTimeoutMs = countOf(options.statementTimeoutMs, 0)
     this.#release = options.release
-    this.dialect = dialectFor(options.preset)
-    this.authoring = authoringOf(options.preset)
+    this.#mysqlSqlMode = options.mysqlSqlMode
+    if (options.preset.id === 'mysql' && this.#mysqlSqlMode === undefined) {
+      throw protocolError('The MySQL JDBC session was created without its live sql_mode.')
+    }
+    if (options.preset.id === 'mysql') {
+      const current = (): DialectRuntime => dialectFor(options.preset, this.#mysqlSqlMode)
+      this.dialect = {
+        quoteIdentifier: (name) => current().quoteIdentifier(name),
+        qualify: (ref) => current().qualify(ref),
+        placeholder: (position) => current().placeholder(position),
+        paginateRead: (sql, limit, offset) => current().paginateRead!(sql, limit, offset),
+        literal: (value, column) => current().literal(value, column),
+      }
+    } else {
+      this.dialect = dialectFor(options.preset)
+    }
     this.continuation = this.#createContinuation()
     this.transaction = this.#createTransaction()
     const extra = options.facets ?? {}
@@ -137,10 +154,16 @@ export class JdbcSession implements DriverSession {
   get closed(): boolean { return this.#state !== 'open' }
   get sessionClosed(): boolean { return this.closed }
   get serverVersion(): string { return this.#open.productVersion }
+  get authoring(): SqlAuthoringProfile {
+    if (this.#preset.id === 'mysql' && this.#mysqlSqlMode === undefined) {
+      throw protocolError('The MySQL JDBC session has no verified sql_mode.')
+    }
+    return authoringOf(this.#preset, this.#mysqlSqlMode)
+  }
   get facts(): ProbeResult['facts'] {
     return {
       readOnlyEnforcement: this.#access === 'read-only' ? 'server' : 'policy-only',
-      stringEscapes: this.#preset.id === 'mysql' ? 'backslash' : 'standard',
+      stringEscapes: this.#preset.id === 'mysql' ? mysqlLexicalMode(this.#mysqlSqlMode!).stringEscape : 'standard',
       transport: 'sidecar',
       jvm: this.#group.hello.pid,
       driverClass: this.#group.hello.driverClass,
@@ -278,6 +301,9 @@ export class JdbcSession implements DriverSession {
       this.#statementDeadline = undefined
       throw error
     }
+    if (this.#preset.id === 'mysql' && mayChangeSqlMode(request.sql)) {
+      await this.#refreshMysqlSqlMode(request.signal, deadline)
+    }
     this.#trackTransactionStatement(request.sql)
     const commandTag = leadingKeywordOf(request.sql) || (reply.result?.kind === 'rows' ? 'SELECT' : 'SQL')
     const warnings = warningsOf(reply.warnings)
@@ -314,8 +340,32 @@ export class JdbcSession implements DriverSession {
   /** Implicit commits (MySQL / Oracle DDL) end a managed transaction without the facet hearing of it. */
   #trackTransactionStatement(sql: string): void {
     const keyword = leadingKeywordOf(sql)
-    if (this.#preset.transaction.implicitCommit && this.authoring.implicitCommitKeywords.includes(keyword)) this.#implicitCommitPending = true
+    if (this.#preset.transaction.implicitCommit && authoringOf(this.#preset).implicitCommitKeywords.includes(keyword)) this.#implicitCommitPending = true
     if (keyword === 'BEGIN' || keyword === 'START' || keyword === 'COMMIT' || keyword === 'ROLLBACK') this.#lastDisposition = undefined
+  }
+
+  /**
+   * Re-read MySQL's live lexical mode after a statement that can change it. Retaining the old
+   * profile would let the Host split or classify later SQL with rules the server no longer uses,
+   * so an unreadable value destroys this session instead of degrading to a guess.
+   */
+  async #refreshMysqlSqlMode(signal?: AbortSignal, deadline?: number): Promise<void> {
+    try {
+      const reply = await this.#request<QueryReply>({
+        kind: 'query', sql: 'SELECT @@sql_mode AS sql_mode', params: [], maxRows: 1,
+      }, signal, deadline)
+      const value = reply.rows[0]?.[0]
+      if (typeof value !== 'string') throw new Error('@@sql_mode did not return text')
+      this.#mysqlSqlMode = value
+    } catch {
+      const failure = new DriverFault('protocol', 'The MySQL JDBC session sql_mode could not be refreshed; reconnect before continuing.', {
+        driverCode: 'DC_MYSQL_SQL_MODE_UNKNOWN', retryable: false,
+      })
+      this.#state = 'broken'
+      this.#invalidError = failure
+      this.#clearActiveCursor()
+      throw failure
+    }
   }
 
   #createContinuation(): JdbcContinuationFacet {

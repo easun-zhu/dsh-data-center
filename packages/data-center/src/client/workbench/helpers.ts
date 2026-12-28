@@ -624,7 +624,9 @@ function currentSecretSource(status: SecretStatus | undefined): 'none' | SecretS
  * through `secrets` / `clearSecrets` (merged by the Host); `secretBindings` replaces every binding at
  * once, so it is only sent when an env binding is new or changed.
  */
-export function planSecrets(slots: readonly SecretSlotSpec[], draft: SecretDraft, existing: readonly SecretStatus[], fresh: boolean): SecretPlan {
+export function planSecrets(
+  slots: readonly SecretSlotSpec[], draft: SecretDraft, existing: readonly SecretStatus[], fresh: boolean, endpointChanged = false,
+): SecretPlan {
   const secrets: Record<string, string> = {}
   const clearSecrets: string[] = []
   const lostEnvSlots: string[] = []
@@ -632,16 +634,18 @@ export function planSecrets(slots: readonly SecretSlotSpec[], draft: SecretDraft
   const currentOf = (slot: SecretSlotSpec): 'none' | SecretSource => currentSecretSource(existing.find((candidate) => candidate.slot === slot.key))
   for (const slot of slots) {
     const desired = desiredOf(slot)
-    if (desired === 'none') { if (currentOf(slot) !== 'none') clearSecrets.push(slot.key); continue }
+    if (desired === 'none') { if (!endpointChanged && currentOf(slot) !== 'none') clearSecrets.push(slot.key); continue }
     if (desired === 'record') {
       const value = draft.values[slot.key] ?? ''
       if (value !== '') secrets[slot.key] = value
       // Switching away from an env binding without typing a value still has to drop that binding;
       // `secrets` alone cannot do it, and a missing binding behaves like an empty record anyway.
-      else if (currentOf(slot) === 'env') clearSecrets.push(slot.key)
+      else if (!endpointChanged && currentOf(slot) === 'env') clearSecrets.push(slot.key)
     }
   }
-  const needsBindings = slots.some((slot) => desiredOf(slot) === 'env' && (fresh || (draft.refs[slot.key] ?? '').trim() !== '' || currentOf(slot) !== 'env'))
+  const needsBindings = slots.some((slot) => desiredOf(slot) === 'env' && (
+    fresh || endpointChanged || (draft.refs[slot.key] ?? '').trim() !== '' || currentOf(slot) !== 'env'
+  ))
   let secretBindings: Record<string, SecretBinding> | undefined
   if (needsBindings) {
     secretBindings = {}
@@ -653,7 +657,9 @@ export function planSecrets(slots: readonly SecretSlotSpec[], draft: SecretDraft
         const ref = (draft.refs[slot.key] ?? '').trim()
         if (ref !== '') secretBindings[slot.key] = { kind: 'env', ref }
         else if (current === 'env') lostEnvSlots.push(slot.key)
-      } else if ((draft.values[slot.key] ?? '') !== '' || current === 'record') secretBindings[slot.key] = { kind: 'record' }
+      } else if ((draft.values[slot.key] ?? '') !== '' || (!endpointChanged && current === 'record')) {
+        secretBindings[slot.key] = { kind: 'record' }
+      }
     }
   }
   return { secrets, clearSecrets, ...(secretBindings === undefined ? {} : { secretBindings }), lostEnvSlots }
@@ -662,7 +668,9 @@ export function planSecrets(slots: readonly SecretSlotSpec[], draft: SecretDraft
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 
 /** Inline issues of the secret slots: a required credential still missing, an env reference to fill in, or one that would be lost. */
-export function secretSlotIssues(slots: readonly SecretSlotSpec[], draft: SecretDraft, existing: readonly SecretStatus[], plan: SecretPlan, fresh: boolean): readonly FieldIssue[] {
+export function secretSlotIssues(
+  slots: readonly SecretSlotSpec[], draft: SecretDraft, existing: readonly SecretStatus[], plan: SecretPlan, fresh: boolean, endpointChanged = false,
+): readonly FieldIssue[] {
   const issues: FieldIssue[] = []
   for (const slot of slots) {
     const label = localized(slot.label)
@@ -682,7 +690,8 @@ export function secretSlotIssues(slots: readonly SecretSlotSpec[], draft: Secret
       continue
     }
     const value = draft.values[slot.key] ?? ''
-    if (value === '' && slot.required && (fresh || !(status?.configured === true && current === 'record'))) {
+    const reusableRecord = !endpointChanged && status?.configured === true && current === 'record'
+    if (value === '' && slot.required && (fresh || !reusableRecord)) {
       issues.push({ field: `secret:${slot.key}`, label, message: t('请输入{label}，或改用环境变量', { label }) })
     }
   }

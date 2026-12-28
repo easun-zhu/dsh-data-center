@@ -19,3 +19,4 @@ export {
 export { errorCode, errorDetails, errorErrno, kindForMysqlError } from './errors.ts'
 export { IMPLICIT_COMMIT_KEYWORDS, mysqlAuthoring } from './manifest.ts'
 export { MYSQL_PROFILES, type MysqlProductProfile } from './profiles.ts'
+export { mayChangeSqlMode } from './sql.ts'

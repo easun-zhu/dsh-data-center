@@ -14,9 +14,9 @@ function draftOf(patch: Partial<SecretDraft> = {}): SecretDraft {
   return { source: {}, values: {}, refs: {}, none: {}, ...patch }
 }
 
-function issuesOf(draft: SecretDraft, existing: readonly SecretStatus[], fresh: boolean): readonly string[] {
-  const plan = planSecrets(slots, draft, existing, fresh)
-  return secretSlotIssues(slots, draft, existing, plan, fresh).map((issue) => issue.field)
+function issuesOf(draft: SecretDraft, existing: readonly SecretStatus[], fresh: boolean, endpointChanged = false): readonly string[] {
+  const plan = planSecrets(slots, draft, existing, fresh, endpointChanged)
+  return secretSlotIssues(slots, draft, existing, plan, fresh, endpointChanged).map((issue) => issue.field)
 }
 
 test('fresh connection: typed record values go through secrets and env refs through secretBindings', () => {
@@ -130,6 +130,30 @@ test('a required record slot may stay empty only when an existing record credent
   const keptEnv = planSecrets([password], keepEnv, env, false)
   assert.equal('secretBindings' in keptEnv, false)
   assert.deepEqual(issuesOf(keepEnv, env, false), [])
+})
+
+test('changing the endpoint requires new record credentials and never emits a keyless record placeholder', () => {
+  const existing: readonly SecretStatus[] = [
+    { slot: 'password', configured: true, source: 'record', writable: true },
+    { slot: 'token', configured: true, source: 'env', writable: false },
+  ]
+  const missingPassword = draftOf({ source: { password: 'record', token: 'env' }, refs: { token: 'NEW_TOKEN' } })
+  const incomplete = planSecrets(slots, missingPassword, existing, false, true)
+  assert.deepEqual(incomplete, {
+    secrets: {}, clearSecrets: [], lostEnvSlots: [],
+    secretBindings: { token: { kind: 'env', ref: 'NEW_TOKEN' } },
+  })
+  assert.deepEqual(issuesOf(missingPassword, existing, false, true), ['secret:password'])
+
+  const filled = draftOf({
+    source: { password: 'record', token: 'env' }, values: { password: 'new-password' }, refs: { token: 'NEW_TOKEN' },
+  })
+  const complete = planSecrets(slots, filled, existing, false, true)
+  assert.deepEqual(complete.secrets, { password: 'new-password' })
+  assert.deepEqual(complete.secretBindings, {
+    password: { kind: 'record' }, token: { kind: 'env', ref: 'NEW_TOKEN' },
+  })
+  assert.deepEqual(issuesOf(filled, existing, false, true), [])
 })
 
 test('switching an optional env slot to an empty record clears it without forcing other env refs to be resent', () => {

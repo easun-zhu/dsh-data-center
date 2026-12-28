@@ -6,8 +6,9 @@
  * checked once more to lie inside the folder. The Remote therefore can never reach outside the
  * chosen folder through these routes.
  */
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { constants as fsConstants } from 'node:fs'
+import { lstat, mkdir, open, readdir, realpath } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { ScriptFile, ScriptNode, ScriptTree } from '../../shared/types.ts'
 import { DomainError } from '../errors.ts'
 
@@ -17,8 +18,14 @@ const MAX_NODES = 5000
 const MAX_FILE_CHARS = 2_000_000
 /** Segment characters that are separators or streams on some platform; the wire uses `/` only. */
 const FORBIDDEN_SEGMENT = /[\\:\0]/
+const NO_FOLLOW = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0
 
 const isSql = (name: string): boolean => name.toLowerCase().endsWith(EXTENSION)
+function inside(root: string, target: string, allowRoot = false): boolean {
+  const rel = relative(root, target)
+  if (rel === '') return allowRoot
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
 
 /** Maps a filesystem failure to the vocabulary the Client already shows; unknown causes stay internal. */
 function fsError(error: unknown, path: string): DomainError {
@@ -50,9 +57,27 @@ export class ScriptsService {
     }
     if (!isSql(path)) throw new DomainError('database/bad-request', `Script path "${path}" must end with ${EXTENSION}.`, { path })
     const full = resolve(folder, ...segments)
-    const inside = relative(folder, full)
-    if (inside === '' || inside.startsWith('..') || isAbsolute(inside)) throw new DomainError('database/bad-request', `Script path "${path}" resolves outside the scripts folder.`, { path })
+    if (!inside(folder, full)) throw new DomainError('database/bad-request', `Script path "${path}" resolves outside the scripts folder.`, { path })
     return full
+  }
+
+  /** Refuse links in every component below the selected root before canonical containment checks. */
+  async #assertNoLinks(full: string, path: string): Promise<void> {
+    const folder = this.folder()
+    if (folder === undefined) throw new DomainError('database/bad-request', 'No scripts folder is configured.', { path })
+    let current = folder
+    for (const segment of relative(folder, full).split(sep)) {
+      current = join(current, segment)
+      try {
+        if ((await lstat(current)).isSymbolicLink()) {
+          throw new DomainError('database/bad-request', `Script path "${path}" crosses a symbolic link.`, { path })
+        }
+      } catch (error) {
+        if (error instanceof DomainError) throw error
+        if ((error as { code?: unknown } | null)?.code === 'ENOENT') return
+        throw error
+      }
+    }
   }
 
   /** Folders first, then files, each alphabetically; hidden entries, `node_modules` and symlinks are skipped. */
@@ -67,15 +92,17 @@ export class ScriptsService {
 
   async #readDir(dir: string, prefix: string, depth: number, budget: { count: number }): Promise<ScriptNode[]> {
     if (depth >= MAX_DEPTH) return []
-    const names = (await readdir(dir)).sort((left, right) => left.localeCompare(right))
+    const entries = (await readdir(dir, { withFileTypes: true })).sort((left, right) => left.name.localeCompare(right.name))
     const folders: ScriptNode[] = []
     const files: ScriptNode[] = []
-    for (const name of names) {
+    for (const entry of entries) {
       if (budget.count >= MAX_NODES) break
+      const name = entry.name
       if (name.startsWith('.') || name === 'node_modules') continue
+      if (entry.isSymbolicLink()) continue
       const full = join(dir, name)
-      // An entry that disappeared between readdir and stat is simply skipped.
-      const info = await stat(full).catch(() => undefined)
+      // An entry that disappeared between readdir and lstat is simply skipped.
+      const info = await lstat(full).catch(() => undefined)
       if (info === undefined || info.isSymbolicLink()) continue
       const path = prefix === '' ? name : `${prefix}/${name}`
       if (info.isDirectory()) {
@@ -91,19 +118,41 @@ export class ScriptsService {
 
   async read(path: string): Promise<ScriptFile> {
     const full = this.resolve(path)
+    let handle: Awaited<ReturnType<typeof open>> | undefined
     let content: string
-    try { content = await readFile(full, 'utf8') }
-    catch (error) { throw fsError(error, path) }
+    try {
+      await this.#assertNoLinks(full, path)
+      const folder = await realpath(this.folder()!)
+      const target = await realpath(full)
+      if (!inside(folder, target)) throw new DomainError('database/bad-request', `Script path "${path}" resolves outside the scripts folder.`, { path })
+      handle = await open(target, fsConstants.O_RDONLY | NO_FOLLOW)
+      const info = await handle.stat()
+      if (!info.isFile()) throw new DomainError('database/bad-request', `"${path}" is not a script file path.`, { path })
+      if (info.size > MAX_FILE_CHARS * 4) {
+        throw new DomainError('database/bad-request', `Script "${path}" is too large to open (${info.size} bytes; the limit is ${MAX_FILE_CHARS} characters).`, { path })
+      }
+      content = await handle.readFile({ encoding: 'utf8' })
+    } catch (error) { throw error instanceof DomainError ? error : fsError(error, path) }
+    finally { await handle?.close().catch(() => undefined) }
     if (content.length > MAX_FILE_CHARS) throw new DomainError('database/bad-request', `Script "${path}" is too large to open (${content.length} chars; the limit is ${MAX_FILE_CHARS}).`, { path })
     return { path, name: path.split('/').pop()!, content }
   }
 
   async write(path: string, content: string): Promise<ScriptFile> {
     const full = this.resolve(path)
+    let handle: Awaited<ReturnType<typeof open>> | undefined
     try {
+      await this.#assertNoLinks(full, path)
       await mkdir(dirname(full), { recursive: true })
-      await writeFile(full, content, 'utf8')
-    } catch (error) { throw fsError(error, path) }
+      await this.#assertNoLinks(full, path)
+      const folder = await realpath(this.folder()!)
+      const parent = await realpath(dirname(full))
+      if (!inside(folder, parent, true)) throw new DomainError('database/bad-request', `Script path "${path}" resolves outside the scripts folder.`, { path })
+      const target = join(parent, basename(full))
+      handle = await open(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | NO_FOLLOW, 0o600)
+      await handle.writeFile(content, 'utf8')
+    } catch (error) { throw error instanceof DomainError ? error : fsError(error, path) }
+    finally { await handle?.close().catch(() => undefined) }
     return { path, name: path.split('/').pop()!, content }
   }
 }
