@@ -6,7 +6,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
-import { CELL_DISPLAY_LIMIT, CELL_TITLE_LIMIT, cellDisplay, clipText, columnFactLines, columnSize, columnTitle, truncatedNotice } from '../packages/data-center/src/client/workbench/cell-display.ts'
+import { CELL_DISPLAY_LIMIT, CELL_TITLE_LIMIT, cellDisplay, clipText, columnDescription, columnFactLines, columnSize, columnTitle, truncatedNotice } from '../packages/data-center/src/client/workbench/cell-display.ts'
 
 const column = (extra: Partial<ColumnMetadata>): ColumnMetadata => ({ name: 'c', ordinal: 0, nativeType: 'varchar', logicalType: 'text', nullable: true, editable: false, generated: false, identity: false, ...extra })
 
@@ -70,4 +70,17 @@ test('column headers describe size, precision, default, comment and source witho
   assert.deepEqual(columnFactLines(column({ comment: '' })), [], 'empty strings are not facts')
   const title = columnTitle(column({ name: 'amount', nativeType: 'numeric', logicalType: 'decimal', precision: 12, scale: 2, comment: '金额' }), '', 'HINT')
   assert.equal(title, 'amount\nnumeric(12,2) / decimal\n注释：金额\n精度 12 · 小数位 2\nHINT')
+})
+
+test('current-row descriptions keep the column comment and useful metadata even when no comment exists', () => {
+  assert.deepEqual(columnDescription(column({
+    name: 'no', comment: '  订单编号  ', nativeType: 'varchar', logicalType: 'text', nullable: false, length: 64,
+    generated: true, identity: true, defaultValue: "'new'", source: { namespace: 'app', table: 'orders' },
+  })), {
+    comment: '订单编号',
+    facts: ['varchar(64) / text', '非空', '生成列', '标识列', "默认值：'new'", '来源：app.orders.no'],
+  })
+  assert.deepEqual(columnDescription(column({})), { facts: ['varchar / text', '可空'] }, 'type and nullability still describe a plain result column')
+  assert.deepEqual(columnDescription(column({ comment: '   ' })), { facts: ['varchar / text', '可空'] }, 'a blank comment is not displayed')
+  assert.equal(columnDescription(column({ nativeType: 'VARCHAR(64)', length: 64 })).facts[0], 'VARCHAR(64) / text', 'a declared type that already carries its size is not suffixed twice')
 })

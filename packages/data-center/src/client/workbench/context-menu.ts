@@ -158,10 +158,14 @@ export function registerDataCenterMenus(menus: ContextMenusLike): () => void {
     resolve: (target) => {
       const grid = gridMenuActionsFor(target.tabKey)
       if (grid === undefined) return []
-      return ROW_COPY_FORMATS.map((format) => ({
-        id: `copy-${format}`, label: format === 'insert' ? t('ui.menu.copyInsert') : copyFormatLabel(format),
-        run: () => grid.copyRow(target.rowIndex, format),
-      }))
+      return [
+        { id: 'view-row', label: t('ui.menu.viewRow'), run: () => grid.viewRow(target.rowIndex) },
+        ...ROW_COPY_FORMATS.map((format, index) => ({
+          id: `copy-${format}`, label: format === 'insert' ? t('ui.menu.copyInsert') : copyFormatLabel(format),
+          separatorBefore: index === 0,
+          run: () => grid.copyRow(target.rowIndex, format),
+        })),
+      ]
     },
   })
   add({
@@ -169,7 +173,10 @@ export function registerDataCenterMenus(menus: ContextMenusLike): () => void {
     resolve: (target) => {
       const grid = gridMenuActionsFor(target.tabKey)
       if (grid === undefined) return []
-      return [{ id: 'view', label: t('ui.menu.viewValue'), run: () => grid.viewCell(target.rowIndex, target.column) }]
+      return [
+        { id: 'view-row', label: t('ui.menu.viewRow'), run: () => grid.viewRow(target.rowIndex) },
+        { id: 'view', label: t('ui.menu.viewValue'), separatorBefore: true, run: () => grid.viewCell(target.rowIndex, target.column) },
+      ]
     },
   })
   return () => { for (const dispose of disposers.splice(0).reverse()) dispose() }
@@ -205,6 +212,7 @@ export interface GridMenuActions {
   unpin(): void
   copyColumn(column: string, format: CopyFormat): Promise<void>
   copyRow(rowIndex: number, format: CopyFormat): Promise<void>
+  viewRow(rowIndex: number): void
   viewCell(rowIndex: number, column: string): void
 }
 const gridMenuHandlers = new Map<string, GridMenuActions>()

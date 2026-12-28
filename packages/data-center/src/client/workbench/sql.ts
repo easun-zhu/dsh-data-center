@@ -50,10 +50,11 @@ export function lexTokens(sql: string, profile: SqlAuthoringProfile): Token[] {
     }
     if (ch === profile.stringQuote || ch === profile.identifierQuote) {
       const quote = ch
+      const close = quote === '[' ? ']' : quote
       i += 1
       while (i < sql.length) {
-        if (sql[i] === quote) {
-          if (sql[i + 1] === quote) { i += 2; continue }
+        if (sql[i] === close) {
+          if (sql[i + 1] === close) { i += 2; continue }
           i += 1
           break
         }

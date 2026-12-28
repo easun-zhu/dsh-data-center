@@ -5,16 +5,21 @@
  * also carries the history / tasks toggles: the result area only exists once a tab has something
  * to show, so these overlays must be reachable from a fresh, empty tab as well.
  */
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { SQLNamespace } from '@codemirror/lang-sql'
 import { t } from '../i18n.ts'
+import { toUiError } from '../api.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { selectActiveDetail, selectActiveSqlTab } from '../store/editorStore.ts'
 import { selectActiveForTab } from '../store/transactionStore.ts'
+import { FEATURE_SLICES } from '../../shared/features.ts'
 import { useWorkbench } from './bridge.ts'
 import { useCompletion } from './catalog-hooks.ts'
 import { ConnectionDetail } from './ConnectionDetail.tsx'
-import { manifestFor } from './helpers.ts'
+import { isSupported, manifestFor } from './helpers.ts'
+import {
+  hasSqlCompletionObject, matchSqlNamespace, resolveSqlObject, sqlObjectLookups, sqlObjectOf, type SqlIdentifier,
+} from './sql-navigation.ts'
 import { errorText, Modal, panelProps, TabList, ui } from './ui.tsx'
 import { useChunk } from '../use-chunk.ts'
 
@@ -42,6 +47,7 @@ export function EditorArea(): ReactNode {
   const [closingBusy, setClosingBusy] = useState(false)
   const closingError = closing === undefined ? undefined : tabErrors[closing.id]
   const activeId = activeDetail?.id ?? activeSqlTab?.id
+  const navigationSequence = useRef(0)
 
   // Ctrl/Cmd+S saves the active SQL tab as a script from anywhere in the workbench and suppresses
   // the browser's own "save page"; while a dialog is open the shortcut stays with the dialog.
@@ -71,6 +77,44 @@ export function EditorArea(): ReactNode {
       if (await (action === 'commit' ? transactions.commit(closing.id) : transactions.rollback(closing.id))) { editor.closeTab(closing.id); setClosing(undefined) }
     } finally { setClosingBusy(false) }
   }
+  const defaultSqlSchema = target?.namespace?.[0] || completion.value?.defaultSchema || ''
+  const canNavigateObject = (identifier: SqlIdentifier): boolean => completion.value !== undefined
+    && hasSqlCompletionObject(identifier, defaultSqlSchema, completion.value.namespace)
+  const openSqlObject = async (identifier: SqlIdentifier): Promise<void> => {
+    if (target === undefined || targetConnection === undefined) return
+    const sequence = ++navigationSequence.current
+    const loadedSchema = defaultSqlSchema || completion.value?.defaultSchema || ''
+    if (completion.value !== undefined && loadedSchema !== '') {
+      for (const lookup of sqlObjectLookups(identifier, loadedSchema)) {
+        const sameSchema = lookup.schema === loadedSchema
+          || (!lookup.schemaQuoted && lookup.schema.toLowerCase() === loadedSchema.toLowerCase())
+        if (!sameSchema) continue
+        const known = sqlObjectOf(completion.value.objects, lookup.name)
+        if (known !== undefined) {
+          stores.editor.openObjectDetail(target.connectionId, known, 'columns', loadedSchema)
+          return
+        }
+      }
+    }
+    try {
+      if (stores.connections.sessionOf(target.connectionId) === undefined
+          && !(await stores.connections.connect(target.connectionId, target.expectedRevision))) return
+      const snapshot = await stores.catalog.ensureSnapshot(target)
+      if (!isSupported(snapshot.capabilities, FEATURE_SLICES.catalog.browse)) return
+      const namespaces = await stores.catalog.namespaces(target)
+      const schema = defaultSqlSchema || namespaces[0] || ''
+      const resolved = await resolveSqlObject(identifier, schema, async (lookup) => {
+        const namespace = matchSqlNamespace(namespaces, lookup)
+        if (namespace === undefined) return undefined
+        const listed = await stores.catalog.objects(target, namespace)
+        return { namespace, objects: listed.items }
+      })
+      if (sequence !== navigationSequence.current || resolved === undefined) return
+      stores.editor.openObjectDetail(target.connectionId, resolved.object, 'columns', resolved.namespace)
+    } catch (cause) {
+      if (sequence === navigationSequence.current) stores.ui.notifyError(toUiError(cause), { sticky: true })
+    }
+  }
   const tabItems = [
     ...tabs.map((tab) => {
       const transaction = selectActiveForTab(transactionList, tab.id)
@@ -89,7 +133,7 @@ export function EditorArea(): ReactNode {
         <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { editor.createTab(connections.connectionOf(editor.store.get().selectedConnectionId)) }} title={t('新建 SQL 标签')} aria-label={t('新建 SQL 标签')} data-dc-editor-add="">+</button>
         <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { if (activeSqlTab !== undefined) void stores.scripts.requestSave(activeSqlTab.id) }}
           disabled={activeSqlTab === undefined || savingScript} title={t('保存当前标签到脚本文件夹（Ctrl+S）')} aria-label={t('保存当前标签')} data-dc-editor-save="">{t('保存')}</button>
-        <span className="dc-muted" style={{ marginLeft: 'auto', padding: '0 6px' }}>{t('Ctrl+Enter / Alt+Enter 执行当前语句 · Ctrl+S 保存脚本')}</span>
+        <span className="dc-muted" style={{ marginLeft: 'auto', padding: '0 6px' }}>{t('Ctrl+Enter / Alt+Enter 执行当前语句 · Ctrl+S 保存脚本 · Ctrl+点击表名查看结构')}</span>
         {activeSqlTab !== undefined && (
           <>
             <button type="button" className={`dc-btn dc-btn-ghost${overlay === 'history' ? ' dc-tab-active' : ''}`} style={{ padding: '0 8px' }} aria-pressed={overlay === 'history'} onClick={() => stores.ui.toggleOverlay('history')} title={t('你手动运行过的 SQL（本机存储；在设置里可关闭或清空）')} data-dc-history-toggle="">{t('历史')}</button>
@@ -113,6 +157,8 @@ export function EditorArea(): ReactNode {
                 onSelection={(from, to) => editor.updateSelection(activeSqlTab.id, from, to)}
                 restoredState={editor.viewStateOf(activeSqlTab.id)}
                 onSaveState={(state) => editor.saveViewState(activeSqlTab.id, state)}
+                canNavigateObject={canNavigateObject}
+                onOpenObject={openSqlObject}
                 onRun={() => { void runs.execute(activeSqlTab.id, 'current') }} />
             ) : editorChunk.error !== undefined ? (
               <div className="dc-panel" style={{ padding: 16, gap: 8 }} role="alert" data-dc-editor-error="">

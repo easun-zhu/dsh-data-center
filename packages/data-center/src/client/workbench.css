@@ -510,6 +510,31 @@ textarea.dc-input {
   box-shadow: inset -1px 0 0 var(--dsw-alias-border-l3);
 }
 
+/*
+ * Zebra stripes follow the row's position in the current view, not its source index: the virtual
+ * window renders only a slice, and sorting or filtering reorders rows. Cells, including frozen ones,
+ * read the row's variable so the stripe and hover highlight stay continuous across the freeze line.
+ */
+.dc-grid-table tbody tr[data-dc-row] {
+  --dc-grid-row-bg: var(--dsw-alias-bg-base);
+  background: var(--dc-grid-row-bg);
+}
+
+.dc-grid-table tbody tr[data-dc-row][data-dc-row-alt] {
+  --dc-grid-row-bg: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, var(--dsw-alias-bg-base));
+}
+
+.dc-grid-table tbody tr[data-dc-row] > .dc-grid-td,
+.dc-grid-table tbody tr[data-dc-row] > .dc-grid-th {
+  background: var(--dc-grid-row-bg);
+}
+
+@media (hover: hover) {
+  .dc-grid-table tbody tr[data-dc-row]:hover {
+    --dc-grid-row-bg: color-mix(in srgb, var(--dsw-alias-state-business-primary) 16%, var(--dsw-alias-bg-base));
+  }
+}
+
 /* NULL renders dimmed; `data-dc-null` is the hook the verification lists look for. */
 .dc-grid-table [data-dc-null] {
   color: var(--dsw-alias-label-tertiary);

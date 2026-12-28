@@ -15,6 +15,7 @@ import { historyField } from '@codemirror/commands'
 import type { SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
 import type { EditorViewState } from '../store/editorStore.ts'
 import { statementAtCaret, statementRanges, type StatementRange } from './sql.ts'
+import { isSqlKeywordIdentifier, sqlIdentifierAt, type SqlIdentifier } from './sql-navigation.ts'
 
 export interface SqlEditorProps {
   readonly value: string
@@ -30,6 +31,10 @@ export interface SqlEditorProps {
   readonly restoredState?: EditorViewState
   /** Receives the view's state when the editor unmounts (a tab or panel switch). */
   readonly onSaveState?: (state: EditorViewState) => void
+  /** Whether the identifier currently under a modified pointer resolves to a catalog object (cursor feedback). */
+  readonly canNavigateObject?: (identifier: SqlIdentifier) => boolean
+  /** Ctrl/Cmd-click on an identifier; the workbench resolves it against the SQL tab's target catalog. */
+  readonly onOpenObject?: (identifier: SqlIdentifier) => void | Promise<void>
 }
 
 /**
@@ -154,6 +159,14 @@ export function SqlEditor(props: SqlEditorProps): ReactNode {
 
   useEffect(() => {
     if (host.current === null || view.current !== undefined) return
+    const identifierAtPointer = (event: MouseEvent, current: EditorView): SqlIdentifier | undefined => {
+      const profile = latest.current.profile
+      if (profile === undefined) return undefined
+      const offset = current.posAtCoords({ x: event.clientX, y: event.clientY })
+      if (offset === null) return undefined
+      return sqlIdentifierAt(current.state.doc.toString(), profile, offset)
+    }
+    const clearNavigationCursor = (current: EditorView): void => { current.contentDOM.style.cursor = '' }
     const extensions: Extension[] = [
       basicSetup,
       theme,
@@ -163,6 +176,38 @@ export function SqlEditor(props: SqlEditorProps): ReactNode {
       placeholderExtension(latest.current.placeholder),
       EditorView.lineWrapping,
       EditorView.contentAttributes.of({ 'aria-label': latest.current.ariaLabel, spellcheck: 'false' }),
+      EditorView.domEventHandlers({
+        mousedown(event, current) {
+          if (event.button !== 0 || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return false
+          const profile = latest.current.profile
+          const identifier = identifierAtPointer(event, current)
+          if (profile === undefined || identifier === undefined || isSqlKeywordIdentifier(identifier, profile) || latest.current.onOpenObject === undefined) return false
+          event.preventDefault()
+          current.contentDOM.style.cursor = 'pointer'
+          void Promise.resolve(latest.current.onOpenObject(identifier)).catch(() => undefined)
+          return true
+        },
+        mousemove(event, current) {
+          if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) {
+            clearNavigationCursor(current)
+            return false
+          }
+          const profile = latest.current.profile
+          const identifier = identifierAtPointer(event, current)
+          const navigable = profile !== undefined && identifier !== undefined && !isSqlKeywordIdentifier(identifier, profile)
+            && latest.current.canNavigateObject?.(identifier) === true
+          current.contentDOM.style.cursor = navigable ? 'pointer' : ''
+          return false
+        },
+        mouseleave(_event, current) {
+          clearNavigationCursor(current)
+          return false
+        },
+        keyup(event, current) {
+          if (!event.ctrlKey && !event.metaKey) clearNavigationCursor(current)
+          return false
+        },
+      }),
       Prec.high(keymap.of([
         { key: 'Mod-Enter', run: () => { latest.current.onRun(); return true } },
         { key: 'Alt-Enter', run: () => { latest.current.onRun(); return true } },

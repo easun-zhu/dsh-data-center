@@ -64,6 +64,40 @@ export function columnSize(column: Pick<ColumnMetadata, 'precision' | 'scale' | 
   return ''
 }
 
+function columnSource(column: ColumnMetadata): string | undefined {
+  if (column.source === undefined || (column.source.table === undefined && column.source.column === undefined)) return undefined
+  const source = [column.source.namespace, column.source.table, column.source.column ?? column.name]
+    .filter((part): part is string => part !== undefined && part !== '').join('.')
+  return source === '' ? undefined : source
+}
+
+function columnTypeLabel(column: ColumnMetadata): string {
+  const size = columnSize(column)
+  return size === '' || column.nativeType.includes('(') ? column.nativeType : `${column.nativeType}${size}`
+}
+
+export interface ColumnDescription {
+  /** The server's column comment, when it has one. */
+  readonly comment?: string
+  /** Structured facts: declared type, nullability, flags, default and source. */
+  readonly facts: readonly string[]
+}
+
+/** Description shown beside a field's value in the current-row viewer. */
+export function columnDescription(column: ColumnMetadata): ColumnDescription {
+  const comment = column.comment?.trim()
+  const facts: string[] = [
+    `${columnTypeLabel(column)} / ${column.logicalType}`,
+    column.nullable ? t('可空') : t('非空'),
+  ]
+  if (column.generated) facts.push(t('生成列'))
+  if (column.identity) facts.push(t('标识列'))
+  if (column.defaultValue !== undefined) facts.push(t('默认值：{value}', { value: column.defaultValue }))
+  const source = columnSource(column)
+  if (source !== undefined) facts.push(t('来源：{source}', { source }))
+  return { ...(comment === undefined || comment === '' ? {} : { comment }), facts }
+}
+
 /**
  * Extra lines for a column header: comment, default, precision and the table column a result
  * column comes from. Empty when the server told nothing beyond the type.
@@ -78,10 +112,8 @@ export function columnFactLines(column: ColumnMetadata): readonly string[] {
   if (column.length !== undefined && column.length > 0 && column.precision === undefined) facts.push(t('长度 {length}', { length: column.length }))
   if (column.unsigned === true) facts.push(t('无符号'))
   if (facts.length > 0) lines.push(facts.join(' · '))
-  if (column.source !== undefined && (column.source.table !== undefined || column.source.column !== undefined)) {
-    const source = [column.source.namespace, column.source.table, column.source.column ?? column.name].filter((part): part is string => part !== undefined && part !== '').join('.')
-    lines.push(t('来源：{source}', { source }))
-  }
+  const source = columnSource(column)
+  if (source !== undefined) lines.push(t('来源：{source}', { source }))
   return lines
 }
 

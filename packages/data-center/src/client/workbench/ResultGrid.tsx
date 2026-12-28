@@ -14,6 +14,7 @@ import { computePinLayout, gridViewCache, ROW_NUMBER_WIDTH, type FilterRule, typ
 import { bindGridMenu, gridCellTarget, gridColumnTarget, gridRowTarget } from './context-menu.ts'
 import { copyTextOf, toInsert } from './copy-format.ts'
 import { ValueViewer } from './ValueViewer.tsx'
+import { RowViewer } from './RowViewer.tsx'
 import { cellDisplay, columnTitle, truncatedNotice } from './cell-display.ts'
 import { ErrorCard } from './ErrorCard.tsx'
 
@@ -115,6 +116,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
   const [editing, setEditing] = useState<{ column: string; op: FilterOperator; value: string }>()
   const [showColumns, setShowColumns] = useState(false)
   const [viewing, setViewing] = useState<{ column: ColumnMetadata; value: CellValue; row: number }>()
+  const [viewingRow, setViewingRow] = useState<number>()
   const [insertFor, setInsertFor] = useState<number>()
   const [insertTable, setInsertTable] = useState('')
   const [notice, setNotice] = useState('')
@@ -328,6 +330,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
       const values = visibleColumns.map(({ index }) => row[index] ?? { kind: 'null' as const })
       await copyBlock(copyTextOf(format, columns, [values]))
     },
+    viewRow: (rowIndex) => setViewingRow(rowIndex),
     viewCell: (rowIndex, column) => {
       const index = indexes.get(column); const definition = result.columns[index ?? -1]; const row = rows[rowIndex]
       if (index === undefined || definition === undefined || row === undefined) return
@@ -336,6 +339,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
   }))
 
   const gridColumns = visibleColumns.map(({ column, index }) => ({ ...column, index }))
+  const viewedRow = viewingRow === undefined ? undefined : rows[viewingRow]
   const metaLine = t('结果 {rows} 行 · {created} · 保留到 {expires}', { rows: result.rowCount, created: new Date(result.createdAt).toLocaleTimeString(), expires: new Date(result.expiresAt).toLocaleTimeString() }) + (result.continuationMode === 'offset' ? ` · ${t('按偏移重查，无 ORDER BY 时顺序不保证')}` : '')
 
   return (
@@ -428,7 +432,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
                     onKeyDown: (event) => cellKeyDown(event, rowIndex, 0, undefined, undefined),
                   })
                   return (
-                    <tr key={rowIndex} onContextMenu={rowTrigger.onContextMenu} role="row" aria-rowindex={viewPosition + 2} data-dc-row={rowIndex}>
+                    <tr key={rowIndex} onContextMenu={rowTrigger.onContextMenu} role="row" aria-rowindex={viewPosition + 2} data-dc-row={rowIndex} data-dc-row-alt={viewPosition % 2 === 1 ? '' : undefined}>
                       <th onKeyDown={rowTrigger.onKeyDown} className={cx('dc-grid-th dc-grid-muted', pin.boundary !== undefined && 'dc-grid-pinned')} role="rowheader" scope="row" data-dc-grid-col={0}
                         tabIndex={gridFocus.row === rowIndex && gridFocus.col === 0 ? 0 : -1} onFocus={() => setGridFocus({ row: rowIndex, col: 0 })}
                         style={pin.boundary === undefined ? { position: 'static' } : { left: 0 }}>{rowIndex + 1}</th>
@@ -470,6 +474,9 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
       </div>
       {viewing !== undefined && (
         <ValueViewer key={`${viewing.row}:${viewing.column.name}`} column={viewing.column} value={viewing.value} rowIndex={viewing.row} onClose={() => setViewing(undefined)} />
+      )}
+      {viewingRow !== undefined && viewedRow !== undefined && (
+        <RowViewer columns={result.columns} row={viewedRow} rowIndex={viewingRow} onClose={() => setViewingRow(undefined)} />
       )}
       {insertFor !== undefined && (
         <Modal title={t('复制为 INSERT 语句')} onClose={() => { setInsertFor(undefined) }} wide>

@@ -5,7 +5,7 @@
  * change drops that connection's keys outright. In-flight requests are de-duplicated per key, and
  * snapshot writes carry a `Sequence` token so a late response never overwrites a newer one.
  */
-import type { ObjectRef } from '@dsh-data-center/driver-sdk/wire'
+import type { ObjectInfo, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
 import type { CatalogDescription, CatalogObjects, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
 import type { DatabaseApi } from '../generated-api.ts'
@@ -23,6 +23,8 @@ export interface CatalogEntry {
 export interface CompletionSchema {
   readonly namespace: Readonly<Record<string, readonly string[]>>
   readonly defaultSchema: string | undefined
+  /** Catalog entries behind `namespace`, retained so the editor can open the exact object kind/schema. */
+  readonly objects: readonly ObjectInfo[]
 }
 
 export interface CatalogState {
@@ -64,7 +66,7 @@ export interface CatalogStore {
   invalidateTarget(target: TargetRequest): void
 }
 
-export const EMPTY_COMPLETION: CompletionSchema = { namespace: {}, defaultSchema: undefined }
+export const EMPTY_COMPLETION: CompletionSchema = { namespace: {}, defaultSchema: undefined, objects: [] }
 const COMPLETION_OBJECT_LIMIT = 300
 const COMPLETION_COLUMN_LIMIT = 24
 
@@ -213,7 +215,7 @@ export function createCatalogStore(deps: CatalogStoreDependencies): CatalogStore
           tables[object.name] = description.object.columns.map((column) => column.name)
         } catch { /* table-name completion still works when one object cannot be described */ }
       }))
-      return { namespace: tables, defaultSchema: namespaceName }
+      return { namespace: tables, defaultSchema: namespaceName, objects: listed.items }
     })
   }
 

@@ -109,10 +109,12 @@ test('registerDataCenterMenus: one registration per target family, resolved agai
   // Grid menus resolve against the ResultGrid's binding: sort/pin/filter/copy for a bound column.
   const sorted: string[] = []
   const pins: string[] = []
+  const viewedRows: number[] = []
   let boundary: string | undefined
   const disposeGrid = bindGridMenu('tab-1', {
     sortDirection: () => null, sort: (column, direction) => { sorted.push(`${column}:${direction}`) }, filter: () => undefined, hide: () => undefined,
-    showAllColumns: () => undefined, autofit: () => undefined, openColumnList: () => undefined, copyColumn: async () => undefined, copyRow: async () => undefined, viewCell: () => undefined,
+    showAllColumns: () => undefined, autofit: () => undefined, openColumnList: () => undefined, copyColumn: async () => undefined, copyRow: async () => undefined,
+    viewRow: (rowIndex) => { viewedRows.push(rowIndex) }, viewCell: () => undefined,
     pinBoundary: () => boundary, pinThrough: (column) => { pins.push(column); boundary = column }, unpin: () => { boundary = undefined },
   })
   const column = resolve('dcGridColumn', { tabKey: 'tab-1', column: 'id' })
@@ -125,8 +127,16 @@ test('registerDataCenterMenus: one registration per target family, resolved agai
   const pinned = resolve('dcGridColumn', { tabKey: 'tab-1', column: 'id' })
   assert.deepEqual(pinned.map((action) => action.id), ['sort-asc', 'sort-desc', 'pin', 'unpin', 'filter', 'autofit', 'hide', 'columns', 'copy-tsv', 'copy-csv', 'copy-json'])
   assert.ok(pinned.find((action) => action.id === 'pin')!.label.startsWith('✓ '), 'the boundary column is marked')
-  assert.deepEqual(resolve('dcGridRow', { tabKey: 'tab-1', rowIndex: 3 }).map((action) => action.id), ['copy-tsv', 'copy-csv', 'copy-json', 'copy-insert', 'copy-markdown'])
-  assert.deepEqual(resolve('dcGridCell', { tabKey: 'tab-1', rowIndex: 3, column: 'id' }).map((action) => action.id), ['view'])
+  const row = resolve('dcGridRow', { tabKey: 'tab-1', rowIndex: 3 })
+  assert.deepEqual(row.map((action) => action.id), ['view-row', 'copy-tsv', 'copy-csv', 'copy-json', 'copy-insert', 'copy-markdown'])
+  assert.equal(row[0]?.label, '查看当前行…')
+  assert.equal(row[1]?.separatorBefore, true, 'the row viewer is separated from the copy actions')
+  void row[0]!.run!()
+  const cell = resolve('dcGridCell', { tabKey: 'tab-1', rowIndex: 3, column: 'id' })
+  assert.deepEqual(cell.map((action) => action.id), ['view-row', 'view'])
+  assert.equal(cell[1]?.separatorBefore, true, 'the cell value viewer stays a separate action')
+  void cell[0]!.run!()
+  assert.deepEqual(viewedRows, [3, 3])
   disposeGrid()
 
   // The disposer withdraws every family at once (workbench unmount).

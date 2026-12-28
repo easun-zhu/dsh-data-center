@@ -407,7 +407,7 @@ export const EN_TEXT_B: Record<string, string> = {
   "脚本文件夹保存失败": "Failed to save the scripts folder",
   "目录选择器不可用，无法选择脚本文件夹。": "The folder chooser is unavailable; the scripts folder cannot be picked.",
   "拖动调整脚本区高度": "Drag to resize the script area",
-  "Ctrl+Enter / Alt+Enter 执行当前语句 · Ctrl+S 保存脚本": "Ctrl+Enter / Alt+Enter: run current statement · Ctrl+S: save script",
+  "Ctrl+Enter / Alt+Enter 执行当前语句 · Ctrl+S 保存脚本 · Ctrl+点击表名查看结构": "Ctrl+Enter / Alt+Enter: run current statement · Ctrl+S: save script · Ctrl+click a table name to view its structure",
   "运行限制（部署配置）": "Runtime limits (deployment config)",
   "这些上限来自插件的部署配置，保存在 DSH profile 的 cordis.patch.yml；保存后在下一次操作边界生效，不打断已经开始的语句。工作台偏好只能在这个范围内调低。": "These caps come from the plugin's deployment config and are stored in the DSH profile's cordis.patch.yml; a saved change applies at the next operation boundary and never interrupts a statement that already started. Workbench preferences can only lower values within this range.",
   "单条语句超时（毫秒）": "Statement timeout (ms)",
