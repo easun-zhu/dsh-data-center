@@ -169,6 +169,69 @@ test('completion chooses the driver-reported default namespace instead of the fi
   const result = await store.completion(target)
   assert.equal(await store.defaultNamespace(target), 'GAPS')
   assert.equal(result.defaultSchema, 'GAPS')
-  assert.deepEqual(result.namespace, { USERS: ['ID', 'ORDER_ID'] })
-  assert.deepEqual(requests, [{ target, namespace: ['GAPS'], limit: 300 }])
+  assert.deepEqual(result.namespace, { USERS: [] }, 'table-name completion loads names without describing any table')
+  assert.equal(result.truncated, false)
+  assert.deepEqual(requests, [{ target, namespace: ['GAPS'], limit: 10_000, kinds: ['table', 'view', 'materialized-view', 'sequence', 'trigger'] }])
+})
+
+test('completion loads thousands of tables, sequences and triggers without describing columns and reports transport truncation', async () => {
+  const tables = Array.from({ length: 2_500 }, (_, index) => ({ name: `TABLE_${String(index + 1).padStart(4, '0')}`, kind: 'table' as const, schema: 'APP' }))
+  const objects = [...tables, { name: 'ORDER_SEQ', kind: 'sequence' as const, schema: 'APP' }, { name: 'ORDER_AUDIT_TRG', kind: 'trigger' as const, schema: 'APP' }]
+  const requests: unknown[] = []
+  let truncated = false
+  const described: string[] = []
+  const api = {
+    getTargetSnapshot: async () => snapshot(1),
+    listNamespaces: async () => ({ items: ['APP'], defaultNamespace: 'APP' }),
+    listObjects: async (request: { readonly namespace?: readonly string[] }) => {
+      requests.push(request)
+      return { items: request.namespace?.[0] === 'APP' ? objects : [], ...(truncated ? { truncated: true } : {}) }
+    },
+    describeObject: async (request: { readonly object: { readonly name: string } }) => {
+      described.push(request.object.name)
+      return { object: { columns: [{ name: 'ID' }] } }
+    },
+  }
+  const store = createCatalogStore({ api: api as never })
+  const loaded = await store.completion(target)
+  assert.equal(Object.keys(loaded.namespace).length, 2_502)
+  assert.deepEqual(loaded.namespace.TABLE_0001, [], 'the first table keeps columns lazy too')
+  assert.deepEqual(loaded.namespace.TABLE_2500, [], 'every table keeps only its name until a qualifier requests columns')
+  assert.deepEqual(loaded.namespace.ORDER_SEQ, [])
+  assert.deepEqual(loaded.namespace.ORDER_AUDIT_TRG, [])
+  assert.equal(loaded.truncated, false)
+  assert.deepEqual(requests, [{ target, namespace: ['APP'], limit: 10_000, kinds: ['table', 'view', 'materialized-view', 'sequence', 'trigger'] }])
+  assert.equal(described.length, 0, 'loading table names must not describe any table')
+
+  truncated = true
+  const otherTarget = { connectionId: 'a', expectedRevision: 2, namespace: ['APP'] }
+  const next = await store.completion(otherTarget)
+  assert.equal(next.truncated, true, 'an API-level truncation above 10,000 is retained as a visible fact')
+})
+
+test('completion includes sequences and triggers from only the selected Schema', async () => {
+  let namespaceRequests = 0
+  const objectRequests: unknown[] = []
+  const api = {
+    getTargetSnapshot: async () => snapshot(1),
+    listNamespaces: async () => { namespaceRequests += 1; return { items: ['APP', 'OTHER'], defaultNamespace: 'OTHER' } },
+    listObjects: async (request: { readonly namespace?: readonly string[] }) => {
+      objectRequests.push(request)
+      return {
+        items: request.namespace?.[0] === 'SELECTED'
+          ? [{ name: 'SELECTED_TABLE', kind: 'table', schema: 'SELECTED' }, { name: 'SELECTED_SEQ', kind: 'sequence', schema: 'SELECTED' }, { name: 'SELECTED_TRG', kind: 'trigger', schema: 'SELECTED' }]
+          : [{ name: 'WRONG_SCHEMA_OBJECT', kind: 'table', schema: 'OTHER' }],
+      }
+    },
+    describeObject: async () => { throw new Error('completion must not describe objects eagerly') },
+  }
+  const store = createCatalogStore({ api: api as never })
+  const selected = { connectionId: 'a', expectedRevision: 2, namespace: ['SELECTED'] }
+  const result = await store.completion(selected)
+  assert.equal(namespaceRequests, 0, 'an explicit SQL target Schema does not fall back to the connection default')
+  assert.deepEqual(Object.keys(result.namespace), ['SELECTED_TABLE', 'SELECTED_SEQ', 'SELECTED_TRG'])
+  assert.deepEqual(objectRequests, [{
+    target: selected, namespace: ['SELECTED'], limit: 10_000,
+    kinds: ['table', 'view', 'materialized-view', 'sequence', 'trigger'],
+  }])
 })

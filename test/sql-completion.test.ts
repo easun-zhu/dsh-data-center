@@ -193,3 +193,17 @@ test('generic JDBC uses ANSI upper-case folding and preserves quoting inside an 
   const quoted = completions('SELECT * FROM "U', postgres)
   assert.ok(quoted.some((item) => item.label === '"USERS"' && item.apply === undefined))
 })
+
+test('CodeMirror completion keeps every table from a multi-thousand-table schema', () => {
+  const dialect = dialectFor(mysql)
+  const namespace: SQLNamespace = Object.fromEntries(
+    Array.from({ length: 2_500 }, (_, index) => [`TABLE_${String(index + 1).padStart(4, '0')}`, []]),
+  )
+  const transformed = completionNamespace(namespace, mysql, dialect)
+  const doc = 'SELECT * FROM TABLE_'
+  const state = EditorState.create({ doc, extensions: [sql({ dialect, schema: transformed })] })
+  const result = schemaCompletionSource({ dialect, schema: transformed })(new CompletionContext(state, doc.length, true))
+  assert.ok(result !== null && !(result instanceof Promise))
+  assert.equal(result.options.length, 2_500)
+  assert.ok(result.options.some((item) => shownLabel(item as CompletionView) === 'TABLE_2500'))
+})

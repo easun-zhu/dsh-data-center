@@ -1,7 +1,7 @@
 /**
  * Editor tabs: SQL tabs (restored CodeMirror 6) from the v2 workspace plus ephemeral
  * connection-browser tabs. Schema completion comes from the catalog store's de-duplicated
- * `useCompletion`, so switching tabs never repeats the namespace/object/describe burst. The header
+ * `useCompletion`, so switching tabs never repeats the namespace/object burst and columns stay lazy. The header
  * also carries the history / tasks toggles: the result area only exists once a tab has something
  * to show, so these overlays must be reachable from a fresh, empty tab as well.
  */

@@ -9,7 +9,7 @@ import type { CatalogObjects, TargetRequest, TargetSnapshot } from '../../shared
 import { FEATURE_SLICES, type CoreFeatureId } from '../../shared/features.ts'
 import type { UiError } from '../api.ts'
 import { useStoreSelector } from '../store/react.ts'
-import { catalogKey, objectRefKey, selectDescription, selectNamespaces, selectObjects, type CatalogEntry, type CatalogKind, type CompletionSchema } from '../store/catalogStore.ts'
+import { catalogKey, completionCacheKey, objectRefKey, selectDescription, selectNamespaces, selectObjects, type CatalogEntry, type CatalogKind, type CompletionSchema } from '../store/catalogStore.ts'
 import type { CatalogStore } from '../store/catalogStore.ts'
 import { useWorkbench } from './bridge.ts'
 import { isSupported, targetKey } from './helpers.ts'
@@ -99,12 +99,12 @@ export function useDescription(target: TargetRequest | undefined, ref: ObjectRef
 
 const COMPLETION_DEBOUNCE_MS = 250
 
-/** Editor completion: one de-duplicated load per target (namespaces → objects → bounded column slice), debounced like typing. */
+/** Editor completion: one de-duplicated table-name load per target and namespace, debounced like typing. Columns load on demand. */
 export function useCompletion(target: TargetRequest | undefined): CatalogSlice<CompletionSchema> {
   const { stores } = useWorkbench()
   const snapshot = useTargetSnapshot(target)
   const key = target === undefined ? '' : targetKey(target)
-  const entryKey = snapshot === undefined ? '' : catalogKey(snapshot, 'completion', '')
+  const entryKey = snapshot === undefined ? '' : catalogKey(snapshot, 'completion', completionCacheKey(target))
   const entry = useStoreSelector(stores.catalog.store, (state) => (entryKey === '' ? undefined : state.entries[entryKey]))
   const missing = entry === undefined
   const latest = useRef(target)

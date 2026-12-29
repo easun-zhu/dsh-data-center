@@ -30,6 +30,8 @@ export interface CompletionSchema {
   readonly defaultSchema: string | undefined
   /** Catalog entries behind `namespace`, retained so the editor can open the exact object kind/schema. */
   readonly objects: readonly ObjectInfo[]
+  /** True when the namespace has more completion objects than the transport loaded. */
+  readonly truncated: boolean
 }
 
 export interface CatalogState {
@@ -73,15 +75,22 @@ export interface CatalogStore {
   invalidateTarget(target: TargetRequest): void
 }
 
-export const EMPTY_COMPLETION: CompletionSchema = { namespace: {}, defaultSchema: undefined, objects: [] }
-const COMPLETION_OBJECT_LIMIT = 300
-const COMPLETION_COLUMN_LIMIT = 24
+export const EMPTY_COMPLETION: CompletionSchema = { namespace: {}, defaultSchema: undefined, objects: [], truncated: false }
+/** The completion request ceiling accepted by the catalog API; schemas with thousands of tables fit whole. */
+const COMPLETION_OBJECT_LIMIT = 10_000
+/** Object kinds offered by SQL completion; the request stays scoped to the selected namespace. */
+const COMPLETION_OBJECT_KINDS = ['table', 'view', 'materialized-view', 'sequence', 'trigger'] as const
 
 const INITIAL: CatalogState = { snapshots: {}, snapshotErrors: {}, snapshotLoading: {}, entries: {} }
 
 /** Cache key of one catalog entry for the generation/epoch described by `snapshot`. */
 export function catalogKey(snapshot: TargetSnapshot, kind: CatalogKind, key: string): string {
   return `${snapshot.scope.connectionId}|${snapshot.generationId}|${snapshot.catalogEpoch}|${kind}|${key}`
+}
+
+/** Completion is cached per requested namespace, so two SQL tabs on one connection cannot share the wrong schema. */
+export function completionCacheKey(target: TargetRequest | undefined): string {
+  return JSON.stringify(target?.namespace ?? [])
 }
 
 export function objectRefKey(ref: ObjectRef): string { return JSON.stringify([ref.namespace, ref.name, ref.kind ?? null]) }
@@ -221,25 +230,23 @@ export function createCatalogStore(deps: CatalogStoreDependencies): CatalogStore
   }
   const completion = async (target: TargetRequest): Promise<CompletionSchema> => {
     const snapshot = await ensureSnapshot(target)
-    return cached(snapshot, 'completion', '', async () => {
+    return cached(snapshot, 'completion', completionCacheKey(target), async () => {
       let namespaceName = target.namespace?.[0]
       if (namespaceName === undefined || namespaceName === '') namespaceName = (await namespaceListing(target)).defaultNamespace
       if (namespaceName === undefined) namespaceName = (await namespaces(target))[0]
       if (namespaceName === undefined) return EMPTY_COMPLETION
-      const listed = await deps.api.listObjects({ target, namespace: [namespaceName], limit: COMPLETION_OBJECT_LIMIT })
-      const tables: Record<string, readonly string[]> = {}
-      const candidates = listed.items.filter((object) => object.kind === 'table' || object.kind === 'view' || object.kind === 'materialized-view')
-      // Table-name completion works without columns. Preload a small first slice for instant
-      // suggestions; the editor loads columns for every other table on demand when its qualifier
-      // (`table.` or `alias.`) is used, so large schemas are not silently truncated.
-      for (const object of candidates) tables[object.name] = []
-      await Promise.all(candidates.slice(0, COMPLETION_COLUMN_LIMIT).map(async (object) => {
-        try {
-          const description = await describe(target, { namespace: [namespaceName!], name: object.name, kind: object.kind })
-          tables[object.name] = description.object.columns.map((column) => column.name)
-        } catch { /* table-name completion still works when one object cannot be described */ }
-      }))
-      return { namespace: tables, defaultSchema: namespaceName, objects: listed.items }
+      const listed = await deps.api.listObjects({
+        target,
+        namespace: [namespaceName],
+        limit: COMPLETION_OBJECT_LIMIT,
+        kinds: [...COMPLETION_OBJECT_KINDS],
+      })
+      const objects: Record<string, readonly string[]> = {}
+      const candidates = listed.items.filter((object) => COMPLETION_OBJECT_KINDS.some((kind) => kind === object.kind))
+      // Completion needs names only. Columns stay empty here and EditorArea describes one table
+      // on demand when its qualifier (`table.` or `alias.`) is typed.
+      for (const object of candidates) objects[object.name] = []
+      return { namespace: objects, defaultSchema: namespaceName, objects: listed.items, truncated: listed.truncated === true }
     })
   }
 
