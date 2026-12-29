@@ -23,6 +23,7 @@ import { ResultGrid } from './ResultGrid.tsx'
 import { StatementErrorCell } from './ErrorCard.tsx'
 import { type ResultViewContribution, type ResultViewContext, type ResultViewItem } from './resultViewRegistry.ts'
 import type { PlanView, ResultView } from './view-model.ts'
+import type { PlanGate } from './target-binding.ts'
 
 function truncatedWarn(info: { readonly truncated: readonly string[] }): ReactNode {
   return info.truncated.length > 0 ? <span className="dc-warn" title={t('结果达到预算上限')}> ⚠</span> : null
@@ -130,7 +131,7 @@ const resultTable: ResultViewContribution = {
       <div key={view.info.resultId} style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
         <ResultSummary fact={fact} />
         <DiagnosticsCard diagnostics={resultDiagnostics(view, fact)} />
-        <ResultGrid result={view.info} rows={view.rows} error={view.error} busy={ctx.running} fetching={ctx.fetching[item.key] === true} tabKey={ctx.tabId}
+        <ResultGrid result={view.info} rows={view.rows} error={view.error} busy={ctx.running} fetching={ctx.fetching[item.key] === true} tabKey={ctx.tabId} statementSql={fact?.sql ?? ctx.sqlText}
           onFetchMore={() => ctx.actions.fetchMore(item.key)} onFetchAll={() => ctx.actions.fetchAll(item.key)} />
       </div>
     )
@@ -157,23 +158,38 @@ const statusCards: ResultViewContribution = {
   },
 }
 
-function PlanViewPanel({ plan, tabId }: { readonly plan: PlanView; readonly tabId: string }): ReactNode {
+function PlanViewPanel({ plan, tabId, actualPlanGate, onExplain }: {
+  readonly plan: PlanView
+  readonly tabId: string
+  readonly actualPlanGate: PlanGate
+  readonly onExplain: () => Promise<void>
+}): ReactNode {
   const { ai, stores } = useWorkbench()
   const analyzeWithAi = (): void => {
     const tab = stores.editor.tabOf(tabId)
-    ai.quoteText(tabId, planQuoteText(tab?.text ?? '', plan.tree, plan.text), t('执行计划已放入 AI 对话草稿（尚未发送）。'))
+    ai.quoteText(tabId, planQuoteText(tab?.text ?? '', plan.analyze, plan.tree, plan.text), t('执行计划已放入 AI 对话草稿（尚未发送）。'))
   }
   const [showRaw, setShowRaw] = useState(false)
+  const [requestingActual, setRequestingActual] = useState(false)
+  const requestActual = (): void => {
+    if (requestingActual || actualPlanGate.disabled !== undefined) return
+    setRequestingActual(true)
+    void onExplain().catch(() => undefined).finally(() => setRequestingActual(false))
+  }
   return (
     <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: 10 }} data-dc-plan-view="">
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' }}>
-        <strong>{t('实际执行计划')}</strong><span className="dc-muted">{t('生成于 {time}', { time: new Date(plan.at).toLocaleTimeString() })}</span>
+        <strong>{plan.analyze ? t('实际执行计划') : t('估计执行计划')}</strong><span className="dc-muted">{t('生成于 {time}', { time: new Date(plan.at).toLocaleTimeString() })}</span>
+        {!plan.analyze && (
+          <button type="button" className="dc-btn" onClick={requestActual} disabled={requestingActual || actualPlanGate.disabled !== undefined}
+            title={requestingActual ? t('正在获取实际执行计划…') : actualPlanGate.title} data-dc-plan-analyze="">{t('查看实际执行计划')}</button>
+        )}
         {plan.tree !== undefined && <button type="button" className="dc-btn" onClick={() => setShowRaw((value) => !value)} data-dc-plan-toggle-raw="">{showRaw ? t('查看计划树') : t('查看原始计划')}</button>}
         <button type="button" className="dc-btn" onClick={analyzeWithAi} title={t('把 SQL 与这份执行计划作为引用放进这个连接绑定的 AI 对话草稿，不自动发送')} data-dc-plan-ask-ai="">{t('让 AI 分析')}</button>
       </div>
       {plan.summary !== undefined && <pre className="dc-ddl">{plan.summary}</pre>}
       {plan.tree !== undefined && !showRaw
-        ? <PlanTreeTable tree={plan.tree} analyze />
+        ? <PlanTreeTable tree={plan.tree} analyze={plan.analyze} />
         : <pre className="dc-ddl" style={{ flex: 1 }} data-dc-plan-text="">{plan.text}</pre>}
       {plan.tree === undefined && <div className="dc-muted" style={{ marginTop: 6 }} data-dc-plan-fallback="">{t('此驱动返回了文本计划，未提供可归一化的算子节点；已显示服务器原文。')}</div>}
       {plan.raw !== undefined && <details style={{ marginTop: 8 }} data-dc-plan-raw=""><summary className="dc-muted">{t('原始执行计划数据')}</summary><pre className="dc-ddl">{JSON.stringify(plan.raw, null, 2)}</pre></details>}
@@ -188,7 +204,7 @@ const planView: ResultViewContribution = {
     kind: 'plan' as const, key: String(ctx.plan.at), dataKind: 'plan',
     label: <span data-dc-result-kind="plan" className="dc-tab-plan">{t('执行计划')}</span>, closeLabel: t('关闭执行计划'),
   }]),
-  render: (_item, ctx) => (ctx.plan === undefined ? null : <PlanViewPanel key={ctx.plan.at} plan={ctx.plan} tabId={ctx.tabId} />),
+  render: (_item, ctx) => (ctx.plan === undefined ? null : <PlanViewPanel key={ctx.plan.at} plan={ctx.plan} tabId={ctx.tabId} actualPlanGate={ctx.actualPlanGate} onExplain={() => ctx.actions.explain(true)} />),
   close: (_item, ctx) => ctx.actions.clearPlan(),
 }
 

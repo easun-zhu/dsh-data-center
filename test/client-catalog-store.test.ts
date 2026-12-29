@@ -153,3 +153,22 @@ test('objects() passes a kind filter to the Host and keeps filtered and unfilter
   ], 'the same set of kinds in another order reads the cached entry; an unfiltered list is another entry')
   assert.equal(Object.keys(store.store.get().entries).filter((key) => key.includes('|objects|')).length, 2)
 })
+
+test('completion chooses the driver-reported default namespace instead of the first alphabetical namespace', async () => {
+  const requests: unknown[] = []
+  const api = {
+    getTargetSnapshot: async () => snapshot(1),
+    listNamespaces: async () => ({ items: ['ANALYTICS', 'GAPS'], defaultNamespace: 'GAPS' }),
+    listObjects: async (request: unknown) => {
+      requests.push(request)
+      return { items: [{ name: 'USERS', kind: 'table', schema: 'GAPS' }] }
+    },
+    describeObject: async () => ({ object: { columns: [{ name: 'ID' }, { name: 'ORDER_ID' }] } }),
+  }
+  const store = createCatalogStore({ api: api as never })
+  const result = await store.completion(target)
+  assert.equal(await store.defaultNamespace(target), 'GAPS')
+  assert.equal(result.defaultSchema, 'GAPS')
+  assert.deepEqual(result.namespace, { USERS: ['ID', 'ORDER_ID'] })
+  assert.deepEqual(requests, [{ target, namespace: ['GAPS'], limit: 300 }])
+})

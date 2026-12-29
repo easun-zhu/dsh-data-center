@@ -20,14 +20,24 @@ import { ResultPane } from '../../packages/data-center/src/client/workbench/Resu
 import { registerBuiltinResultViews } from '../../packages/data-center/src/client/workbench/result-views.tsx'
 import { createResultViewRegistry } from '../../packages/data-center/src/client/workbench/resultViewRegistry.ts'
 import { emptyLog } from '../../packages/data-center/src/client/workbench/event-log.ts'
-import type { ResultView } from '../../packages/data-center/src/client/workbench/view-model.ts'
+import type { PlanView, ResultView } from '../../packages/data-center/src/client/workbench/view-model.ts'
 import { createStateStore } from '../../packages/data-center/src/client/store/store.ts'
 import { createRunStore } from '../../packages/data-center/src/client/store/runStore.ts'
 import { createUiStore } from '../../packages/data-center/src/client/store/uiStore.ts'
+import { gridMenuActionsFor } from '../../packages/data-center/src/client/workbench/context-menu.ts'
 import css from '../../packages/data-center/src/client/workbench.css'
-import type { ColumnMetadata, ResultSetInfo } from '../../packages/data-center/src/shared/types.ts'
+import type { ColumnMetadata, ConnectionView, ResultSetInfo } from '../../packages/data-center/src/shared/types.ts'
 
-interface Snapshot { tabs: string[]; selected: string | undefined; planVisible: boolean; planText: string | undefined; planStored: boolean }
+interface Snapshot {
+  tabs: string[]
+  selected: string | undefined
+  planVisible: boolean
+  planText: string | undefined
+  planStored: boolean
+  planTitle: string | undefined
+  actualPlanButton: { readonly present: boolean; readonly disabled: boolean; readonly title: string } | undefined
+  actualColumns: boolean
+}
 
 interface ResultPaneHarnessState {
   done: boolean
@@ -50,24 +60,62 @@ const TAB = 'tab-1'
 const RUN = 'run-1'
 const unused = async (): Promise<never> => { throw new Error('unexpected call') }
 const ui = createUiStore()
-const tab = { id: TAB, title: 'q', text: 'SELECT 1', createdAt: 0 }
+const TARGET = { connectionId: 'c1', expectedRevision: 1 }
+const TARGET_KEY = JSON.stringify([TARGET.connectionId, TARGET.expectedRevision, []])
+const connection: ConnectionView = {
+  id: 'c1' as ConnectionView['id'], name: 'c1', driverId: 'drv', productId: 'prod', options: {}, secretStatus: [], readOnly: false, color: 'neutral',
+  revision: 1, createdAt: 0, updatedAt: 0, driverInstalled: true,
+}
+const snapshotFor = (analyzeFeature: unknown) => ({
+  scope: { connectionId: 'c1', connectionRevision: 1, driverId: 'drv', productId: 'prod', driverVersion: '0', namespace: [], access: 'read-write' },
+  generationId: 'g1', connectionName: 'c1', catalogEpoch: 1,
+  capabilities: {
+    driverId: 'drv', productId: 'prod', driverVersion: '0', serverVersion: '1',
+    features: { 'query.execute': { state: 'supported' }, 'planner.estimated': { state: 'supported' }, 'planner.analyze': analyzeFeature },
+  },
+})
+let currentSnapshot = snapshotFor({ state: 'supported' })
+const catalogStore = createStateStore<{ snapshots: Readonly<Record<string, unknown>>; snapshotErrors: Readonly<Record<string, unknown>>; snapshotLoading: Readonly<Record<string, boolean>>; entries: Readonly<Record<string, unknown>> }>({
+  snapshots: { [TARGET_KEY]: currentSnapshot }, snapshotErrors: {}, snapshotLoading: {}, entries: {},
+})
+const connectionsStore = createStateStore({
+  connections: [connection], drivers: { apiVersion: 3, packs: [] }, sessions: { c1: { connectionId: 'c1', state: 'connected', generationId: 'g1', connectedAt: 0, lastUsedAt: 0, expiresAt: 0, busy: false } },
+})
+const explainCalls: boolean[] = []
+const tab = { id: TAB, title: 'q', text: 'SELECT 1', targetRef: TARGET, createdAt: 0 }
 const editor = {
   store: createStateStore({ tabs: [tab], activeTabId: TAB, detailTabs: [], activeDetailId: undefined, detailFocus: undefined, selectedConnectionId: '', hydrated: true }),
   tabOf: () => tab, selectionOf: () => ({ from: 0, to: 0 }), openSqlInTab: () => undefined,
 }
 const runs = createRunStore({
-  api: { startRun: unused, watchRun: unused, runStatus: unused, cancelRun: unused, explain: unused } as unknown as Parameters<typeof createRunStore>[0]['api'],
+  api: {
+    startRun: unused, watchRun: unused, runStatus: unused, cancelRun: unused,
+    explain: async (request: { readonly analyze?: boolean }) => {
+      const analyze = request.analyze === true
+      explainCalls.push(analyze)
+      return analyze
+        ? {
+            format: 'text', text: 'actual-plan', analyze: true,
+            tree: { nodes: [{ depth: 0, operation: 'INDEX SCAN', estimatedRows: 10, actualRows: 2, actualTimeMs: 1 }], tables: [] },
+            scope: currentSnapshot.scope, generationId: 'g1',
+          }
+        : { format: 'text', text: 'estimated-plan', analyze: false, scope: currentSnapshot.scope, generationId: 'g1' }
+    },
+  } as unknown as Parameters<typeof createRunStore>[0]['api'],
   editor: editor as unknown as Parameters<typeof createRunStore>[0]['editor'],
   drivers: () => ({ apiVersion: 3, packs: [] }) as never,
-  connections: () => [],
-  connect: async () => false,
-  snapshotOf: () => undefined,
+  connections: () => [connection],
+  connect: async () => true,
+  snapshotOf: () => currentSnapshot as never,
   results: { register: () => undefined, loadRun: unused, releaseRun: () => undefined },
   transactions: { ensureManualTransaction: unused, beginOptionsFor: () => undefined },
   runOptions: () => ({}),
   ui,
 })
-const column: ColumnMetadata = { name: 'n', ordinal: 0, nativeType: 'INT', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false }
+const column: ColumnMetadata = {
+  name: 'n', ordinal: 0, nativeType: 'INT', logicalType: 'integer', nullable: false, editable: false, generated: false, identity: false,
+  source: { namespace: 'MAIN', table: 'SAMPLE_TABLE', column: 'n' },
+}
 const info: ResultSetInfo = {
   resultId: 'res-1' as ResultSetInfo['resultId'], runId: RUN as ResultSetInfo['runId'], statementIndex: 0, resultIndex: 0, columns: [column],
   scope: { connectionId: 'c1', connectionRevision: 1, driverId: 'fake', productId: 'fake', driverVersion: '0', namespace: [], access: 'read-write' }, generationId: 'g1',
@@ -94,8 +142,16 @@ const context = {
       startExport: async () => undefined, getTask: async () => { throw new Error('unused') }, reload: async () => undefined,
       cancelTask: async () => undefined, downloadArtifact: async () => undefined, deleteArtifact: async () => undefined,
     },
-    connections: { store: createStateStore({ connections: [], drivers: { apiVersion: 3, packs: [] }, sessions: {} }) },
-    catalog: { store: createStateStore<{ snapshots: Readonly<Record<string, unknown>> }>({ snapshots: {} }), snapshotOf: () => undefined, ensureSnapshot: async () => undefined },
+    connections: { store: connectionsStore, connectionOf: (id: string) => (id === 'c1' ? connection : undefined) },
+    catalog: {
+      store: catalogStore, snapshotOf: () => currentSnapshot, ensureSnapshot: async () => currentSnapshot,
+      describe: async (_target: unknown, ref: { readonly name: string }) => ({
+        object: { columns: [{ ...column, name: ref.name === 'SAMPLE_TABLE' ? 'N' : ref.name, comment: '编号' }] },
+      }),
+      namespaces: async () => ['MAIN'],
+      defaultNamespace: async () => 'MAIN',
+      objects: async () => ({ items: [] }),
+    },
   },
   resultViews,
   contextMenu: { getTriggerProps: (_target: unknown, extra?: Record<string, unknown>) => extra ?? {} },
@@ -128,18 +184,22 @@ const FIXED_TABS = 2
 function snapshot(): Snapshot {
   const selected = selectedTab()
   const planTab = tabs().find((element) => kindOf(element) === 'plan')
+  const actual = document.querySelector<HTMLButtonElement>('[data-dc-plan-analyze]')
   return {
     tabs: tabs().map((element) => element.textContent ?? ''),
     selected: selected === undefined ? undefined : kindOf(selected),
     planVisible: planTab !== undefined,
     planText: document.querySelector('[data-dc-plan-view] [data-dc-plan-text]')?.textContent ?? undefined,
     planStored: runs.store.get().plans[TAB] !== undefined,
+    planTitle: document.querySelector('[data-dc-plan-view] strong')?.textContent ?? undefined,
+    actualPlanButton: actual === null ? undefined : { present: true, disabled: actual.disabled, title: actual.title },
+    actualColumns: document.querySelector('[data-dc-plan-tree]')?.textContent?.includes('实际行') ?? false,
   }
 }
 
 /** The store update `runs.explain()` ends with: a fresh plan under `at: Date.now()`. */
-function deliverPlan(text: string, at: number): void {
-  runs.store.update((current) => ({ ...current, plans: { ...current.plans, [TAB]: { text, at } } }))
+function deliverPlan(text: string, at: number, analyze = false, tree?: PlanView['tree']): void {
+  runs.store.update((current) => ({ ...current, plans: { ...current.plans, [TAB]: { text, analyze, at, ...(tree === undefined ? {} : { tree }) } } }))
 }
 
 async function main(): Promise<void> {
@@ -151,6 +211,16 @@ async function main(): Promise<void> {
   await waitFor(() => tabs().length === 1 + FIXED_TABS && selectedKind() === 'data', 10_000, 'result tab')
   state.steps.initial = snapshot()
   state.checks.resultSelectedInitially = state.steps.initial.selected === 'data' && state.steps.initial.tabs.length === 1 + FIXED_TABS
+
+  // Opening the current-row viewer resolves table-structure remarks through the catalog.
+  const rowActions = gridMenuActionsFor(TAB)
+  if (rowActions === undefined) throw new Error('grid menu actions were not bound')
+  rowActions.viewRow(0)
+  await waitFor(() => document.querySelector('[data-dc-row-viewer]') !== null, 5_000, 'row viewer opens')
+  await waitFor(() => document.querySelector('[data-dc-row-viewer-description]')?.textContent === '编号', 5_000, 'row viewer catalog comment')
+  state.checks.rowViewerCatalogComment = document.querySelector('[data-dc-row-viewer-description]')?.textContent === '编号'
+  document.querySelector<HTMLButtonElement>('[data-dc-row-viewer-close]')?.click()
+  await waitFor(() => document.querySelector('[data-dc-row-viewer]') === null, 5_000, 'row viewer closes')
 
   deliverPlan('plan-one', 1)
   await waitFor(() => selectedTab() !== undefined && kindOf(selectedTab()!) === 'plan', 5_000, 'plan tab selected after the first explain')
@@ -182,6 +252,39 @@ async function main(): Promise<void> {
   await waitFor(() => document.querySelector('[data-dc-plan-view] [data-dc-plan-text]')?.textContent === 'plan-three', 5_000, 'third plan panel')
   state.steps.thirdPlan = snapshot()
   state.checks.planAfterCloseSelected = state.steps.thirdPlan.selected === 'plan' && state.steps.thirdPlan.tabs.length === 2 + FIXED_TABS
+
+  // The toolbar's plan is estimated first; the plan pane offers the actual plan before the raw toggle.
+  deliverPlan('plan-tree', 4, false, { nodes: [{ depth: 0, operation: 'SEQ SCAN', estimatedRows: 10 }], tables: [] })
+  await waitFor(() => document.querySelector('[data-dc-plan-tree]') !== null
+    && document.querySelector('[data-dc-plan-view] strong')?.textContent === '估计执行计划', 5_000, 'estimated tree plan')
+  const actualButton = document.querySelector<HTMLButtonElement>('[data-dc-plan-analyze]')
+  const rawButton = document.querySelector<HTMLButtonElement>('[data-dc-plan-toggle-raw]')
+  state.steps.estimatedPlan = snapshot()
+  state.checks.estimatedPlanDefault = actualButton !== null && rawButton !== null && !actualButton.disabled
+    && (actualButton.compareDocumentPosition(rawButton) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+    && state.steps.estimatedPlan.planTitle === '估计执行计划'
+    && state.steps.estimatedPlan.actualColumns === false
+  if (actualButton === null) throw new Error('actual plan button missing')
+  actualButton.click()
+  await waitFor(() => document.querySelector('[data-dc-plan-view] strong')?.textContent === '实际执行计划'
+    && document.querySelector('[data-dc-plan-analyze]') === null
+    && document.querySelector('[data-dc-plan-tree]')?.textContent?.includes('实际行') === true, 5_000, 'actual plan result')
+  state.steps.actualPlan = snapshot()
+  state.checks.actualPlanLoaded = state.steps.actualPlan.planTitle === '实际执行计划'
+    && state.steps.actualPlan.actualPlanButton === undefined && state.steps.actualPlan.actualColumns
+    && runs.store.get().plans[TAB]?.analyze === true && explainCalls.join(',') === 'true'
+
+  // Without V$ access the actual-plan button stays disabled and explains why on hover.
+  const deniedSnapshot = snapshotFor({ state: 'unavailable', reason: 'privilege', message: 'Actual plans need readable V$ views for DBMS_XPLAN.DISPLAY_CURSOR: ORA-00942' })
+  currentSnapshot = deniedSnapshot
+  catalogStore.update((current) => ({ ...current, snapshots: { ...current.snapshots, [TARGET_KEY]: deniedSnapshot } }))
+  deliverPlan('estimated-again', 5, false, { nodes: [{ depth: 0, operation: 'SEQ SCAN', estimatedRows: 5 }], tables: [] })
+  await waitFor(() => document.querySelector('[data-dc-plan-view] strong')?.textContent === '估计执行计划'
+    && document.querySelector<HTMLButtonElement>('[data-dc-plan-analyze]')?.disabled === true, 5_000, 'disabled actual plan button')
+  state.steps.deniedActual = snapshot()
+  state.checks.actualPlanDisabledWithReason = state.steps.deniedActual.actualPlanButton?.disabled === true
+    && (state.steps.deniedActual.actualPlanButton?.title.includes('权限不足') ?? false)
+    && (state.steps.deniedActual.actualPlanButton?.title.includes('V$ views') ?? false)
 
   // History and tasks sit at the end of the same strip; selecting one keeps the result / plan tabs listed.
   state.checks.stripListsFixedTabs = tabs().map(kindOf).join(',') === 'data,plan,history,tasks'

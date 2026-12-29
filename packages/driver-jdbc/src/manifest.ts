@@ -65,9 +65,12 @@ function fieldsFor(preset: JdbcPreset, config: JdbcDriverConfig): FieldSpec[] {
       help: { zh: '登录用户；同时作为连接属性 user 传给驱动。', en: 'The login user; also passed to the driver as the user property.' },
     })
     fields.push({
-      key: 'schema', label: { zh: '默认 Schema', en: 'Default schema' }, kind: 'text', ...(preset.id === 'postgresql' ? { role: 'database' as const } : {}),
+      key: 'schema', label: { zh: '默认 Schema', en: 'Default schema' }, kind: 'text',
+      ...(preset.id === 'postgresql' || preset.id === 'oracle' ? { role: 'database' as const } : {}),
       ...(preset.id === 'postgresql' ? { default: 'public' } : {}),
-      help: { zh: '对象浏览的默认 schema（留空用数据库 / 用户默认值）。', en: 'The schema browsed by default (empty uses the database / user default).' },
+      help: preset.id === 'oracle'
+        ? { zh: '默认 Schema；连接时用 CURRENT_SCHEMA 切换，不改变连接用户。', en: 'Default schema applied with CURRENT_SCHEMA; the login user is unchanged.' }
+        : { zh: '对象浏览的默认 schema（留空用数据库 / 用户默认值）。', en: 'The schema browsed by default (empty uses the database / user default).' },
     })
   }
   if (preset.propertyAllowlist.length > 0) fields.push({
@@ -86,6 +89,9 @@ function namespacesFor(preset: JdbcPreset, config: JdbcDriverConfig): readonly N
   // PostgreSQL's namespace is its schema, as in the native pack; the connection's database is
   // opened by the URL and is not the target namespace.
   if (preset.id === 'postgresql') return [{ key: 'schema', label: { zh: '模式', en: 'Schema' } }]
+  // Oracle's URL carries the service name, not a database: the target namespace is a schema and
+  // the runtime applies it with ALTER SESSION SET CURRENT_SCHEMA, exactly like the native pack.
+  if (preset.id === 'oracle') return [{ key: 'schema', label: { zh: '模式', en: 'Schema' } }]
   // OceanBase Oracle mode names its schema in the URL; the manifest field is `database` and the
   // target namespace is that same schema once a SQL tab picks one.
   if (preset.id === 'oceanbase-oracle') return [{ key: 'database', label: { zh: '模式', en: 'Schema' } }]
@@ -116,7 +122,12 @@ export function featuresFor(preset: JdbcPreset, reuse: { readonly catalogDdl: bo
       },
     },
     ...(reuse.catalogDdl ? { 'catalog.ddl': { available: true } } : {}),
-    ...(reuse.planner ? { 'planner.estimated': { available: true, limits: { params: true } }, 'planner.analyze': { available: true, limits: { params: true } } } : {}),
+    ...(reuse.planner ? {
+      // MySQL / PostgreSQL can bind parameters through their EXPLAIN protocol; the Oracle-family
+      // planner rejects parameterised EXPLAIN because EXPLAIN PLAN / direct EXPLAIN cannot bind.
+      'planner.estimated': { available: true, limits: { params: preset.reuse !== 'oracle' } },
+      'planner.analyze': { available: true, limits: { params: preset.reuse !== 'oracle' } },
+    } : {}),
     ...(reuse.sessions ? {
       'session.list': { available: true },
       // Oracle's native sessions facet only terminates (ALTER SYSTEM KILL SESSION); MySQL and PostgreSQL also cancel the running statement.
@@ -125,7 +136,7 @@ export function featuresFor(preset: JdbcPreset, reuse: { readonly catalogDdl: bo
   }
 }
 
-function configHasNamespaces(preset: JdbcPreset): boolean { return preset.urlTemplate.includes('{database}') }
+function configHasNamespaces(preset: JdbcPreset): boolean { return preset.id === 'oracle' || preset.urlTemplate.includes('{database}') }
 
 export function productLabelOf(config: JdbcDriverConfig, preset: JdbcPreset): ProductManifest['label'] {
   if (config.familyLabel !== undefined) return config.familyLabel

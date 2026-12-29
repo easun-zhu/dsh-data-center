@@ -6,14 +6,19 @@
  * snapshot writes carry a `Sequence` token so a late response never overwrites a newer one.
  */
 import type { ObjectInfo, ObjectRef } from '@dsh-data-center/driver-sdk/wire'
-import type { CatalogDescription, CatalogObjects, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
+import type { CatalogDescription, CatalogList, CatalogObjects, TargetRequest, TargetSnapshot } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
 import type { DatabaseApi } from '../generated-api.ts'
 import { targetKey } from '../workbench/helpers.ts'
 import { createStateStore, Sequence, withKey, withoutKey, withoutKeys, type StateStore } from './store.ts'
 
 export type CatalogStatus = 'loading' | 'ready' | 'error'
-export type CatalogValue = readonly string[] | CatalogObjects | CatalogDescription | CompletionSchema
+export interface NamespaceListing {
+  readonly kind: 'namespaces'
+  readonly items: readonly string[]
+  readonly defaultNamespace?: string
+}
+export type CatalogValue = NamespaceListing | CatalogObjects | CatalogDescription | CompletionSchema
 export interface CatalogEntry {
   readonly status: CatalogStatus
   readonly value?: CatalogValue
@@ -53,6 +58,8 @@ export interface CatalogStore {
   snapshotErrorOf(target: TargetRequest): UiError | undefined
   snapshotLoading(target: TargetRequest): boolean
   namespaces(target: TargetRequest): Promise<readonly string[]>
+  /** The driver-reported default namespace, used when a target has no explicit namespace. */
+  defaultNamespace(target: TargetRequest): Promise<string | undefined>
   /**
    * Objects of one namespace; `kinds` (manifest `ObjectKind`s such as `table`, `sequence`,
    * `trigger`) filters server-side and keys the cache entry, so a filtered and an unfiltered list
@@ -80,10 +87,14 @@ export function catalogKey(snapshot: TargetSnapshot, kind: CatalogKind, key: str
 export function objectRefKey(ref: ObjectRef): string { return JSON.stringify([ref.namespace, ref.name, ref.kind ?? null]) }
 
 export function selectNamespaces(entry: CatalogEntry | undefined): readonly string[] {
-  return entry?.status === 'ready' && Array.isArray(entry.value) ? entry.value : []
+  return entry?.status === 'ready' && entry.value !== undefined && !Array.isArray(entry.value)
+    && 'kind' in entry.value && entry.value.kind === 'namespaces'
+    ? (entry.value as NamespaceListing).items
+    : []
 }
 export function selectObjects(entry: CatalogEntry | undefined): CatalogObjects | undefined {
   if (entry?.status !== 'ready' || entry.value === undefined || Array.isArray(entry.value)) return undefined
+  if ('kind' in entry.value && entry.value.kind === 'namespaces') return undefined
   return 'items' in entry.value ? entry.value as CatalogObjects : undefined
 }
 export function selectDescription(entry: CatalogEntry | undefined): CatalogDescription | undefined {
@@ -183,9 +194,19 @@ export function createCatalogStore(deps: CatalogStoreDependencies): CatalogStore
     })
   }
 
-  const namespaces = async (target: TargetRequest): Promise<readonly string[]> => {
+  const namespaceListing = async (target: TargetRequest): Promise<NamespaceListing> => {
     const snapshot = await ensureSnapshot(target)
-    return cached(snapshot, 'namespaces', '', async () => (await deps.api.listNamespaces({ target })).items)
+    return cached(snapshot, 'namespaces', '', async (): Promise<NamespaceListing> => {
+      const listing: CatalogList = await deps.api.listNamespaces({ target })
+      return {
+        kind: 'namespaces',
+        items: listing.items,
+        ...(listing.defaultNamespace === undefined || listing.defaultNamespace === '' ? {} : { defaultNamespace: listing.defaultNamespace }),
+      }
+    })
+  }
+  const namespaces = async (target: TargetRequest): Promise<readonly string[]> => {
+    return (await namespaceListing(target)).items
   }
   const objects = async (target: TargetRequest, namespace: string, kinds?: readonly string[]): Promise<CatalogObjects> => {
     const snapshot = await ensureSnapshot(target)
@@ -202,12 +223,15 @@ export function createCatalogStore(deps: CatalogStoreDependencies): CatalogStore
     const snapshot = await ensureSnapshot(target)
     return cached(snapshot, 'completion', '', async () => {
       let namespaceName = target.namespace?.[0]
+      if (namespaceName === undefined || namespaceName === '') namespaceName = (await namespaceListing(target)).defaultNamespace
       if (namespaceName === undefined) namespaceName = (await namespaces(target))[0]
       if (namespaceName === undefined) return EMPTY_COMPLETION
       const listed = await deps.api.listObjects({ target, namespace: [namespaceName], limit: COMPLETION_OBJECT_LIMIT })
       const tables: Record<string, readonly string[]> = {}
       const candidates = listed.items.filter((object) => object.kind === 'table' || object.kind === 'view' || object.kind === 'materialized-view')
-      // Table-name completion works without columns; columns are fetched for a bounded first slice only.
+      // Table-name completion works without columns. Preload a small first slice for instant
+      // suggestions; the editor loads columns for every other table on demand when its qualifier
+      // (`table.` or `alias.`) is used, so large schemas are not silently truncated.
       for (const object of candidates) tables[object.name] = []
       await Promise.all(candidates.slice(0, COMPLETION_COLUMN_LIMIT).map(async (object) => {
         try {
@@ -226,6 +250,7 @@ export function createCatalogStore(deps: CatalogStoreDependencies): CatalogStore
     snapshotErrorOf: (target) => state.get().snapshotErrors[targetKey(target)],
     snapshotLoading: (target) => state.get().snapshotLoading[targetKey(target)] === true,
     namespaces,
+    defaultNamespace: async (target) => (await namespaceListing(target)).defaultNamespace,
     objects,
     describe,
     completion,

@@ -15,13 +15,13 @@ import { OracleSession, isolationOfSetTransaction, type OracleSessionEnvironment
 import { compileTargetOf, compileDiagnostics, compileErrorsSql, wireSqlOf } from '../../packages/driver-oracle/src/compile.ts'
 import { currentSchemaStatement, upperCasedSchema } from '../../packages/driver-oracle/src/schema.ts'
 import {
-  createSessionsFacet, foldChecks, foldForeignKeys, foldIndexes, foldPartition, foldSignatures, foldTriggers, kindOfObjectType,
+  createCatalogFacet, createSessionsFacet, foldChecks, foldForeignKeys, foldIndexes, foldPartition, foldSignatures, foldTriggers, kindOfObjectType,
   parseRoutineName, resolveSynonym, ROWID_COLUMN, type OracleQueryContext,
 } from '../../packages/driver-oracle/src/catalog.ts'
-import { ambiguousPlanObjects, normalizeOraclePlan, planTimeMs } from '../../packages/driver-oracle/src/planner.ts'
+import { ambiguousPlanObjects, normalizeOceanBaseOraclePlan, normalizeOraclePlan, planTimeMs } from '../../packages/driver-oracle/src/planner.ts'
 import { ORACLE_PROFILES, profileOf } from '../../packages/driver-oracle/src/profile.ts'
 import { readOracleConfig } from '../../packages/driver-oracle/src/config.ts'
-import { ACTUAL_PLAN_ROW_CAP, actualPlanStatement } from '../../packages/driver-oracle/src/planner.ts'
+import { ACTUAL_PLAN_ROW_CAP, actualPlanStatement, oceanBaseActualPlanStatement } from '../../packages/driver-oracle/src/planner.ts'
 import { oracle } from '../../packages/driver-oracle/src/oracledb.ts'
 import { isOraLob, type OraConnection, type OraExecuteOptions, type OraLob, type OraResult, type OraResultSet } from '../../packages/driver-oracle/src/oracledb-types.ts'
 import { errorSamples, lexicalSamples, njsError, oraError } from './oracle-samples.ts'
@@ -872,7 +872,7 @@ test('session: a PL/SQL unit that compiles with errors fails the CREATE as a dat
     }
     if (sql.startsWith('CREATE OR REPLACE PROCEDURE s5_warn')) return { rowsAffected: 0 }
     if (sql.startsWith('CREATE TABLE')) return { rowsAffected: 0 }
-    if (sql.includes('FROM all_errors')) {
+    if (sql.includes('FROM sys.all_errors')) {
       const binds = conn.calls.at(-1)?.binds as readonly unknown[]
       assert.deepEqual(binds, ['SCOTT', binds[1], 'PROCEDURE'])
       if (binds[1] === 'S5_BAD') return { rows: [
@@ -897,7 +897,7 @@ test('session: a PL/SQL unit that compiles with errors fails the CREATE as a dat
   assert.deepEqual(warned.results[0]?.warnings, [{ level: 'warning', code: 'PLW-05018', message: 'SCOTT.S5_WARN [procedure]: PLW-05018: unit S5_WARN omitted optional AUTHID clause; default value DEFINER used (line 1, col 1)' }])
   // A table is not a compilable unit: no ALL_ERRORS lookup.
   await session.execute(request({ sql: 'CREATE TABLE s5_t (id NUMBER)' }))
-  assert.equal(conn.calls.filter((call) => call.sql.includes('FROM all_errors')).length, 2)
+  assert.equal(conn.calls.filter((call) => call.sql.includes('FROM sys.all_errors')).length, 2)
   await session.close()
 })
 
@@ -980,7 +980,7 @@ test('session: probe reports policy-only read-only and degrades optional privile
 function describeConnection(): FakeConnection {
   const conn = new FakeConnection()
   conn.handler = (sql) => {
-    if (sql.includes('object_type FROM all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
+    if (sql.includes('object_type FROM sys.all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
     if (sql.includes('all_tab_cols c')) {
       return { rows: [
         { COLUMN_NAME: 'ID', COLUMN_ID: 1, DATA_TYPE: 'NUMBER', DATA_PRECISION: 10, DATA_SCALE: 0, NULLABLE: 'N', VIRTUAL_COLUMN: 'NO', IDENTITY_COLUMN: 'YES', HIDDEN_COLUMN: 'NO', DATA_DEFAULT: '"DC"."ISEQ$$_74886".nextval' },
@@ -992,7 +992,7 @@ function describeConnection(): FakeConnection {
       ] }
     }
     if (sql.includes("constraint_type = 'P'")) return { rows: [{ CONSTRAINT_NAME: 'S5_PK', COLUMN_NAME: 'ID', POSITION: 1 }] }
-    if (sql.includes('SELECT constraint_name, constraint_type FROM all_constraints')) return { rows: [{ CONSTRAINT_NAME: 'S5_PK', CONSTRAINT_TYPE: 'P' }, { CONSTRAINT_NAME: 'S5_CHK', CONSTRAINT_TYPE: 'C' }, { CONSTRAINT_NAME: 'S5_FK', CONSTRAINT_TYPE: 'R' }] }
+    if (sql.includes('SELECT constraint_name, constraint_type FROM sys.all_constraints')) return { rows: [{ CONSTRAINT_NAME: 'S5_PK', CONSTRAINT_TYPE: 'P' }, { CONSTRAINT_NAME: 'S5_CHK', CONSTRAINT_TYPE: 'C' }, { CONSTRAINT_NAME: 'S5_FK', CONSTRAINT_TYPE: 'R' }] }
     if (sql.includes('all_indexes')) return { rows: [
       { INDEX_NAME: 'S5_PK', UNIQUENESS: 'UNIQUE', INDEX_TYPE: 'NORMAL', COLUMN_NAME: 'ID', COLUMN_POSITION: 1, DESCEND: 'ASC', BACKING: 'P' },
       { INDEX_NAME: 'UX_NAME', UNIQUENESS: 'UNIQUE', INDEX_TYPE: 'NORMAL', COLUMN_NAME: 'NAME', COLUMN_POSITION: 1, DESCEND: 'DESC', BACKING: 'U' },
@@ -1049,7 +1049,7 @@ test('catalog: describe folds all_tab_cols (identity, virtual, hidden), comments
   assert.deepEqual(description.partition, { strategy: 'RANGE/HASH', key: 'CREATED, ID' })
   assert.equal(description.comment, 'people table')
   assert.ok(conn.calls.some((call) => call.sql.includes('all_tab_cols c')), 'ALL_TAB_COLS knows virtual / identity / hidden columns')
-  assert.ok(!conn.calls.some((call) => call.sql.includes('FROM all_tab_columns')), 'the basic view is only the fallback')
+  assert.ok(!conn.calls.some((call) => call.sql.includes('FROM sys.all_tab_columns')), 'the basic view is only the fallback')
   assert.equal(constraintTable('S5_FK', 'APP'), 'PEOPLE', 'constraint names are remembered for the error classifier')
   await session.close()
 })
@@ -1057,7 +1057,7 @@ test('catalog: describe folds all_tab_cols (identity, virtual, hidden), comments
 test('catalog: a heap table without a primary key exposes ROWID as its row identity; a dictionary without ALL_TAB_COLS extras falls back', async () => {
   const conn = new FakeConnection()
   conn.handler = (sql) => {
-    if (sql.includes('object_type FROM all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
+    if (sql.includes('object_type FROM sys.all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
     if (sql.includes('all_tab_cols c')) throw oraError(904, 'ORA-00904: "VIRTUAL_COLUMN": invalid identifier')
     if (sql.includes('all_tab_columns')) return { rows: [
       { COLUMN_NAME: 'A', COLUMN_ID: 1, DATA_TYPE: 'NUMBER', NULLABLE: 'Y' },
@@ -1079,7 +1079,7 @@ test('catalog: a heap table without a primary key exposes ROWID as its row ident
 
   const heap = new FakeConnection()
   heap.handler = (sql) => {
-    if (sql.includes('object_type FROM all_objects')) return { rows: [{ OBJECT_TYPE: 'MATERIALIZED VIEW' }] }
+    if (sql.includes('object_type FROM sys.all_objects')) return { rows: [{ OBJECT_TYPE: 'MATERIALIZED VIEW' }] }
     if (sql.includes('all_tab_cols c')) return { rows: [{ COLUMN_NAME: 'A', COLUMN_ID: 1, DATA_TYPE: 'NUMBER', NULLABLE: 'Y', VIRTUAL_COLUMN: 'NO', IDENTITY_COLUMN: 'NO', HIDDEN_COLUMN: 'NO' }] }
     return { rows: [] }
   }
@@ -1096,7 +1096,7 @@ test('catalog: a heap table without a primary key exposes ROWID as its row ident
 test('catalog: views never get a ROWID identity; sequences / triggers / synonyms describe as empty', async () => {
   const conn = new FakeConnection()
   conn.handler = (sql, binds) => {
-    if (sql.includes('object_type FROM all_objects')) return { rows: [{ OBJECT_TYPE: (binds as readonly unknown[])[1] === 'V1' ? 'VIEW' : 'SEQUENCE' }] }
+    if (sql.includes('object_type FROM sys.all_objects')) return { rows: [{ OBJECT_TYPE: (binds as readonly unknown[])[1] === 'V1' ? 'VIEW' : 'SEQUENCE' }] }
     return { rows: [] }
   }
   const session = new OracleSession(conn, baseEnv)
@@ -1112,7 +1112,7 @@ test('catalog: a synonym describes its base object through the chain; a database
   const conn = new FakeConnection()
   conn.handler = (sql, binds) => {
     const name = String((binds as readonly unknown[])[1] ?? '')
-    if (sql.includes('object_type FROM all_objects')) return { rows: name === 'S5_SYN' || name === 'S5_REMOTE' ? [{ OBJECT_TYPE: 'SYNONYM' }] : name === 'S5_SYN2' ? [{ OBJECT_TYPE: sql.includes('ORDER BY CASE') ? 'SYNONYM' : 'SYNONYM' }] : name === 'S5_BASE' ? [{ OBJECT_TYPE: 'TABLE' }] : [] }
+    if (sql.includes('object_type FROM sys.all_objects')) return { rows: name === 'S5_SYN' || name === 'S5_REMOTE' ? [{ OBJECT_TYPE: 'SYNONYM' }] : name === 'S5_SYN2' ? [{ OBJECT_TYPE: sql.includes('ORDER BY CASE') ? 'SYNONYM' : 'SYNONYM' }] : name === 'S5_BASE' ? [{ OBJECT_TYPE: 'TABLE' }] : [] }
     if (sql.includes('all_synonyms')) return { rows: [{ TABLE_OWNER: 'OTHER', TABLE_NAME: name === 'S5_SYN' ? 'S5_SYN2' : name === 'S5_SYN2' ? 'S5_BASE' : name === 'S5_REMOTE' ? 'REMOTE_T' : 'NOT_REACHED', DB_LINK: name === 'S5_REMOTE' ? 'PROD.DBLINK' : null }] }
     if (sql.includes('all_tab_cols c')) return { rows: [{ COLUMN_NAME: 'ID', COLUMN_ID: 1, DATA_TYPE: 'NUMBER', NULLABLE: 'N', VIRTUAL_COLUMN: 'NO', IDENTITY_COLUMN: 'NO', HIDDEN_COLUMN: 'NO' }] }
     return { rows: [] }
@@ -1162,7 +1162,7 @@ test('catalog: index columns without DESCEND carry no direction; a dictionary wi
   assert.equal(foldIndexes([{ INDEX_NAME: 'PK_T', UNIQUENESS: 'UNIQUE', INDEX_TYPE: 'NORMAL', COLUMN_NAME: 'ID', COLUMN_POSITION: 1 }], ['ID', 'X'])[0]?.kind, 'unique')
   const conn = new FakeConnection()
   conn.handler = (sql) => {
-    if (sql.includes('object_type FROM all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
+    if (sql.includes('object_type FROM sys.all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
     if (sql.includes('ic.descend')) throw oraError(904, 'ORA-00904: "DESCEND": invalid identifier')
     if (sql.includes('all_indexes')) return { rows: [{ INDEX_NAME: 'PK_ITEMS', UNIQUENESS: 'UNIQUE', INDEX_TYPE: 'NORMAL', COLUMN_NAME: 'ID', COLUMN_POSITION: 1 }] }
     if (sql.includes("constraint_type = 'P'")) return { rows: [{ CONSTRAINT_NAME: 'PK_ITEMS', COLUMN_NAME: 'ID', POSITION: 1 }] }
@@ -1197,7 +1197,7 @@ test('catalog: namespaces are one-level paths; objects list sequences / triggers
     if (sql.includes('all_triggers')) return { rows: [{ TRIGGER_NAME: 'S5_TRG', TRIGGER_TYPE: 'BEFORE EACH ROW', TRIGGERING_EVENT: 'INSERT OR UPDATE', TABLE_NAME: 'ITEMS', STATUS: 'ENABLED' }] }
     if (sql.includes('all_synonyms')) return { rows: [{ SYNONYM_NAME: 'S5_SYN' }] }
     if (sql.includes("object_type = 'TYPE BODY'")) return { rows: [{ OBJECT_NAME: 'S5_TYPE' }] }
-    if (sql.includes('object_type FROM all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
+    if (sql.includes('object_type FROM sys.all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
     if (sql.includes('o.object_type AS object_type')) return { rows: [{ NAME: 'DO_IT', OBJECT_TYPE: 'PROCEDURE', BODY_COUNT: 0 }, { NAME: 'FN', OBJECT_TYPE: 'FUNCTION', BODY_COUNT: 0 }, { NAME: 'PKG', OBJECT_TYPE: 'PACKAGE', BODY_COUNT: 1 }, { NAME: 'PKG', OBJECT_TYPE: 'PACKAGE BODY', BODY_COUNT: 1 }] }
     if (sql.includes('all_arguments')) return { rows: [
       { OBJECT_NAME: 'DO_IT', OVERLOAD: null, POSITION: 1, DATA_TYPE: 'NUMBER' },
@@ -1266,9 +1266,9 @@ test('catalog: synonyms carry the end of their chain in details.target; an unres
   conn.handler = (sql, binds) => {
     const name = String((binds as readonly unknown[])[1] ?? '')
     if (sql.includes('num_rows')) return { rows: [{ NAME: 'S5_SYN', OBJECT_TYPE: 'SYNONYM' }, { NAME: 'S5_DEAD', OBJECT_TYPE: 'SYNONYM' }, { NAME: 'S5_REMOTE', OBJECT_TYPE: 'SYNONYM' }] }
-    if (sql.includes('SELECT synonym_name FROM all_synonyms')) return { rows: [{ SYNONYM_NAME: 'S5_SYN' }, { SYNONYM_NAME: 'S5_DEAD' }, { SYNONYM_NAME: 'S5_REMOTE' }] }
+    if (sql.includes('SELECT synonym_name FROM sys.all_synonyms')) return { rows: [{ SYNONYM_NAME: 'S5_SYN' }, { SYNONYM_NAME: 'S5_DEAD' }, { SYNONYM_NAME: 'S5_REMOTE' }] }
     if (sql.includes('all_synonyms')) return { rows: name === 'S5_DEAD' ? [] : [{ TABLE_OWNER: 'OTHER', TABLE_NAME: name === 'S5_SYN' ? 'BASE_T' : 'R_T', DB_LINK: name === 'S5_REMOTE' ? 'PROD' : null }] }
-    if (sql.includes('object_type FROM all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
+    if (sql.includes('object_type FROM sys.all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
     return { rows: [] }
   }
   const session = new OracleSession(conn, baseEnv)
@@ -1285,7 +1285,7 @@ test('catalog: routineSource serves package bodies and picks an overload by sign
   const conn = new FakeConnection()
   conn.handler = (sql, binds) => {
     const [owner, name, type] = binds as readonly unknown[]
-    if (sql === 'SELECT object_type FROM all_objects WHERE owner = :1 AND object_name = :2') return { rows: name === 'PKG' ? [{ OBJECT_TYPE: 'PACKAGE' }, { OBJECT_TYPE: 'PACKAGE BODY' }] : name === 'FN' ? [{ OBJECT_TYPE: 'FUNCTION' }] : name === 'TP' ? [{ OBJECT_TYPE: 'TYPE' }, { OBJECT_TYPE: 'TYPE BODY' }] : [] }
+    if (sql === 'SELECT object_type FROM sys.all_objects WHERE owner = :1 AND object_name = :2') return { rows: name === 'PKG' ? [{ OBJECT_TYPE: 'PACKAGE' }, { OBJECT_TYPE: 'PACKAGE BODY' }] : name === 'FN' ? [{ OBJECT_TYPE: 'FUNCTION' }] : name === 'TP' ? [{ OBJECT_TYPE: 'TYPE' }, { OBJECT_TYPE: 'TYPE BODY' }] : [] }
     if (sql.includes('all_arguments')) return { rows: [{ OBJECT_NAME: 'FN', OVERLOAD: 1, POSITION: 1, DATA_TYPE: 'NUMBER' }, { OBJECT_NAME: 'FN', OVERLOAD: 2, POSITION: 1, DATA_TYPE: 'VARCHAR2' }] }
     if (sql.includes('all_source')) return { rows: [{ TEXT: `-- ${String(type)}` }] }
     void owner
@@ -1389,6 +1389,8 @@ test('sessions: a V$SESSION without EVENT / BLOCKING_SESSION columns is read thr
   const listed = await sessions.list(signal())
   assert.deepEqual(listed.map((row) => [row.id, row.waitEvent, row.blockedBy]), [[7, null, undefined]])
   assert.equal(seen.filter((sql) => sql.includes('v$session s')).length, 2, 'full first, then basic')
+  assert.ok(seen.filter((sql) => sql.includes('v$session s')).every((sql) => sql.includes('FROM sys.v$session s')),
+    'OceanBase Oracle qualifies V$SESSION under SYS instead of resolving it against the business schema')
   await sessions.list(signal())
   assert.equal(seen.filter((sql) => sql.includes('v$session s')).length, 3, 'the basic query is remembered')
 })
@@ -1505,9 +1507,18 @@ test('product differences live in one profile table; no product boolean is left 
     assert.equal(typeof profile.beginFallback, 'boolean')
     assert.equal(typeof profile.ddlFallback, 'boolean')
     assert.ok(['server', 'static'].includes(profile.maintainedSchemas))
+    assert.ok(['explain-plan', 'explain'].includes(profile.estimatedPlan))
+    assert.ok(['public-synonym', 'sys'].includes(profile.performanceViews))
+    assert.ok(['oracle-cursor', 'oceanbase-last-plan'].includes(profile.actualPlan))
   }
   assert.equal(profileOf('oracle')?.maintainedSchemas, 'server')
+  assert.equal(profileOf('oracle')?.estimatedPlan, 'explain-plan')
+  assert.equal(profileOf('oracle')?.performanceViews, 'public-synonym')
+  assert.equal(profileOf('oracle')?.actualPlan, 'oracle-cursor')
   assert.equal(profileOf('oceanbase-oracle')?.maintainedSchemas, 'static')
+  assert.equal(profileOf('oceanbase-oracle')?.estimatedPlan, 'explain')
+  assert.equal(profileOf('oceanbase-oracle')?.performanceViews, 'sys')
+  assert.equal(profileOf('oceanbase-oracle')?.actualPlan, 'oceanbase-last-plan')
   assert.equal(profileOf('oceanbase-oracle')?.ddlFallback, true)
   assert.equal(profileOf('oceanbase-oracle')?.beginFallback, true)
   assert.equal(profileOf('nope'), undefined)
@@ -1521,6 +1532,33 @@ const PLAN_TEXT = [
   '|   1 |  TABLE ACCESS FULL| T    |     1|     2   (0)|',
   '--------------------------------------------------------------------',
 ].join('\n')
+
+const OB_PLAN_TEXT = [
+  '=============================================================',
+  '|ID|OPERATOR                 |NAME    |EST.ROWS|EST.TIME(us)|',
+  ' -------------------------------------------------------------',
+  '|0 |PX COORDINATOR           |        |1       |16          |',
+  '|1 |└─EXCHANGE OUT DISTR     |:EX10000|1       |16          |',
+  '|2 |  └─PX PARTITION ITERATOR|        |1       |16          |',
+  '|3 |    └─TABLE FULL SCAN    |T       |1       |16          |',
+  '=============================================================',
+  'Outputs & filters:',
+  '-------------------------------------',
+  '  0 - output([T.ID]), filter(nil), rowset=16',
+].join('\n')
+
+/** What OceanBase Oracle's `TABLE(sys.DBMS_XPLAN.DISPLAY_CURSOR())` answers for the last statement. */
+const OB_ACTUAL_PLAN_LINES = [
+  '=================================================================================================',
+  '|ID|OPERATOR       |NAME|EST.ROWS|EST.TIME(us)|REAL.ROWS|REAL.TIME(us)|IO TIME(us)|CPU TIME(us)|',
+  '-------------------------------------------------------------------------------------------------',
+  '|0 |TABLE FULL SCAN|T1  |1       |4           |3        |0            |0          |48          |',
+  '=================================================================================================',
+  'Outputs & filters:',
+  '-------------------------------------',
+  '  0 - output([T1.C1]), filter(nil), rowset=16',
+]
+const OB_ACTUAL_PLAN_TEXT = OB_ACTUAL_PLAN_LINES.join('\n')
 
 /** What DBMS_XPLAN.DISPLAY_CURSOR answers for the probe's `SELECT 1 AS ok FROM dual` (shape from Oracle 23ai). */
 const ACTUAL_PLAN_TEXT = [
@@ -1538,11 +1576,13 @@ const ACTUAL_PLAN_TEXT = [
   '---------------------------------------------------------------------------',
 ].join('\n')
 
-const DISPLAY_ACTUAL = "SELECT t.plan_table_output AS p FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR(:1, :2, 'ALLSTATS LAST +COST')) t"
+const DISPLAY_ACTUAL = "SELECT t.plan_table_output AS p FROM TABLE(sys.DBMS_XPLAN.DISPLAY_CURSOR(:1, :2, 'ALLSTATS LAST +COST')) t"
 const PREV_CURSOR_SQL = "SELECT prev_sql_id AS sql_id, prev_child_number AS child_number FROM v$session WHERE audsid = SYS_CONTEXT('USERENV', 'SESSIONID')"
 const CURSOR_OWNERS_SQL = 'SELECT DISTINCT object_owner, object_name FROM v$sql_plan WHERE sql_id = :1 AND child_number = :2 AND object_name IS NOT NULL'
 const PLAN_OWNERS_SQL = 'SELECT DISTINCT object_owner, object_name FROM plan_table WHERE statement_id = :1 AND object_name IS NOT NULL'
 const PROBE_STATEMENT = `SELECT /*+ GATHER_PLAN_STATISTICS */ * FROM (SELECT 1 AS ok FROM dual\n) FETCH FIRST ${ACTUAL_PLAN_ROW_CAP} ROWS ONLY`
+const OB_DISPLAY_ACTUAL_SQL = 'SELECT * FROM TABLE(sys.DBMS_XPLAN.DISPLAY_CURSOR())'
+const OB_PROBE_STATEMENT = `SELECT * FROM (SELECT 1 AS ok FROM dual\n) FETCH FIRST ${ACTUAL_PLAN_ROW_CAP} ROWS ONLY`
 const CURSOR = { SQL_ID: 'abcdefgh1', CHILD_NUMBER: 0 }
 
 interface OracleContractWorld {
@@ -1581,8 +1621,8 @@ function contractConnection(version: string, world?: OracleContractWorld, sid = 
       })) }
     }
     if (sql.includes('product_component_version') || sql.includes('ob_version')) return { rows: [{ V: version }] }
-    if (sql === 'SELECT object_type FROM all_objects WHERE owner = :1 AND object_name = :2') return { rows: [{ OBJECT_TYPE: 'PROCEDURE' }, { OBJECT_TYPE: 'PACKAGE' }, { OBJECT_TYPE: 'PACKAGE BODY' }] }
-    if (sql.includes('object_type FROM all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
+    if (sql === 'SELECT object_type FROM sys.all_objects WHERE owner = :1 AND object_name = :2') return { rows: [{ OBJECT_TYPE: 'PROCEDURE' }, { OBJECT_TYPE: 'PACKAGE' }, { OBJECT_TYPE: 'PACKAGE BODY' }] }
+    if (sql.includes('object_type FROM sys.all_objects')) return { rows: [{ OBJECT_TYPE: 'TABLE' }] }
     if (sql.includes('dbms_metadata.get_ddl')) return { rows: [{ DDL: 'CREATE TABLE "APP"."ITEMS" ("ID" NUMBER(10) NOT NULL ENABLE)' }] }
     if (sql.startsWith('SET TRANSACTION')) { conn.transactionInProgress = true; return {} }
     // ROLLBACK TO SAVEPOINT keeps the transaction open; only a transaction-wide COMMIT/ROLLBACK ends it.
@@ -1596,10 +1636,12 @@ function contractConnection(version: string, world?: OracleContractWorld, sid = 
     }
     if (sql.includes("constraint_type = 'P'")) return { rows: [{ CONSTRAINT_NAME: 'PK_ITEMS', COLUMN_NAME: 'ID', POSITION: 1 }] }
     if (sql.includes('prev_sql_id')) return { rows: [{ SQL_ID: CURSOR.SQL_ID, CHILD_NUMBER: CURSOR.CHILD_NUMBER }] }
+    if (sql === OB_DISPLAY_ACTUAL_SQL) return { rows: OB_ACTUAL_PLAN_LINES.map((line) => ({ COLUMN_VALUE: line })) }
     if (sql.includes('DISPLAY_CURSOR')) return { rows: [{ P: ACTUAL_PLAN_TEXT }] }
+    if (/^\s*EXPLAIN\s+(?!PLAN\b)/i.test(sql)) return { rows: [{ 'Query Plan': OB_PLAN_TEXT }] }
     if (sql.includes('DBMS_XPLAN')) return { rows: [{ P: PLAN_TEXT }] }
     if (sql.includes('all_source')) return { rows: [{ TEXT: `-- ${String((binds as readonly unknown[])[2])}` }] }
-    if (sql.includes('FROM all_errors')) return { rows: [{ NAME: 'WARN_UNIT', TYPE: 'PROCEDURE', SEQUENCE: 1, LINE: 1, POSITION: 1, TEXT: 'PLW-05018: contract warning', ATTRIBUTE: 'WARNING' }] }
+    if (sql.includes('FROM sys.all_errors')) return { rows: [{ NAME: 'WARN_UNIT', TYPE: 'PROCEDURE', SEQUENCE: 1, LINE: 1, POSITION: 1, TEXT: 'PLW-05018: contract warning', ATTRIBUTE: 'WARNING' }] }
     if (sql === 'SELECT id FROM contract_long ORDER BY id') {
       const metaData = [{ name: 'ID', dbTypeName: 'NUMBER', nullable: false }]
       const allRows = [['1'], ['2'], ['3'], ['4'], ['5']]
@@ -1678,29 +1720,43 @@ test('driver contract suite: both products honour their manifest, the shared Ora
   assert.deepEqual(checkLexicalSamples(oracleManifest.products[0]!.authoring, lexicalSamples), [])
 })
 
-test('planner: both products run the same EXPLAIN PLAN + DBMS_XPLAN path and clean their own PLAN_TABLE row', async () => {
+test('planner: Oracle uses PLAN_TABLE + DBMS_XPLAN while OceanBase Oracle reads direct EXPLAIN without either', async () => {
   for (const profile of Object.values(ORACLE_PROFILES)) {
     const conn = contractConnection(profile.id === 'oracle' ? '19.3.0.0.0' : '4.2.1.0')
     const session = new OracleSession(conn, { ...baseEnv, profile })
     try {
       const probe = await session.probe(signal())
       assert.equal(probe.features['planner.estimated']?.state, 'supported', profile.id)
+      if (profile.estimatedPlan === 'explain') {
+        assert.ok(conn.calls.some((call) => call.sql === 'EXPLAIN SELECT 1 FROM dual'), `${profile.id}: probe uses plain EXPLAIN`)
+      }
+      conn.calls.length = 0
       const plan = await session.planner!.explain('SELECT 1 FROM dual', { analyze: false, signal: signal() })
       assert.equal(plan.format, 'text')
-      assert.match(plan.text, /TABLE ACCESS FULL/)
+      assert.match(plan.text, profile.estimatedPlan === 'explain' ? /TABLE FULL SCAN/ : /TABLE ACCESS FULL/)
       assert.ok(plan.tree?.tables.some((table) => table.name === 'T'), `${profile.id}: normalized tree`)
-      const explainCall = conn.calls.find((call) => call.sql.startsWith('EXPLAIN PLAN SET STATEMENT_ID'))
-      assert.ok(explainCall, `${profile.id}: EXPLAIN PLAN executed`)
-      assert.match(explainCall.sql, /FOR SELECT 1 FROM dual$/)
-      const statementId = /STATEMENT_ID = '([^']+)'/.exec(explainCall.sql)?.[1]
-      assert.ok(statementId, `${profile.id}: statement id`)
-      assert.ok(conn.calls.some((call) => call.sql.includes('DBMS_XPLAN.DISPLAY') && call.sql.includes(`'${statementId}'`)), `${profile.id}: DBMS_XPLAN reads the same statement id`)
-      assert.deepEqual(conn.calls.find((call) => call.sql.startsWith('DELETE FROM plan_table'))?.binds, [statementId], `${profile.id}: cleanup binds the statement id`)
-      // The owner check reads the plan rows (object_owner / object_name) before the display.
-      assert.ok(conn.calls.some((call) => call.sql === PLAN_OWNERS_SQL && JSON.stringify(call.binds) === JSON.stringify([statementId])), `${profile.id}: owners of the plan objects`)
-      const noCost = await session.planner!.explain('SELECT 1 FROM dual', { analyze: false, costs: false, signal: signal() })
-      assert.equal(noCost.format, 'text')
-      assert.ok(conn.calls.some((call) => call.sql.includes('DBMS_XPLAN.DISPLAY') && call.sql.includes("'BASIC +ROWS +PREDICATE'")), `${profile.id}: disabling costs removes +COST`)
+      if (profile.estimatedPlan === 'explain') {
+        const direct = conn.calls.find((call) => call.sql === 'EXPLAIN SELECT 1 FROM dual')
+        assert.ok(direct, `${profile.id}: plain EXPLAIN is executed`)
+        assert.equal(conn.calls.some((call) => call.sql.startsWith('EXPLAIN PLAN') || /\bplan_table\b/i.test(call.sql) || call.sql.includes('DBMS_XPLAN')), false,
+          `${profile.id}: estimated plans never depend on PLAN_TABLE or DBMS_XPLAN`)
+        const noCost = await session.planner!.explain('SELECT 1 FROM dual', { analyze: false, costs: false, signal: signal() })
+        assert.equal(noCost.format, 'text')
+        assert.ok(conn.calls.some((call) => call.sql === 'EXPLAIN BASIC SELECT 1 FROM dual'), `${profile.id}: disabling costs uses EXPLAIN BASIC`)
+      } else {
+        const explainCall = conn.calls.find((call) => call.sql.startsWith('EXPLAIN PLAN SET STATEMENT_ID'))
+        assert.ok(explainCall, `${profile.id}: EXPLAIN PLAN executed`)
+        assert.match(explainCall.sql, /FOR SELECT 1 FROM dual$/)
+        const statementId = /STATEMENT_ID = '([^']+)'/.exec(explainCall.sql)?.[1]
+        assert.ok(statementId, `${profile.id}: statement id`)
+        assert.ok(conn.calls.some((call) => call.sql.includes('sys.DBMS_XPLAN.DISPLAY') && call.sql.includes(`'${statementId}'`)), `${profile.id}: DBMS_XPLAN reads the same statement id`)
+        assert.deepEqual(conn.calls.find((call) => call.sql.startsWith('DELETE FROM plan_table'))?.binds, [statementId], `${profile.id}: cleanup binds the statement id`)
+        // The owner check reads the plan rows (object_owner / object_name) before the display.
+        assert.ok(conn.calls.some((call) => call.sql === PLAN_OWNERS_SQL && JSON.stringify(call.binds) === JSON.stringify([statementId])), `${profile.id}: owners of the plan objects`)
+        const noCost = await session.planner!.explain('SELECT 1 FROM dual', { analyze: false, costs: false, signal: signal() })
+        assert.equal(noCost.format, 'text')
+        assert.ok(conn.calls.some((call) => call.sql.includes('sys.DBMS_XPLAN.DISPLAY') && call.sql.includes("'BASIC +ROWS +PREDICATE'")), `${profile.id}: disabling costs removes +COST`)
+      }
       await assert.rejects(() => session.planner!.explain('SELECT 1 FROM dual', { analyze: false, verbose: true, signal: signal() }),
         (error: unknown) => isDriverError(error) && error.kind === 'unsupported' && error.driverCode === 'DC-PLAN-OPTION-UNSUPPORTED',
         `${profile.id}: unsupported planner options are refused rather than silently ignored`)
@@ -1729,52 +1785,88 @@ test('planner: a plan whose objects share a bare name across schemas is refused 
   }
 })
 
-test('planner: an unreadable PLAN_TABLE degrades estimated plans to privilege on both products instead of advertising them', async () => {
+test('planner: a missing PLAN_TABLE disables Oracle estimated plans but not OceanBase Oracle direct EXPLAIN', async () => {
   for (const profile of Object.values(ORACLE_PROFILES)) {
     const conn = new FakeConnection()
     conn.handler = (sql) => {
       if (sql.includes('ob_version') || sql.includes('product_component_version') || sql.includes('v$version')) return { rows: [{ V: '19.3.0.0.0' }] }
       if (sql.includes('plan_table') || sql.includes('prev_sql_id')) throw oraError(942, 'ORA-00942: table or view does not exist')
+      if (sql === 'EXPLAIN SELECT 1 FROM dual' && profile.estimatedPlan === 'explain') return { rows: [{ 'Query Plan': OB_PLAN_TEXT }] }
+      if (sql === OB_DISPLAY_ACTUAL_SQL) return { rows: OB_ACTUAL_PLAN_LINES.map((line) => ({ COLUMN_VALUE: line })) }
       return { rows: [{ OK: 1 }] }
     }
     const session = new OracleSession(conn, { ...baseEnv, profile })
     try {
       const probe = await session.probe(signal())
-      assert.equal(probe.features['planner.estimated']?.state, 'unavailable', profile.id)
-      assert.equal(probe.features['planner.estimated']?.state === 'unavailable' ? probe.features['planner.estimated']?.reason : '', 'privilege', profile.id)
-      assert.equal(probe.features['planner.analyze']?.state === 'unavailable' ? probe.features['planner.analyze']?.reason : '', 'privilege', profile.id)
+      if (profile.estimatedPlan === 'explain') {
+        assert.equal(probe.features['planner.estimated']?.state, 'supported', profile.id)
+        assert.equal(conn.calls.some((call) => call.sql.startsWith('SELECT 1 AS ok FROM plan_table')), false, `${profile.id}: no PLAN_TABLE probe`)
+      } else {
+        assert.equal(probe.features['planner.estimated']?.state, 'unavailable', profile.id)
+        assert.equal(probe.features['planner.estimated']?.state === 'unavailable' ? probe.features['planner.estimated']?.reason : '', 'privilege', profile.id)
+      }
+      if (profile.actualPlan === 'oceanbase-last-plan') {
+        assert.equal(probe.features['planner.analyze']?.state, 'supported', `${profile.id}: actual plans use DISPLAY_CURSOR(), not PLAN_TABLE or V$SESSION`)
+      } else {
+        assert.equal(probe.features['planner.analyze']?.state === 'unavailable' ? probe.features['planner.analyze']?.reason : '', 'privilege', profile.id)
+      }
     } finally {
       await session.close()
     }
   }
 })
 
-const planCalls = (conn: FakeConnection): string[] => conn.calls.map((call) => (call.sql === PREV_CURSOR_SQL ? 'PREV' : call.sql === DISPLAY_ACTUAL ? 'DISPLAY' : call.sql === CURSOR_OWNERS_SQL ? 'OWNERS' : call.sql))
+const planCalls = (conn: FakeConnection): string[] => conn.calls.map((call) =>
+  call.sql === PREV_CURSOR_SQL ? 'PREV'
+    : call.sql === DISPLAY_ACTUAL ? 'DISPLAY'
+      : call.sql === CURSOR_OWNERS_SQL ? 'OWNERS'
+        : call.sql === OB_DISPLAY_ACTUAL_SQL ? 'OB_DISPLAY'
+          : call.sql === OB_PROBE_STATEMENT ? 'OB_WRAPPER'
+            : call.sql)
 
-test('planner.analyze: both products run the wrapped read, identify the session cursor, check owners and read the statistics back', async () => {
+test('planner.analyze: Oracle identifies the cursor by V$SESSION, while OceanBase reads its last plan through DISPLAY_CURSOR()', async () => {
   for (const profile of Object.values(ORACLE_PROFILES)) {
     const conn = contractConnection('19.3.0.0.0')
     const session = new OracleSession(conn, { ...baseEnv, profile })
     try {
       const probe = await session.probe(signal())
       assert.equal(probe.features['planner.analyze']?.state, 'supported', profile.id)
-      assert.deepEqual(planCalls(conn).filter((sql) => sql === PROBE_STATEMENT || sql === 'PREV' || sql === 'OWNERS' || sql === 'DISPLAY'), [PROBE_STATEMENT, 'PREV', 'OWNERS', 'DISPLAY'], `${profile.id}: the probe runs the whole actual-plan path`)
-      conn.calls.length = 0
-      const plan = await session.planner!.explain('SELECT 1 AS ok FROM dual', { analyze: true, signal: signal() })
-      assert.equal(plan.format, 'text')
-      assert.match(plan.text, /A-Rows/)
-      assert.deepEqual(plan.tree?.nodes.map((node) => [node.depth, node.operation, node.estimatedRows, node.actualRows, node.cost]), [
-        [0, 'SELECT STATEMENT', 1, 1, 2],
-        [1, 'FAST DUAL', 1, 1, 2],
-      ])
-      assert.deepEqual(plan.summary, { totalCost: 2, estimatedRows: 1, actualRows: 1, actualTimeMs: 0, text: plan.summary?.text })
-      assert.match(plan.summary?.text ?? '', /FETCH FIRST 1000 ROWS ONLY/)
-      assert.deepEqual(planCalls(conn), [PROBE_STATEMENT, 'PREV', 'OWNERS', 'DISPLAY'], profile.id)
-      assert.equal(conn.calls[0]?.options?.maxRows, ACTUAL_PLAN_ROW_CAP + 1, `${profile.id}: one row above the server-side limit, so the cursor ends naturally`)
-      assert.deepEqual(conn.calls[1]?.binds, [], `${profile.id}: the cursor comes from the session, never from a text match`)
-      assert.deepEqual(conn.calls[2]?.binds, [CURSOR.SQL_ID, CURSOR.CHILD_NUMBER], `${profile.id}: the owner check names the sql_id and child`)
-      assert.deepEqual(conn.calls[3]?.binds, [CURSOR.SQL_ID, CURSOR.CHILD_NUMBER], `${profile.id}: DISPLAY_CURSOR names the sql_id and child`)
-      assert.equal(conn.calls.some((call) => call.sql.includes('STATISTICS_LEVEL')), false, `${profile.id}: the session statistics level is never touched`)
+      if (profile.actualPlan === 'oceanbase-last-plan') {
+        assert.deepEqual(planCalls(conn).filter((sql) => sql === 'OB_WRAPPER' || sql === 'OB_DISPLAY'), ['OB_WRAPPER', 'OB_DISPLAY'], `${profile.id}: the probe runs the whole actual-plan path`)
+        conn.calls.length = 0
+        const plan = await session.planner!.explain('SELECT 1 AS ok FROM dual', { analyze: true, signal: signal() })
+        assert.equal(plan.format, 'text')
+        assert.match(plan.text, /REAL\.ROWS/)
+        assert.deepEqual(plan.tree?.nodes.map((node) => [node.depth, node.operation, node.table, node.estimatedRows, node.actualRows, node.actualTimeMs]), [
+          [0, 'TABLE FULL SCAN', 'T1', 1, 3, 0],
+        ])
+        assert.deepEqual(plan.summary, {
+          estimatedRows: 1, actualRows: 3, actualTimeMs: 0,
+          text: `Actual plan: the statement ran behind FETCH FIRST ${ACTUAL_PLAN_ROW_CAP} ROWS ONLY; REAL.ROWS and REAL.TIME describe those rows.`,
+        })
+        assert.deepEqual(planCalls(conn), ['OB_WRAPPER', 'OB_DISPLAY'], profile.id)
+        assert.equal(conn.calls[0]?.options?.maxRows, ACTUAL_PLAN_ROW_CAP, `${profile.id}: the wrapper stops at the row budget`)
+        assert.match(conn.calls[0]?.sql ?? '', /SELECT \* FROM \(SELECT 1 AS ok FROM dual\n\) FETCH FIRST 1000 ROWS ONLY$/, `${profile.id}: no Oracle-only GATHER_PLAN_STATISTICS hint`)
+        assert.equal(conn.calls.some((call) => /v\$session|v\$sql_plan|plan_table/i.test(call.sql)), false, `${profile.id}: actual plans do not read Oracle V$SESSION / V$SQL_PLAN`)
+      } else {
+        assert.deepEqual(planCalls(conn).filter((sql) => sql === PROBE_STATEMENT || sql === 'PREV' || sql === 'OWNERS' || sql === 'DISPLAY'), [PROBE_STATEMENT, 'PREV', 'OWNERS', 'DISPLAY'], `${profile.id}: the probe runs the whole actual-plan path`)
+        conn.calls.length = 0
+        const plan = await session.planner!.explain('SELECT 1 AS ok FROM dual', { analyze: true, signal: signal() })
+        assert.equal(plan.format, 'text')
+        assert.match(plan.text, /A-Rows/)
+        assert.deepEqual(plan.tree?.nodes.map((node) => [node.depth, node.operation, node.estimatedRows, node.actualRows, node.cost]), [
+          [0, 'SELECT STATEMENT', 1, 1, 2],
+          [1, 'FAST DUAL', 1, 1, 2],
+        ])
+        assert.deepEqual(plan.summary, { totalCost: 2, estimatedRows: 1, actualRows: 1, actualTimeMs: 0, text: plan.summary?.text })
+        assert.match(plan.summary?.text ?? '', /FETCH FIRST 1000 ROWS ONLY/)
+        assert.deepEqual(planCalls(conn), [PROBE_STATEMENT, 'PREV', 'OWNERS', 'DISPLAY'], profile.id)
+        assert.equal(conn.calls[0]?.options?.maxRows, ACTUAL_PLAN_ROW_CAP + 1, `${profile.id}: one row above the server-side limit, so the cursor ends naturally`)
+        assert.deepEqual(conn.calls[1]?.binds, [], `${profile.id}: the cursor comes from the session, never from a text match`)
+        assert.deepEqual(conn.calls[2]?.binds, [CURSOR.SQL_ID, CURSOR.CHILD_NUMBER], `${profile.id}: the owner check names the sql_id and child`)
+        assert.deepEqual(conn.calls[3]?.binds, [CURSOR.SQL_ID, CURSOR.CHILD_NUMBER], `${profile.id}: DISPLAY_CURSOR names the sql_id and child`)
+        assert.equal(conn.calls.some((call) => call.sql.includes('STATISTICS_LEVEL')), false, `${profile.id}: the session statistics level is never touched`)
+      }
     } finally {
       await session.close()
     }
@@ -1811,8 +1903,9 @@ test('planner.analyze: a failing statement propagates, a missing cursor and a pl
 })
 
 test('planner.analyze: a tenant without the V$ catalog degrades to privilege while estimated plans stay supported', async () => {
-  for (const failing of [PREV_CURSOR_SQL, DISPLAY_ACTUAL]) {
-    for (const profile of Object.values(ORACLE_PROFILES)) {
+  for (const profile of Object.values(ORACLE_PROFILES)) {
+    const failingCalls = profile.actualPlan === 'oceanbase-last-plan' ? [OB_DISPLAY_ACTUAL_SQL] : [PREV_CURSOR_SQL, DISPLAY_ACTUAL]
+    for (const failing of failingCalls) {
       const conn = contractConnection('19.3.0.0.0')
       const inner = conn.handler
       conn.handler = (sql, binds, options) => {
@@ -1841,6 +1934,8 @@ test('planner.analyze: the wrapper limits rows on the server, keeps the user tex
   assert.equal(actualPlanStatement('WITH x AS (SELECT 1 FROM dual) SELECT * FROM x'), 'SELECT /*+ GATHER_PLAN_STATISTICS */ * FROM (WITH x AS (SELECT 1 FROM dual) SELECT * FROM x\n) FETCH FIRST 1000 ROWS ONLY')
   // FOR UPDATE reads are refused by the Host's gate; the driver explains them like any other read.
   assert.equal(actualPlanStatement('SELECT * FROM t FOR UPDATE'), 'SELECT /*+ GATHER_PLAN_STATISTICS */ * FROM (SELECT * FROM t FOR UPDATE\n) FETCH FIRST 1000 ROWS ONLY')
+  assert.equal(oceanBaseActualPlanStatement('SELECT 1 FROM dual'), 'SELECT * FROM (SELECT 1 FROM dual\n) FETCH FIRST 1000 ROWS ONLY')
+  assert.equal(oceanBaseActualPlanStatement('SELECT /*+ INDEX(t i) */ * FROM t -- note'), 'SELECT * FROM (SELECT /*+ INDEX(t i) */ * FROM t -- note\n) FETCH FIRST 1000 ROWS ONLY')
 })
 
 test('planner: plan text normalisation (ALLSTATS LAST, predicate markers, A-Time units)', () => {
@@ -1873,6 +1968,84 @@ test('planner: plan text normalisation (ALLSTATS LAST, predicate markers, A-Time
   assert.equal(planTimeMs('2s'), 2000)
   assert.equal(planTimeMs('01:02:03.456'), 3723456)
   assert.equal(planTimeMs('n/a'), undefined)
+})
+
+test('planner: OceanBase Oracle direct EXPLAIN text normalises branches, estimates and table access names', () => {
+  const tree = normalizeOceanBaseOraclePlan(OB_PLAN_TEXT)
+  assert.ok(tree)
+  assert.deepEqual(tree.nodes.map((node) => [node.depth, node.operation, node.table, node.estimatedRows]), [
+    [0, 'PX COORDINATOR', undefined, 1],
+    [1, 'EXCHANGE OUT DISTR', undefined, 1],
+    [2, 'PX PARTITION ITERATOR', undefined, 1],
+    [3, 'TABLE FULL SCAN', 'T', 1],
+  ])
+  assert.deepEqual(tree.tables, [{ name: 'T', estimatedRows: 1 }])
+
+  const legacy = [
+    '|ID|OPERATOR        |NAME   |EST. ROWS|COST |',
+    '|0 |HASH JOIN       |       |10       |80   |',
+    '|1 | TABLE SCAN     |T(IDX) |2        |12   |',
+  ].join('\n')
+  const legacyTree = normalizeOceanBaseOraclePlan(legacy)
+  assert.ok(legacyTree)
+  assert.deepEqual(legacyTree.nodes.map((node) => [node.depth, node.operation, node.table, node.index, node.estimatedRows, node.cost]), [
+    [0, 'HASH JOIN', undefined, undefined, 10, 80],
+    [1, 'TABLE SCAN', 'T', 'IDX', 2, 12],
+  ])
+  assert.equal(normalizeOceanBaseOraclePlan('no operator table here'), undefined)
+
+  const actual = normalizeOceanBaseOraclePlan(OB_ACTUAL_PLAN_TEXT)
+  assert.ok(actual)
+  assert.deepEqual(actual.nodes.map((node) => [node.depth, node.operation, node.table, node.estimatedRows, node.actualRows, node.actualTimeMs]), [
+    [0, 'TABLE FULL SCAN', 'T1', 1, 3, 0],
+  ])
+  assert.deepEqual(actual.tables, [{ name: 'T1', estimatedRows: 1, actualRows: 3 }])
+})
+
+test('sessions: OceanBase Oracle qualifies V$ views under SYS so CURRENT_SCHEMA=GAPS cannot shadow them', async () => {
+  const conn = new FakeConnection()
+  conn.handler = (sql) => {
+    if (/\bFROM\s+v\$[a-z_]+/i.test(sql)) {
+      throw oraError(942, "ORA-00942: table or view 'GAPS.V$SESSION' does not exist")
+    }
+    if (sql.includes('sys.v$session s')) return { rows: [{ SID: 7, SERIAL: 99, STATUS: 'ACTIVE', LAST_CALL_ET: 3, SQL_ID: 'abc' }] }
+    if (sql.includes('sys.v$sql')) return { rows: [{ SQL_ID: 'abc', SQL_TEXT: 'SELECT 1 FROM dual' }] }
+    if (sql.includes('ob_version') || sql.includes('product_component_version')) return { rows: [{ V: '4.2.1.0' }] }
+    if (sql.startsWith('EXPLAIN SELECT 1 FROM dual')) return { rows: [{ 'Query Plan': OB_PLAN_TEXT }] }
+    if (sql === OB_PROBE_STATEMENT) return { rows: [] }
+    if (sql === OB_DISPLAY_ACTUAL_SQL) return { rows: OB_ACTUAL_PLAN_LINES.map((line) => ({ COLUMN_VALUE: line })) }
+    return { rows: [{ OK: 1 }] }
+  }
+  const session = new OracleSession(conn, { ...baseEnv, profile: ORACLE_PROFILES['oceanbase-oracle'], defaultSchema: 'GAPS' })
+  try {
+    const probe = await session.probe(signal())
+    assert.equal(probe.features['planner.estimated']?.state, 'supported')
+    assert.equal(probe.features['planner.analyze']?.state, 'supported')
+    assert.equal(probe.features['session.list']?.state, 'supported')
+    const listed = await session.sessions.list(signal())
+    assert.deepEqual(listed.map((row) => [row.id, row.statement]), [[7, 'SELECT 1 FROM dual']])
+    const queries = conn.calls.map((call) => call.sql)
+    assert.ok(queries.includes('SELECT 1 AS ok FROM sys.v$session WHERE ROWNUM = 1'), 'the capability probe uses SYS.V$SESSION')
+    assert.equal(queries.some((sql) => /\bFROM\s+v\$/i.test(sql)), false, 'no bare V$ name is sent while CURRENT_SCHEMA is a business schema')
+    assert.equal(queries.some((sql) => /GAPS\.V\$/i.test(sql)), false, 'the driver never prefixes V$ views with the business schema')
+  } finally {
+    await session.close()
+  }
+})
+
+test('planner.analyze: OceanBase Oracle refuses a DISPLAY_CURSOR plan without REAL runtime columns', async () => {
+  const conn = new FakeConnection()
+  conn.handler = (sql) => {
+    if (sql === OB_DISPLAY_ACTUAL_SQL) return { rows: OB_PLAN_TEXT.split('\n').map((line) => ({ COLUMN_VALUE: line })) }
+    return { rows: [] }
+  }
+  const session = new OracleSession(conn, { ...baseEnv, profile: ORACLE_PROFILES['oceanbase-oracle'] })
+  try {
+    await assert.rejects(session.planner!.explain('SELECT 1 FROM dual', { analyze: true, signal: signal() }),
+      (error: unknown) => isDriverError(error) && error.driverCode === 'DC-PLAN-NO-STATS' && error.kind === 'unknown')
+  } finally {
+    await session.close()
+  }
 })
 
 test('planner.analyze: a cancelled statement is reported as cancelled and nothing is read back afterwards', async () => {
@@ -2106,7 +2279,7 @@ test('catalog: materialized-view describe/ddl uses the specific type, checks kee
       else if (binds !== undefined) ddlBinds.push([...Object.values(binds)])
       return { rows: [{ DDL: 'CREATE MATERIALIZED VIEW "APP"."MV1" AS SELECT 1 AS N FROM DUAL' }] }
     }
-    if (sql.includes('object_type FROM all_objects') && sql.includes('ORDER BY CASE')) return { rows: [{ OBJECT_TYPE: 'MATERIALIZED VIEW' }] }
+    if (sql.includes('object_type FROM sys.all_objects') && sql.includes('ORDER BY CASE')) return { rows: [{ OBJECT_TYPE: 'MATERIALIZED VIEW' }] }
     if (sql.includes('END AS kind')) return { rows: [{ SCHEMA_NAME: 'APP', NAME: 'ONLY_SEQ', KIND: 'sequence' }] }
     return { rows: [] }
   }
@@ -2116,7 +2289,7 @@ test('catalog: materialized-view describe/ddl uses the specific type, checks kee
   assert.equal(described.ref.kind, 'materialized-view')
   assert.match(await session.catalog.ddl!({ namespace: ['APP'], name: 'MV1' }, signal()), /CREATE MATERIALIZED VIEW/)
   assert.equal(ddlBinds[0]?.[0], 'MATERIALIZED_VIEW')
-  const typeSql = conn.calls.find((call) => call.sql.includes('object_type FROM all_objects'))?.sql ?? ''
+  const typeSql = conn.calls.find((call) => call.sql.includes('object_type FROM sys.all_objects'))?.sql ?? ''
   assert.ok(typeSql.indexOf("'MATERIALIZED VIEW' THEN 0") < typeSql.indexOf("'TABLE' THEN 1"), 'MV takes priority over its synthetic TABLE row')
   assert.deepEqual(foldChecks([
     { CONSTRAINT_NAME: 'C_COMPOSITE', SEARCH_CONDITION_VC: 'n > 0 AND name IS NOT NULL' },
@@ -2128,6 +2301,38 @@ test('catalog: materialized-view describe/ddl uses the specific type, checks kee
   const searchSql = conn.calls.find((call) => call.sql.includes('END AS kind'))?.sql ?? ''
   assert.match(searchSql, /AND o\.object_type IN \('SEQUENCE'\)/)
   await session.close()
+})
+
+test('catalog: static dictionary views and DBMS packages stay qualified under SYS when CURRENT_SCHEMA is a business schema', async () => {
+  const sqls: string[] = []
+  const ctx: OracleQueryContext = {
+    profile: ORACLE_PROFILES['oceanbase-oracle'], defaultSchema: 'GAPS',
+    query: async (sql) => {
+      sqls.push(sql)
+      if (sql.includes('FROM sys.all_objects WHERE owner = :1 AND object_name = :2')) return [{ OBJECT_TYPE: 'TABLE' }]
+      if (sql.includes('FROM sys.all_users')) return [{ NAME: 'GAPS' }]
+      if (sql.includes('FROM sys.all_tab_cols')) return [{ COLUMN_NAME: 'ID', COLUMN_ID: 1, DATA_TYPE: 'NUMBER', NULLABLE: 'N', VIRTUAL_COLUMN: 'NO', IDENTITY_COLUMN: 'NO', HIDDEN_COLUMN: 'NO' }]
+      if (sql.includes('sys.dbms_metadata.get_ddl')) return [{ DDL: 'CREATE TABLE "GAPS"."T" ("ID" NUMBER)' }]
+      return []
+    },
+  }
+  const catalog = createCatalogFacet(ctx)
+  await catalog.namespaces(signal())
+  await catalog.objects(['GAPS'], {}, signal())
+  await catalog.describe({ namespace: ['GAPS'], name: 'T' }, signal())
+  await catalog.ddl!({ namespace: ['GAPS'], name: 'T' }, signal())
+  await catalog.routines!(['GAPS'], {}, signal())
+  await catalog.search!('T', undefined, 10, {}, signal())
+  sqls.push(compileErrorsSql(2))
+
+  for (const sql of sqls) {
+    assert.doesNotMatch(sql, /\b(?:FROM|JOIN)\s+(?:all_[a-z_]+|product_component_version|dbms_[a-z_]+)\b/i, sql)
+  }
+  assert.ok(sqls.some((sql) => sql.includes('FROM sys.all_objects')))
+  assert.ok(sqls.some((sql) => sql.includes('FROM sys.all_tab_cols')))
+  assert.ok(sqls.some((sql) => sql.includes('FROM sys.all_users')))
+  assert.ok(sqls.some((sql) => sql.includes('sys.dbms_metadata.get_ddl')))
+  assert.ok(sqls.some((sql) => sql.includes('FROM sys.all_errors')))
 })
 
 test('errors: constraint→table cache is owner-scoped', () => {

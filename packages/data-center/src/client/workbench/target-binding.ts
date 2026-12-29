@@ -5,7 +5,10 @@
  * say when it is not. Nothing here guesses a replacement connection.
  */
 import type { ConnectionView, EditorTabRecord, TargetRequest } from '../../shared/types.ts'
+import type { TargetSnapshot } from '../../shared/types.ts'
+import { FEATURE_SLICES } from '../../shared/features.ts'
 import { t } from '../i18n.ts'
+import { featureReason, isSupported } from './helpers.ts'
 
 export type TargetBinding =
   /** The tab has no target yet (draft); the first explicit bind creates one. */
@@ -65,4 +68,52 @@ export function executeDisabledReason(tab: EditorTabRecord | undefined, binding:
   if (gate.namespaceMissing === true) return t('请先选择数据库：当前连接没有配置默认数据库，请用工具栏的数据库下拉框选择一个库，或在连接配置里填写数据库。')
   if (!capability.supported) return capability.reason ?? t('当前目标不支持此操作。')
   return undefined
+}
+
+export interface PlanGate {
+  /** Disabled reason (`undefined` = enabled). */
+  readonly disabled: string | undefined
+  /** Hover title for the button (enabled action or disabled reason). */
+  readonly title: string
+}
+
+/**
+ * Capability and target gate shared by the single toolbar 「执行计划」 button (estimated plan,
+ * `analyze = false`) and the plan pane's 「查看实际执行计划」 button (`analyze = true`).
+ * Both wait for the live capability probe, so a missing privilege disables the button up front
+ * and explains why on hover instead of failing on click.
+ */
+export function planGate(
+  snapshot: TargetSnapshot | undefined,
+  tab: EditorTabRecord | undefined,
+  binding: TargetBinding,
+  gate: ExecuteGate,
+  analyze: boolean,
+): PlanGate {
+  const featureId = analyze ? FEATURE_SLICES.planner.analyze : FEATURE_SLICES.planner.estimated
+  const feature = snapshot?.capabilities.features[featureId]
+  const disabled = executeDisabledReason(tab, binding, gate, snapshot === undefined
+    ? { supported: false, reason: t('等待能力探测…') }
+    : { supported: isSupported(snapshot.capabilities, featureId), reason: featureReason(feature) })
+  if (disabled !== undefined) {
+    const declaredAbsent = feature?.state === 'unavailable' && feature.reason === 'unsupported'
+    const estimatedSupported = snapshot !== undefined && isSupported(snapshot.capabilities, FEATURE_SLICES.planner.estimated)
+    if (declaredAbsent) {
+      return {
+        disabled,
+        title: analyze
+          ? (estimatedSupported
+              ? t('这个数据库驱动只支持估计执行计划，不支持实际执行计划（EXPLAIN ANALYZE）。')
+              : t('这个数据库驱动不提供执行计划，所以「执行计划」不可用。'))
+          : t('这个数据库驱动不提供执行计划，所以「执行计划」不可用。'),
+      }
+    }
+    return { disabled, title: disabled }
+  }
+  return {
+    disabled: undefined,
+    title: analyze
+      ? t('实际执行光标所在语句（有选中则用选区）并显示真实执行计划（只接受读）')
+      : t('显示光标所在语句（有选中则用选区）的估计执行计划'),
+  }
 }

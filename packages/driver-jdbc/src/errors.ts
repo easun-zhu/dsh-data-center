@@ -86,7 +86,9 @@ interface ReplyShape {
   readonly message?: string
 }
 
-const TIMEOUT_CLASSES = new Set(['SQLTimeoutException', 'MySQLTimeoutException', 'SQLTransactionRollbackException'])
+// SQLTransactionRollbackException is a serialization/deadlock class, not a timeout: let the
+// product's own vendor/SQLSTATE table classify it (MySQL 1213, Oracle ORA-00060, PG 40001/40P01).
+const TIMEOUT_CLASSES = new Set(['SQLTimeoutException', 'MySQLTimeoutException'])
 /** SQLSTATEs beyond the shared table that every non-PostgreSQL server agrees on (H2, MySQL, SQLite-JDBC, …). */
 const JDBC_SQLSTATE: Readonly<Record<string, DriverErrorKind>> = {
   '42S02': 'not-found', // base table or view not found

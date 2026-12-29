@@ -500,7 +500,11 @@ export interface CatalogSearchRequest extends CatalogListRequest {
   /** Keep only hits of these manifest `ObjectKind`s; absent searches every kind. */
   readonly kinds?: readonly string[]
 }
-export interface CatalogList { readonly items: readonly string[] }
+export interface CatalogList {
+  readonly items: readonly string[]
+  /** The driver's default namespace (`NamespaceInfo.isDefault`), when the product reports one. */
+  readonly defaultNamespace?: string
+}
 export interface CatalogObjects { readonly items: readonly ObjectInfo[]; readonly truncated?: boolean }
 export interface CatalogDescription { readonly object: ObjectDescription; readonly ddlAvailable: boolean }
 export interface CatalogDdl { readonly ddl: string }
@@ -579,6 +583,8 @@ export interface EditorTabRecord {
   readonly targetRef?: TargetRequest
   /** Folder-rooted `/`-separated path of the saved script; set by the first save or when opened from the script tree. */
   readonly scriptPath?: string
+  /** A bound script has edits not yet written to disk; the tab shows the real file name plus `*`. */
+  readonly dirty?: boolean
   readonly createdAt: number
 }
 export interface DetailTabRecord {

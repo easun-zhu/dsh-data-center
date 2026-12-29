@@ -127,7 +127,7 @@ Oracle 对编译失败的 `CREATE OR REPLACE PROCEDURE/FUNCTION/PACKAGE [BODY]/T
 
 ## 执行计划
 
-估计计划 `EXPLAIN PLAN + DBMS_XPLAN.DISPLAY`、实际计划（`GATHER_PLAN_STATISTICS` 包装 + `FETCH FIRST 1000` + `DISPLAY_CURSOR`，`PREV_SQL_ID` 定位）路径不变。读计划前检查 `plan_table` / `v$sql_plan` 的 `object_owner, object_name`，同一裸名对应多个 schema 时抛 `data DC-PLAN-AMBIGUOUS`。Host 的 `ExplainRequest` 已携带 `params / verbose / buffers / costs / timeoutMs` 并完整透传：Oracle 无法绑定 EXPLAIN 参数时抛 `unsupported / DC-PLAN-BINDS`；`verbose / buffers` 明确 `unsupported / DC-PLAN-OPTION-UNSUPPORTED`；`costs:false` 对估计计划移除 DBMS_XPLAN 的 `+COST`；`timeoutMs` 映射到请求截止时间。
+估计计划 `EXPLAIN PLAN + DBMS_XPLAN.DISPLAY`、实际计划（`GATHER_PLAN_STATISTICS` 包装 + `FETCH FIRST 1000` + `DISPLAY_CURSOR`，`PREV_SQL_ID` 定位）路径不变。OceanBase Oracle 的 profile 改用直接 `EXPLAIN` 作为估计计划，并用 OceanBase 自己的 `SELECT * FROM TABLE(SYS.DBMS_XPLAN.DISPLAY_CURSOR())` 读取最近一次执行计划的 `REAL.ROWS / REAL.TIME(us)` 作为实际计划，不访问 `PLAN_TABLE` / `V$SESSION` / `V$SQL_PLAN`；它的 `V$*` 系统视图统一限定为 `SYS.V$*`，避免业务 `CURRENT_SCHEMA` 把裸名解析成 `GAPS.V$SESSION`。原生 Oracle 读计划前检查 `plan_table` / `v$sql_plan` 的 `object_owner, object_name`，同一裸名对应多个 schema 时抛 `data DC-PLAN-AMBIGUOUS`。Host 的 `ExplainRequest` 已携带 `params / verbose / buffers / costs / timeoutMs` 并完整透传：Oracle 无法绑定 EXPLAIN 参数时抛 `unsupported / DC-PLAN-BINDS`；`verbose / buffers` 明确 `unsupported / DC-PLAN-OPTION-UNSUPPORTED`；`costs:false` 对估计计划移除 DBMS_XPLAN 的 `+COST`；`timeoutMs` 映射到请求截止时间。
 
 ## 字面量与编辑（`dialect.ts`）
 

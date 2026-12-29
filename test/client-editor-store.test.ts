@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { connectionOfActiveEditor, createEditorStore } from '../packages/data-center/src/client/store/editorStore.ts'
+import { editorTabLabel, SQL_TAB_TITLE_MAX_CHARS, titleOf } from '../packages/data-center/src/client/workbench/helpers.ts'
 import type { ConnectionView } from '../packages/data-center/src/shared/types.ts'
 
 const connection = (id: string): ConnectionView => ({
@@ -90,6 +91,21 @@ test('pickConnection: selecting a connection resumes its SQL tab without dialing
   assert.deepEqual(connected, ['b'])
 })
 
+test('new SQL tabs are inserted first so each one opens on the first tab page', () => {
+  const live = [connection('a')]
+  const { store } = harness(live)
+  const first = store.createTab(connection('a'))
+  const second = store.createTab(connection('a'))
+  assert.deepEqual(store.store.get().tabs.map((tab) => tab.id), [second, first])
+  assert.equal(store.store.get().activeTabId, second)
+
+  const fromScript = store.openSqlInTab('SELECT 1', 'opened.sql', 'a')
+  assert.deepEqual(store.store.get().tabs.map((tab) => tab.id), [fromScript, second, first])
+  assert.equal(store.store.get().activeTabId, fromScript)
+  store.closeTab(fromScript)
+  assert.equal(store.store.get().activeTabId, second, 'closing the leading new tab activates the tab next to it')
+})
+
 test('pickConnection: a connection without a SQL tab changes only the working connection; no tab is created or rebound', () => {
   const live = [connection('a'), connection('b')]
   const { store, connected } = harness(live)
@@ -168,10 +184,61 @@ test('setScriptPath: binds the tab to its file and renames it; the binding reach
   store.setScriptPath(tab, 'reports/daily.sql', 'daily.sql')
   assert.equal(store.tabOf(tab)?.scriptPath, 'reports/daily.sql')
   assert.equal(store.tabOf(tab)?.title, 'daily.sql')
+  assert.equal(store.tabOf(tab)?.dirty, false)
   assert.equal(store.document().tabs[0]?.scriptPath, 'reports/daily.sql')
   store.setScriptPath(tab, undefined)
   assert.equal(store.tabOf(tab)?.scriptPath, undefined)
   assert.equal(store.tabOf(tab)?.title, 'daily.sql', 'clearing the binding keeps the name')
+})
+
+test('generated SQL tab titles stop at the fixed character cap without splitting emoji', () => {
+  const long = `SELECT ${'x'.repeat(100)}`
+  assert.equal(titleOf(long, 'SQL 1'), `SELECT ${'x'.repeat(SQL_TAB_TITLE_MAX_CHARS - 'SELECT '.length)}`)
+  assert.equal(Array.from(titleOf('😀'.repeat(80), 'SQL 1')).length, SQL_TAB_TITLE_MAX_CHARS)
+  assert.equal(titleOf('   \n\t', 'SQL 7'), 'SQL 7')
+})
+
+test('a saved tab keeps its real file name and marks only real changes with a visible star', () => {
+  const { store } = harness([connection('a')])
+  const tab = store.createTab(connection('a'))
+  store.setText(tab, 'SELECT 1')
+  store.setScriptPath(tab, 'reports/daily.sql', 'daily.sql')
+  assert.equal(editorTabLabel(store.tabOf(tab)!), 'daily.sql')
+
+  store.setText(tab, 'SELECT 2 -- edited')
+  assert.equal(store.tabOf(tab)?.title, 'daily.sql', 'editing SQL never replaces the bound file name')
+  assert.equal(store.tabOf(tab)?.dirty, true)
+  assert.equal(editorTabLabel(store.tabOf(tab)!), 'daily.sql*')
+
+  store.setText(tab, 'SELECT 1')
+  assert.equal(store.tabOf(tab)?.dirty, false, 'undoing back to the on-disk text clears the marker')
+
+  // A save response that lands after another edit records the snapshot it wrote, leaving the newer text dirty.
+  store.setText(tab, 'SELECT 3 -- still typing')
+  store.setScriptPath(tab, 'reports/daily.sql', 'daily.sql', 'SELECT 2')
+  assert.equal(store.tabOf(tab)?.dirty, true)
+  assert.equal(editorTabLabel(store.tabOf(tab)!), 'daily.sql*')
+})
+
+test('restore derives saved tab names from scriptPath and preserves a persisted dirty marker', () => {
+  const live = [connection('a')]
+  const { store } = harness(live)
+  store.restore({
+    schemaVersion: 1,
+    tabs: [
+      { id: 'dirty', title: 'SELECT edited', text: 'SELECT edited', scriptPath: 'reports/monthly.sql', dirty: true, createdAt: 0 },
+      { id: 'clean', title: 'SELECT original', text: 'SELECT original', scriptPath: 'daily.sql', dirty: false, createdAt: 0 },
+    ],
+    activeTabId: 'dirty',
+  }, live)
+  assert.equal(store.tabOf('dirty')?.title, 'monthly.sql')
+  assert.equal(editorTabLabel(store.tabOf('dirty')!), 'monthly.sql*')
+  assert.equal(store.tabOf('clean')?.title, 'daily.sql')
+  assert.equal(store.tabOf('clean')?.dirty, false)
+  store.setText('clean', 'SELECT changed')
+  assert.equal(store.tabOf('clean')?.dirty, true)
+  store.setText('clean', 'SELECT original')
+  assert.equal(store.tabOf('clean')?.dirty, false, 'a clean restored tab retains its on-disk baseline')
 })
 
 test('saveViewState: a tab resumes its editor view after a switch and the view is dropped with the tab', () => {

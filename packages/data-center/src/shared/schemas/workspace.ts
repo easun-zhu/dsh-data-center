@@ -16,7 +16,7 @@ export const formatPreferencesSchema = formatPreferencesObjectSchema as unknown 
 export const resultsPreferencesSchema = resultsPreferencesObjectSchema as unknown as z.ZodType<T.ResultsPreferences>
 export const editorTabRecordSchema = z.object({
   id: z.string().min(1).max(64), title: z.string().max(200), text: z.string().max(1_000_000), targetRef: targetRequestSchema.optional(), createdAt: z.number(),
-  scriptPath: z.string().min(1).max(1024).optional(),
+  scriptPath: z.string().min(1).max(1024).optional(), dirty: z.boolean().optional(),
 }) as unknown as z.ZodType<T.EditorTabRecord>
 export const workspaceDocumentSchema = z.object({
   schemaVersion: z.literal(1), tabs: z.array(editorTabRecordSchema).max(100), activeTabId: z.string().nullable(),

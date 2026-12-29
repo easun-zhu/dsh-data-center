@@ -119,7 +119,7 @@ export function createScriptsStore(deps: ScriptsStoreDependencies): ScriptsStore
     state.update((current) => ({ ...current, saving: true, saveError: undefined }))
     try {
       const file = await deps.api.writeScript(path, tab.text)
-      deps.editor.setScriptPath(tab.id, file.path, file.name)
+      deps.editor.setScriptPath(tab.id, file.path, file.name, tab.text)
       deps.ui.notify(t('已保存到 {path}', { path: file.path }))
       void reload()
       return file

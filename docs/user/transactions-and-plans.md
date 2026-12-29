@@ -1,6 +1,6 @@
 # 事务与执行计划
 
-本页说明 SQL 标签的手动事务（由 Host 持有、绑定到标签）与工具栏「执行计划」按钮：事务怎么开启、提交、回滚与丢失，事务条上能看到什么，驱动如何报告服务器事实，以及各数据库的实际执行计划怎么取、怎么读。标签与连接的绑定见 [sql-editor.md](sql-editor.md)，AI 侧的 `db_explain` 见 [ai-dba.md](ai-dba.md)。
+本页说明 SQL 标签的手动事务（由 Host 持有、绑定到标签）与工具栏「执行计划」按钮：事务怎么开启、提交、回滚与丢失，事务条上能看到什么，驱动如何报告服务器事实，以及各数据库的预估 / 实际执行计划怎么取、怎么读。标签与连接的绑定见 [sql-editor.md](sql-editor.md)，AI 侧的 `db_explain` 见 [ai-dba.md](ai-dba.md)。
 
 ## 目录
 
@@ -65,18 +65,25 @@ type TransactionStatus =
 
 ## 执行计划
 
-工具栏只有一个「执行计划」按钮。它始终请求实际执行计划（`analyze: true`）：语句会真的执行一遍，所以 Host 只接受被分类为 `read` 的单条语句，其他语句报 `database/policy-denied`，多条语句报 `database/bad-request`。按钮按驱动的 `planner.analyze` 能力门禁：未声明则禁用并提示「这个数据库驱动不提供执行计划，所以「执行计划」不可用」；只声明了估计计划的产品提示「只支持估计执行计划」；probe 因版本或权限拒绝时保留驱动给出的理由。
+工具栏只有一个「执行计划」按钮，点击后默认请求**估计执行计划**（`analyze: false`）：只读取优化器估算，不执行语句，只接受单条 SQL。按钮按驱动的 `planner.estimated` 能力门禁；未声明或 probe 因版本、权限拒绝时禁用并保留驱动给出的悬停提示。
+
+结果区多一个「执行计划」标签（带 × 可关）：标题为「估计执行计划」与生成时间，默认显示归一化的计划树表——「操作」（按深度缩进）、「表」、「索引 / 访问方式」、「估计行」、「成本」，下方「涉及对象」列出各表的估计行与索引。标题行在「查看原始计划」之前提供「查看实际执行计划」按钮；「查看原始计划」切到服务器原文，驱动没有可归一化的算子节点时直接显示原文并提示；「原始执行计划数据」折叠区是驱动的 raw JSON。
+
+预估计划的取法按产品区分：Oracle 使用 `EXPLAIN PLAN` + `SYS.DBMS_XPLAN.DISPLAY`，因此探针要求当前模式可读或可写 `PLAN_TABLE`；OceanBase Oracle 直接执行 `EXPLAIN <SQL>` 并读取返回的 `Query Plan` 文本，探针也执行 `EXPLAIN SELECT 1 FROM dual`，**不依赖 `PLAN_TABLE`**，解析器会识别 OceanBase 的 `OPERATOR / NAME / EST.ROWS / COST / EST.TIME(us)` 计划表。OceanBase MySQL 仍走 `EXPLAIN FORMAT=JSON`（失败回退传统计划表）。目录与状态查询中的静态字典视图（`ALL_OBJECTS`、`ALL_TAB_COLS`、`ALL_USERS`、`PRODUCT_COMPONENT_VERSION` 等）和 `DBMS_METADATA` 显式使用 `SYS.*`，不会跟随 `CURRENT_SCHEMA` 落到业务 schema。性能视图按产品区分：原生 Oracle 的 `V$*` 是公共同义词（指向 `SYS.V_$*`），保留裸名；OceanBase Oracle 的性能视图实体在 `SYS.V$*` / `SYS.GV$*` 下，业务会话的 `CURRENT_SCHEMA=GAPS` 会把裸 `v$session` 解析成 `GAPS.V$SESSION` 并报 ORA-00942，因此驱动对 OceanBase Oracle 统一生成 `SYS.V$SESSION`、`SYS.V$SQL` 等限定名。
+
+点击「查看实际执行计划」会请求实际计划（`analyze: true`）：语句会真实执行，所以 Host 只接受被分类为 `read` 的单条语句，其他语句报 `database/policy-denied`。该按钮按驱动的 `planner.analyze` 能力门禁；驱动只提供估计计划或 probe 因权限、版本拒绝时按钮置灰不可点击，鼠标悬停显示具体原因。取回后计划标题变为「实际执行计划」，计划树增加「实际行」「实际耗时」（ms）列；此时不再显示「查看实际执行计划」按钮，再次点击工具栏的「执行计划」可回到估计计划。「让 AI 分析」把 SQL 与当前这份计划作为引用放进当前连接绑定的 AI 对话草稿，不自动发送。
+
+各数据库实际计划的取法如下：
 
 | 数据库 | 实际计划的取法 | 门禁 |
 |---|---|---|
 | MySQL / OceanBase-MySQL | `EXPLAIN ANALYZE` 的树形文本或 OceanBase 虚线表，按缩进解析成算子树（估计行 / 成本与实测行 / 耗时）；OceanBase 由真实探针决定 | MySQL ≥ 8.0.18；OceanBase 按探针 |
 | PostgreSQL | `EXPLAIN (ANALYZE, FORMAT JSON)` | 最低 12 |
-| Oracle（含 OceanBase Oracle JDBC 兼容层） | 把语句包成 `FETCH FIRST 1000 ROWS ONLY` 并加 `GATHER_PLAN_STATISTICS` 提示真跑一遍，再通过 `V$SESSION.PREV_SQL_ID` 定位游标、用 `DBMS_XPLAN.DISPLAY_CURSOR` 读回运行时统计 | `V$` 目录可读，否则按钮禁用并说明 |
+| Oracle（原生） | 把语句包成 `FETCH FIRST 1000 ROWS ONLY` 并加 `GATHER_PLAN_STATISTICS` 提示真跑一遍，再通过 `V$SESSION.PREV_SQL_ID` 定位游标、用 `DBMS_XPLAN.DISPLAY_CURSOR(sql_id, child_number, format)` 读回运行时统计 | `V$` 目录可读，否则按钮禁用并说明 |
+| OceanBase Oracle | 把语句包成 `FETCH FIRST 1000 ROWS ONLY` 真跑一遍（不加 Oracle 专用的 `GATHER_PLAN_STATISTICS` 提示），紧接着用 OceanBase 自己的 `SELECT * FROM TABLE(SYS.DBMS_XPLAN.DISPLAY_CURSOR())` 读取会话最近一次执行计划，解析 `REAL.ROWS / REAL.TIME(us)` 作为实际行与实际耗时；不访问 `V$SESSION` / `V$SQL_PLAN` / `PLAN_TABLE` | `DBMS_XPLAN.DISPLAY_CURSOR()` 可执行；探针会完整跑一遍该路径，不可用时按钮禁用并说明 |
 | SQLite | 不提供 | — |
 
-结果区多一个「执行计划」标签（带 × 可关）：标题「实际执行计划」与生成时间，默认显示归一化的计划树表——「操作」（按深度缩进）、「表」、「索引 / 访问方式」、「估计行」、「实际行」、「实际耗时」（ms）、「成本」，下方「涉及对象」列出各表的估计 / 实际行与索引。「查看原始计划」切到服务器原文；驱动没有可归一化的算子节点时直接显示原文并提示；「原始执行计划数据」折叠区是驱动的 raw JSON。「让 AI 分析」把 SQL 与这份计划作为引用放进当前连接绑定的 AI 对话草稿，不自动发送。
-
-界面不提供估计计划。AI 工具 `db_explain` 默认拿估计计划（不执行语句、不需要审批），`analyze: true` 才走实际计划并过审批，语义见 [ai-dba.md](ai-dba.md)。
+界面默认展示估计计划，实际计划通过「查看实际执行计划」显式触发。AI 工具 `db_explain` 默认拿估计计划（不执行语句、不需要审批），`analyze: true` 才走实际计划并过审批，语义见 [ai-dba.md](ai-dba.md)。
 
 ## 相关页面
 

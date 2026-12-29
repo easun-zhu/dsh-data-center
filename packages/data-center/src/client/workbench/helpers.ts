@@ -4,7 +4,7 @@ import type {
   CellValue, ColumnMetadata, EffectiveCapabilities, FeatureState, JsonObject, JsonValue, LocalizedText, ObjectInfo, ObjectKind,
   PlanTree, ProductManifest, SecretSlotSpec, SessionKillMode,
 } from '@dsh-data-center/driver-sdk/wire'
-import type { ConnectionView, DriverCatalogView as CatalogView, SecretBinding, SecretStatus, TargetRequest, TransactionView } from '../../shared/types.ts'
+import type { ConnectionView, DriverCatalogView as CatalogView, EditorTabRecord, SecretBinding, SecretStatus, TargetRequest, TransactionView } from '../../shared/types.ts'
 import type { CoreFeatureId } from '../../shared/features.ts'
 import type { UiError } from '../api.ts'
 import { t } from '../i18n.ts'
@@ -12,10 +12,30 @@ import { connectionStateOf, type ConnectionsState } from '../store/connectionsSt
 import { fieldVisible, resolvedFieldValue } from '../../shared/field-visibility.ts'
 import { addressSummary } from './connection-address.ts'
 
-/** Tab title from the first non-empty SQL line; keeps the current (or a numbered) fallback when empty. */
+/** Hard character cap for generated SQL tab titles; the editor strip also caps their rendered width. */
+export const SQL_TAB_TITLE_MAX_CHARS = 24
+
+/** Tab title from the first non-empty SQL line, capped without splitting surrogate pairs. */
 export function titleOf(text: string, fallback: string): string {
   const line = text.split('\n').find((candidate) => candidate.trim() !== '')?.trim() ?? ''
-  return line === '' ? fallback : line.slice(0, 48)
+  return line === '' ? fallback : Array.from(line).slice(0, SQL_TAB_TITLE_MAX_CHARS).join('')
+}
+
+/** The real leaf file name of a folder-rooted script path. */
+export function scriptNameOf(path: string): string {
+  const slash = path.lastIndexOf('/')
+  return slash === -1 ? path : path.slice(slash + 1)
+}
+
+/** Base tab caption: a bound file always reads as its real file name, never as SQL text. */
+export function editorTabName(tab: Pick<EditorTabRecord, 'title' | 'scriptPath'>): string {
+  return tab.scriptPath === undefined ? tab.title : scriptNameOf(tab.scriptPath)
+}
+
+/** Caption including the save marker; also used for the tab tooltip. */
+export function editorTabLabel(tab: Pick<EditorTabRecord, 'title' | 'scriptPath' | 'dirty'>): string {
+  const name = editorTabName(tab)
+  return tab.dirty === true ? `${name}*` : name
 }
 
 /** The SDK's `localized()` lives in the runtime wire module; the browser only imports wire types. */
@@ -701,7 +721,7 @@ export function secretSlotIssues(
 /* ------------------------------ plan → AI ------------------------------ */
 
 /** What a plan tab quotes into the AI draft: the statement, the compact tree, then the server's text (capped so the draft stays editable). */
-export function planQuoteText(sql: string, tree: PlanTree | undefined, raw: string, cap = 8000): string {
+export function planQuoteText(sql: string, analyze: boolean, tree: PlanTree | undefined, raw: string, cap = 8000): string {
   const nodes = tree?.nodes ?? []
   const lines = nodes.map((node) => {
     const rows = node.actualRows ?? node.estimatedRows
@@ -709,7 +729,7 @@ export function planQuoteText(sql: string, tree: PlanTree | undefined, raw: stri
   })
   const statement = sql.trim()
   const body = raw.length > cap ? `${raw.slice(0, cap)}\n…` : raw
-  return [t('实际执行计划'), statement === '' ? '' : t('SQL：{sql}', { sql: statement }), lines.length === 0 ? '' : t('计划树：\n{lines}', { lines: lines.join('\n') }), t('服务器原文：\n{text}', { text: body })]
+  return [analyze ? t('实际执行计划') : t('估计执行计划'), statement === '' ? '' : t('SQL：{sql}', { sql: statement }), lines.length === 0 ? '' : t('计划树：\n{lines}', { lines: lines.join('\n') }), t('服务器原文：\n{text}', { text: body })]
     .filter((part) => part !== '')
     .join('\n\n')
 }

@@ -74,7 +74,10 @@ function loadScript(src: string): Promise<void> {
 
 /* ----------------------------- fake DSH remote ---------------------------- */
 
-const workspace = { schemaVersion: 1, tabs: [], activeTabId: null }
+const savedTab = {
+  id: 'tab-saved', title: 'SELECT old title', text: 'SELECT 1', scriptPath: 'reports/very-long-monthly-settlement-report.sql', dirty: true, createdAt: 1,
+}
+const workspace = { schemaVersion: 1, tabs: [savedTab], activeTabId: savedTab.id }
 const preferences = {
   schemaVersion: 1,
   format: { keywordCase: 'upper', indent: 2 },
@@ -253,6 +256,9 @@ async function main(): Promise<void> {
 
   await waitFor(() => document.querySelector('[data-dc-page]') !== null, 20_000, 'workbench page')
   state.checks.workbenchRendered = true
+  const savedCaption = document.querySelector('[data-dc-tab-id="tab-saved"] .dc-tab-title')?.textContent
+  const savedStar = document.querySelector('[data-dc-tab-id="tab-saved"] .dc-tab-dirty')?.textContent
+  state.checks.savedTabShowsFileName = savedCaption === 'very-long-monthly-settlement-report.sql' && savedStar === '*'
   state.phase = 'workbench'
 
   const add = document.querySelector<HTMLButtonElement>('[data-dc-editor-add]')
@@ -260,6 +266,55 @@ async function main(): Promise<void> {
   add.click()
   await waitFor(() => document.querySelector('.cm-editor') !== null, 20_000, 'CodeMirror editor chunk')
   state.checks.editorRendered = true
+  const pageText = document.querySelector('[data-dc-page]')?.textContent ?? ''
+  const editorAreaText = document.querySelector('[data-dc-editor]')?.textContent ?? ''
+  const toolsRow = document.querySelector('[data-dc-toolbar-row="tools"]')
+  const executionHint = toolsRow?.querySelector<HTMLElement>('[data-dc-execution-hint]')
+  const rollback = toolsRow?.querySelector<HTMLElement>('[data-dc-tx-rollback]')
+  state.checks.executionHintOnly = pageText.includes('Ctrl+Enter / Alt+Enter 执行当前语句')
+    && !pageText.includes('Ctrl+S 保存脚本') && !pageText.includes('Ctrl+点击表名查看结构')
+    && executionHint?.textContent === 'Ctrl+Enter / Alt+Enter 执行当前语句'
+    && !editorAreaText.includes('Ctrl+Enter / Alt+Enter 执行当前语句')
+    && rollback != null && executionHint != null
+    && (rollback.compareDocumentPosition(executionHint) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+    && toolsRow?.lastElementChild === executionHint
+  const tabsRow = document.querySelector('[data-dc-editor-tabs-row]')
+  const save = document.querySelector<HTMLElement>('[data-dc-editor-save]')
+  const history = document.querySelector<HTMLElement>('[data-dc-history-toggle]')
+  state.checks.editorHeaderOrder = tabsRow?.firstElementChild === add
+    && save !== null && history !== null
+    && (save!.compareDocumentPosition(history!) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+    && document.querySelector('.dc-editor-tabs [role="tab"] .dc-tab-title')?.textContent === 'SQL 2'
+  const captionStyle = getComputedStyle(document.querySelector<HTMLElement>('.dc-editor-tabs .dc-tab-title')!)
+  state.checks.tabTitleWidthCapped = captionStyle.maxWidth === '168px' && captionStyle.overflow === 'hidden' && captionStyle.textOverflow === 'ellipsis'
+  for (let index = 0; index < 23; index += 1) add.click()
+  await waitFor(() => document.querySelectorAll('.dc-editor-tabs [role="tab"]').length === 8 && document.querySelector('[data-dc-editor-overflow-count]')?.textContent === '17', 10_000, 'capped SQL tabs')
+  const tabStrip = document.querySelector<HTMLElement>('.dc-editor-tabs')!
+  const activeVisible = tabStrip.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+  state.checks.visibleTabsCapped = document.querySelectorAll('.dc-editor-tabs [role="tab"]').length === 8
+    && document.querySelector('[data-dc-editor-overflow-count]')?.textContent === '17'
+    && activeVisible?.querySelector('.dc-tab-title')?.textContent === 'SQL 25'
+  state.checks.newTabFirstOnFirstPage = tabStrip.querySelector('[role="tab"] .dc-tab-title')?.textContent === 'SQL 25'
+    && activeVisible === tabStrip.querySelector('[role="tab"]')
+  tabStrip.style.maxWidth = '420px'
+  await waitFor(() => new Set([...tabStrip.querySelectorAll<HTMLElement>('[role="tab"]')].map((tab) => Math.round(tab.getBoundingClientRect().top))).size > 1, 5_000, 'wrapped SQL tabs')
+  const tabStyle = getComputedStyle(tabStrip)
+  state.checks.tabsWrapWithoutHorizontalScroll = tabStyle.flexWrap === 'wrap' && tabStyle.overflowX === 'visible' && tabStrip.scrollWidth <= tabStrip.clientWidth + 1
+  tabStrip.style.maxWidth = ''
+  const overflowButton = document.querySelector<HTMLButtonElement>('[data-dc-editor-overflow]')
+  if (overflowButton === null) throw new Error('the capped tab strip has no overflow button')
+  overflowButton.click()
+  await waitFor(() => document.querySelector('[data-dc-editor-overflow-menu]') !== null, 5_000, 'hidden tab menu')
+  const hiddenItems = [...document.querySelectorAll<HTMLButtonElement>('[data-dc-editor-overflow-item]')]
+  state.checks.hiddenTabMenuListsOverflow = hiddenItems.length === 17
+    && hiddenItems[0]?.querySelector('[data-dc-editor-overflow-title]')?.textContent === 'SQL 17'
+    && hiddenItems[16]?.querySelector('[data-dc-editor-overflow-title]')?.textContent === 'very-long-monthly-settlement-report.sql'
+  hiddenItems.find((item) => item.querySelector('[data-dc-editor-overflow-title]')?.textContent === 'SQL 12')?.click()
+  await waitFor(() => document.querySelector('[data-dc-editor-overflow-menu]') === null
+    && document.querySelector('.dc-editor-tabs [role="tab"][aria-selected="true"] .dc-tab-title')?.textContent === 'SQL 12', 5_000, 'hidden tab selected')
+  state.checks.hiddenTabSelectsAndStaysVisible = document.querySelectorAll('.dc-editor-tabs [role="tab"]').length === 8
+    && document.querySelector('[data-dc-editor-overflow-count]')?.textContent === '17'
+    && document.querySelector('.dc-editor-tabs [role="tab"][aria-selected="true"] .dc-tab-title')?.textContent === 'SQL 12'
   state.phase = 'editor'
 
   // The header's settings entries open dialogs from a lazy chunk of their own: pressing 诊断 loads

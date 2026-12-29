@@ -37,13 +37,13 @@
 | `catalog.ddl` | ✅ | ✅ | ✅ 🔍 最低 12 | ✅ | ✅ | ✅ |
 | `catalog.routines` | ✅ 🔍 `information_schema.ROUTINES` 可读 | ✅ 🔍 同左 | ✅ 🔍 最低 12 | ❌ 包内不提供过程/函数 | ✅ `kinds: procedure / function / package / package-body` | ✅ 同 Oracle |
 | `catalog.search` | ✅ | ✅ | ✅ 🔍 最低 12 | ✅ | ✅ | ✅ |
-| `planner.estimated` | ✅ 🔍 `EXPLAIN FORMAT=JSON`，失败回落文本 | ✅ 🔍 同左 | ✅ 🔍 最低 12 | ❌ 不提供执行计划 | ✅ 🔍 `PLAN_TABLE` 可读 | ✅ 🔍 与 Oracle 同一路径，待企业版租户复核 |
-| `planner.analyze` | ✅ 🔍 版本门禁 ≥ 8.0.18，实跑 `EXPLAIN ANALYZE` | ✅ 🔍 纯 probe | ✅ 🔍 最低 12 | ❌ | ✅ 🔍 包装 `GATHER_PLAN_STATISTICS` + `DBMS_XPLAN.DISPLAY_CURSOR` | ✅ 🔍 同 Oracle，待企业版租户复核 |
-| `session.list` | ✅ | ✅ | ✅ 🔍 最低 12 | ❌ 无服务器会话概念 | ✅ 🔍 `V$SESSION` 可读 | ✅ 🔍 同左 |
+| `planner.estimated` | ✅ 🔍 `EXPLAIN FORMAT=JSON`，失败回落文本 | ✅ 🔍 同左 | ✅ 🔍 最低 12 | ❌ 不提供执行计划 | ✅ 🔍 `PLAN_TABLE` 可读 | ✅ 🔍 直接 `EXPLAIN <SQL>` 并读取 `Query Plan`，不依赖 `PLAN_TABLE`，待企业版租户复核 |
+| `planner.analyze` | ✅ 🔍 版本门禁 ≥ 8.0.18，实跑 `EXPLAIN ANALYZE` | ✅ 🔍 纯 probe | ✅ 🔍 最低 12 | ❌ | ✅ 🔍 包装 `GATHER_PLAN_STATISTICS` + `V$SESSION.PREV_SQL_ID` + `DBMS_XPLAN.DISPLAY_CURSOR` | ✅ 🔍 实跑 `FETCH FIRST 1000` + `SYS.DBMS_XPLAN.DISPLAY_CURSOR()` 读取 `REAL.ROWS / REAL.TIME`，不依赖 `V$SESSION` / `PLAN_TABLE`，待企业版租户复核 |
+| `session.list` | ✅ | ✅ | ✅ 🔍 最低 12 | ❌ 无服务器会话概念 | ✅ 🔍 `V$SESSION` 可读（公共同义词） | ✅ 🔍 `SYS.V$SESSION` 可读（显式限定，不随业务 schema 解析） |
 | `session.kill` | ✅ `cancel` + `terminate` | ✅ `cancel` + `terminate` | ✅ `cancel` + `terminate` | ❌ | ✅ `terminate`（`ALTER SYSTEM KILL SESSION` 需 `ALTER SYSTEM` 权限） | ✅ `terminate` |
 | `data.edit` | ✅ | ✅ 同 MySQL | ✅ 🔍 最低 12 | ✅ `rowid` 或 `INTEGER PRIMARY KEY` 为行身份 | ✅ `rowidAliases: ['ROWID']`（无主键堆表按 ROWID 编辑） | ✅ 同 Oracle |
 
-**JDBC（`driver-jdbc`）** 每个保存的 JDBC 配置是一个产品，能力由预设（`src/manifest.ts` `featuresFor`）决定；上表的 OceanBase-Oracle 列表示该内置 JDBC 预设，不是原生 `driver-oracle` 产品。通用深度对任何驱动都声明：`query.execute`（`paramModes: in / out / inout`）· `query.cancel`（`protocol`）· `result.continue`（`cursor` + `nextResultSet`）· `transaction.managed`（隔离档 / 保存点 / 只读 begin 取自预设）· `catalog.browse` · `catalog.search` · `catalog.routines` · `data.edit`（MySQL 兼容模式与 OceanBase Oracle 加 `batchInsert`，Oracle 兼容模式声明 `rowidAliases: ['ROWID']`）；MySQL / PostgreSQL / Oracle / OceanBase MySQL / OceanBase Oracle 复用 `database-kit` 的共享知识，再加 `catalog.ddl` · `planner.estimated` / `planner.analyze`（`params: true`）· `session.list` / `session.kill`（Oracle 与 OceanBase Oracle 仅 `terminate`）。OceanBase 两个预设使用 `com.oceanbase.jdbc.Driver`、`jdbc:oceanbase://` 与 `useCursorFetch=true` / `useServerPrepStmts=true`，都声明只读事务（Connector/J 以 `SET SESSION TRANSACTION READ ONLY / READ WRITE` 实现）；接入方式显式选择 OBServer、ODP 集群、ODP SERVICE 或完整登录名，端口按接入方式推导。JDBC Oracle 兼容会话在连接时设置 NLS 文本格式，桥把 OceanBase Connector/J 的 `BINARY_FLOAT / BINARY_DOUBLE / TIMESTAMP WITH [LOCAL] TIME ZONE / ROWID` 专有类型码映射为数值 / 时区时间 / 文本，并在每笔托管事务结束时恢复物理连接的初始只读与隔离级别。通用模式没有执行计划、会话管理与 DDL。
+**JDBC（`driver-jdbc`）** 每个保存的 JDBC 配置是一个产品，能力由预设（`src/manifest.ts` `featuresFor`）决定；上表的 OceanBase-Oracle 列表示该内置 JDBC 预设，不是原生 `driver-oracle` 产品。通用深度对任何驱动都声明：`query.execute`（`paramModes: in / out / inout`）· `query.cancel`（`protocol`）· `result.continue`（`cursor` + `nextResultSet`）· `transaction.managed`（隔离档 / 保存点 / 只读 begin 取自预设）· `catalog.browse` · `catalog.search` · `catalog.routines` · `data.edit`（MySQL 兼容模式与 OceanBase Oracle 加 `batchInsert`，Oracle 兼容模式声明 `rowidAliases: ['ROWID']`）；MySQL / PostgreSQL / Oracle / OceanBase MySQL / OceanBase Oracle 复用 `database-kit` 的共享知识，再加 `catalog.ddl` · `planner.estimated` / `planner.analyze`（MySQL / PostgreSQL 兼容模式 `params: true`，Oracle 兼容模式不支持参数化 EXPLAIN）· `session.list` / `session.kill`（Oracle 与 OceanBase Oracle 仅 `terminate`）。OceanBase 两个预设使用 `com.oceanbase.jdbc.Driver`、`jdbc:oceanbase://` 与 `useCursorFetch=true` / `useServerPrepStmts=true`，都声明只读事务（Connector/J 以 `SET SESSION TRANSACTION READ ONLY / READ WRITE` 实现）；接入方式显式选择 OBServer、ODP 集群、ODP SERVICE 或完整登录名，端口按接入方式推导。JDBC Oracle 预设把目标 `schema` 通过 `ALTER SESSION SET CURRENT_SCHEMA` 应用（小写名在 ORA-01435 时重试大写），OceanBase Oracle 则用 URL 的默认 Schema 路径；MySQL / OceanBase MySQL 的 JDBC 会话同样按服务器能力探测 `EXPLAIN`、`EXPLAIN ANALYZE` 与 `information_schema.ROUTINES`，并复用原生 MySQL 的编辑规则（含 JSON 键比较）。JDBC Oracle 兼容会话在连接时设置 NLS 文本格式，桥把 OceanBase Connector/J 的 `BINARY_FLOAT / BINARY_DOUBLE / TIMESTAMP WITH [LOCAL] TIME ZONE / ROWID` 专有类型码映射为数值 / 时区时间 / 文本，并在每笔托管事务结束时恢复物理连接的初始只读与隔离级别。通用模式没有执行计划、会话管理与 DDL。
 
 ### limits 一览
 
@@ -71,7 +71,7 @@
 - **TLS 语义统一 libpq**：`require` = 强制加密不校验证书；`verify-ca`（MySQL）校验证书链不校验主机名；`verify-full` 校验证书链 + 主机名（`sslCa` 可指定信任锚，否则系统信任库）。PostgreSQL 取值为 `disabled / prefer / require / verify-full`（没有 `verify-ca`）；MySQL / OceanBase-MySQL 为 `disabled / prefer / require / verify-ca / verify-full`；Oracle / OceanBase-Oracle 为 `disabled / prefer / require`；SQLite 无 TLS。所有支持 TLS/SSL 的内置产品，新建连接默认 `disabled`（不协商 TLS，凭据明文传输；Oracle 即明文 TCP），生产或不可信网络应显式启用 TLS；MySQL / PostgreSQL 的证书字段只在 TLS 未禁用时显示。JDBC 预设同样默认关闭 TLS：MySQL `sslMode=DISABLED`、PostgreSQL `sslmode=disable`、OceanBase `useSSL=false`，Oracle Thin 使用明文 TCP URL。
 - **Oracle `BEGIN / DECLARE`**：分类为 `maintain`（PL/SQL 匿名块可能写），不是事务控制；`anonymousBlock: true` 使整个块作为一条语句。
 - **续取**：`hasMore` 是唯一续取开关（数据事实）；游标只在 `continuable` 时留在 continuation facet 上。PostgreSQL 用 `pg-cursor` 命名 portal（首读多取一行前瞻、续取同一 portal、不重查）；MySQL 按 `offset` 重查；Oracle / SQLite 用游标；MySQL 的结果续取路径还支持 `nextResultSet`（`CALL` 多结果集）。JDBC 一律 `cursor` + `nextResultSet`。
-- **只读强制（`facts.readOnlyEnforcement`）**：MySQL `SET SESSION TRANSACTION READ ONLY` → `server`；PostgreSQL 读 `transaction_read_only` 实况 → `server` / `policy-only`；SQLite 以 `readOnly` 打开文件 → `server`；Oracle 无会话级只读 → 恒为 `policy-only`；JDBC 只读连接 → `server`。
+- **只读强制（`facts.readOnlyEnforcement`）**：MySQL `SET SESSION TRANSACTION READ ONLY` → `server`；PostgreSQL 读 `transaction_read_only` 实况 → `server` / `policy-only`；SQLite 以 `readOnly` 打开文件 → `server`；Oracle 无会话级只读 → 恒为 `policy-only`；JDBC 中 Connector/J 等服务端强制预设的只读连接 → `server`，Oracle JDBC 预设的 `Connection.setReadOnly` 只是驱动提示、仍为 `policy-only`。
 - **OceanBase**：原生 `driver-oceanbase` 只提供 MySQL 模式的 OBServer / ODP 内嵌连接，已在 OceanBase CE 4.4.2.1 直连 OBServer 与 ODP 4.3.5 上闭环；Oracle 模式只由 JDBC / Connector/J 预设连接，商业企业版租户的真实协议与类型验证仍与社区版 MySQL 租户分开。
 - **Oracle `ALTER SYSTEM KILL SESSION`**：本机测试账号无 `ALTER SYSTEM` 权限，只验证到拒绝分支；`session.kill` 的真库用例在有权限的账号下才能完整通过。
 
@@ -85,13 +85,13 @@
 | SQLite | `database`（实际只有 `main`） | path（必填，`:memory:` 或文件） · busyTimeoutMs | （无；只读由连接记录 `access` 控制） | `"` | ✗ | ✗ | ✗ |
 | Oracle | `schema` | host(localhost) · port(1521) · user · service（**必填**，Easy Connect 名） · tls（默认 `disabled`，`disabled / prefer / require`） | `password`（可选） | `"` | ✗ | ✓ | ✓ |
 | OceanBase-Oracle（JDBC） | `database`（模式） | host · port（可空，直连 2881 / ODP 2883） · access · user · tenant / cluster / service（按接入方式显示：直连只显示 tenant，ODP 集群显示 tenant / cluster，ODP SERVICE 只显示 service，完整登录名隐藏三者） · database（默认 Schema） · properties | `password`（可选） | `"` | ✗ | ✓ | ✓ |
-| JDBC（按 URL 模板生成） | PostgreSQL 兼容：`schema`；MySQL 兼容：`database`（required）；模板无 `{database}` 时无命名空间 | host · port · service · database · user · schema（仅 PostgreSQL 兼容，默认 `public`）· properties（keyValue，取自预设白名单） | `password`（可选） | 取自预设复用的原生包（通用模式 ANSI `"`） | 同预设 | 同预设 | 同预设 |
+| JDBC（按 URL 模板生成） | PostgreSQL / Oracle 兼容：`schema`（PostgreSQL 默认 `public`）；MySQL 兼容：`database`（required）；其它模板无 `{database}` 时无命名空间 | host · port · service · database · user · schema（PostgreSQL / Oracle 兼容命名空间）· properties（keyValue，取自预设白名单） | `password`（可选） | 取自预设复用的原生包（通用模式 ANSI `"`） | 同预设 | 同预设 | 同预设 |
 
 **`target.namespace` 作用于运行连接**（不只是目录过滤）：
 
 - MySQL：`namespace[0]` 即物理连接打开的库；无 namespace 时回落记录的 `database` 选项。manifest 把 `database` 级标为 `required`：连接 `database` 可留空，但 SQL 标签必须先在下拉框选库。JDBC 的 MySQL 兼容模式同样以该库打开新会话。
 - PostgreSQL：连接后 `SET search_path TO <schema>`。
-- Oracle：连接后 `ALTER SESSION SET CURRENT_SCHEMA = "<schema>"`（小写 schema 名按字典大写重试）。
+- Oracle（原生与 JDBC 兼容模式）：连接后 `ALTER SESSION SET CURRENT_SCHEMA = "<schema>"`（小写 schema 名按字典大写重试）；OceanBase Oracle 的 schema 由 Connector/J URL 路径指定。
 - SQLite：namespace 为 `['main']`，无切换。
 
 ### `SqlAuthoringProfile`（`authoring.version: 2`）

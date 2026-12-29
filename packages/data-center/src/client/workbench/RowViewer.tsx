@@ -1,9 +1,13 @@
 /** Read-only current-row viewer: field name, value and column description in one table. */
-import type { ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
 import { displayValue } from '@dsh-data-center/driver-sdk/cells'
+import type { TargetRequest, TargetScope } from '../../shared/types.ts'
 import { t } from '../i18n.ts'
 import { clipText, columnDescription, truncatedNotice } from './cell-display.ts'
+import { manifestFor } from './helpers.ts'
+import { useWorkbench } from './bridge.ts'
+import { resolveRowComments, type RowTableRef } from './row-comments.ts'
 import { cx, Modal } from './ui.tsx'
 
 /** A single cell stays bounded in the modal; the grid's value viewer remains available for oversized values. */
@@ -11,12 +15,67 @@ export const ROW_VIEW_VALUE_LIMIT = 32_768
 
 const wrapCell = { verticalAlign: 'top', whiteSpace: 'normal', overflowWrap: 'anywhere' } as const
 
-export function RowViewer({ columns, row, rowIndex, onClose }: {
+export function RowViewer({ columns, row, rowIndex, scope, statementSql, onClose }: {
   readonly columns: readonly ColumnMetadata[]
   readonly row: readonly CellValue[]
   readonly rowIndex: number
+  readonly scope: TargetScope
+  readonly statementSql?: string
   readonly onClose: () => void
 }): ReactNode {
+  const { stores } = useWorkbench()
+  const [resolvedComments, setResolvedComments] = useState<Readonly<Record<number, string>>>({})
+  useEffect(() => {
+    let cancelled = false
+    setResolvedComments({})
+    const target: TargetRequest = {
+      connectionId: scope.connectionId,
+      expectedRevision: scope.connectionRevision,
+      ...(scope.namespace.length === 0 ? {} : { namespace: [...scope.namespace] }),
+    }
+    const connection = stores.connections.connectionOf(scope.connectionId)
+    const profile = connection === undefined
+      ? undefined
+      : manifestFor(stores.connections.store.get().drivers, connection.driverId, connection.productId)?.authoring
+    let defaultSchema: string | undefined = scope.namespace[0]
+    const describe = async (schema: string, table: string): Promise<readonly ColumnMetadata[] | undefined> => {
+      try { return (await stores.catalog.describe(target, { namespace: [schema], name: table })).object.columns }
+      catch { return undefined }
+    }
+    const loadTable = async (ref: RowTableRef): Promise<readonly ColumnMetadata[] | undefined> => {
+      const schema = ref.schema ?? defaultSchema
+      if (schema === undefined || schema === '') return undefined
+      const direct = await describe(schema, ref.name)
+      if (direct !== undefined) return direct
+      // Lowercase / differently-cased SQL names (Oracle especially) are matched against the
+      // catalog's real spelling before giving up on the description.
+      const namespaces = await stores.catalog.namespaces(target).catch(() => [])
+      const actualSchema = namespaces.find((name) => name === schema) ?? namespaces.find((name) => name.toLowerCase() === schema.toLowerCase()) ?? schema
+      if (actualSchema !== schema) {
+        const retried = await describe(actualSchema, ref.name)
+        if (retried !== undefined) return retried
+      }
+      const listed = await stores.catalog.objects(target, actualSchema).catch(() => undefined)
+      const match = listed?.items.find((object) => (object.kind === 'table' || object.kind === 'view' || object.kind === 'materialized-view' || object.kind === 'foreign-table')
+        && (object.name === ref.name || object.name.toLowerCase() === ref.name.toLowerCase()))
+      return match === undefined ? undefined : describe(match.schema ?? actualSchema, match.name)
+    }
+    const run = async (): Promise<void> => {
+      if (defaultSchema === undefined || defaultSchema === '') {
+        defaultSchema = (await stores.catalog.defaultNamespace(target).catch(() => undefined))
+          ?? (await stores.catalog.namespaces(target).catch(() => []))[0]
+      }
+      const comments = await resolveRowComments({
+        columns,
+        ...(statementSql === undefined ? {} : { statementSql }),
+        ...(profile === undefined ? {} : { profile }),
+        loadTable,
+      })
+      if (!cancelled) setResolvedComments(comments)
+    }
+    void run().catch(() => undefined)
+    return () => { cancelled = true }
+  }, [columns, statementSql, scope, stores])
   const title = t('查看当前行：第 {row} 行', { row: rowIndex + 1 })
   return (
     <Modal title={title} onClose={onClose} width={1080} testId="row-viewer">
@@ -51,6 +110,7 @@ export function RowViewer({ columns, row, rowIndex, onClose }: {
                 const shown = clipText(raw, ROW_VIEW_VALUE_LIMIT)
                 const truncated = truncatedNotice(cell)
                 const description = columnDescription(column)
+                const comment = description.comment ?? resolvedComments[index]?.trim() ?? ''
                 return (
                   <tr key={`${String(column.ordinal)}-${column.name}-${String(index)}`} data-dc-row-viewer-field={column.name}>
                     <td className="dc-td dc-mono" style={{ ...wrapCell, fontWeight: 600 }}>
@@ -68,10 +128,7 @@ export function RowViewer({ columns, row, rowIndex, onClose }: {
                       </div>
                     </td>
                     <td className="dc-td" style={wrapCell}>
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }} data-dc-row-viewer-description="">
-                        {description.comment !== undefined && <span style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{description.comment}</span>}
-                        <span className="dc-muted" style={{ overflowWrap: 'anywhere' }}>{description.facts.join(' · ')}</span>
-                      </div>
+                      <div data-dc-row-viewer-description="" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{comment}</div>
                     </td>
                   </tr>
                 )

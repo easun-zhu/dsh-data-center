@@ -13,3 +13,12 @@ test('workspace documents persist connection-detail tabs alongside SQL tabs and 
   assert.equal(next.activeDetailId, 'detail_1')
   assert.equal(workspaceDocumentSchema.safeParse({ ...next, detailTabs: [{ id: '', connectionId: 'c', title: 'x' }] }).success, false)
 })
+
+test('workspace documents persist the saved-script dirty marker', () => {
+  const parsed = workspaceDocumentSchema.parse({
+    schemaVersion: 1, activeTabId: 'tab_1',
+    tabs: [{ id: 'tab_1', title: 'daily.sql', text: 'SELECT 2', scriptPath: 'daily.sql', dirty: true, createdAt: 1 }],
+  })
+  assert.equal(parsed.tabs[0]?.dirty, true)
+  assert.equal(workspaceDocumentSchema.safeParse({ ...parsed, tabs: [{ ...parsed.tabs[0], dirty: 'yes' }] }).success, false)
+})

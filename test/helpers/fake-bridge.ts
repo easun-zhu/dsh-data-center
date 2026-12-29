@@ -21,6 +21,27 @@ const ORACLE_ACTUAL_PLAN = [
   '| 0 | SELECT STATEMENT | | 1 | 1 | 00:00:00.01 | 2 (0) |',
   '---------------------------------------------',
 ].join('\n')
+const OCEANBASE_ORACLE_ESTIMATED_PLAN = [
+  '=============================================================',
+  '|ID|OPERATOR                 |NAME    |EST.ROWS|EST.TIME(us)|',
+  ' -------------------------------------------------------------',
+  '|0 |PX COORDINATOR           |        |1       |16          |',
+  '|1 |└─TABLE FULL SCAN        |DUAL    |1       |4           |',
+  '=============================================================',
+  'Outputs & filters:',
+  '-------------------------------------',
+  '  0 - output([1]), filter(nil), rowset=16',
+].join('\n')
+const OCEANBASE_ORACLE_ACTUAL_PLAN = [
+  '=================================================================================================',
+  '|ID|OPERATOR       |NAME|EST.ROWS|EST.TIME(us)|REAL.ROWS|REAL.TIME(us)|IO TIME(us)|CPU TIME(us)|',
+  '-------------------------------------------------------------------------------------------------',
+  '|0 |TABLE FULL SCAN|DUAL|1       |4           |1        |0            |0          |48          |',
+  '=================================================================================================',
+  'Outputs & filters:',
+  '-------------------------------------',
+  '  0 - output([1]), filter(nil), rowset=16',
+]
 
 function send(frame: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(frame)}\n`)
@@ -132,6 +153,22 @@ reader.on('line', (line) => {
         fail(id, 'SQLException', 'ORA-00942: table or view does not exist', { sqlState: '42000', vendorCode: 942 })
         return
       }
+      if (mode === 'oracle-lowercase-schema' && sql === 'ALTER SESSION SET CURRENT_SCHEMA = "hr"') {
+        fail(id, 'SQLException', 'ORA-01435: user does not exist', { sqlState: '42000', vendorCode: 1435 })
+        return
+      }
+      if (/SELECT\s+SYS_CONTEXT\('USERENV',\s*'CURRENT_SCHEMA'\)\s+AS\s+schema_name/i.test(sql)) {
+        ok(id, { columns: ['SCHEMA_NAME'], rows: [['ALICE']] })
+        return
+      }
+      if (mode === 'mysql-explain-analyze-ok' && /^\s*EXPLAIN\s+ANALYZE\b/i.test(sql)) {
+        ok(id, { columns: ['EXPLAIN'], rows: [['-> Table scan on <no tables>']] })
+        return
+      }
+      if (/^\s*EXPLAIN\b(?!\s+(?:PLAN|ANALYZE)\b)/i.test(sql)) {
+        ok(id, { columns: ['Query Plan'], rows: [[OCEANBASE_ORACLE_ESTIMATED_PLAN]] })
+        return
+      }
       if (/SELECT\s+1\s+AS\s+ok\s+FROM\s+plan_table\b/i.test(sql)) {
         ok(id, { columns: ['OK'], rows: [[1]] })
         return
@@ -148,11 +185,15 @@ reader.on('line', (line) => {
         ok(id, { columns: ['OBJECT_OWNER', 'OBJECT_NAME'], rows: [] })
         return
       }
+      if (/SELECT \* FROM TABLE\(sys\.DBMS_XPLAN\.DISPLAY_CURSOR\(\)\)/i.test(sql)) {
+        ok(id, { columns: ['COLUMN_VALUE'], rows: OCEANBASE_ORACLE_ACTUAL_PLAN.map((line) => [line]) })
+        return
+      }
       if (/DBMS_XPLAN\.DISPLAY_CURSOR/i.test(sql)) {
         ok(id, { columns: ['P'], rows: [[ORACLE_ACTUAL_PLAN]] })
         return
       }
-      if (/\bFROM\s+v\$session\s+WHERE\s+ROWNUM\s*=\s*1\b/i.test(sql)) {
+      if (/\bFROM\s+(?:SYS\.)?v\$session\s+WHERE\s+ROWNUM\s*=\s*1\b/i.test(sql)) {
         ok(id, { columns: ['OK'], rows: [[1]] })
         return
       }

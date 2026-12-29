@@ -17,6 +17,7 @@ test('explicit connect keeps one warm browse lease, metadata reuses it, and idle
 
     const namespaces = await env.kernel.catalogService.listNamespaces({ target })
     assert.deepEqual(namespaces.items, ['main'])
+    assert.equal(namespaces.defaultNamespace, 'main', 'the driver default marker survives the Host catalog response')
     const openedAfterCapabilityProbe = env.driver.runtime.opened.length
     // Capabilities are cached now, so listObjects must run on the pinned lease and open no new session.
     const objects = await env.kernel.catalogService.listObjects({ target, namespace: ['main'] })

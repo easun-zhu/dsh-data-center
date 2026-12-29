@@ -1,9 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { executeDisabledReason, targetBinding, targetProblem, targetProblemText } from '../packages/data-center/src/client/workbench/target-binding.ts'
+import { executeDisabledReason, planGate, targetBinding, targetProblem, targetProblemText } from '../packages/data-center/src/client/workbench/target-binding.ts'
 import { missingRequiredNamespace } from '../packages/data-center/src/client/workbench/helpers.ts'
 import type { ProductManifest } from '@dsh-data-center/driver-sdk/wire'
-import type { ConnectionView } from '../packages/data-center/src/shared/types.ts'
+import type { ConnectionView, TargetSnapshot } from '../packages/data-center/src/shared/types.ts'
 
 const connection = (id: string, revision: number): ConnectionView => ({
   id: id as ConnectionView['id'], name: id, driverId: 'drv', productId: 'prod', options: {}, secretStatus: [], readOnly: false, color: 'neutral',
@@ -60,4 +60,46 @@ test('a required namespace that is neither picked on the tab nor configured on t
   const reason = executeDisabledReason(tab, bound, { running: false, queryBlocked: false, namespaceMissing: true })
   assert.match(reason!, /请先选择数据库.*数据库下拉框/)
   assert.equal(executeDisabledReason(tab, bound, { running: false, queryBlocked: false, namespaceMissing: false }), undefined)
+})
+
+test('plan gate defaults to estimated plans and disables actual plans with the probe reason', () => {
+  const bound = targetBinding({ connectionId: 'a', expectedRevision: 3 }, connections)
+  const ready = { running: false, queryBlocked: false }
+  const snapshot = (features: Record<string, unknown>): TargetSnapshot => ({
+    scope: { connectionId: 'a', connectionRevision: 3, driverId: 'drv', productId: 'prod', driverVersion: '1', namespace: [], access: 'read-write' },
+    generationId: 'g1', connectionName: 'a', catalogEpoch: 1,
+    capabilities: { driverId: 'drv', productId: 'prod', driverVersion: '1', serverVersion: '1', features },
+  } as unknown as TargetSnapshot)
+  const supported = snapshot({
+    'query.execute': { state: 'supported' }, 'planner.estimated': { state: 'supported' }, 'planner.analyze': { state: 'supported' },
+  })
+  const estimated = planGate(supported, tab, bound, ready, false)
+  assert.equal(estimated.disabled, undefined)
+  assert.match(estimated.title, /估计执行计划/)
+  const actual = planGate(supported, tab, bound, ready, true)
+  assert.equal(actual.disabled, undefined)
+  assert.match(actual.title, /只接受读/)
+
+  const denied = snapshot({
+    'query.execute': { state: 'supported' }, 'planner.estimated': { state: 'supported' },
+    'planner.analyze': { state: 'unavailable', reason: 'privilege', message: 'Actual plans need readable V$ views' },
+  })
+  assert.equal(planGate(denied, tab, bound, ready, false).disabled, undefined)
+  const deniedActual = planGate(denied, tab, bound, ready, true)
+  assert.ok(deniedActual.disabled !== undefined)
+  assert.match(deniedActual.title, /权限不足/)
+  assert.match(deniedActual.title, /V\$ views/)
+
+  const estimatedOnly = snapshot({
+    'query.execute': { state: 'supported' }, 'planner.estimated': { state: 'supported' },
+    'planner.analyze': { state: 'unavailable', reason: 'unsupported' },
+  })
+  assert.equal(planGate(estimatedOnly, tab, bound, ready, false).disabled, undefined)
+  assert.match(planGate(estimatedOnly, tab, bound, ready, true).title, /只支持估计执行计划/)
+
+  const unsupported = snapshot({ 'query.execute': { state: 'supported' }, 'planner.estimated': { state: 'unavailable', reason: 'unsupported' } })
+  assert.ok(planGate(unsupported, tab, bound, ready, false).disabled !== undefined)
+  assert.match(planGate(unsupported, tab, bound, ready, false).title, /不提供执行计划/)
+  assert.equal(planGate(undefined, tab, bound, ready, false).disabled, '等待能力探测…')
+  assert.match(planGate(supported, tab, bound, { running: true, queryBlocked: false }, true).disabled!, /运行中的查询/)
 })

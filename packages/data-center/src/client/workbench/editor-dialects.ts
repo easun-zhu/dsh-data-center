@@ -12,6 +12,22 @@ const MODULES: Readonly<Record<string, CmSqlDialect>> = Object.freeze({
   mysql: MySQL, postgresql: PostgreSQL, sqlite: SQLite, oracle: PLSQL,
 })
 
+export type IdentifierFolding = 'case-insensitive' | 'upper' | 'lower'
+
+/**
+ * How the database resolves an unquoted ASCII identifier. This mapping belongs beside the dialect
+ * registry so product-specific knowledge stays in this manifest-driven Client gateway.
+ */
+export function identifierFoldingFor(profile: SqlAuthoringProfile | undefined, dialect: CmSqlDialect): IdentifierFolding {
+  if (dialect.spec.caseInsensitiveIdentifiers === true) return 'case-insensitive'
+  const language = profile?.editorLanguageId.toLowerCase()
+  if (language === 'mysql' || language === 'mariadb' || language === 'sqlite') return 'case-insensitive'
+  if (language === 'postgresql') return 'lower'
+  if (language === 'oracle' || language === 'sql' || profile === undefined) return 'upper'
+  const quotes = dialect.spec.identifierQuotes ?? '"'
+  return quotes.startsWith('`') || quotes.startsWith('[') ? 'case-insensitive' : 'upper'
+}
+
 export function dialectFor(profile: SqlAuthoringProfile | undefined): CmSqlDialect {
   if (profile === undefined) return StandardSQL
   const known = MODULES[profile.editorLanguageId.toLowerCase()]

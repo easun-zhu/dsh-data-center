@@ -372,6 +372,127 @@ textarea.dc-input {
   color: var(--dsw-alias-label-primary);
 }
 
+/* SQL editor strip: bounded captions, up to eight visible tabs and wrapping without horizontal scroll. */
+.dc-editor-tabs .dc-tab {
+  flex: 0 0 auto;
+  max-width: 224px;
+}
+
+.dc-editor-tabs .dc-tab-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.dc-editor-tabs .dc-tab-title {
+  display: block;
+  min-width: 0;
+  max-width: 168px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dc-editor-tabs .dc-tab-dirty {
+  flex: none;
+  color: var(--dsw-alias-state-warn-primary);
+  font-weight: 700;
+  line-height: 1;
+}
+
+.dc-editor-tabs .dc-tab-badge {
+  flex: none;
+}
+
+.dc-tab-overflow {
+  position: relative;
+  flex: none;
+}
+
+.dc-tab-overflow-button {
+  min-width: 44px;
+  gap: 3px;
+  padding: 0 6px;
+}
+
+.dc-tab-overflow-menu {
+  position: absolute;
+  top: calc(100% + 3px);
+  right: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  box-sizing: border-box;
+  min-width: 220px;
+  max-width: min(360px, calc(100vw - 32px));
+  max-height: 320px;
+  padding: 4px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  box-shadow: var(--dsw-elevation-prominent);
+  font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
+}
+
+.dc-tab-overflow-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 5px 7px;
+  border: 0;
+  border-radius: var(--dsw-radius-xs);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .dc-tab-overflow-item:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.dc-tab-overflow-item:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+}
+
+.dc-tab-overflow-kind {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 3px);
+  font-weight: 600;
+}
+
+.dc-tab-overflow-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dc-tab-overflow-menu .dc-tab-dirty,
+.dc-tab-overflow-tx {
+  flex: none;
+  color: var(--dsw-alias-state-warn-primary);
+  font-weight: 700;
+  line-height: 1;
+}
+
+.dc-tab-overflow-tx {
+  color: var(--dsw-alias-state-business-primary);
+}
+
 /* Plan tabs read in the brand colour, active or not (after .dc-tab-active on purpose). */
 .dc-tab-plan {
   color: var(--dsw-alias-state-business-primary);

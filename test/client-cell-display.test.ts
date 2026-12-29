@@ -72,15 +72,11 @@ test('column headers describe size, precision, default, comment and source witho
   assert.equal(title, 'amount\nnumeric(12,2) / decimal\n注释：金额\n精度 12 · 小数位 2\nHINT')
 })
 
-test('current-row descriptions keep the column comment and useful metadata even when no comment exists', () => {
+test('current-row descriptions show only the catalog column comment', () => {
   assert.deepEqual(columnDescription(column({
     name: 'no', comment: '  订单编号  ', nativeType: 'varchar', logicalType: 'text', nullable: false, length: 64,
     generated: true, identity: true, defaultValue: "'new'", source: { namespace: 'app', table: 'orders' },
-  })), {
-    comment: '订单编号',
-    facts: ['varchar(64) / text', '非空', '生成列', '标识列', "默认值：'new'", '来源：app.orders.no'],
-  })
-  assert.deepEqual(columnDescription(column({})), { facts: ['varchar / text', '可空'] }, 'type and nullability still describe a plain result column')
-  assert.deepEqual(columnDescription(column({ comment: '   ' })), { facts: ['varchar / text', '可空'] }, 'a blank comment is not displayed')
-  assert.equal(columnDescription(column({ nativeType: 'VARCHAR(64)', length: 64 })).facts[0], 'VARCHAR(64) / text', 'a declared type that already carries its size is not suffixed twice')
+  })), { comment: '订单编号' })
+  assert.deepEqual(columnDescription(column({})), {}, 'a column without a comment leaves the description empty')
+  assert.deepEqual(columnDescription(column({ comment: '   ' })), {}, 'a blank comment is not displayed')
 })

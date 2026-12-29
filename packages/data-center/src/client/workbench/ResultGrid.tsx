@@ -92,7 +92,7 @@ function gridFocusStep(key: string, focus: GridFocus, rows: number, cols: number
   }
 }
 
-export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetchMore, onFetchAll }: {
+export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statementSql, onFetchMore, onFetchAll }: {
   readonly result: ResultSetInfo
   readonly rows: readonly (readonly CellValue[])[]
   /** Last page / continuation failure for this result. */
@@ -100,6 +100,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
   readonly busy: boolean
   readonly fetching: boolean
   readonly tabKey: string
+  readonly statementSql?: string
   onFetchMore(): void
   onFetchAll(): Promise<void>
 }): ReactNode {
@@ -476,7 +477,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, onFetc
         <ValueViewer key={`${viewing.row}:${viewing.column.name}`} column={viewing.column} value={viewing.value} rowIndex={viewing.row} onClose={() => setViewing(undefined)} />
       )}
       {viewingRow !== undefined && viewedRow !== undefined && (
-        <RowViewer columns={result.columns} row={viewedRow} rowIndex={viewingRow} onClose={() => setViewingRow(undefined)} />
+        <RowViewer columns={result.columns} row={viewedRow} rowIndex={viewingRow} scope={result.scope} statementSql={statementSql} onClose={() => setViewingRow(undefined)} />
       )}
       {insertFor !== undefined && (
         <Modal title={t('复制为 INSERT 语句')} onClose={() => { setInsertFor(undefined) }} wide>

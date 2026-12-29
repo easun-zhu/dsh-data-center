@@ -155,7 +155,7 @@ export function wireSqlOf(sql: string, cellLimit: boolean): string {
 /** `ALL_ERRORS` rows (`sequence > 0`) of one unit; one bind placeholder per `ALL_ERRORS.TYPE` (binds: owner, name, types…). */
 export function compileErrorsSql(typeCount: number): string {
   const placeholders = Array.from({ length: Math.max(1, typeCount) }, (_, index) => `:${index + 3}`).join(', ')
-  return 'SELECT name, type, sequence, line, position, text, attribute FROM all_errors '
+  return 'SELECT name, type, sequence, line, position, text, attribute FROM sys.all_errors '
     + `WHERE owner = :1 AND name = :2 AND type IN (${placeholders}) AND sequence > 0 ORDER BY type, sequence`
 }
 

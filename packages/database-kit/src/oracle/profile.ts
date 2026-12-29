@@ -45,6 +45,23 @@ export interface OracleProfile {
   readonly ddlFallback: boolean
   /** How maintained schemas are excluded without a namespace: `server` asks ORACLE_MAINTAINED, `static` uses the known list. */
   readonly maintainedSchemas: 'server' | 'static'
+  /**
+   * How the estimated plan is obtained. Oracle's `EXPLAIN PLAN` needs a PLAN_TABLE; OceanBase Oracle
+   * returns the formatted plan rows directly from `EXPLAIN <statement>` without requiring one.
+   */
+  readonly estimatedPlan: 'explain-plan' | 'explain'
+  /**
+   * How `V$*` / `GV$*` performance views resolve from a business session. Native Oracle reaches its
+   * SYS-owned `V_$*` views through public synonyms; OceanBase Oracle stores the compatibility views
+   * under SYS and resolves a bare `v$session` against CURRENT_SCHEMA (`GAPS.V$SESSION`).
+   */
+  readonly performanceViews: 'public-synonym' | 'sys'
+  /**
+   * Which `DBMS_XPLAN.DISPLAY_CURSOR` contract retrieves an actual plan. Oracle selects a cached
+   * cursor by sql_id / child number with an explicit format; OceanBase reads the session's last
+   * executed plan through its own `(plan_id, format)` signature and returns `COLUMN_VALUE` rows.
+   */
+  readonly actualPlan: 'oracle-cursor' | 'oceanbase-last-plan'
   readonly features: Readonly<Record<string, DeclaredFeature>>
 }
 
@@ -58,14 +75,17 @@ export const ORACLE_PROFILES: Readonly<Record<OracleProductId, OracleProfile>> =
     ]),
     nlsSetupTolerant: false,
     versionProbes: Object.freeze([
-      "SELECT version AS v FROM product_component_version WHERE product LIKE '%Database%' ORDER BY version DESC",
-      'SELECT version AS v FROM product_component_version ORDER BY version DESC',
+      "SELECT version AS v FROM sys.product_component_version WHERE product LIKE '%Database%' ORDER BY version DESC",
+      'SELECT version AS v FROM sys.product_component_version ORDER BY version DESC',
       "SELECT banner AS v FROM v$version WHERE banner LIKE 'Oracle%' AND ROWNUM = 1",
     ]),
     versionPatterns: Object.freeze([/Release\s+(\d+(?:\.\d+)+)/i, /(\d+)c\b/i]),
     beginFallback: false,
     ddlFallback: false,
     maintainedSchemas: 'server',
+    estimatedPlan: 'explain-plan',
+    performanceViews: 'public-synonym',
+    actualPlan: 'oracle-cursor',
     features: oracleProtocolFeatures,
   }),
   'oceanbase-oracle': Object.freeze({
@@ -80,13 +100,16 @@ export const ORACLE_PROFILES: Readonly<Record<OracleProductId, OracleProfile>> =
     nlsSetupTolerant: true,
     versionProbes: Object.freeze([
       'SELECT ob_version() AS v FROM dual',
-      'SELECT version AS v FROM product_component_version ORDER BY version DESC',
-      'SELECT banner AS v FROM v$version WHERE ROWNUM = 1',
+      'SELECT version AS v FROM sys.product_component_version ORDER BY version DESC',
+      'SELECT banner AS v FROM sys.v$version WHERE ROWNUM = 1',
     ]),
     versionPatterns: Object.freeze([]),
     beginFallback: true,
     ddlFallback: true,
     maintainedSchemas: 'static',
+    estimatedPlan: 'explain',
+    performanceViews: 'sys',
+    actualPlan: 'oceanbase-last-plan',
     features: oracleProtocolFeatures,
   }),
 })
@@ -97,4 +120,13 @@ export function isOracleProductId(value: unknown): value is OracleProductId {
 
 export function profileOf(value: string): OracleProfile | undefined {
   return isOracleProductId(value) ? ORACLE_PROFILES[value] : undefined
+}
+
+/**
+ * Qualify a `V$*` / `GV$*` performance view when the product has no public synonym for it. Native
+ * Oracle keeps the bare name (its public synonym targets `SYS.V_$*`); OceanBase Oracle needs `SYS.`
+ * so a business `CURRENT_SCHEMA` (for example GAPS) cannot turn `v$session` into `GAPS.V$SESSION`.
+ */
+export function performanceViewName(profile: OracleProfile | undefined, view: string): string {
+  return profile?.performanceViews === 'sys' ? `sys.${view}` : view
 }

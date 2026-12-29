@@ -7,6 +7,7 @@
 import type { ReactNode } from 'react'
 import type { ExportTaskRequest, StatementSummary } from '../../shared/types.ts'
 import type { UiError } from '../api.ts'
+import type { PlanGate } from './target-binding.ts'
 import type { PlanView, ResultView, RunTerminalEvent, RunView } from './view-model.ts'
 
 export type ResultViewKind = 'result' | 'status' | 'plan' | 'messages'
@@ -32,6 +33,8 @@ export interface ResultViewActions {
   fetchAll(resultId: string): Promise<void>
   release(resultId: string): void
   startExport(format: ExportTaskRequest['format'], sql?: string): void
+  /** Requests a plan for the active tab: estimated (`false`) or actual (`true`). */
+  explain(analyze: boolean): Promise<void>
   /** The plan tab's close: drops the active tab's plan. */
   clearPlan(): void
 }
@@ -50,6 +53,8 @@ export interface ResultViewContext {
   readonly fetching: Readonly<Record<string, boolean>>
   readonly sqlText: string
   readonly targetUsable: boolean
+  /** Gate for the plan pane's 「查看实际执行计划」 action. */
+  readonly actualPlanGate: PlanGate
   readonly actions: ResultViewActions
 }
 

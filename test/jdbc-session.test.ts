@@ -18,7 +18,7 @@ import { createJdbcProvider } from '../packages/driver-jdbc/src/provider.ts'
 import { JvmManager } from '../packages/driver-jdbc/src/jvm.ts'
 import { createGenericCatalogFacet } from '../packages/driver-jdbc/src/catalog-generic.ts'
 import { createJdbcRuntime, oceanBaseBaseUserOf, oceanBaseUserOf } from '../packages/driver-jdbc/src/runtime.ts'
-import { oracleFacets, positionalOracleBinds } from '../packages/driver-jdbc/src/adapters.ts'
+import { oracleFacets, positionalOracleBinds, type QueryPort } from '../packages/driver-jdbc/src/adapters.ts'
 import { JdbcSession } from '../packages/driver-jdbc/src/session.ts'
 import type { JvmGroup } from '../packages/driver-jdbc/src/jvm.ts'
 import { jdbcPreset } from '../packages/driver-jdbc/src/presets.ts'
@@ -172,7 +172,7 @@ test('every preset yields a manifest the Host accepts; MySQL, PostgreSQL, Oracle
     } else {
       assert.equal(portField.default, preset.defaultPort ?? undefined)
     }
-    assert.ok(product.namespaces.length === (id === 'postgresql' || config.urlTemplate.includes('{database}') ? 1 : 0), `${id}: namespaces follow the preset`)
+    assert.ok(product.namespaces.length === (id === 'postgresql' || id === 'oracle' || config.urlTemplate.includes('{database}') ? 1 : 0), `${id}: namespaces follow the preset`)
     const databaseField = product.fields.find((field) => field.key === 'database')
     const optionalDatabase = id === 'mysql' || id === 'postgresql' || id === 'oceanbase-mysql' || id === 'oceanbase-oracle'
     if (databaseField !== undefined) assert.equal(databaseField.required === true, !optionalDatabase, `${id}: only MySQL-family connections may omit the database`)
@@ -180,6 +180,9 @@ test('every preset yields a manifest the Host accepts; MySQL, PostgreSQL, Oracle
     if (id === 'postgresql') {
       assert.deepEqual(product.namespaces, [{ key: 'schema', label: { zh: '模式', en: 'Schema' } }], 'PostgreSQL namespaces are schemas, as in the native pack')
       assert.equal(product.fields.find((field) => field.key === 'schema')?.default, 'public')
+    }
+    if (id === 'oracle') {
+      assert.deepEqual(product.namespaces, [{ key: 'schema', label: { zh: '模式', en: 'Schema' } }], 'Oracle namespaces are schemas; the URL path is the service name')
     }
     if (id === 'oceanbase-mysql' || id === 'oceanbase-oracle') {
       assert.equal(product.authoring.editorLanguageId, id === 'oceanbase-mysql' ? 'mysql' : 'oracle')
@@ -334,6 +337,33 @@ test('OceanBase Oracle knowledge binds positionally with the OceanBase profile a
   assert.equal(oracle.dialect.placeholder(1), ':1')
 })
 
+test('Oracle JDBC sends EXPLAIN PLAN, PLAN_TABLE cleanup and KILL SESSION as command statements', async () => {
+  const calls: { readonly sql: string; readonly command: boolean | undefined }[] = []
+  const port: QueryPort = {
+    async query(sql, _params, options) {
+      calls.push({ sql, command: options?.command })
+      if (sql.startsWith('EXPLAIN PLAN')) return { columns: [], rows: [] }
+      if (sql.includes('FROM plan_table WHERE statement_id')) return { columns: ['OBJECT_OWNER', 'OBJECT_NAME'], rows: [] }
+      if (sql.includes('DBMS_XPLAN.DISPLAY(')) {
+        return { columns: ['P'], rows: [['| Id | Operation | Name | Rows | Cost |\n| 0 | SELECT STATEMENT | | 1 | 1 |']] }
+      }
+      if (sql.startsWith('DELETE FROM plan_table')) return { columns: [], rows: [] }
+      if (sql.includes('v$session s')) return { columns: ['SID', 'SERIAL', 'IS_SELF'], rows: [[7, 99, 'N']] }
+      if (sql.startsWith('ALTER SYSTEM KILL SESSION')) return { columns: [], rows: [] }
+      throw new Error(`unexpected SQL: ${sql}`)
+    },
+  }
+  const facets = oracleFacets(port, { defaultSchema: 'APP' })
+  const signal = new AbortController().signal
+  const plan = await facets.planner!.explain('SELECT 1 FROM dual', { analyze: false, signal })
+  assert.match(plan.text, /SELECT STATEMENT/)
+  await facets.sessions!.list(signal)
+  await facets.sessions!.kill(7, { mode: 'terminate' }, signal)
+  assert.equal(calls.find((call) => call.sql.startsWith('EXPLAIN PLAN'))?.command, true)
+  assert.equal(calls.find((call) => call.sql.startsWith('DELETE FROM plan_table'))?.command, true)
+  assert.equal(calls.find((call) => call.sql.startsWith('ALTER SYSTEM KILL SESSION'))?.command, true)
+})
+
 test('OceanBase JDBC connections send tenant / cluster / SERVICE usernames, cursor-fetch defaults and their own dialect', async () => {
   const log = join(tmpdir(), `dsh-dc-jdbc-oceanbase-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.log`)
   const previous = process.env.FAKE_BRIDGE_LOG
@@ -353,6 +383,19 @@ test('OceanBase JDBC connections send tenant / cluster / SERVICE usernames, curs
       assert.equal(probed.features['planner.estimated']?.state, 'supported')
       assert.equal(probed.features['planner.analyze']?.state, 'supported')
       assert.equal(probed.features['session.list']?.state, 'supported')
+      const estimated = await oracle.session.facets.planner!.explain('SELECT 1 FROM dual', {
+        analyze: false, signal: new AbortController().signal,
+      })
+      assert.equal(estimated.format, 'text')
+      assert.equal(estimated.tree?.nodes[0]?.operation, 'PX COORDINATOR')
+      assert.deepEqual(estimated.tree?.tables, [{ name: 'DUAL', estimatedRows: 1 }])
+      const actual = await oracle.session.facets.planner!.explain('SELECT 1 FROM dual', {
+        analyze: true, signal: new AbortController().signal,
+      })
+      assert.equal(actual.format, 'text')
+      assert.equal(actual.tree?.nodes[0]?.operation, 'TABLE FULL SCAN')
+      assert.equal(actual.tree?.nodes[0]?.actualRows, 1)
+      assert.match(actual.text, /REAL\.ROWS/)
     } finally {
       await oracle.session.close()
       await oracle.manager.closeAll()
@@ -371,6 +414,19 @@ test('OceanBase JDBC connections send tenant / cluster / SERVICE usernames, curs
       ],
       'OceanBase Oracle sets deterministic NLS text formats before catalog or user work',
     )
+    const oracleQueries = frames().filter((frame) => frame.kind === 'query' && String(frame.sql).startsWith('EXPLAIN')).map((frame) => String(frame.sql))
+    assert.ok(oracleQueries.includes('EXPLAIN SELECT 1 FROM dual'), 'OceanBase Oracle probes and explains with direct EXPLAIN')
+    assert.equal(frames().some((frame) => frame.kind === 'query' && /\bplan_table\b/i.test(String(frame.sql))), false,
+      'OceanBase Oracle never reads PLAN_TABLE')
+    const oracleFrameSql = frames().filter((frame) => frame.kind === 'query').map((frame) => String(frame.sql))
+    assert.ok(oracleFrameSql.includes('SELECT 1 AS ok FROM sys.v$session WHERE ROWNUM = 1'),
+      'OceanBase Oracle probes SYS.V$SESSION so CURRENT_SCHEMA=HR cannot resolve it to HR.V$SESSION')
+    assert.ok(oracleFrameSql.includes('SELECT * FROM TABLE(sys.DBMS_XPLAN.DISPLAY_CURSOR())'),
+      'OceanBase Oracle reads the session last plan through its own DISPLAY_CURSOR() contract')
+    assert.ok(oracleFrameSql.some((sql) => /SELECT \* FROM \(SELECT 1 AS ok FROM dual\n\) FETCH FIRST 1000 ROWS ONLY/.test(sql)),
+      'OceanBase Oracle actual plans execute the row-limited wrapper without the Oracle-only statistics hint')
+    assert.equal(oracleFrameSql.some((sql) => /\b(?:FROM|JOIN)\s+(?:HR\.)?v\$[a-z_]+/i.test(sql)), false,
+      'no bare or business-schema-qualified V$ view is sent for OceanBase Oracle')
 
     const mysql = await connectFake({
       presetId: 'oceanbase-mysql',
@@ -398,7 +454,7 @@ test('OceanBase JDBC connections send tenant / cluster / SERVICE usernames, curs
   }
 })
 
-test('OceanBase Oracle probe degrades plan and session features when the tenant cannot read Oracle dictionary views', async () => {
+test('OceanBase Oracle estimated plans stay available without PLAN_TABLE; actual plans degrade when DISPLAY_CURSOR is denied and sessions when SYS.V$SESSION is denied', async () => {
   const opened = await connectFake({
     presetId: 'oceanbase-oracle', mode: 'oracle-probe-privilege',
     options: { access: 'observer', user: 'app', tenant: 'prod', database: '', schema: '', port: undefined },
@@ -407,10 +463,10 @@ test('OceanBase Oracle probe degrades plan and session features when the tenant 
   try {
     const probed = await opened.session.probe(new AbortController().signal)
     assert.deepEqual(
-      [probed.features['planner.estimated'], probed.features['planner.analyze'], probed.features['session.list'], probed.features['session.kill']].map((feature) => feature?.state === 'unavailable' ? feature.reason : feature?.state),
-      ['privilege', 'privilege', 'privilege', 'privilege'],
+      [probed.features['planner.estimated']?.state, probed.features['planner.analyze'], probed.features['session.list'], probed.features['session.kill']]
+        .map((feature) => typeof feature === 'string' ? feature : feature?.state === 'unavailable' ? feature.reason : feature?.state),
+      ['supported', 'privilege', 'privilege', 'privilege'],
     )
-    assert.match(String((probed.features['planner.estimated'] as { message?: unknown }).message), /PLAN_TABLE/)
     assert.match(String((probed.features['planner.analyze'] as { message?: unknown }).message), /DBMS_XPLAN\.DISPLAY_CURSOR/)
   } finally {
     await opened.session.close()
@@ -455,6 +511,10 @@ test('bridge failures are classified by class name, SQLSTATE and the preset vend
   assert.equal(classifyJdbcError(reply({ message: 'cancelled', className: 'cancelled' })).kind, 'cancelled')
   assert.equal(classifyJdbcError(reply({ message: 'timeout', className: 'MySQLTimeoutException', sqlState: null, vendorCode: 0 })).kind, 'timeout')
   assert.equal(classifyJdbcError(reply({ message: 'ORA-01013', className: 'SQLException', sqlState: '72000', vendorCode: 1013 }), 'oracle').kind, 'timeout')
+  assert.equal(classifyJdbcError(reply({ message: 'Deadlock found when trying to get lock', className: 'SQLTransactionRollbackException', sqlState: '40001', vendorCode: 1213 }), 'mysql').kind, 'transient')
+  assert.equal(classifyJdbcError(reply({ message: 'ORA-00060: deadlock detected', className: 'SQLTransactionRollbackException', sqlState: '61000', vendorCode: 60 }), 'oracle').kind, 'transient')
+  assert.equal(classifyJdbcError(reply({ message: 'Deadlock found', className: 'SQLTransactionRollbackException', sqlState: '40001', vendorCode: 1213 }), 'oceanbase-mysql').kind, 'transient')
+  assert.equal(classifyJdbcError(reply({ message: 'ORA-00060: deadlock detected', className: 'SQLTransactionRollbackException', sqlState: '61000', vendorCode: 60 }), 'oceanbase-oracle').kind, 'transient')
   assert.equal(classifyJdbcError(reply({ message: 'dup', className: 'SQLIntegrityConstraintViolationException', sqlState: '23000', vendorCode: 1062 }), 'mysql').kind, 'constraint')
   assert.equal(classifyJdbcError(reply({ message: "Table 'app.t' doesn't exist", className: 'SQLException', sqlState: '42S02', vendorCode: 1146 }), 'mysql').kind, 'not-found')
   assert.equal(classifyJdbcError(reply({ message: 'ER_DUP_ENTRY', className: 'SQLException', sqlState: null, vendorCode: 1062 }), 'mysql').kind, 'constraint')
@@ -641,6 +701,85 @@ test('PostgreSQL JDBC: the database is optional, the namespace is the schema, an
     if (previous === undefined) delete process.env.FAKE_BRIDGE_LOG
     else process.env.FAKE_BRIDGE_LOG = previous
     rmSync(log, { force: true })
+  }
+})
+
+test('Oracle JDBC applies the selected schema with CURRENT_SCHEMA, retries upper-case and keeps read-only policy-only', async () => {
+  const log = join(tmpdir(), `dsh-dc-jdbc-oracle-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.log`)
+  const previous = process.env.FAKE_BRIDGE_LOG
+  process.env.FAKE_BRIDGE_LOG = log
+  const frames = (): Record<string, unknown>[] => readFileSync(log, 'utf8').split(/\r?\n/).filter((line) => line.trim() !== '').map((line) => JSON.parse(line) as Record<string, unknown>)
+  try {
+    const opened = await connectFake({
+      presetId: 'oracle', mode: 'oracle-lowercase-schema', namespace: ['hr'],
+      options: { port: 1521, database: undefined, schema: '', service: 'ORCL', user: 'alice' },
+      config: { familyId: 'oracle', familyLabel: undefined, urlTemplate: JDBC_PRESETS.oracle.urlTemplate, defaultPort: 1521, properties: {} },
+    })
+    try {
+      const queries = frames().filter((frame) => frame.kind === 'query').map((frame) => String(frame.sql))
+      assert.ok(queries.includes('ALTER SESSION SET CURRENT_SCHEMA = "hr"'), 'the picked schema is sent as CURRENT_SCHEMA')
+      assert.ok(queries.includes('ALTER SESSION SET CURRENT_SCHEMA = "HR"'), 'ORA-01435 retries the dictionary upper-case spelling')
+      assert.equal(queries.some((sql) => sql.includes("CURRENT_SCHEMA') AS schema_name")), false, 'an explicit namespace does not need a schema lookup')
+      assert.deepEqual(frames().filter((frame) => frame.kind === 'open').map((frame) => frame.url), ['jdbc:oracle:thin:@//db.example:1521/ORCL'])
+      const probe = await opened.session.probe(new AbortController().signal)
+      assert.equal(probe.facts.readOnlyEnforcement, 'policy-only')
+    } finally {
+      await opened.session.close()
+      await opened.manager.closeAll()
+    }
+
+    const readOnly = await connectFake({
+      presetId: 'oracle', access: 'read-only',
+      options: { port: 1521, database: undefined, schema: '', service: 'ORCL', user: 'alice' },
+      config: { familyId: 'oracle', familyLabel: undefined, urlTemplate: JDBC_PRESETS.oracle.urlTemplate, defaultPort: 1521, properties: {} },
+    })
+    try {
+      const probe = await readOnly.session.probe(new AbortController().signal)
+      assert.equal(probe.facts.readOnlyEnforcement, 'policy-only', 'Oracle JDBC setReadOnly is a hint, not server enforcement')
+      assert.equal(frames().filter((frame) => frame.kind === 'open').at(-1)?.readOnly, true)
+    } finally {
+      await readOnly.session.close()
+      await readOnly.manager.closeAll()
+    }
+  } finally {
+    if (previous === undefined) delete process.env.FAKE_BRIDGE_LOG
+    else process.env.FAKE_BRIDGE_LOG = previous
+    rmSync(log, { force: true })
+  }
+})
+
+test('MySQL JDBC probes plan/routine capabilities and keeps the native MySQL JSON-key edit rule', async () => {
+  const opened = await connectFake({
+    presetId: 'mysql', mode: 'mysql-explain-analyze-ok',
+    config: { familyId: 'mysql', familyLabel: undefined, urlTemplate: JDBC_PRESETS.mysql.urlTemplate, defaultPort: 3306, properties: {} },
+  })
+  try {
+    const probe = await opened.session.probe(new AbortController().signal)
+    assert.equal(probe.features['planner.estimated']?.state, 'supported')
+    assert.equal(probe.features['planner.analyze']?.state, 'supported')
+    assert.equal(probe.features['catalog.routines']?.state, 'supported')
+    const doc: import('@dsh-data-center/driver-sdk/wire').ColumnMetadata = {
+      name: 'DOC', ordinal: 1, nativeType: 'JSON', logicalType: 'json', nullable: false, editable: true, generated: false, identity: false,
+    }
+    const plan = await opened.session.facets.edit!.build({
+      table: { namespace: ['app'], name: 'T' }, columns: [doc], rowIdentity: { columns: ['DOC'], kind: 'primary-key' },
+      operation: { kind: 'delete', key: { DOC: { kind: 'json', raw: '{"id":1}' } } },
+    })
+    assert.equal(plan.statements[0]?.sql, 'DELETE FROM `app`.`T` WHERE `DOC` = CAST(? AS JSON)')
+  } finally {
+    await opened.session.close()
+    await opened.manager.closeAll()
+  }
+  const refused = await connectFake({
+    presetId: 'mysql',
+    config: { familyId: 'mysql', familyLabel: undefined, urlTemplate: JDBC_PRESETS.mysql.urlTemplate, defaultPort: 3306, properties: {} },
+  })
+  try {
+    const probe = await refused.session.probe(new AbortController().signal)
+    assert.equal(probe.features['planner.analyze']?.state, 'unavailable', 'a MySQL server refusing EXPLAIN ANALYZE must not advertise it')
+  } finally {
+    await refused.session.close()
+    await refused.manager.closeAll()
   }
 })
 

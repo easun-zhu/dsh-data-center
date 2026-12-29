@@ -5,8 +5,7 @@
  * also carries the history / tasks toggles: the result area only exists once a tab has something
  * to show, so these overlays must be reachable from a fresh, empty tab as well.
  */
-import { useEffect, useRef, useState, type ReactNode } from 'react'
-import type { SQLNamespace } from '@codemirror/lang-sql'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { t } from '../i18n.ts'
 import { toUiError } from '../api.ts'
 import { useStoreSelector } from '../store/react.ts'
@@ -16,12 +15,14 @@ import { FEATURE_SLICES } from '../../shared/features.ts'
 import { useWorkbench } from './bridge.ts'
 import { useCompletion } from './catalog-hooks.ts'
 import { ConnectionDetail } from './ConnectionDetail.tsx'
-import { isSupported, manifestFor } from './helpers.ts'
+import { editorTabLabel, editorTabName, isSupported, manifestFor } from './helpers.ts'
 import {
   hasSqlCompletionObject, matchSqlNamespace, resolveSqlObject, sqlObjectLookups, sqlObjectOf, type SqlIdentifier,
 } from './sql-navigation.ts'
-import { errorText, Modal, panelProps, TabList, ui } from './ui.tsx'
+import { errorText, Modal, panelProps, TabList, ui, type TabItem } from './ui.tsx'
 import { useChunk } from '../use-chunk.ts'
+import { splitEditorTabs } from './editor-tabs.ts'
+import type { SqlTableReference } from './sql-completion.ts'
 
 export function EditorArea(): ReactNode {
   const { stores } = useWorkbench()
@@ -45,9 +46,33 @@ export function EditorArea(): ReactNode {
   const profile = targetConnection === undefined ? undefined : manifestFor(drivers, targetConnection.driverId, targetConnection.productId)?.authoring
   const [closing, setClosing] = useState<{ readonly id: string; readonly title: string }>()
   const [closingBusy, setClosingBusy] = useState(false)
+  const [tabMenuOpen, setTabMenuOpen] = useState(false)
+  const tabOverflow = useRef<HTMLDivElement>(null)
+  const tabOverflowButton = useRef<HTMLButtonElement>(null)
   const closingError = closing === undefined ? undefined : tabErrors[closing.id]
   const activeId = activeDetail?.id ?? activeSqlTab?.id
   const navigationSequence = useRef(0)
+
+  useEffect(() => {
+    if (!tabMenuOpen) return
+    const pointer = (event: PointerEvent): void => {
+      if (tabOverflow.current?.contains(event.target as Node) !== true) setTabMenuOpen(false)
+    }
+    const key = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      setTabMenuOpen(false)
+      tabOverflowButton.current?.focus()
+    }
+    document.addEventListener('pointerdown', pointer, true)
+    window.addEventListener('keydown', key)
+    return () => {
+      document.removeEventListener('pointerdown', pointer, true)
+      window.removeEventListener('keydown', key)
+    }
+  }, [tabMenuOpen])
+
+  useEffect(() => { setTabMenuOpen(false) }, [activeId])
 
   // Ctrl/Cmd+S saves the active SQL tab as a script from anywhere in the workbench and suppresses
   // the browser's own "save page"; while a dialog is open the shortcut stays with the dialog.
@@ -70,6 +95,10 @@ export function EditorArea(): ReactNode {
     else if (selectActiveForTab(transactionList, id) !== undefined) setClosing({ id, title: tabs.find((tab) => tab.id === id)?.title ?? 'SQL' })
     else editor.closeTab(id)
   }
+  const onSelect = (id: string): void => {
+    if (detailTabs.some((tab) => tab.id === id)) editor.activateDetail(id)
+    else editor.activateTab(id)
+  }
   const closeWithTransaction = async (action: 'commit' | 'rollback'): Promise<void> => {
     if (closing === undefined) return
     setClosingBusy(true)
@@ -78,6 +107,24 @@ export function EditorArea(): ReactNode {
     } finally { setClosingBusy(false) }
   }
   const defaultSqlSchema = target?.namespace?.[0] || completion.value?.defaultSchema || ''
+  const loadColumns = useCallback(async (ref: SqlTableReference): Promise<readonly string[]> => {
+    if (target === undefined) return []
+    const schema = ref.schema ?? defaultSqlSchema
+    const objects = completion.value?.objects ?? []
+    const sameSchema = (candidate: { readonly schema?: string }): boolean => {
+      const actual = candidate.schema ?? defaultSqlSchema
+      if (actual === schema) return true
+      return ref.schemaQuoted !== true && actual.toLowerCase() === schema.toLowerCase()
+    }
+    const known = objects.find((object) => object.name === ref.name && sameSchema(object))
+      ?? (ref.nameQuoted === true ? undefined : objects.find((object) => object.name.toLowerCase() === ref.name.toLowerCase() && sameSchema(object)))
+    const description = await stores.catalog.describe(target, {
+      namespace: schema === '' ? [] : [schema],
+      name: known?.name ?? ref.name,
+      ...(known === undefined ? {} : { kind: known.kind }),
+    })
+    return description.object.columns.map((column) => column.name)
+  }, [target, defaultSqlSchema, completion.value, stores.catalog])
   const canNavigateObject = (identifier: SqlIdentifier): boolean => completion.value !== undefined
     && hasSqlCompletionObject(identifier, defaultSqlSchema, completion.value.namespace)
   const openSqlObject = async (identifier: SqlIdentifier): Promise<void> => {
@@ -115,25 +162,75 @@ export function EditorArea(): ReactNode {
       if (sequence === navigationSequence.current) stores.ui.notifyError(toUiError(cause), { sticky: true })
     }
   }
-  const tabItems = [
-    ...tabs.map((tab) => {
+  interface EditorTabEntry {
+    readonly id: string
+    readonly kind: 'sql' | 'connection'
+    readonly name: string
+    readonly caption: string
+    readonly dirty: boolean
+    readonly transactionCount?: number
+    readonly item: TabItem
+  }
+  const editorTabEntries: readonly EditorTabEntry[] = [
+    ...tabs.map((tab): EditorTabEntry => {
       const transaction = selectActiveForTab(transactionList, tab.id)
+      const name = editorTabName(tab)
+      const dirty = tab.scriptPath !== undefined && tab.dirty === true
       return {
-        id: tab.id, label: <span data-dc-tab-kind="sql">{tab.title}</span>, closeLabel: t('关闭 {title}', { title: tab.title }), extra: { 'data-dc-tab-id': tab.id, 'data-dc-tab-kind': 'sql' },
-        badge: transaction === undefined ? undefined : <span title={t('事务：{count} 条语句', { count: transaction.statementCount })} data-dc-tab-tx="active" style={{ fontSize: 'calc(var(--dsh-content-font-size-secondary, 13px) - 3px)', color: 'var(--dsw-alias-state-business-primary)' }}><span className="dc-vh">{t('事务中')}</span>●</span>,
+        id: tab.id, kind: 'sql', name, caption: editorTabLabel(tab), dirty, ...(transaction === undefined ? {} : { transactionCount: transaction.statementCount }),
+        item: {
+          id: tab.id, title: editorTabLabel(tab), closeLabel: t('关闭 {title}', { title: name }), extra: { 'data-dc-tab-id': tab.id, 'data-dc-tab-kind': 'sql', 'data-dc-tab-dirty': dirty ? '' : undefined },
+          label: (
+            <>
+              <span className="dc-tab-title" data-dc-tab-kind="sql">{name}</span>
+              {dirty && <span className="dc-tab-dirty">*</span>}
+            </>
+          ),
+          badge: transaction === undefined ? undefined : <span className="dc-tab-badge" title={t('事务：{count} 条语句', { count: transaction.statementCount })} data-dc-tab-tx="active" style={{ fontSize: 'calc(var(--dsh-content-font-size-secondary, 13px) - 3px)', color: 'var(--dsw-alias-state-business-primary)' }}><span className="dc-vh">{t('事务中')}</span>●</span>,
+        },
       }
     }),
-    ...detailTabs.map((tab) => ({ id: tab.id, label: <span data-dc-tab-kind="connection">{tab.title}</span>, closeLabel: t('关闭 {title}', { title: tab.title }), extra: { 'data-dc-tab-id': tab.id, 'data-dc-tab-kind': 'connection' } })),
+    ...detailTabs.map((tab): EditorTabEntry => ({
+      id: tab.id, kind: 'connection', name: tab.title, caption: tab.title, dirty: false,
+      item: { id: tab.id, title: tab.title, label: <span className="dc-tab-title" data-dc-tab-kind="connection">{tab.title}</span>, closeLabel: t('关闭 {title}', { title: tab.title }), extra: { 'data-dc-tab-id': tab.id, 'data-dc-tab-kind': 'connection' } },
+    })),
   ]
+  const splitTabs = splitEditorTabs(editorTabEntries, activeId)
+  const tabItems = splitTabs.visible.map((entry) => entry.item)
+  const hiddenTabs = splitTabs.hidden
+  useEffect(() => {
+    if (hiddenTabs.length === 0) setTabMenuOpen(false)
+  }, [hiddenTabs.length])
   return (
     <div className="dc-panel" style={{ flex: 1, minHeight: 120 }} data-dc-editor="">
-      <div style={{ display: 'flex', alignItems: 'center', gap: 2, padding: '2px 6px 0', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', flex: 'none' }}>
-        <TabList label={t('编辑器标签')} activeId={activeId} onSelect={(id) => { if (detailTabs.some((tab) => tab.id === id)) editor.activateDetail(id); else editor.activateTab(id) }} onClose={onClose}
-          style={{ display: 'flex', alignItems: 'center', gap: 2, flexWrap: 'wrap' }} tabs={tabItems} />
-        <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { editor.createTab(connections.connectionOf(editor.store.get().selectedConnectionId)) }} title={t('新建 SQL 标签')} aria-label={t('新建 SQL 标签')} data-dc-editor-add="">+</button>
+      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 2, padding: '2px 6px 0', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', flex: 'none' }} data-dc-editor-tabs-row="">
+        <button type="button" className="dc-btn dc-btn-ghost" style={{ flex: 'none' }} onClick={() => { editor.createTab(connections.connectionOf(editor.store.get().selectedConnectionId)) }} title={t('新建 SQL 标签')} aria-label={t('新建 SQL 标签')} data-dc-editor-add="">+</button>
+        <TabList label={t('编辑器标签')} activeId={activeId} onSelect={onSelect} onClose={onClose}
+          className="dc-editor-tabs" style={{ display: 'flex', alignItems: 'center', alignContent: 'flex-start', gap: 2, rowGap: 2, flex: '1 1 160px', minWidth: 0, flexWrap: 'wrap', overflow: 'visible' }} tabs={tabItems} />
+        {hiddenTabs.length > 0 && (
+          <div className="dc-tab-overflow" ref={tabOverflow}>
+            <button ref={tabOverflowButton} type="button" className="dc-btn dc-btn-ghost dc-tab-overflow-button" aria-haspopup="menu" aria-expanded={tabMenuOpen}
+              aria-controls="dc-editor-tab-overflow-menu" aria-label={t('还有 {count} 个隐藏的标签', { count: hiddenTabs.length })} title={t('还有 {count} 个隐藏的标签', { count: hiddenTabs.length })}
+              onClick={() => setTabMenuOpen((open) => !open)} data-dc-editor-overflow="">
+              <span aria-hidden="true">▾</span><span data-dc-editor-overflow-count="">{hiddenTabs.length}</span>
+            </button>
+            {tabMenuOpen && (
+              <div id="dc-editor-tab-overflow-menu" role="menu" aria-label={t('隐藏的标签')} className="dc-tab-overflow-menu" data-dc-editor-overflow-menu="">
+                {hiddenTabs.map((tab) => (
+                  <button key={tab.id} type="button" role="menuitem" className="dc-tab-overflow-item" title={tab.caption}
+                    onClick={() => { onSelect(tab.id); setTabMenuOpen(false) }} data-dc-editor-overflow-item={tab.id}>
+                    <span className="dc-tab-overflow-kind" data-dc-tab-kind={tab.kind}>{tab.kind === 'connection' ? t('连接') : 'SQL'}</span>
+                    <span className="dc-tab-overflow-name" data-dc-editor-overflow-title="">{tab.name}</span>
+                    {tab.dirty && <span className="dc-tab-dirty">*</span>}
+                    {tab.transactionCount !== undefined && <span className="dc-tab-overflow-tx" title={t('事务：{count} 条语句', { count: tab.transactionCount })}>●</span>}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { if (activeSqlTab !== undefined) void stores.scripts.requestSave(activeSqlTab.id) }}
           disabled={activeSqlTab === undefined || savingScript} title={t('保存当前标签到脚本文件夹（Ctrl+S）')} aria-label={t('保存当前标签')} data-dc-editor-save="">{t('保存')}</button>
-        <span className="dc-muted" style={{ marginLeft: 'auto', padding: '0 6px' }}>{t('Ctrl+Enter / Alt+Enter 执行当前语句 · Ctrl+S 保存脚本 · Ctrl+点击表名查看结构')}</span>
         {activeSqlTab !== undefined && (
           <>
             <button type="button" className={`dc-btn dc-btn-ghost${overlay === 'history' ? ' dc-tab-active' : ''}`} style={{ padding: '0 8px' }} aria-pressed={overlay === 'history'} onClick={() => stores.ui.toggleOverlay('history')} title={t('你手动运行过的 SQL（本机存储；在设置里可关闭或清空）')} data-dc-history-toggle="">{t('历史')}</button>
@@ -151,7 +248,7 @@ export function EditorArea(): ReactNode {
           {activeDetail !== undefined ? <ConnectionDetail tab={activeDetail} /> : activeSqlTab !== undefined ? (
             editorChunk.module !== undefined ? (
               <editorChunk.module.SqlEditor key={activeSqlTab.id} value={activeSqlTab.text} ariaLabel={t('SQL 编辑器：{title}', { title: activeSqlTab.title })}
-                profile={profile} namespace={completion.value?.namespace as SQLNamespace | undefined} defaultSchema={completion.value?.defaultSchema}
+                profile={profile} namespace={completion.value?.namespace} defaultSchema={completion.value?.defaultSchema} loadColumns={loadColumns}
                 placeholder={t('在此输入 SQL；多条语句以分号分隔，逐条执行')}
                 onChange={(text) => editor.setText(activeSqlTab.id, text)}
                 onSelection={(from, to) => editor.updateSelection(activeSqlTab.id, from, to)}

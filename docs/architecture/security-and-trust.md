@@ -50,7 +50,7 @@
 | 层 | 做什么 |
 |---|---|
 | Host 策略层 | `query.startRun` 对 `read-only` 目标调用 `assertReadOnlyAllowed(slices)`；表编辑（`edit.ts`）与 `session.kill` 直接拒绝 |
-| 驱动 probe 事实 | `readOnlyEnforcement: 'server'` 或 `'policy-only'`：MySQL `SET SESSION TRANSACTION READ ONLY` 并回读 `@@session.transaction_read_only`；PostgreSQL 读 `transaction_read_only`；SQLite 以只读方式打开；JDBC 在只读访问时为 `server`；Oracle 恒为 `policy-only`，只靠 Host 策略层 |
+| 驱动 probe 事实 | `readOnlyEnforcement: 'server'` 或 `'policy-only'`：MySQL `SET SESSION TRANSACTION READ ONLY` 并回读 `@@session.transaction_read_only`；PostgreSQL 读 `transaction_read_only`；SQLite 以只读方式打开；JDBC 中 Connector/J 等服务端强制预设的只读访问为 `server`，Oracle JDBC 因 `Connection.setReadOnly` 只是提示而为 `policy-only`；原生 Oracle 恒为 `policy-only`，只靠 Host 策略层 |
 | 物理会话 | 每个 `read-only` 对比绑定有自己的物理会话，与主连接的会话并存 |
 
 `session.kill` 还拒绝结束工作台自己的会话（`candidate.self === true`），只读连接不能结束任何会话。任务与产物的读取、取消、下载经 `assertOwner` 限定在该任务的 owner。

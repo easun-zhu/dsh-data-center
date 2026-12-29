@@ -10,7 +10,7 @@
 import type { ObjectInfo } from '@dsh-data-center/driver-sdk/wire'
 import type { ConnectionView, DriverCatalogView, EditorTabRecord, TargetRequest, WorkspaceDocument } from '../../shared/types.ts'
 import { t } from '../i18n.ts'
-import { newId, titleOf, targetFromConnection } from '../workbench/helpers.ts'
+import { newId, scriptNameOf, titleOf, targetFromConnection } from '../workbench/helpers.ts'
 import { targetBinding, type TargetBinding } from '../workbench/target-binding.ts'
 import type { DetailFocus, DetailTab } from '../workbench/view-model.ts'
 import type { EditorSelection } from '../workbench/sql.ts'
@@ -61,8 +61,12 @@ export interface EditorStore {
   openSqlInTab(sql: string, title?: string, connectionId?: string): string
   closeTab(id: string): void
   bindTarget(tabId: string, connection: ConnectionView | undefined): void
-  /** Binds a tab to a saved script (folder-rooted path) and, given `title`, renames it after the file. */
-  setScriptPath(tabId: string, path: string | undefined, title?: string): void
+  /**
+   * Binds a tab to a saved script (folder-rooted path), renames it after the file and records the
+   * exact content snapshot the write captured. Edits made while a save is in flight therefore stay
+   * dirty instead of being cleared by the late response.
+   */
+  setScriptPath(tabId: string, path: string | undefined, title?: string, savedText?: string): void
   setText(tabId: string, text: string): void
   patchTarget(tabId: string, target: TargetRequest): void
   openDetail(connectionId: string): void
@@ -115,6 +119,8 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
   const onTabClosed = createEmitter<string>()
   const selection: MutableSelection = { tabId: '', from: 0, to: 0 }
   const viewStates = new Map<string, EditorViewState>()
+  /** Content known to be on disk for each bound tab; absent for a dirty tab restored without its old snapshot. */
+  const savedTexts = new Map<string, string>()
   /** Last SQL tab activated for each connection, so switching back resumes where the user left off. */
   const lastSqlTabByConnection = new Map<string, string>()
   let focusNonce = 0
@@ -171,7 +177,8 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
     const tab: EditorTabRecord = { id, title: draft.title, text: draft.text, ...(target === undefined ? {} : { targetRef: target }), createdAt: Date.now() }
     state.update((current) => ({
       ...current,
-      tabs: [...current.tabs, tab],
+      // New SQL tabs stay at the front of the strip, so they always land on its first page.
+      tabs: [tab, ...current.tabs],
       ...(select ? { activeTabId: id, activeDetailId: undefined, detailFocus: undefined } : {}),
       ...(draft.connection === undefined ? {} : { selectedConnectionId: draft.connection.id }),
     }))
@@ -225,17 +232,23 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
       return insertTab({ text: sql, title: title ?? titleOf(sql, `SQL ${count}`), ...(connection === undefined ? {} : { connection }) }, true)
     },
     closeTab: (id) => {
-      const rest = state.get().tabs.filter((tab) => tab.id !== id)
+      const before = state.get()
+      const closedIndex = before.tabs.findIndex((tab) => tab.id === id)
+      const rest = before.tabs.filter((tab) => tab.id !== id)
+      // Activate the tab that takes the closed tab's place (or the new last tab at the right edge).
+      // New tabs are inserted at the front, so falling back to the rightmost tab would jump to the oldest.
+      const fallback = rest[Math.min(Math.max(closedIndex, 0), rest.length - 1)]?.id ?? null
       state.update((current) => ({
         ...current,
         tabs: rest,
-        activeTabId: current.activeTabId === id ? rest[rest.length - 1]?.id ?? null : current.activeTabId,
+        activeTabId: current.activeTabId === id ? fallback : current.activeTabId,
       }))
       forgetTab(id)
       const activeTabId = state.get().activeTabId
       if (activeTabId !== null) rememberIfActive(activeTabId)
       onTabClosed.emit(id)
       viewStates.delete(id)
+      savedTexts.delete(id)
       deps.persist()
     },
     bindTarget: (tabId, connection) => {
@@ -252,18 +265,38 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
       void deps.connect(connection.id, connection.revision)
       deps.persist()
     },
-    setScriptPath: (tabId, path, title) => {
-      state.update((current) => ({
-        ...current,
-        tabs: current.tabs.map((tab) => tab.id !== tabId ? tab : { ...tab, scriptPath: path, ...(title === undefined ? {} : { title }) }),
-      }))
+    setScriptPath: (tabId, path, title, savedText) => {
+      const existing = tabOf(tabId)
+      if (existing === undefined) return
+      if (path === undefined) {
+        savedTexts.delete(tabId)
+        state.update((current) => ({
+          ...current,
+          tabs: current.tabs.map((tab) => tab.id !== tabId ? tab : {
+            ...tab, scriptPath: undefined, dirty: undefined, ...(title === undefined ? {} : { title }),
+          }),
+        }))
+      } else {
+        const baseline = savedText ?? existing.text
+        savedTexts.set(tabId, baseline)
+        state.update((current) => ({
+          ...current,
+          tabs: current.tabs.map((tab) => tab.id !== tabId ? tab : {
+            ...tab, scriptPath: path, title: title ?? scriptNameOf(path), dirty: existing.text !== baseline,
+          }),
+        }))
+      }
       deps.persist()
     },
     setText: (tabId, text) => {
       state.update((current) => ({ ...current, tabs: current.tabs.map((tab) => {
         if (tab.id !== tabId || tab.text === text) return tab
+        if (tab.scriptPath !== undefined) {
+          const baseline = savedTexts.get(tabId)
+          return { ...tab, text, dirty: baseline === undefined ? true : text !== baseline }
+        }
         const fallback = tab.title.startsWith('SQL ') ? tab.title : `SQL ${current.tabs.findIndex((candidate) => candidate.id === tabId) + 1}`
-        return { ...tab, text, title: titleOf(text, fallback) }
+        return { ...tab, text, title: titleOf(text, fallback), dirty: undefined }
       }) }))
       deps.persist()
     },
@@ -324,7 +357,9 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
     },
     restore: (workspace, connections) => {
       if (state.get().hydrated) return
-      const tabs = workspace.tabs
+      // Older workspace documents could have overwritten a bound tab's title with its SQL first
+      // line. The file path is authoritative, so restoring always puts the real file name back.
+      const tabs = workspace.tabs.map((tab) => tab.scriptPath === undefined ? tab : { ...tab, title: scriptNameOf(tab.scriptPath) })
       const detailTabs = (workspace.detailTabs ?? []).filter((tab) => connections.some((connection) => connection.id === tab.connectionId))
       const activeDetailId = workspace.activeDetailId ?? undefined
       const next: EditorState = {
@@ -337,9 +372,11 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
         hydrated: true,
       }
       lastSqlTabByConnection.clear()
+      savedTexts.clear()
       for (const tab of tabs) {
         const connectionId = tab.targetRef?.connectionId
         if (connectionId !== undefined && connections.some((connection) => connection.id === connectionId)) lastSqlTabByConnection.set(connectionId, tab.id)
+        if (tab.scriptPath !== undefined && tab.dirty !== true) savedTexts.set(tab.id, tab.text)
       }
       if (next.activeDetailId === undefined && next.activeTabId !== null) rememberTab(tabs.find((tab) => tab.id === next.activeTabId))
       // A restored SQL tab keeps its explicit targetRef; the picker must show that connection
@@ -375,6 +412,7 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
       if (activeTabId !== null) rememberIfActive(activeTabId)
       for (const id of doomed) onTabClosed.emit(id)
       for (const id of doomed) viewStates.delete(id)
+      for (const id of doomed) savedTexts.delete(id)
       deps.persist()
       return doomed
     },

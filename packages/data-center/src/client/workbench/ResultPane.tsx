@@ -26,7 +26,7 @@ import { featureReason, isSupported, manifestFor, missingRequiredNamespace } fro
 import { HistoryPanel } from './HistoryPanel.tsx'
 import { ErrorCard } from './ErrorCard.tsx'
 import { collectResultItems, parseResultViewId, resultViewId, type ResultViewActions, type ResultViewContext } from './resultViewRegistry.ts'
-import { executeDisabledReason, targetBinding } from './target-binding.ts'
+import { executeDisabledReason, planGate, targetBinding } from './target-binding.ts'
 import { TasksPanel } from './TasksPanel.tsx'
 import { isRunLive } from './view-model.ts'
 import { panelProps, SPLITTER_STEP, Splitter, TabList, type TabItem } from './ui.tsx'
@@ -88,6 +88,13 @@ export function ResultPane(): ReactNode {
     supported: isSupported(snapshot?.capabilities, FEATURE_SLICES.query.execute) && isSupported(snapshot?.capabilities, FEATURE_SLICES.result.continue),
     reason: featureReason(snapshot?.capabilities.features[FEATURE_SLICES.query.execute]) ?? featureReason(snapshot?.capabilities.features[FEATURE_SLICES.result.continue]),
   })
+  const planExecuteGate = {
+    running,
+    queryBlocked: snapshot !== undefined && !isSupported(snapshot.capabilities, FEATURE_SLICES.query.execute),
+    queryReason: featureReason(snapshot?.capabilities.features[FEATURE_SLICES.query.execute]),
+    namespaceMissing: missingRequiredNamespace(target, exportConnection, exportManifest),
+  }
+  const actualPlanGate = planGate(snapshot, activeSqlTab, binding, planExecuteGate, true)
   const paneRef = useRef<HTMLDivElement>(null)
   const geometry = useRef({ pane: 0, column: 0 })
 
@@ -99,12 +106,13 @@ export function ResultPane(): ReactNode {
       void results.releaseResult(runId, resultId).catch((cause) => runs.setTabError(tabId, toUiError(cause)))
     },
     startExport: (format: ExportTaskRequest['format'], sql) => { void tasks.startExport(tabId, format, sql) },
+    explain: (analyze) => (tabId === '' ? Promise.resolve() : runs.explain(tabId, analyze)),
     clearPlan: () => runs.clearPlan(tabId),
   }), [results, runs, tasks, runId, tabId])
   const ctx = useMemo<ResultViewContext>(() => ({
     tabId, run: runView, plan, error, running, terminal, statements, results: runResults, fetching, sqlText: activeSqlTab?.text ?? '',
-    targetUsable: exportReason === undefined, actions,
-  }), [tabId, runView, plan, error, running, terminal, statements, runResults, fetching, activeSqlTab?.text, exportReason, actions])
+    targetUsable: exportReason === undefined, actualPlanGate, actions,
+  }), [tabId, runView, plan, error, running, terminal, statements, runResults, fetching, activeSqlTab?.text, exportReason, actualPlanGate, actions])
   const items = useMemo(() => collectResultItems(resultViews, ctx), [resultViews, ctx])
   const visibleTabs = useMemo<readonly TabItem[]>(() => items
     .filter((item) => !current.dismissed.has(resultViewId(item.kind, item.key)))

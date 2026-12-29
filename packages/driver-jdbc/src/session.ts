@@ -21,11 +21,11 @@ import {
   cancellationError, classifyJdbcError, disconnectedError, noCursorError, protocolError, sessionClosedError, timeoutError, unsupportedTransactionOption,
 } from './errors.ts'
 import { authoringOf, bindJdbcSql, dialectFor, leadingKeywordOf, mysqlLexicalMode } from './dialect.ts'
-import { createEditFacet } from './edit.ts'
+import { createEditFacet, createMysqlEditFacet } from './edit.ts'
 import { streamingFor, type JdbcPreset, type JdbcStreaming } from './presets.ts'
 import type { JvmGroup } from './jvm.ts'
 import { mayChangeSqlMode } from '@dsh-data-center/database-kit/mysql-knowledge'
-import { explainOracleActualPlan, type OracleQuery } from '@dsh-data-center/database-kit/oracle'
+import { explainOracleActualPlan, performanceViewName, probeOracleEstimatedPlan, profileOf, type OracleQuery } from '@dsh-data-center/database-kit/oracle'
 import { encodedParamOf, positionalOracleBinds } from './adapters.ts'
 
 export type JdbcExecuteRequest = ExecuteRequest
@@ -163,10 +163,13 @@ export class JdbcSession implements DriverSession {
     this.continuation = this.#createContinuation()
     this.transaction = this.#createTransaction()
     const extra = options.facets ?? {}
+    const edit = options.preset.reuse === 'mysql'
+      ? createMysqlEditFacet(() => this.#mysqlSqlMode ?? '', options.preset.features.editBatch === true)
+      : createEditFacet(options.preset, this.dialect)
     this.facets = {
       ...extra,
       continuation: this.continuation, transaction: this.transaction,
-      ...(extra.edit !== undefined ? {} : { edit: createEditFacet(options.preset, this.dialect) }),
+      ...(extra.edit !== undefined ? {} : { edit }),
     }
     this.#unsubscribeExit = this.#group.onExit((error) => { this.#handleUnexpectedExit(error) })
   }
@@ -182,7 +185,9 @@ export class JdbcSession implements DriverSession {
   }
   get facts(): ProbeResult['facts'] {
     return {
-      readOnlyEnforcement: this.#access === 'read-only' ? 'server' : 'policy-only',
+      // Oracle JDBC's Connection.setReadOnly is only a hint (writes are still accepted); native
+      // Oracle reports policy-only for the same reason. Connector/J enforces it at the server.
+      readOnlyEnforcement: this.#access === 'read-only' && this.#preset.id !== 'oracle' ? 'server' : 'policy-only',
       stringEscapes: this.#preset.reuse === 'mysql' ? mysqlLexicalMode(this.#mysqlSqlMode!).stringEscape : 'standard',
       transport: 'sidecar',
       jvm: this.#group.hello.pid,
@@ -510,50 +515,94 @@ export class JdbcSession implements DriverSession {
     this.#throwIfUnusable()
     const product = this.#manifest.products[0]
     const features = product === undefined ? {} : deriveFeatureStates(product)
-    // OceanBase's MySQL mode gates EXPLAIN ANALYZE by server capability rather than by the
-    // MySQL version number the native profile can compare. Probe the syntax once, as the native
-    // pack does, so an older OceanBase does not advertise a command it rejects as a syntax error.
-    if (this.#preset.id === 'oceanbase-mysql' && features['planner.analyze']?.state === 'supported') {
+    // MySQL and both OceanBase modes share the MySQL protocol, but capability belongs to the
+    // server: older MySQL / OceanBase releases reject EXPLAIN ANALYZE, and
+    // information_schema.ROUTINES may be missing. Probe the same paths as native MySQL instead of
+    // advertising them unconditionally just because the preset reuses MySQL knowledge.
+    if (this.#preset.reuse === 'mysql') await this.#probeMysql(features, signal)
+    if (this.#preset.reuse === 'oracle') await this.#probeOracle(features, signal)
+    return { serverVersion: this.#open.productVersion || this.#open.driverVersion, facts: this.facts, features }
+  }
+
+  /** Probes the MySQL-family features that vary by server (plans and routines). */
+  async #probeMysql(features: Record<string, FeatureState>, signal: AbortSignal): Promise<void> {
+    const query = async (sql: string): Promise<void> => {
+      await this.#request<QueryReply>({ kind: 'query', sql, params: [] }, signal)
+    }
+    if (features['planner.estimated']?.state === 'supported') {
       try {
-        await this.#request<QueryReply>({ kind: 'query', sql: 'EXPLAIN ANALYZE SELECT 1', params: [] }, signal)
-      } catch (error) {
-        if (this.#state !== 'open' || signal.aborted) throw error
-        features['planner.analyze'] = {
-          state: 'unavailable', reason: 'unsupported',
-          message: { zh: '当前 OceanBase 版本不支持 EXPLAIN ANALYZE。', en: 'This OceanBase version does not support EXPLAIN ANALYZE.' },
+        await query('EXPLAIN FORMAT=JSON SELECT 1')
+      } catch (firstError) {
+        if (this.#state !== 'open' || signal.aborted) throw firstError
+        const firstKind = classifyJdbcError(firstError, this.#preset.id).kind
+        if (firstKind === 'disconnect' || firstKind === 'cancelled' || firstKind === 'protocol') throw firstError
+        try {
+          await query('EXPLAIN SELECT 1')
+        } catch (error) {
+          if (this.#state !== 'open' || signal.aborted) throw error
+          features['planner.estimated'] = this.#mysqlProbeFailure(error, 'EXPLAIN is not usable on this server')
         }
       }
     }
-    if (this.#preset.reuse === 'oracle') await this.#probeOracle(features, signal)
-    return { serverVersion: this.#open.productVersion || this.#open.driverVersion, facts: this.facts, features }
+    if (features['planner.analyze']?.state === 'supported') {
+      try {
+        await query('EXPLAIN ANALYZE SELECT 1')
+      } catch (error) {
+        if (this.#state !== 'open' || signal.aborted) throw error
+        features['planner.analyze'] = this.#mysqlProbeFailure(error, 'EXPLAIN ANALYZE is not supported by this server')
+      }
+    }
+    if (features['catalog.routines']?.state === 'supported') {
+      try {
+        await query('SELECT ROUTINE_NAME FROM information_schema.ROUTINES LIMIT 1')
+      } catch (error) {
+        if (this.#state !== 'open' || signal.aborted) throw error
+        features['catalog.routines'] = this.#mysqlProbeFailure(error, 'information_schema.ROUTINES is not usable on this server')
+      }
+    }
+  }
+
+  #mysqlProbeFailure(error: unknown, fallback: string): FeatureState {
+    const classified = classifyJdbcError(error, this.#preset.id)
+    if (classified.kind === 'disconnect' || classified.kind === 'cancelled' || classified.kind === 'protocol') throw error
+    const privilege = classified.kind === 'permission' || classified.kind === 'auth'
+    const unsupported = classified.kind === 'syntax' || classified.kind === 'unsupported' || classified.kind === 'not-found'
+    const reason = privilege ? 'privilege' : unsupported ? 'unsupported' : 'probe-failed'
+    return { state: 'unavailable', reason, message: `${fallback}: ${classified.message}` }
   }
 
   /** Probes the Oracle dictionary / plan path instead of advertising privileges the tenant lacks. */
   async #probeOracle(features: Record<string, FeatureState>, signal: AbortSignal): Promise<void> {
     const query = this.#oracleProbeQuery()
+    const profile = profileOf(this.#preset.id)
     if (features['planner.estimated']?.state === 'supported') {
       try {
-        await query('SELECT 1 AS ok FROM plan_table WHERE ROWNUM = 1', [], signal, 1)
+        await probeOracleEstimatedPlan(profile, query, signal)
       } catch (error) {
+        const direct = profile?.estimatedPlan === 'explain'
         features['planner.estimated'] = this.#oracleProbeFailure(
-          error, signal, 'PLAN_TABLE is not usable for EXPLAIN PLAN', 'Estimated plans are not usable on this server',
+          error, signal,
+          direct ? 'EXPLAIN is not usable for estimated plans' : 'PLAN_TABLE is not usable for EXPLAIN PLAN',
+          'Estimated plans are not usable on this server',
         )
       }
     }
     if (features['planner.analyze']?.state === 'supported') {
       try {
-        await explainOracleActualPlan(query, 'SELECT 1 AS ok FROM dual', signal)
+        await explainOracleActualPlan(query, 'SELECT 1 AS ok FROM dual', signal, profile)
       } catch (error) {
         features['planner.analyze'] = this.#oracleProbeFailure(
           error, signal,
-          'Actual plans need readable V$ views for DBMS_XPLAN.DISPLAY_CURSOR',
+          profile?.actualPlan === 'oceanbase-last-plan'
+            ? 'Actual plans need DBMS_XPLAN.DISPLAY_CURSOR'
+            : 'Actual plans need readable V$ views for DBMS_XPLAN.DISPLAY_CURSOR',
           'Actual plans are not usable on this server',
         )
       }
     }
     if (features['session.list']?.state === 'supported' || features['session.kill']?.state === 'supported') {
       try {
-        await query('SELECT 1 AS ok FROM v$session WHERE ROWNUM = 1', [], signal, 1)
+        await query(`SELECT 1 AS ok FROM ${performanceViewName(profile, 'v$session')} WHERE ROWNUM = 1`, [], signal, 1)
       } catch (error) {
         const unavailable = this.#oracleProbeFailure(error, signal, 'V$SESSION is not readable', 'V$SESSION is not usable on this server')
         features['session.list'] = unavailable

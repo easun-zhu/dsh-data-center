@@ -71,31 +71,15 @@ function columnSource(column: ColumnMetadata): string | undefined {
   return source === '' ? undefined : source
 }
 
-function columnTypeLabel(column: ColumnMetadata): string {
-  const size = columnSize(column)
-  return size === '' || column.nativeType.includes('(') ? column.nativeType : `${column.nativeType}${size}`
-}
-
 export interface ColumnDescription {
-  /** The server's column comment, when it has one. */
+  /** The catalog column comment from the table structure, when it has one. */
   readonly comment?: string
-  /** Structured facts: declared type, nullability, flags, default and source. */
-  readonly facts: readonly string[]
 }
 
-/** Description shown beside a field's value in the current-row viewer. */
+/** Description shown beside a field's value in the current-row viewer: only the column comment. */
 export function columnDescription(column: ColumnMetadata): ColumnDescription {
   const comment = column.comment?.trim()
-  const facts: string[] = [
-    `${columnTypeLabel(column)} / ${column.logicalType}`,
-    column.nullable ? t('可空') : t('非空'),
-  ]
-  if (column.generated) facts.push(t('生成列'))
-  if (column.identity) facts.push(t('标识列'))
-  if (column.defaultValue !== undefined) facts.push(t('默认值：{value}', { value: column.defaultValue }))
-  const source = columnSource(column)
-  if (source !== undefined) facts.push(t('来源：{source}', { source }))
-  return { ...(comment === undefined || comment === '' ? {} : { comment }), facts }
+  return comment === undefined || comment === '' ? {} : { comment }
 }
 
 /**

@@ -63,6 +63,12 @@ interface GridGeometry {
   headerLeftOf: Record<string, number>
   widthOf: Record<string, number>
 }
+interface CompletionHarnessState {
+  done: boolean
+  phase: string
+  errors: string[]
+  results: Record<string, string[]>
+}
 interface GridHarnessState {
   done: boolean
   phase: string
@@ -124,6 +130,7 @@ const CLIENT_LIB = join(ROOT, 'packages', 'data-center', 'lib')
 const SHELL = join(CLIENT_LIB, 'client.js')
 const HARNESS = fileURLToPath(new URL('./browser-harness.tsx', import.meta.url))
 const GRID_HARNESS = fileURLToPath(new URL('./grid-harness.tsx', import.meta.url))
+const COMPLETION_HARNESS = fileURLToPath(new URL('./sql-completion-harness.tsx', import.meta.url))
 const SETTINGS_HARNESS = fileURLToPath(new URL('./settings-harness.tsx', import.meta.url))
 const RESULT_PANE_HARNESS = fileURLToPath(new URL('./result-pane-harness.tsx', import.meta.url))
 const PARTS_HARNESS = fileURLToPath(new URL('./workbench-parts-harness.tsx', import.meta.url))
@@ -299,6 +306,15 @@ test('browser E2E: built shell loads versioned lazy chunks and the control watch
     assert.equal(snapshot.phase, 'done')
     assert.equal(snapshot.checks.workbenchRendered, true, 'the real Workbench component should render')
     assert.equal(snapshot.checks.editorRendered, true, 'CodeMirror should mount after opening a SQL tab')
+    assert.equal(snapshot.checks.executionHintOnly, true, 'the execution-only hint should sit at the end of the transaction toolbar row')
+    assert.equal(snapshot.checks.editorHeaderOrder, true, 'the add button should lead the tab strip, new tabs should open first, and save should precede history')
+    assert.equal(snapshot.checks.savedTabShowsFileName, true, 'a restored bound tab should show its real file name and dirty star')
+    assert.equal(snapshot.checks.tabTitleWidthCapped, true, 'SQL tab captions should be capped with ellipsis')
+    assert.equal(snapshot.checks.visibleTabsCapped, true, 'at most eight editor tabs should be rendered and the active tab must stay visible')
+    assert.equal(snapshot.checks.newTabFirstOnFirstPage, true, 'a newly added SQL tab should occupy the first slot on the first page')
+    assert.equal(snapshot.checks.tabsWrapWithoutHorizontalScroll, true, 'SQL tabs should wrap inside a narrow strip without a horizontal scrollbar')
+    assert.equal(snapshot.checks.hiddenTabMenuListsOverflow, true, 'the down-arrow menu should list every hidden tab in order')
+    assert.equal(snapshot.checks.hiddenTabSelectsAndStaysVisible, true, 'selecting a hidden tab should activate it and keep it in the visible set')
     assert.equal(snapshot.checks.resultsHiddenWhenEmpty, true, 'a fresh SQL tab should not show the result area')
     assert.equal(snapshot.checks.overlaysReachableWhenHidden, true, 'history / tasks toggles should live in the editor header while the result area is hidden')
     assert.equal(snapshot.checks.resultsShownAfterRun, true, 'a run attempt should open the result area (its refusal is shown there)')
@@ -349,6 +365,24 @@ test('browser E2E: frozen result-grid columns stay put while the columns right o
     for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify(snapshot.geometry)}`)
   })
 
+test('browser E2E: SQL column completion keeps lower-case prefixes case-insensitive after the first character',
+  { skip: SKIP },
+  async () => {
+    const { snapshot } = await runInBrowser<CompletionHarnessState>(COMPLETION_HARNESS, '__dcCompletionE2e', () => undefined)
+    assert.deepEqual(snapshot.errors, [], `page errors: ${snapshot.errors.join(' | ')}`)
+    assert.equal(snapshot.phase, 'done')
+    assert.ok(snapshot.results.afterU?.includes('USER_ID'), JSON.stringify(snapshot.results))
+    assert.ok(snapshot.results.afterUS?.includes('USER_ID'), JSON.stringify(snapshot.results))
+    assert.ok(snapshot.results.popupAfterUS?.some((item) => item.includes('USER_ID')), JSON.stringify(snapshot.results))
+    assert.deepEqual(snapshot.results.userIdApply, ['USER_ID'], 'accepting the lower-case match inserts the real upper-case column')
+    assert.ok(snapshot.results.afterI?.includes('ID'), JSON.stringify(snapshot.results))
+    assert.ok(snapshot.results.afterID?.includes('ID'), JSON.stringify(snapshot.results))
+    assert.ok(snapshot.results.asyncAfterID?.includes('ID'), JSON.stringify(snapshot.results))
+    assert.ok(snapshot.results.builtInAfterU?.includes('USER_ID'), JSON.stringify(snapshot.results))
+    assert.ok(snapshot.results.builtInAfterUS?.includes('USER_ID'), JSON.stringify(snapshot.results))
+    assert.ok(snapshot.results.builtInAfterID?.includes('ID'), JSON.stringify(snapshot.results))
+  })
+
 test('browser E2E: the workbench header opens the five settings dialogs; the limits table describes every deployment limit in Chinese and English',
   { skip: SKIP },
   async () => {
@@ -382,8 +416,9 @@ test('browser E2E: the result pane selects a delivered plan tab and lists histor
     assert.deepEqual(snapshot.errors, [], `page errors: ${snapshot.errors.join(' | ')}`)
     assert.equal(snapshot.phase, 'done')
     assert.ok(requests.includes('/harness.js'))
-    const expected = ['closeDropsPlan', 'firstPlanSelected', 'headerButtonCollapses', 'headerButtonRelistsClosedTab', 'headerToggleCloses', 'headerToggleOpensHiddenArea',
-      'historyCloseHidesTab', 'historyTabShowsPanel', 'planAfterCloseSelected', 'resultSelectedInitially', 'resultTabReturns', 'secondPlanSelected', 'stripListsFixedTabs',
+    const expected = ['actualPlanDisabledWithReason', 'actualPlanLoaded', 'closeDropsPlan', 'estimatedPlanDefault', 'firstPlanSelected',
+      'headerButtonCollapses', 'headerButtonRelistsClosedTab', 'headerToggleCloses', 'headerToggleOpensHiddenArea',
+      'historyCloseHidesTab', 'historyTabShowsPanel', 'planAfterCloseSelected', 'resultSelectedInitially', 'resultTabReturns', 'rowViewerCatalogComment', 'secondPlanSelected', 'stripListsFixedTabs',
       'tasksCloseHidesTab', 'tasksTabShowsPanel', 'userPickKept']
     assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every result-pane check ran')
     for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify(snapshot.steps)}`)

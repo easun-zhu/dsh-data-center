@@ -3,12 +3,13 @@
  * history/search from `basicSetup`, current-statement line decoration and the old run chords.
  * Dialect facts come from the product manifest's `SqlAuthoringProfile`; no editing decision reaches Host.
  */
-import { useEffect, useRef, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, type ReactNode } from 'react'
 import { Compartment, EditorState, Prec, RangeSetBuilder, StateEffect, StateField, type Extension, type Text, type TransactionSpec } from '@codemirror/state'
 import { Decoration, EditorView, keymap, placeholder as placeholderExtension, type DecorationSet } from '@codemirror/view'
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { sql, type SQLNamespace } from '@codemirror/lang-sql'
 import { dialectFor } from './editor-dialects.ts'
+import { completionNamespace, sqlCompletionSource, type SqlColumnLoader, type SqlTableReference } from './sql-completion.ts'
 import { tags } from '@lezer/highlight'
 import { basicSetup } from 'codemirror'
 import { historyField } from '@codemirror/commands'
@@ -24,8 +25,9 @@ export interface SqlEditorProps {
   readonly onRun: () => void
   readonly placeholder: string
   readonly profile?: SqlAuthoringProfile
-  readonly namespace?: SQLNamespace
+  readonly namespace?: Readonly<Record<string, readonly string[]>>
   readonly defaultSchema?: string
+  readonly loadColumns?: SqlColumnLoader
   readonly ariaLabel: string
   /** The view this tab left behind (caret, undo history, scroll); restored on mount when present. */
   readonly restoredState?: EditorViewState
@@ -139,13 +141,28 @@ function syncStatement(state: EditorState, config: CurrentConfig): TransactionSp
   return { effects: setKnown.of(knownOf(doc.toString(), config)) }
 }
 
-function languageExtension(profile: SqlAuthoringProfile | undefined, namespace: SQLNamespace | undefined, defaultSchema: string | undefined): Extension {
-  return sql({
-    dialect: dialectFor(profile),
-    ...(namespace === undefined ? {} : { schema: namespace }),
-    ...(defaultSchema === undefined || defaultSchema === '' ? {} : { defaultSchema }),
-    upperCaseKeywords: true,
-  })
+function languageExtension(
+  profile: SqlAuthoringProfile | undefined,
+  namespace: Readonly<Record<string, readonly string[]>> | undefined,
+  defaultSchema: string | undefined,
+  loadColumns: SqlColumnLoader,
+): Extension {
+  const dialect = dialectFor(profile)
+  return [
+    sql({
+      dialect,
+      ...(namespace === undefined ? {} : { schema: completionNamespace(namespace as SQLNamespace, profile, dialect) }),
+      ...(defaultSchema === undefined || defaultSchema === '' ? {} : { defaultSchema }),
+      upperCaseKeywords: true,
+    }),
+    dialect.language.data.of({
+      autocomplete: sqlCompletionSource({
+        profile, dialect, tables: namespace ?? {},
+        ...(defaultSchema === undefined || defaultSchema === '' ? {} : { defaultSchema }),
+        loadColumns,
+      }),
+    }),
+  ]
 }
 
 export function SqlEditor(props: SqlEditorProps): ReactNode {
@@ -156,6 +173,9 @@ export function SqlEditor(props: SqlEditorProps): ReactNode {
   latest.current = props
   const config = useRef<CurrentConfig>({ profile: props.profile })
   const applied = useRef<CurrentConfig>(config.current)
+  const loadColumnsRef = useRef(props.loadColumns)
+  loadColumnsRef.current = props.loadColumns
+  const loadColumns = useCallback((ref: SqlTableReference) => loadColumnsRef.current?.(ref) ?? Promise.resolve([]), [])
 
   useEffect(() => {
     if (host.current === null || view.current !== undefined) return
@@ -171,7 +191,7 @@ export function SqlEditor(props: SqlEditorProps): ReactNode {
       basicSetup,
       theme,
       syntaxHighlighting(highlight),
-      language.current.of(languageExtension(latest.current.profile, latest.current.namespace, latest.current.defaultSchema)),
+      language.current.of(languageExtension(latest.current.profile, latest.current.namespace, latest.current.defaultSchema, loadColumns)),
       currentStatement(config),
       placeholderExtension(latest.current.placeholder),
       EditorView.lineWrapping,
@@ -259,14 +279,14 @@ export function SqlEditor(props: SqlEditorProps): ReactNode {
   useEffect(() => {
     const current = view.current
     if (current === undefined) return
-    current.dispatch({ effects: language.current.reconfigure(languageExtension(props.profile, props.namespace, props.defaultSchema)) })
+    current.dispatch({ effects: language.current.reconfigure(languageExtension(props.profile, props.namespace, props.defaultSchema, loadColumns)) })
     const next: CurrentConfig = { profile: props.profile }
     config.current = next
     if (applied.current.profile !== next.profile) {
       current.dispatch(syncStatement(current.state, next))
       applied.current = next
     }
-  }, [props.profile, props.namespace, props.defaultSchema])
+  }, [props.profile, props.namespace, props.defaultSchema, loadColumns])
 
   useEffect(() => {
     const current = view.current

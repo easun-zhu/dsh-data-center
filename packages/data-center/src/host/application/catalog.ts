@@ -96,8 +96,12 @@ export class CatalogService {
     const key = `${this.#connections.generationId(definition)}|namespaces`
     return this.#cached(key, definition.connectionId, async () => {
       const items = await this.#withCatalog(request.target, undefined, FEATURE_SLICES.catalog.browse, (facet) => this.#timed((signal) => facet.namespaces(signal)))
+      const defaultNamespace = items.find((item) => item.isDefault === true)?.path.join('.')
       // A namespace path renders as its dotted name; products with one level give a single part.
-      return { items: items.map((item) => item.path.join('.')) }
+      return {
+        items: items.map((item) => item.path.join('.')),
+        ...(defaultNamespace === undefined || defaultNamespace === '' ? {} : { defaultNamespace }),
+      }
     })
   }
 

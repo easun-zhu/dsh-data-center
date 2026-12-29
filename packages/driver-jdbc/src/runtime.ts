@@ -24,7 +24,7 @@ import { isOceanBasePreset, reuseOf, streamingFor, withStreamingProperties } fro
 import type { JvmGroup, JvmManager } from './jvm.ts'
 import type { DriverSessionFacets } from '@dsh-data-center/driver-sdk/runtime'
 import { oceanBaseBaseUserOf as sharedOceanBaseBaseUserOf, resolveOceanBaseIdentity, validateOceanBaseIdentity } from '@dsh-data-center/database-kit/oceanbase'
-import { ORACLE_PROFILES } from '@dsh-data-center/database-kit/oracle'
+import { currentSchemaStatement, ORACLE_PROFILES, upperCasedSchema } from '@dsh-data-center/database-kit/oracle'
 
 export interface JdbcRuntimeDeps {
   readonly manager: JvmManager
@@ -137,6 +137,42 @@ async function setupOracleSession(port: QueryPort, preset: JdbcPreset, signal: A
   }
 }
 
+/**
+ * Oracle JDBC does not carry the schema in its URL (the path is the service name). Apply the
+ * selected namespace with CURRENT_SCHEMA and retry the dictionary's upper-case spelling when
+ * Oracle answers ORA-01435, matching the native Oracle connection. OceanBase Oracle instead opens
+ * the schema through the Connector/J URL path and never reaches this helper.
+ */
+export async function applyJdbcOracleSchema(port: QueryPort, schema: string, signal: AbortSignal): Promise<string> {
+  const attempt = async (name: string): Promise<void> => {
+    await port.query(currentSchemaStatement(name), [], { signal, command: true })
+  }
+  try {
+    await attempt(schema)
+    return schema
+  } catch (error) {
+    const upper = upperCasedSchema(schema)
+    const vendor = error instanceof SidecarReplyError ? (error.reply as { vendorCode?: unknown }).vendorCode : undefined
+    if (signal.aborted || upper === undefined || vendor !== 1435) throw error
+    await attempt(upper)
+    return upper
+  }
+}
+
+/** The schema the account resolves to when the connection did not select one. */
+async function oracleCurrentSchemaOf(port: QueryPort, signal: AbortSignal): Promise<string | undefined> {
+  try {
+    const reply = await port.query("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AS schema_name FROM dual", [], { maxRows: 1, signal })
+    const value = reply.rows[0]?.[0]
+    return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+  } catch (error) {
+    if (signal.aborted) throw error
+    const kind = classifyJdbcError(error, 'oracle').kind
+    if (kind === 'disconnect' || kind === 'protocol') throw error
+    return undefined
+  }
+}
+
 export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, deps: JdbcRuntimeDeps): ProductRuntime {
   return {
     async validateConnection(input: ConnectionDraft): Promise<ConnectionIssue[]> {
@@ -214,6 +250,15 @@ export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, 
         }
         const mysqlSqlMode = preset.reuse === 'mysql' ? await mysqlSqlModeOf(port, request.signal) : undefined
         await setupOracleSession(port, preset, request.signal)
+        // Oracle's schema is session state, not a URL database: apply the target namespace (or the
+        // connection's default schema) with CURRENT_SCHEMA before any catalog or user query runs.
+        const oracleSchemaPromise = preset.id === 'oracle'
+          ? (() => {
+              const wanted = (namespace !== undefined && namespace !== '' ? namespace : text(request.options, 'schema')).trim()
+              return wanted === '' ? oracleCurrentSchemaOf(port, request.signal) : applyJdbcOracleSchema(port, wanted, request.signal)
+            })()
+          : undefined
+        const appliedOracleSchema = oracleSchemaPromise === undefined ? undefined : await oracleSchemaPromise
         // PostgreSQL's target schema is where unqualified names resolve, exactly as in the native
         // pack: set the session search_path before any user statement runs.
         const postgresSchema = preset.id === 'postgresql'
@@ -226,7 +271,9 @@ export function createJdbcRuntime(config: JdbcDriverConfig, preset: JdbcPreset, 
         }
         const defaultSchema = preset.namespaceIsDatabase === true
           ? database || text(request.options, 'schema') || undefined
-          : text(request.options, 'schema') || database || (preset.id === 'oceanbase-oracle' ? baseUser.toUpperCase() : baseUser) || undefined
+          : preset.id === 'oracle'
+            ? appliedOracleSchema ?? (text(request.options, 'schema') || baseUser.toUpperCase() || undefined)
+            : text(request.options, 'schema') || database || (preset.id === 'oceanbase-oracle' ? baseUser.toUpperCase() : baseUser) || undefined
         const effectiveNamespace = postgresSchema === undefined ? request.namespace : (postgresSchema === '' ? [] : [postgresSchema])
         return new JdbcSession({
           group, sessionId, config, preset, manifest: deps.manifest, open, access: request.access, streaming,

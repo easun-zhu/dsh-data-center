@@ -269,7 +269,7 @@ test('a MySQL target with no database is refused before startRun instead of reac
   assert.equal(runs.runOf(tab.id), undefined)
 })
 
-test("explain always asks for the actual plan, stores it for the tab (a newer explain replaces it) and clearPlan drops only the plan", async () => {
+test('explain defaults to the estimated plan, supports an explicit actual plan, stores it per tab and clearPlan drops only the plan', async () => {
   const snapshot = {
     scope: { connectionId: 'a', connectionRevision: 2, driverId: 'drv', productId: 'prod', driverVersion: '1', namespace: [], access: 'read-write' },
     generationId: 'g1', connectionName: 'a', catalogEpoch: 1,
@@ -288,10 +288,15 @@ test("explain always asks for the actual plan, stores it for the tab (a newer ex
 
   await runs.explain(tab.id)
   assert.equal(runs.store.get().plans[tab.id]?.text, 'PLAN 1', 'the plan is stored for the tab that asked for it')
+  assert.equal(runs.store.get().plans[tab.id]?.analyze, false, 'the toolbar default does not execute the statement')
   assert.ok(runs.runOf(tab.id) !== undefined, 'asking for a plan keeps the run')
-  assert.deepEqual(explained, [true], 'the workbench only requests EXPLAIN ANALYZE')
+  assert.deepEqual(explained, [false], 'the default request is the estimated plan')
   await runs.explain(tab.id)
   assert.equal(runs.store.get().plans[tab.id]?.text, 'PLAN 2', 'a newer explain replaces the previous plan')
+  await runs.explain(tab.id, true)
+  assert.equal(runs.store.get().plans[tab.id]?.text, 'PLAN 3')
+  assert.equal(runs.store.get().plans[tab.id]?.analyze, true, 'the explicit actual request stores its mode')
+  assert.deepEqual(explained, [false, false, true])
 
   runs.clearPlan(tab.id)
   assert.equal(runs.store.get().plans[tab.id], undefined, 'closing the plan tab drops the plan')
@@ -306,10 +311,18 @@ test("explain always asks for the actual plan, stores it for the tab (a newer ex
   assert.equal(blind.runs.store.get().plans[tab.id], undefined)
   assert.equal(blind.runs.store.get().errors[tab.id]?.code, 'client/gated')
 
-  // A driver without EXPLAIN ANALYZE (Oracle, SQLite) has no plan button at all: estimated plans are not requested.
-  const estimatedOnly = harness({ snapshot: { ...snapshot, capabilities: { ...snapshot.capabilities, features: { 'query.execute': { state: 'supported' }, 'planner.estimated': { state: 'supported' }, 'planner.analyze': { state: 'unsupported', reason: 'unsupported' } } } } as unknown as TargetSnapshot })
-  ;(estimatedOnly.api as { explain: (request: { analyze: boolean }) => Promise<never> }).explain = async () => { throw new Error('explain must not reach the Host') }
+  // A driver with estimated plans only can still open the default plan; actual-plan requests are
+  // refused before reaching the Host instead of failing on click.
+  const estimatedOnly = harness({ snapshot: { ...snapshot, capabilities: { ...snapshot.capabilities, features: { 'query.execute': { state: 'supported' }, 'planner.estimated': { state: 'supported' }, 'planner.analyze': { state: 'unavailable', reason: 'unsupported' } } } } as unknown as TargetSnapshot })
+  ;(estimatedOnly.api as { explain: (request: { analyze: boolean }) => Promise<never> }).explain = async (request) => {
+    assert.equal(request.analyze, false)
+    return { text: 'ESTIMATED', analyze: false, scope: snapshot.scope, generationId: 'g1' } as never
+  }
   await estimatedOnly.runs.explain(tab.id)
-  assert.equal(estimatedOnly.runs.store.get().plans[tab.id], undefined)
+  assert.equal(estimatedOnly.runs.store.get().plans[tab.id]?.text, 'ESTIMATED')
+  assert.equal(estimatedOnly.runs.store.get().plans[tab.id]?.analyze, false)
+  ;(estimatedOnly.api as { explain: (request: { analyze: boolean }) => Promise<never> }).explain = async () => { throw new Error('actual plan must not reach the Host') }
+  await estimatedOnly.runs.explain(tab.id, true)
+  assert.equal(estimatedOnly.runs.store.get().plans[tab.id]?.text, 'ESTIMATED', 'the refused actual request keeps the estimated plan')
   assert.equal(estimatedOnly.runs.store.get().errors[tab.id]?.code, 'client/gated')
 })

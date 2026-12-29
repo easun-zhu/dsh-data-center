@@ -107,10 +107,16 @@ export function positionalOracleBinds(sql: string, binds: readonly unknown[]): {
 function oracleQuery(port: QueryPort, positional = false): OracleQuery {
   return async (sql: string, binds: readonly unknown[] = [], signal?: AbortSignal, maxRows?: number) => {
     const converted = positional ? positionalOracleBinds(sql, binds) : { sql, binds }
+    // EXPLAIN PLAN, its PLAN_TABLE cleanup and ALTER SYSTEM KILL SESSION return no result set:
+    // ojdbc / OceanBase Connector/J reject them through executeQuery(). They must go through
+    // Statement.execute() (with a PreparedStatement when binds are present).
+    const command = /^(?:EXPLAIN\s+PLAN\b|DELETE\s+FROM\s+PLAN_TABLE\b|ALTER\s+SYSTEM\b)/i.test(converted.sql.trimStart())
     // Oracle's `oracledb` spells "unlimited" as maxRows = 0; the bridge reads 0 as one row, so only
     // a positive limit is sent (the bridge's own default caps the read).
     const reply = await port.query(converted.sql, converted.binds.map(encodedParamOf), {
-      signal, ...(maxRows !== undefined && maxRows > 0 ? { maxRows: Math.max(1, Math.floor(maxRows)) } : {}),
+      signal,
+      ...(command ? { command: true } : {}),
+      ...(maxRows !== undefined && maxRows > 0 ? { maxRows: Math.max(1, Math.floor(maxRows)) } : {}),
     })
     return reply.rows.map((row) => Object.fromEntries(reply.columns.map((column, index) => [column, plainValueOf(row[index]!)])))
   }
@@ -159,7 +165,7 @@ export function oracleFacets(port: QueryPort, deps: { readonly defaultSchema: st
   }
   return {
     catalog: oracleCatalog(context),
-    planner: oraclePlanner({ query }),
+    planner: oraclePlanner(context),
     sessions: oracleSessions(context),
     dialect: positional ? oceanbaseOracleDialect : oracleDialect,
     authoring: oracleAuthoring,

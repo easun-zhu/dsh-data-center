@@ -13,7 +13,7 @@ import {
   classifyOracleError, columnMetadataFromOracleMeta, compileDiagnostics, compileErrorsSql, compileTargetOf,
   createCatalogFacet, createPlannerFacet, createSessionsFacet, currentSchemaStatement, cutText, explainOracleActualPlan,
   fault, featureFault, IMPLICIT_COMMIT_KEYWORDS, isMissingSchemaError, isUnknownStatementError, oracleAuthoring, oracleDialect,
-  oracleEditFacet, oracleValueCodec, oraNumber, rowValue, upperCasedSchema, wireSqlOf,
+  oracleEditFacet, oracleValueCodec, oraNumber, performanceViewName, probeOracleEstimatedPlan, rowValue, upperCasedSchema, wireSqlOf,
   type DecodeLimits, type OracleProfile, type OracleQuery, type OracleQueryContext, type OracleRow,
 } from '@dsh-data-center/database-kit/oracle'
 import { lobFetchHandler, oracle as oracledb } from './oracledb.ts'
@@ -773,17 +773,25 @@ export class OracleSession implements DriverSession {
         }
       }
     }
-    // Both products use the Oracle-protocol EXPLAIN PLAN path; a tenant that cannot read PLAN_TABLE
-    // degrades here instead of failing at first use.
-    const planProbe = await this.#optionalProbe('SELECT 1 AS ok FROM plan_table WHERE ROWNUM = 1', signal)
+    // Probe the same estimated-plan path the profile's planner uses. Native Oracle needs
+    // PLAN_TABLE; the shared profile used by OceanBase Oracle returns rows from plain EXPLAIN.
+    const query: OracleQuery = (sql, binds, s, maxRows) => this.#internalQuery(sql, binds ?? [], s, maxRows ?? 0)
+    const planProbe = await this.#optionalProbe(() => probeOracleEstimatedPlan(profile, query, signal), signal)
     overrides['planner.estimated'] = planProbe.ok
       ? { state: 'supported' }
-      : { state: 'unavailable', reason: planProbe.reason, message: `PLAN_TABLE is not usable for EXPLAIN PLAN: ${planProbe.message}` }
-    // An actual plan runs the statement with the GATHER_PLAN_STATISTICS hint and reads V$ through
-    // DBMS_XPLAN.DISPLAY_CURSOR; the probe runs that whole path once on a trivial read so a tenant
-    // without the catalog role degrades here instead of failing at first use.
-    overrides['planner.analyze'] = await this.#probeActualPlan(signal)
-    const sessionsProbe = await this.#optionalProbe('SELECT 1 AS ok FROM v$session WHERE ROWNUM = 1', signal)
+      : {
+        state: 'unavailable', reason: planProbe.reason,
+        message: profile.estimatedPlan === 'explain'
+          ? `EXPLAIN is not usable for estimated plans: ${planProbe.message}`
+          : `PLAN_TABLE is not usable for EXPLAIN PLAN: ${planProbe.message}`,
+      }
+    // An actual plan runs the statement behind a row limit and reads the plan back through the
+    // profile's DBMS_XPLAN.DISPLAY_CURSOR contract; the probe runs that whole path once on a trivial
+    // read so a tenant without the catalog role degrades here instead of failing at first use.
+    overrides['planner.analyze'] = await this.#probeActualPlan(profile, signal)
+    const sessionsProbe = await this.#optionalProbe(() => this.#internalQuery(
+      `SELECT 1 AS ok FROM ${performanceViewName(profile, 'v$session')} WHERE ROWNUM = 1`, [], signal, 1,
+    ), signal)
     if (!sessionsProbe.ok) {
       const unavailableState: FeatureState = { state: 'unavailable', reason: sessionsProbe.reason, message: `V$SESSION is not readable: ${sessionsProbe.message}` }
       overrides['session.list'] = unavailableState
@@ -796,10 +804,10 @@ export class OracleSession implements DriverSession {
   }
 
   /** Runs the actual-plan path end to end on `SELECT 1 FROM dual`; a missing privilege degrades, a broken session propagates. */
-  async #probeActualPlan(signal: AbortSignal): Promise<FeatureState> {
+  async #probeActualPlan(profile: OracleProfile, signal: AbortSignal): Promise<FeatureState> {
     const query: OracleQuery = (sql, binds, s, maxRows) => this.#internalQuery(sql, binds ?? [], s, maxRows ?? 0)
     try {
-      await explainOracleActualPlan(query, 'SELECT 1 AS ok FROM dual', signal)
+      await explainOracleActualPlan(query, 'SELECT 1 AS ok FROM dual', signal, profile)
       return { state: 'supported' }
     } catch (error) {
       if (signal.aborted) throw error
@@ -816,9 +824,9 @@ export class OracleSession implements DriverSession {
     }
   }
 
-  async #optionalProbe(sql: string, signal: AbortSignal): Promise<{ ok: true } | { ok: false; reason: 'privilege' | 'probe-failed'; message: string }> {
+  async #optionalProbe(work: () => Promise<unknown>, signal: AbortSignal): Promise<{ ok: true } | { ok: false; reason: 'privilege' | 'probe-failed'; message: string }> {
     try {
-      await this.#internalQuery(sql, [], signal, 1)
+      await work()
       return { ok: true }
     } catch (error) {
       if (signal.aborted) throw error

@@ -16,7 +16,10 @@ export const catalogSearchRequestSchema = z.object({
   target: targetRequestSchema, text: z.string().trim().min(1).max(200), namespace: z.array(z.string()).optional(),
   limit: z.number().int().positive().max(200).optional(), kinds: objectKindsSchema.optional(),
 }) as unknown as z.ZodType<T.CatalogSearchRequest>
-export const catalogListSchema = z.object({ items: z.array(z.string()) }) as unknown as z.ZodType<T.CatalogList>
+export const catalogListSchema = z.object({
+  items: z.array(z.string()),
+  defaultNamespace: z.string().optional(),
+}) as unknown as z.ZodType<T.CatalogList>
 export const catalogObjectsSchema = z.object({ items: z.array(objectInfoSchema), truncated: z.boolean().optional() }) as unknown as z.ZodType<T.CatalogObjects>
 export const catalogDescriptionSchema = z.object({ object: objectDescriptionSchema, ddlAvailable: z.boolean() }) as unknown as z.ZodType<T.CatalogDescription>
 export const catalogDdlSchema = z.object({ ddl: z.string() }) as unknown as z.ZodType<T.CatalogDdl>

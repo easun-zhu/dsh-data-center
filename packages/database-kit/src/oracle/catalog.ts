@@ -6,7 +6,7 @@ import type {
 } from '@dsh-data-center/driver-sdk/runtime'
 import type { ForeignKeyInfo, IndexColumn, IndexInfo, NamespaceInfo } from '@dsh-data-center/driver-sdk/wire'
 import { columnsOf, deriveRowIdentity, groupRows, quoteIdentifier as quoteWith } from '@dsh-data-center/driver-sdk/runtime'
-import type { OracleProfile } from './profile.ts'
+import { performanceViewName, type OracleProfile } from './profile.ts'
 import { fault, featureFault, isUnknownIdentifierError, notFoundFault, rememberConstraintTable } from './errors.ts'
 import { logicalTypeForNativeType } from './values.ts'
 
@@ -20,6 +20,12 @@ export interface OracleQueryContext {
   readonly selfSid?: number
   readonly query: OracleQuery
 }
+
+// Static dictionary views and DBMS packages live under SYS. Every query below prefixes `sys.`
+// explicitly so CURRENT_SCHEMA switching to a business schema (for example GAPS) never changes
+// their resolution. Dynamic `v$*` names depend on the product profile: native Oracle exposes them
+// through public synonyms over SYS.V_$* views, while OceanBase Oracle keeps the compatibility
+// views under SYS and resolves a bare name against CURRENT_SCHEMA (`GAPS.V$SESSION`).
 
 /** Servers that do not expose ORACLE_MAINTAINED (or reject the column) are filtered against this conservative list. */
 const OB_MAINTAINED_SCHEMAS = [
@@ -269,7 +275,7 @@ export function foldPartition(table: OracleRow | undefined, keys: readonly Oracl
 
 async function objectType(ctx: OracleQueryContext, owner: string, name: string, signal?: AbortSignal): Promise<string | undefined> {
   const rows = await ctx.query(
-    'SELECT object_type FROM all_objects WHERE owner = :1 AND object_name = :2 '
+    'SELECT object_type FROM sys.all_objects WHERE owner = :1 AND object_name = :2 '
     // Oracle stores a materialized view as both TABLE and MATERIALIZED VIEW in ALL_OBJECTS. The
     // more specific type must win for describe()/ddl(), or an MV is reported (and dumped) as a table.
     + "ORDER BY CASE object_type WHEN 'MATERIALIZED VIEW' THEN 0 WHEN 'TABLE' THEN 1 WHEN 'VIEW' THEN 2 "
@@ -281,7 +287,7 @@ async function objectType(ctx: OracleQueryContext, owner: string, name: string, 
 
 /** The owner and type of every `ALL_OBJECTS` entry named `name` (a package and its body, a type and its body). */
 async function objectTypes(ctx: OracleQueryContext, owner: string, name: string, signal?: AbortSignal): Promise<string[]> {
-  const rows = await ctx.query('SELECT object_type FROM all_objects WHERE owner = :1 AND object_name = :2', [owner, name], signal)
+  const rows = await ctx.query('SELECT object_type FROM sys.all_objects WHERE owner = :1 AND object_name = :2', [owner, name], signal)
   return rows.flatMap((row) => textOf(rowValue(row, 'OBJECT_TYPE'))?.toUpperCase() ?? [])
 }
 
@@ -290,7 +296,7 @@ export async function resolveSynonym(ctx: OracleQueryContext, owner: string, nam
   let currentOwner = owner
   let currentName = name
   for (let level = 0; level <= SYNONYM_CHAIN_LIMIT; level += 1) {
-    const rows = await ctx.query('SELECT table_owner, table_name, db_link FROM all_synonyms WHERE owner = :1 AND synonym_name = :2', [currentOwner, currentName], signal, 1)
+    const rows = await ctx.query('SELECT table_owner, table_name, db_link FROM sys.all_synonyms WHERE owner = :1 AND synonym_name = :2', [currentOwner, currentName], signal, 1)
     const row = rows[0]
     if (row === undefined) return undefined
     const targetOwner = textOf(rowValue(row, 'TABLE_OWNER')) ?? currentOwner
@@ -301,7 +307,7 @@ export async function resolveSynonym(ctx: OracleQueryContext, owner: string, nam
     currentOwner = targetOwner
     currentName = targetName
     // Only another synonym continues the chain.
-    const kinds = await ctx.query('SELECT object_type FROM all_objects WHERE owner = :1 AND object_name = :2', [currentOwner, currentName], signal, 1)
+    const kinds = await ctx.query('SELECT object_type FROM sys.all_objects WHERE owner = :1 AND object_name = :2', [currentOwner, currentName], signal, 1)
     if (textOf(rowValue(kinds[0] ?? {}, 'OBJECT_TYPE'))?.toUpperCase() !== 'SYNONYM') return { owner: currentOwner, name: currentName }
   }
   return undefined
@@ -311,13 +317,20 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
   const catalog: CatalogFacet = {
     async namespaces(signal: AbortSignal): Promise<NamespaceInfo[]> {
       let names: string[]
-      try {
-        const rows = await ctx.query("SELECT username AS name FROM all_users WHERE oracle_maintained = 'N' ORDER BY username", [], signal)
-        names = rows.map((row) => String(rowValue(row, 'NAME') ?? '')).filter((name) => name !== '')
-      } catch (error) {
-        if (!isUnknownIdentifierError(error)) throw error
-        const rows = await ctx.query('SELECT username AS name FROM all_users ORDER BY username', [], signal)
+      if (ctx.profile.maintainedSchemas === 'static') {
+        // OceanBase Oracle does not expose ORACLE_MAINTAINED; its profile names the maintained
+        // schemas directly. Skip the probe that would always fail on every namespace refresh.
+        const rows = await ctx.query('SELECT username AS name FROM sys.all_users ORDER BY username', [], signal)
         names = rows.map((row) => String(rowValue(row, 'NAME') ?? '')).filter((name) => name !== '' && !KNOWN_MAINTAINED_SET.has(name.toUpperCase()))
+      } else {
+        try {
+          const rows = await ctx.query("SELECT username AS name FROM sys.all_users WHERE oracle_maintained = 'N' ORDER BY username", [], signal)
+          names = rows.map((row) => String(rowValue(row, 'NAME') ?? '')).filter((name) => name !== '')
+        } catch (error) {
+          if (!isUnknownIdentifierError(error)) throw error
+          const rows = await ctx.query('SELECT username AS name FROM sys.all_users ORDER BY username', [], signal)
+          names = rows.map((row) => String(rowValue(row, 'NAME') ?? '')).filter((name) => name !== '' && !KNOWN_MAINTAINED_SET.has(name.toUpperCase()))
+        }
       }
       if (!names.includes(ctx.defaultSchema)) names.push(ctx.defaultSchema)
       names.sort((a, b) => a.localeCompare(b))
@@ -333,9 +346,9 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
     async objects(namespace: readonly string[], options: CatalogObjectsOptions, signal: AbortSignal): Promise<ObjectInfo[]> {
       const owner = ownerOf(namespace, ctx)
       const base = 'SELECT o.object_name AS name, o.object_type AS object_type, t.num_rows AS num_rows, c.comments AS comments '
-        + 'FROM all_objects o '
-        + 'LEFT JOIN all_tables t ON t.owner = o.owner AND t.table_name = o.object_name '
-        + 'LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name '
+        + 'FROM sys.all_objects o '
+        + 'LEFT JOIN sys.all_tables t ON t.owner = o.owner AND t.table_name = o.object_name '
+        + 'LEFT JOIN sys.all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name '
         + `WHERE o.owner = :1 AND o.object_type IN ${LISTED_TYPES} AND o.object_name NOT LIKE 'BIN$%' `
       const rows = await queryWithFallback(ctx,
         `${base}AND (t.nested IS NULL OR t.nested = 'NO') AND (o.generated IS NULL OR o.generated = 'N') ORDER BY o.object_name`,
@@ -351,7 +364,7 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
       const kinds = new Set(rows.map((row) => kindOfObjectType(rowValue(row, 'OBJECT_TYPE'))))
       const details = new Map<string, JsonObject>()
       if (kinds.has('sequence')) {
-        const sequences = await ctx.query('SELECT sequence_name, min_value, max_value, increment_by, cycle_flag, order_flag, cache_size, last_number FROM all_sequences WHERE sequence_owner = :1', [owner], signal)
+        const sequences = await ctx.query('SELECT sequence_name, min_value, max_value, increment_by, cycle_flag, order_flag, cache_size, last_number FROM sys.all_sequences WHERE sequence_owner = :1', [owner], signal)
         for (const row of sequences) {
           const min = textOf(rowValue(row, 'MIN_VALUE')), max = textOf(rowValue(row, 'MAX_VALUE')), increment = textOf(rowValue(row, 'INCREMENT_BY'))
           const last = textOf(rowValue(row, 'LAST_NUMBER')), cache = countOf(rowValue(row, 'CACHE_SIZE'))
@@ -362,7 +375,7 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
         }
       }
       if (kinds.has('trigger')) {
-        const triggers = await ctx.query('SELECT trigger_name, trigger_type, triggering_event, table_owner, table_name, status FROM all_triggers WHERE owner = :1', [owner], signal)
+        const triggers = await ctx.query('SELECT trigger_name, trigger_type, triggering_event, table_owner, table_name, status FROM sys.all_triggers WHERE owner = :1', [owner], signal)
         for (const row of triggers) {
           details.set(`trigger:${String(rowValue(row, 'TRIGGER_NAME'))}`, {
             table: String(rowValue(row, 'TABLE_NAME') ?? ''), timing: triggerTiming(rowValue(row, 'TRIGGER_TYPE')), event: triggerEvent(rowValue(row, 'TRIGGERING_EVENT')),
@@ -371,7 +384,7 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
         }
       }
       if (kinds.has('synonym')) {
-        const synonyms = await ctx.query('SELECT synonym_name FROM all_synonyms WHERE owner = :1', [owner], signal)
+        const synonyms = await ctx.query('SELECT synonym_name FROM sys.all_synonyms WHERE owner = :1', [owner], signal)
         for (const row of synonyms) {
           const name = String(rowValue(row, 'SYNONYM_NAME'))
           const target = await resolveSynonym(ctx, owner, name, signal)
@@ -380,7 +393,7 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
         }
       }
       if (kinds.has('type')) {
-        const bodies = await ctx.query("SELECT object_name FROM all_objects WHERE owner = :1 AND object_type = 'TYPE BODY'", [owner], signal)
+        const bodies = await ctx.query("SELECT object_name FROM sys.all_objects WHERE owner = :1 AND object_type = 'TYPE BODY'", [owner], signal)
         for (const row of bodies) details.set(`type:${String(rowValue(row, 'OBJECT_NAME'))}:body`, { hasBody: true })
       }
       return rows.flatMap((row): ObjectInfo[] => {
@@ -427,61 +440,61 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
       const columnRows = await queryWithFallback(ctx,
         'SELECT c.column_name, c.column_id, c.data_type, c.data_length, c.data_precision, c.data_scale, c.char_length, c.nullable, c.data_default, '
         + 'c.virtual_column, c.identity_column, c.hidden_column, cc.comments '
-        + 'FROM all_tab_cols c LEFT JOIN all_col_comments cc ON cc.owner = c.owner AND cc.table_name = c.table_name AND cc.column_name = c.column_name '
+        + 'FROM sys.all_tab_cols c LEFT JOIN sys.all_col_comments cc ON cc.owner = c.owner AND cc.table_name = c.table_name AND cc.column_name = c.column_name '
         + 'WHERE c.owner = :1 AND c.table_name = :2 ORDER BY c.column_id',
         'SELECT c.column_name, c.column_id, c.data_type, c.data_length, c.data_precision, c.data_scale, c.char_length, c.nullable, c.data_default '
-        + 'FROM all_tab_columns c WHERE c.owner = :1 AND c.table_name = :2 ORDER BY c.column_id',
+        + 'FROM sys.all_tab_columns c WHERE c.owner = :1 AND c.table_name = :2 ORDER BY c.column_id',
         [targetOwner, targetName], signal)
       const columns = columnRows
         .filter((row) => !flagOf(rowValue(row, 'HIDDEN_COLUMN')))
         .map((row, index) => columnFromDictionary(row, index))
 
       const pkRows = await ctx.query(
-        'SELECT c.constraint_name, cc.column_name, cc.position FROM all_constraints c '
-        + 'JOIN all_cons_columns cc ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name '
+        'SELECT c.constraint_name, cc.column_name, cc.position FROM sys.all_constraints c '
+        + 'JOIN sys.all_cons_columns cc ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name '
         + "WHERE c.owner = :1 AND c.table_name = :2 AND c.constraint_type = 'P' ORDER BY cc.position",
         [targetOwner, targetName], signal,
       )
       const primaryKey = pkRows.map((row) => String(rowValue(row, 'COLUMN_NAME')))
-      const constraintRows = await ctx.query("SELECT constraint_name, constraint_type FROM all_constraints WHERE owner = :1 AND table_name = :2", [targetOwner, targetName], signal)
+      const constraintRows = await ctx.query("SELECT constraint_name, constraint_type FROM sys.all_constraints WHERE owner = :1 AND table_name = :2", [targetOwner, targetName], signal)
       for (const row of constraintRows) {
         const name = textOf(rowValue(row, 'CONSTRAINT_NAME'))
         if (name !== undefined) rememberConstraintTable(name, targetName, targetOwner)
       }
       const indexSql = (withDescend: boolean): string => 'SELECT i.index_name, i.uniqueness, i.index_type, ic.column_name, ic.column_position'
         + (withDescend ? ', ic.descend' : '')
-        + ", (SELECT c.constraint_type FROM all_constraints c WHERE c.owner = i.owner AND c.index_name = i.index_name AND c.constraint_type IN ('P', 'U') AND ROWNUM = 1) AS backing "
-        + 'FROM all_indexes i JOIN all_ind_columns ic ON ic.index_owner = i.owner AND ic.index_name = i.index_name '
+        + ", (SELECT c.constraint_type FROM sys.all_constraints c WHERE c.owner = i.owner AND c.index_name = i.index_name AND c.constraint_type IN ('P', 'U') AND ROWNUM = 1) AS backing "
+        + 'FROM sys.all_indexes i JOIN sys.all_ind_columns ic ON ic.index_owner = i.owner AND ic.index_name = i.index_name '
         + 'WHERE i.table_owner = :1 AND i.table_name = :2 ORDER BY i.index_name, ic.column_position'
       const indexRows = await queryWithFallback(ctx, indexSql(true), indexSql(false), [targetOwner, targetName], signal)
       const fkRows = await ctx.query(
         'SELECT c.constraint_name, cc.column_name, cc.position, c.delete_rule, rc.owner AS ref_owner, rc.table_name AS ref_table, rcc.column_name AS ref_column '
-        + 'FROM all_constraints c '
-        + 'JOIN all_cons_columns cc ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name '
-        + 'JOIN all_constraints rc ON rc.owner = c.r_owner AND rc.constraint_name = c.r_constraint_name '
-        + 'JOIN all_cons_columns rcc ON rcc.owner = rc.owner AND rcc.constraint_name = rc.constraint_name AND rcc.position = cc.position '
+        + 'FROM sys.all_constraints c '
+        + 'JOIN sys.all_cons_columns cc ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name '
+        + 'JOIN sys.all_constraints rc ON rc.owner = c.r_owner AND rc.constraint_name = c.r_constraint_name '
+        + 'JOIN sys.all_cons_columns rcc ON rcc.owner = rc.owner AND rcc.constraint_name = rc.constraint_name AND rcc.position = cc.position '
         + "WHERE c.owner = :1 AND c.table_name = :2 AND c.constraint_type = 'R' ORDER BY c.constraint_name, cc.position",
         [targetOwner, targetName], signal,
       )
       const checkRows = await queryWithFallback(ctx,
-        'SELECT c.constraint_name, c.search_condition_vc, c.search_condition FROM all_constraints c '
+        'SELECT c.constraint_name, c.search_condition_vc, c.search_condition FROM sys.all_constraints c '
         + "WHERE c.owner = :1 AND c.table_name = :2 AND c.constraint_type = 'C' ORDER BY c.constraint_name",
-        "SELECT c.constraint_name, c.search_condition FROM all_constraints c WHERE c.owner = :1 AND c.table_name = :2 AND c.constraint_type = 'C' ORDER BY c.constraint_name",
+        "SELECT c.constraint_name, c.search_condition FROM sys.all_constraints c WHERE c.owner = :1 AND c.table_name = :2 AND c.constraint_type = 'C' ORDER BY c.constraint_name",
         [targetOwner, targetName], signal)
       const triggerRows = await ctx.query(
-        "SELECT trigger_name, trigger_type, triggering_event FROM all_triggers WHERE table_owner = :1 AND table_name = :2 AND base_object_type IN ('TABLE', 'VIEW') ORDER BY trigger_name",
+        "SELECT trigger_name, trigger_type, triggering_event FROM sys.all_triggers WHERE table_owner = :1 AND table_name = :2 AND base_object_type IN ('TABLE', 'VIEW') ORDER BY trigger_name",
         [targetOwner, targetName], signal)
       let partition: PartitionInfo | undefined
       try {
-        const partTable = (await ctx.query('SELECT partitioning_type, subpartitioning_type FROM all_part_tables WHERE owner = :1 AND table_name = :2', [targetOwner, targetName], signal, 1))[0]
-        const partKeys = partTable === undefined ? [] : await ctx.query("SELECT column_name FROM all_part_key_columns WHERE owner = :1 AND name = :2 AND object_type = 'TABLE' ORDER BY column_position", [targetOwner, targetName], signal)
+        const partTable = (await ctx.query('SELECT partitioning_type, subpartitioning_type FROM sys.all_part_tables WHERE owner = :1 AND table_name = :2', [targetOwner, targetName], signal, 1))[0]
+        const partKeys = partTable === undefined ? [] : await ctx.query("SELECT column_name FROM sys.all_part_key_columns WHERE owner = :1 AND name = :2 AND object_type = 'TABLE' ORDER BY column_position", [targetOwner, targetName], signal)
         partition = foldPartition(partTable, partKeys)
       } catch (error) {
         if (!isUnknownIdentifierError(error)) throw error
       }
       let comment: string | undefined
       try {
-        const commentRows = await ctx.query('SELECT comments FROM all_tab_comments WHERE owner = :1 AND table_name = :2', [targetOwner, targetName], signal, 1)
+        const commentRows = await ctx.query('SELECT comments FROM sys.all_tab_comments WHERE owner = :1 AND table_name = :2', [targetOwner, targetName], signal, 1)
         comment = textOf(rowValue(commentRows[0] ?? {}, 'COMMENTS'))
       } catch (error) {
         if (isUnknownIdentifierError(error)) comment = undefined
@@ -520,7 +533,7 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
       if (type === undefined) throw notFoundFault('DC-OBJECT-NOT-FOUND', `Object "${owner}.${ref.name}" was not found, or the account cannot see it.`)
       const metadataType = type.replaceAll(' ', '_')
       try {
-        const rows = await ctx.query('SELECT dbms_metadata.get_ddl(:1, :2, :3) AS ddl FROM dual', [metadataType, targetName, targetOwner], signal, 1)
+        const rows = await ctx.query('SELECT sys.dbms_metadata.get_ddl(:1, :2, :3) AS ddl FROM dual', [metadataType, targetName, targetOwner], signal, 1)
         const ddl = textOf(rowValue(rows[0] ?? {}, 'DDL'))
         if (ddl !== undefined) return ddl
         throw fault('unsupported', 'DC-DDL-EMPTY', `The server returned no DDL for "${targetOwner}.${targetName}".`)
@@ -541,13 +554,13 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
     async routines(namespace: readonly string[], options: CatalogRoutinesOptions, signal: AbortSignal): Promise<RoutineInfo[]> {
       const owner = ownerOf(namespace, ctx)
       const base = 'SELECT o.object_name AS name, o.object_type AS object_type, '
-        + "(SELECT COUNT(*) FROM all_objects b WHERE b.owner = o.owner AND b.object_name = o.object_name AND b.object_type = 'PACKAGE BODY') AS body_count "
-        + "FROM all_objects o WHERE o.owner = :1 AND o.object_type IN ('PROCEDURE', 'FUNCTION', 'PACKAGE', 'PACKAGE BODY') AND o.object_name NOT LIKE 'BIN$%' "
+        + "(SELECT COUNT(*) FROM sys.all_objects b WHERE b.owner = o.owner AND b.object_name = o.object_name AND b.object_type = 'PACKAGE BODY') AS body_count "
+        + "FROM sys.all_objects o WHERE o.owner = :1 AND o.object_type IN ('PROCEDURE', 'FUNCTION', 'PACKAGE', 'PACKAGE BODY') AND o.object_name NOT LIKE 'BIN$%' "
       const rows = await queryWithFallback(ctx, `${base}AND (o.generated IS NULL OR o.generated = 'N') ORDER BY o.object_name, o.object_type DESC`, `${base}ORDER BY o.object_name, o.object_type DESC`, [owner], signal)
       let signatures = new Map<string, readonly string[]>()
       if (rows.some((row) => /(?:PROCEDURE|FUNCTION)/.test(String(rowValue(row, 'OBJECT_TYPE'))))) {
         try {
-          const args = await ctx.query('SELECT object_name, overload, position, data_type FROM all_arguments WHERE owner = :1 AND package_name IS NULL AND data_level = 0 ORDER BY object_name, overload, position', [owner], signal)
+          const args = await ctx.query('SELECT object_name, overload, position, data_type FROM sys.all_arguments WHERE owner = :1 AND package_name IS NULL AND data_level = 0 ORDER BY object_name, overload, position', [owner], signal)
           signatures = foldSignatures(args)
         } catch (error) {
           if (!isUnknownIdentifierError(error)) throw error
@@ -575,7 +588,7 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
       if (parsed.signature !== undefined) {
         // `name(signature)` picks one overload: the source is the same object for every overload, so
         // only the existence of a matching argument list is checked.
-        const args = await ctx.query('SELECT object_name, overload, position, data_type FROM all_arguments WHERE owner = :1 AND object_name = :2 AND data_level = 0 ORDER BY overload, position', [owner, parsed.name], signal)
+        const args = await ctx.query('SELECT object_name, overload, position, data_type FROM sys.all_arguments WHERE owner = :1 AND object_name = :2 AND data_level = 0 ORDER BY overload, position', [owner, parsed.name], signal)
         const overloads = foldSignatures(args).get(parsed.name) ?? []
         if (!overloads.some((signature) => normalizeSignature(signature) === normalizeSignature(parsed.signature!))) {
           throw notFoundFault('DC-ROUTINE-NOT-FOUND', `No overload of "${owner}.${parsed.name}" takes (${parsed.signature})${overloads.length === 0 ? '' : `; candidates: ${parsed.name}${overloads.join(`, ${parsed.name}`)}`}.`)
@@ -585,7 +598,7 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
       const chosen = ref.kind !== undefined ? candidates.find((type) => kindOf(type) === ref.kind) : undefined
       // A package and its body share a name: the specification is shown unless the body was asked for.
       const type = chosen ?? (candidates.includes('PACKAGE') && candidates.includes('PACKAGE BODY') ? 'PACKAGE' : candidates[0]!)
-      const lines = await ctx.query('SELECT text FROM all_source WHERE owner = :1 AND name = :2 AND type = :3 ORDER BY line', [owner, parsed.name, type], signal)
+      const lines = await ctx.query('SELECT text FROM sys.all_source WHERE owner = :1 AND name = :2 AND type = :3 ORDER BY line', [owner, parsed.name, type], signal)
       const source = lines.map((row) => String(rowValue(row, 'TEXT') ?? '')).join('')
       if (source === '') throw fault('permission', 'DC-ROUTINE-SOURCE', `No source is visible for "${owner}.${parsed.name}".`)
       return { ref: { namespace: [owner], name: parsed.name, kind: kindOf(type) }, source }
@@ -608,7 +621,7 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
       // The limit must be applied after the kind filter. Filtering only in JavaScript after ROWNUM
       // let a page of matching tables starve every requested sequence/trigger beyond that page.
       const kindCondition = requestedTypes === undefined ? '' : `AND o.object_type IN (${requestedTypes.map((type) => `'${type}'`).join(', ')}) `
-      const from = `FROM all_objects o WHERE o.object_type IN ${SEARCHABLE_TYPES} `
+      const from = `FROM sys.all_objects o WHERE o.object_type IN ${SEARCHABLE_TYPES} `
         + `AND UPPER(o.object_name) LIKE UPPER(:1) ESCAPE '\\' ${kindCondition}`
       let filter: string
       let binds: unknown[]
@@ -618,7 +631,7 @@ export function createCatalogFacet(ctx: OracleQueryContext): CatalogFacet {
         filter = 'AND o.owner = :2 '
         binds = [pattern, owner, cap]
       } else if (ctx.profile.maintainedSchemas === 'server') {
-        filter = 'AND o.owner IN (SELECT username FROM all_users WHERE oracle_maintained = \'N\' OR username = :2) '
+        filter = 'AND o.owner IN (SELECT username FROM sys.all_users WHERE oracle_maintained = \'N\' OR username = :2) '
         binds = [pattern, ctx.defaultSchema, cap]
       } else {
         filter = `AND o.owner NOT IN (${OB_MAINTAINED_SCHEMAS.map((name) => `'${name}'`).join(', ')}) `
@@ -682,6 +695,8 @@ export function foldSignatures(args: readonly OracleRow[]): Map<string, readonly
 export function createSessionsFacet(ctx: OracleQueryContext): SessionAdminFacet {
   const serials = new Map<number, number>()
   let workingQuery: 'full' | 'basic' | undefined
+  const sessionView = performanceViewName(ctx.profile, 'v$session')
+  const sqlView = performanceViewName(ctx.profile, 'v$sql')
 
   // The workbench's own session is listed too (marked `self`); it can never be killed from here.
   const fullSql = (): string => {
@@ -689,13 +704,13 @@ export function createSessionsFacet(ctx: OracleQueryContext): SessionAdminFacet 
       + 's.schemaname AS schemaname, s.status AS status, s.last_call_et AS last_call_et, s.sql_id AS sql_id, '
       + 's.event AS event, s.wait_class AS wait_class, s.blocking_session AS blocking_session, s.final_blocking_session AS final_blocking_session, '
       + "CASE WHEN s.audsid = SYS_CONTEXT('USERENV', 'SESSIONID') THEN 'Y' ELSE 'N' END AS is_self"
-    return `SELECT ${columns} FROM v$session s WHERE s.type = 'USER' ORDER BY s.last_call_et DESC`
+    return `SELECT ${columns} FROM ${sessionView} s WHERE s.type = 'USER' ORDER BY s.last_call_et DESC`
   }
   const basicSql = (): string => {
     const columns = 's.sid AS sid, s.serial# AS serial, s.username AS username, s.machine AS machine, '
       + 's.schemaname AS schemaname, s.status AS status, s.last_call_et AS last_call_et, '
       + "CASE WHEN s.audsid = SYS_CONTEXT('USERENV', 'SESSIONID') THEN 'Y' ELSE 'N' END AS is_self"
-    return `SELECT ${columns} FROM v$session s WHERE s.type = 'USER' ORDER BY s.last_call_et DESC`
+    return `SELECT ${columns} FROM ${sessionView} s WHERE s.type = 'USER' ORDER BY s.last_call_et DESC`
   }
 
   return {
@@ -742,7 +757,7 @@ export function createSessionsFacet(ctx: OracleQueryContext): SessionAdminFacet 
       if (ids.length > 0) {
         try {
           const placeholders = ids.map((_, index) => `:${index + 1}`).join(', ')
-          const textRows = await ctx.query(`SELECT sql_id, MIN(sql_text) AS sql_text FROM v$sql WHERE sql_id IN (${placeholders}) GROUP BY sql_id`, ids, signal)
+          const textRows = await ctx.query(`SELECT sql_id, MIN(sql_text) AS sql_text FROM ${sqlView} WHERE sql_id IN (${placeholders}) GROUP BY sql_id`, ids, signal)
           const byId = new Map(textRows.map((row) => [String(rowValue(row, 'SQL_ID')), textOf(rowValue(row, 'SQL_TEXT')) ?? null]))
           for (let index = 0; index < rows.length; index += 1) {
             const id = textOf(rowValue(rows[index]!, 'SQL_ID'))
