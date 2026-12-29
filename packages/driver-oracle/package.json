@@ -1,6 +1,6 @@
 {
     "name":  "@dsh-data-center/driver-oracle",
-    "version":  "2.0.0",
+    "version":  "2.0.1",
     "description":  "Native Oracle Thin DriverPack for dsh-data-center.",
     "license":  "MIT",
     "keywords":  ["dsh", "deepseek-harness", "dsh-plugin", "dsh-data-center", "driverpack", "database", "oracle"],

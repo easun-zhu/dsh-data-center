@@ -39,7 +39,7 @@ const product: ProductManifest = {
 export const oracleManifest: DriverManifest = {
   apiVersion: 3,
   id: driverId('oracledb'),
-  version: '2.0.0',
+  version: '2.0.1',
   label: zh('Oracle Thin'),
   products: [product],
 }
