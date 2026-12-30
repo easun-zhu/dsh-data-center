@@ -114,6 +114,9 @@ const authoring: SqlAuthoringProfile = {
   version: 2,
   editorLanguageId: 'postgresql',
   identifierQuote: '"',
+  identifierFolding: 'lower',
+  identifierExtraChars: '$',
+  identifierLeadingUnderscore: true,
   stringQuote: "'",
   // A double-quoted word is always an identifier under every PostgreSQL setting.
   extraStringQuotes: [],
@@ -136,6 +139,16 @@ const authoring: SqlAuthoringProfile = {
   blockOpeners: ['BEGIN', 'CASE', 'LOOP', 'IF'],
   statementCategories,
   keywords,
+  reservedKeywords: [
+    'ALL', 'ANALYSE', 'ANALYZE', 'AND', 'ANY', 'ARRAY', 'AS', 'ASC', 'ASYMMETRIC', 'BOTH', 'CASE', 'CAST', 'CHECK',
+    'COLLATE', 'COLUMN', 'CONSTRAINT', 'CREATE', 'CURRENT_CATALOG', 'CURRENT_DATE', 'CURRENT_ROLE', 'CURRENT_TIME',
+    'CURRENT_TIMESTAMP', 'CURRENT_USER', 'DEFAULT', 'DEFERRABLE', 'DESC', 'DISTINCT', 'DO', 'ELSE', 'END', 'EXCEPT',
+    'FALSE', 'FETCH', 'FOR', 'FOREIGN', 'FROM', 'GRANT', 'GROUP', 'HAVING', 'IN', 'INITIALLY', 'INTERSECT', 'INTO',
+    'LATERAL', 'LEADING', 'LIMIT', 'LOCALTIME', 'LOCALTIMESTAMP', 'NOT', 'NULL', 'OFFSET', 'ON', 'ONLY', 'OR', 'ORDER',
+    'PLACING', 'PRIMARY', 'REFERENCES', 'RETURNING', 'SELECT', 'SESSION_USER', 'SOME', 'SYMMETRIC', 'SYSTEM_USER',
+    'TABLE', 'THEN', 'TO', 'TRAILING', 'TRUE', 'UNION', 'UNIQUE', 'USER', 'USING', 'VARIADIC', 'WHEN', 'WHERE', 'WINDOW',
+    'WITH',
+  ],
   // UPDATE / NO KEY UPDATE / SHARE / KEY SHARE all lock rows; `FOR KEY SHARE` was the old hole.
   lockingReadPatterns: ['\\bFOR\\s+(?:(?:NO\\s+)?KEY\\s+)?(?:UPDATE|SHARE)\\b'],
   // `SELECT … INTO [TEMP] new_table` writes a table from a read statement.

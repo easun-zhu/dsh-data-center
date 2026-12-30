@@ -7,7 +7,7 @@
  * UI and tools only observe; closing a stream never cancels a task.
  */
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
-import type { DialectRuntime } from '@dsh-data-center/driver-sdk/runtime'
+import type { DialectRuntime, SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/runtime'
 import type {
   ArtifactChunk, DownloadArtifactRequest, OwnerRef, PersistedTaskRecord, RunFailure,
   RunId, TaskArtifact, TaskEvent, TaskId, TaskList, TaskState, TaskStatusView, TaskView,
@@ -225,11 +225,23 @@ export class TaskCenter implements TaskRuntimePort {
     // Literal rendering depends on session state (sql_mode, NLS), so the writer takes the dialect of
     // the run's own session; the supervisor hands it over through the sink before the first batch.
     let boundDialect: DialectRuntime | undefined
+    let boundAuthoring: SqlAuthoringProfile | undefined
     let resultSets = 1
     const exportSettings = this.#config().exports
     const writer = createExportWriter(plan.format, () => {
-      if (boundDialect === undefined) throw new DomainError('database/internal', 'The export sink was not bound to a session dialect.')
-      return boundDialect
+      if (boundDialect === undefined || boundAuthoring === undefined) throw new DomainError('database/internal', 'The export sink was not bound to a session dialect.')
+      return {
+        quoteIdentifier: (name) => boundDialect!.quoteIdentifier(name),
+        literal: (cell, column) => boundDialect!.literal(cell, column),
+        identifierStyle: {
+          identifierQuote: boundAuthoring.identifierQuote,
+          ...(boundAuthoring.identifierFolding === undefined ? {} : { identifierFolding: boundAuthoring.identifierFolding }),
+          ...(boundAuthoring.identifierExtraChars === undefined ? {} : { identifierExtraChars: boundAuthoring.identifierExtraChars }),
+          ...(boundAuthoring.identifierLeadingUnderscore === undefined ? {} : { identifierLeadingUnderscore: boundAuthoring.identifierLeadingUnderscore }),
+          keywords: boundAuthoring.keywords,
+          ...(boundAuthoring.reservedKeywords === undefined ? {} : { reservedKeywords: boundAuthoring.reservedKeywords }),
+        },
+      }
     }, {
       ...(plan.table === undefined ? {} : { table: plan.table }), ...(plan.rowsPerInsert === undefined ? {} : { rowsPerInsert: plan.rowsPerInsert }), statement: plan.sql,
       csvFormulaGuard: exportSettings.csvFormulaGuard, csvNullText: exportSettings.csvNullText,
@@ -249,7 +261,10 @@ export class TaskCenter implements TaskRuntimePort {
       let headerWritten = false
       const sink = {
         kind: 'stream' as const,
-        bind: (context: { readonly dialect: DialectRuntime }): void => { boundDialect = context.dialect },
+        bind: (context: { readonly dialect: DialectRuntime; readonly authoring: SqlAuthoringProfile }): void => {
+          boundDialect = context.dialect
+          boundAuthoring = context.authoring
+        },
         resultSets: (count: number): void => { resultSets = count },
         write: async (rows: readonly (readonly CellValue[])[], columns: readonly ColumnMetadata[]): Promise<boolean> => {
           if (!headerWritten) { await write(writer.head(columns)); headerWritten = true }

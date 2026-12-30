@@ -934,6 +934,96 @@ textarea.dc-input {
   .dc-env-dot:hover { background: var(--dsw-alias-interactive-bg-hover); }
 }
 
+/* ---------- Connection cards (left sidebar) ---------- */
+
+.dc-connection-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px 8px;
+}
+
+.dc-connection-card {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+  padding: 9px 7px 9px 12px;
+  overflow: hidden;
+  border: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-2);
+  cursor: pointer;
+  user-select: none;
+}
+
+@media (hover: hover) {
+  .dc-connection-card:hover {
+    border-color: var(--dsw-alias-border-l4);
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.dc-connection-card-selected,
+.dc-connection-card-selected:hover {
+  border-color: var(--dsw-alias-state-business-primary);
+  background: var(--dsw-alias-interactive-bg-active);
+}
+
+.dc-connection-card:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+}
+
+.dc-connection-card:active {
+  cursor: grabbing;
+}
+
+.dc-connection-card-dragging,
+.dc-connection-card-dragging:hover {
+  border-style: dashed;
+  border-color: var(--dsw-alias-state-business-primary);
+  opacity: 0.55;
+}
+
+.dc-connection-card .dc-dot {
+  align-self: center;
+  margin-top: 0;
+}
+
+/* The environment bar absorbs into the card's left edge instead of shifting the content. */
+.dc-connection-card > .dc-env-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 4px;
+  margin: 0;
+}
+
+.dc-connection-address {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dc-connection-grip {
+  flex: none;
+  align-self: center;
+  padding: 2px 0 2px 2px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: calc(var(--dsh-content-font-size-secondary, 13px) + 2px);
+  line-height: 1;
+  cursor: grab;
+}
+
+@media (hover: hover) {
+  .dc-connection-card:hover .dc-connection-grip {
+    color: var(--dsw-alias-label-secondary);
+  }
+}
+
 /* A bordered surface (tool cards in the conversation). Floating layers use .dc-modal-card instead. */
 .dc-card {
   margin: 6px 0;

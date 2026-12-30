@@ -25,6 +25,7 @@ import { useTargetSnapshot } from './catalog-hooks.ts'
 import { featureReason, isSupported, manifestFor, missingRequiredNamespace } from './helpers.ts'
 import { HistoryPanel } from './HistoryPanel.tsx'
 import { ErrorCard } from './ErrorCard.tsx'
+import { suggestInsertTable } from './insert-target.ts'
 import { collectResultItems, parseResultViewId, resultViewId, type ResultViewActions, type ResultViewContext } from './resultViewRegistry.ts'
 import { executeDisabledReason, planGate, targetBinding } from './target-binding.ts'
 import { TasksPanel } from './TasksPanel.tsx'
@@ -130,6 +131,11 @@ export function ResultPane(): ReactNode {
   const activeItem = items.find((item) => resultViewId(item.kind, item.key) === visibleKey)
   const activeContribution = visibleKey === undefined ? undefined : parseResultViewId(resultViews, visibleKey)
   const activeResult = activeContribution?.kind === 'result' ? runResults.find((item) => item.info.resultId === activeContribution.key) : undefined
+  const exportStatement = activeResult === undefined ? undefined : statements.find((candidate) => candidate.index === activeResult.info.statementIndex)
+  const exportSql = exportStatement?.sql ?? activeSqlTab?.text
+  const suggestedInsertTable = activeResult === undefined
+    ? undefined
+    : suggestInsertTable(exportSql, exportManifest?.authoring, activeResult.info.columns)
 
   // Nothing to show: no active SQL tab, or a tab without a run, plan, error or open overlay. The
   // history / tasks toggles live in the editor header so they stay reachable while this is hidden.
@@ -165,8 +171,7 @@ export function ResultPane(): ReactNode {
     }))
   }
   const exportTask = (format: ExportTaskRequest['format'], options?: { table?: string; rowsPerInsert?: number }): void => {
-    const statement = activeResult === undefined ? undefined : statements.find((candidate) => candidate.index === activeResult.info.statementIndex)
-    void tasks.startExport(tabId, format, statement?.sql ?? activeSqlTab?.text, options)
+    void tasks.startExport(tabId, format, exportSql, options)
   }
   // The export menu's tooltip names the deployment export settings in effect (CSV guard, NULL text),
   // so the user sees what the next CSV will contain without opening the settings page.
@@ -206,7 +211,12 @@ export function ResultPane(): ReactNode {
         <select className="dc-input" value="" onChange={(event) => {
           const value = event.target.value as '' | ExportTaskRequest['format']
           event.currentTarget.value = ''
-          if (value === 'insert') { setInsertTable(''); setInsertTableName(''); setRowsPerInsertText(String(ROWS_PER_INSERT_DEFAULT)); return }
+          if (value === 'insert') {
+            setInsertTable('')
+            setInsertTableName(suggestedInsertTable ?? '')
+            setRowsPerInsertText(String(ROWS_PER_INSERT_DEFAULT))
+            return
+          }
           if (value !== '') exportTask(value)
         }} style={{ width: 'auto', padding: '0 6px', marginLeft: 4 }} title={exportTitle} data-dc-export="" disabled={exportReason !== undefined}>
           <option value="">{t('导出')}</option>
@@ -216,6 +226,7 @@ export function ResultPane(): ReactNode {
       {overlay === undefined && insertTable !== undefined && (
         <span style={{ ...{ display: 'inline-flex', alignItems: 'center', gap: 4 } as React.CSSProperties, marginLeft: 4 }} data-dc-export-insert="">
           <input className="dc-input" style={{ width: 160, padding: '0 6px' }} placeholder={t('INSERT 目标表名，如 app.items')} aria-label={t('INSERT 目标表名')} value={insertTableName} onChange={(event) => setInsertTableName(event.target.value)}
+            title={suggestedInsertTable !== undefined && insertTableName === suggestedInsertTable ? t('已从当前单表查询自动识别，可修改') : undefined}
             onKeyDown={(event) => { if (event.key === 'Enter') submitInsert(); if (event.key === 'Escape') setInsertTable(undefined) }} autoFocus />
           <input className="dc-input" style={{ width: 92, padding: '0 6px' }} placeholder={t('每批 100 行')} aria-label={t('每批 INSERT 行数')} inputMode="numeric" value={rowsPerInsertText}
             onChange={(event) => setRowsPerInsertText(event.target.value)} title={t('每条 INSERT 语句包含的行数（{default} 为默认值，允许 1–1000 的整数）', { default: ROWS_PER_INSERT_DEFAULT })}

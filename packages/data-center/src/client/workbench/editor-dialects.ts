@@ -7,12 +7,13 @@
  */
 import { MySQL, PLSQL, PostgreSQL, SQLite, SQLDialect, StandardSQL, type SQLDialect as CmSqlDialect } from '@codemirror/lang-sql'
 import type { SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
+import { identifierFoldingOf, type IdentifierFolding } from '../../shared/sql-identifiers.ts'
 
 const MODULES: Readonly<Record<string, CmSqlDialect>> = Object.freeze({
   mysql: MySQL, postgresql: PostgreSQL, sqlite: SQLite, oracle: PLSQL,
 })
 
-export type IdentifierFolding = 'case-insensitive' | 'upper' | 'lower'
+export type { IdentifierFolding } from '../../shared/sql-identifiers.ts'
 
 /**
  * How the database resolves an unquoted ASCII identifier. This mapping belongs beside the dialect
@@ -20,12 +21,12 @@ export type IdentifierFolding = 'case-insensitive' | 'upper' | 'lower'
  */
 export function identifierFoldingFor(profile: SqlAuthoringProfile | undefined, dialect: CmSqlDialect): IdentifierFolding {
   if (dialect.spec.caseInsensitiveIdentifiers === true) return 'case-insensitive'
+  if (profile?.identifierFolding !== undefined) return identifierFoldingOf(profile)
+  // Profiles from older packs and lightweight test fixtures still carry only editorLanguageId.
   const language = profile?.editorLanguageId.toLowerCase()
   if (language === 'mysql' || language === 'mariadb' || language === 'sqlite') return 'case-insensitive'
   if (language === 'postgresql') return 'lower'
-  if (language === 'oracle' || language === 'sql' || profile === undefined) return 'upper'
-  const quotes = dialect.spec.identifierQuotes ?? '"'
-  return quotes.startsWith('`') || quotes.startsWith('[') ? 'case-insensitive' : 'upper'
+  return 'upper'
 }
 
 export function dialectFor(profile: SqlAuthoringProfile | undefined): CmSqlDialect {

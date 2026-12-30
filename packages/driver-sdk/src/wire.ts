@@ -549,6 +549,12 @@ export interface SqlAuthoringProfile {
   readonly version: 2
   readonly editorLanguageId: string
   readonly identifierQuote: '"' | '`' | '['
+  /** How the server resolves an unquoted identifier; omitted packs default to SQL-standard `upper`. */
+  readonly identifierFolding?: 'upper' | 'lower' | 'case-insensitive'
+  /** Non-alphanumeric punctuation accepted inside an unquoted identifier (for example `$` or `#`). */
+  readonly identifierExtraChars?: string
+  /** Whether an unquoted identifier may start with `_`; omitted means yes. */
+  readonly identifierLeadingUnderscore?: boolean
   readonly stringQuote: "'"
   /** Additional characters that open a string literal (MySQL `"`); empty when none. */
   readonly extraStringQuotes: readonly string[]
@@ -595,11 +601,19 @@ export interface SqlAuthoringProfile {
   readonly implicitCommitKeywords: readonly string[]
   /** Extra words for syntax highlight, upper-case. */
   readonly keywords: readonly string[]
+  /**
+   * Words that cannot be used as unquoted identifiers in this product. Optional for older packs;
+   * when omitted, consumers fall back to `keywords`.
+   */
+  readonly reservedKeywords?: readonly string[]
   readonly literals: SqlLiteralProfile
 }
 export const sqlAuthoringProfileSchema: z.ZodType<SqlAuthoringProfile> = z.object({
   version: z.literal(2), editorLanguageId: z.string().min(1),
-  identifierQuote: z.enum(['"', '`', '[']), stringQuote: z.literal("'"), stringEscape: z.enum(['standard', 'backslash']),
+  identifierQuote: z.enum(['"', '`', '[']),
+  identifierFolding: z.enum(['upper', 'lower', 'case-insensitive']).optional(),
+  identifierExtraChars: z.string().optional(), identifierLeadingUnderscore: z.boolean().optional(),
+  stringQuote: z.literal("'"), stringEscape: z.enum(['standard', 'backslash']),
   extraStringQuotes: z.array(z.string().min(1)), escapeStringPrefixes: z.array(z.string().min(1)),
   lineComments: z.array(z.string()),
   lineCommentRequiresWhitespace: z.boolean(),
@@ -613,6 +627,7 @@ export const sqlAuthoringProfileSchema: z.ZodType<SqlAuthoringProfile> = z.objec
   lockingReadPatterns: z.array(z.string().min(1)), writingReadPatterns: z.array(z.string().min(1)),
   implicitCommitKeywords: z.array(z.string().min(1)),
   keywords: z.array(z.string()),
+  reservedKeywords: z.array(z.string()).optional(),
   literals: z.object({
     booleanLiteral: z.enum(['keywords', 'integers']),
     bytesLiteral: z.union([

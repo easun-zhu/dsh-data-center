@@ -95,7 +95,13 @@ test('workspace preferences default, migrate and persist result-grid display opt
     historyEnabled: true, language: 'zh', layout: {},
   })
   assert.equal(migrated.results.gridStyle, 'grid', 'pre-records without a grid style migrate to the bordered default')
-  assert.equal(migrated.results.zebraStripes, false)
+  assert.equal(migrated.results.zebraStripes, true, 'pre-records without an explicit stripe choice migrate to the checked default')
+  const optedOut = workspacePreferencesSchema.parse({
+    schemaVersion: 1, format: { keywordCase: 'upper', indent: 2 },
+    results: { fetchSize: 200, maxRows: 100_000, maxMb: 64, gridStyle: 'grid', zebraStripes: false },
+    historyEnabled: true, language: 'zh', layout: {},
+  })
+  assert.equal(optedOut.results.zebraStripes, false, 'an explicit opt-out stays unchecked')
   assert.equal(migrated.results.fieldAlignment, 'center', 'pre-records without field alignment migrate to the centered default')
   const legacyStriped = workspacePreferencesSchema.parse({
     schemaVersion: 1, format: { keywordCase: 'upper', indent: 2 },
@@ -111,11 +117,11 @@ test('workspace preferences default, migrate and persist result-grid display opt
   const env = await createTestKernel()
   try {
     assert.equal(env.kernel.preferences.get().preferences.results.gridStyle, 'grid')
-    assert.equal(env.kernel.preferences.get().preferences.results.zebraStripes, false)
+    assert.equal(env.kernel.preferences.get().preferences.results.zebraStripes, true)
     assert.equal(env.kernel.preferences.get().preferences.results.fieldAlignment, 'center')
-    const saved = await env.kernel.preferences.save({ results: { gridStyle: 'compact', zebraStripes: true, fieldAlignment: 'right' } })
+    const saved = await env.kernel.preferences.save({ results: { gridStyle: 'compact', zebraStripes: false, fieldAlignment: 'right' } })
     assert.equal(saved.preferences.results.gridStyle, 'compact')
-    assert.equal(saved.preferences.results.zebraStripes, true)
+    assert.equal(saved.preferences.results.zebraStripes, false)
     assert.equal(saved.preferences.results.fieldAlignment, 'right')
     assert.equal(env.kernel.workspaceRepo.preferences().results.gridStyle, 'compact')
     assert.equal(env.kernel.workspaceRepo.preferences().results.fieldAlignment, 'right')

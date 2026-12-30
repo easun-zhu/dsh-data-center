@@ -117,6 +117,15 @@ interface ResultSourceHarnessState {
   diagnosticIds: Record<string, string[]>
 }
 
+interface ConnectionListHarnessState {
+  readonly done: boolean
+  readonly phase: string
+  readonly errors: string[]
+  readonly checks: Record<string, boolean>
+  readonly finalOrder: string[]
+  readonly layout: string | undefined
+}
+
 interface PageState {
   readonly done: boolean
   readonly phase: string
@@ -136,6 +145,7 @@ const SETTINGS_HARNESS = fileURLToPath(new URL('./settings-harness.tsx', import.
 const RESULT_PANE_HARNESS = fileURLToPath(new URL('./result-pane-harness.tsx', import.meta.url))
 const PARTS_HARNESS = fileURLToPath(new URL('./workbench-parts-harness.tsx', import.meta.url))
 const RESULT_SOURCE_HARNESS = fileURLToPath(new URL('./result-source-harness.ts', import.meta.url))
+const CONNECTION_LIST_HARNESS = fileURLToPath(new URL('./connection-list-harness.tsx', import.meta.url))
 const SHELL_URL = '/plugins/??dsh-data-center/client.js&rev=e2e-combo'
 
 function findBrowser(): string | undefined {
@@ -423,6 +433,20 @@ test('browser E2E: the result pane selects a delivered plan tab and lists histor
       'tasksCloseHidesTab', 'tasksTabShowsPanel', 'userPickKept']
     assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every result-pane check ran')
     for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify(snapshot.steps)}`)
+  })
+
+test('browser E2E: connection cards render as cards, drag sorting persists and Alt+Arrow moves the focused card',
+  { skip: SKIP },
+  async () => {
+    const { snapshot } = await runInBrowser<ConnectionListHarnessState>(CONNECTION_LIST_HARNESS, '__dcConnectionListE2e', () => undefined)
+    assert.deepEqual(snapshot.errors, [], `page errors: ${snapshot.errors.join(' | ')}`)
+    assert.equal(snapshot.phase, 'done')
+    const expected = ['cardStyle', 'cardsRendered', 'dragLayoutPersisted', 'dragMoved', 'dragStateCleared', 'dragStateVisible', 'environmentAccent',
+      'keyboardFocusKept', 'keyboardLayoutPersisted', 'keyboardMoved', 'selectedCard']
+    assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every connection-card check ran')
+    for (const name of expected) assert.equal(snapshot.checks[name], true, name)
+    assert.deepEqual(snapshot.finalOrder, ['alpha', 'gamma', 'beta'])
+    assert.equal(snapshot.layout, JSON.stringify(snapshot.finalOrder))
   })
 
 test('browser E2E: the real result store adopts a dynamic next() sibling, pages both sets and keeps a shared Host message once per result view',

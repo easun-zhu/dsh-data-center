@@ -36,6 +36,9 @@ const ANSI: SqlAuthoringProfile = {
   version: 2,
   editorLanguageId: 'sql',
   identifierQuote: '"',
+  identifierFolding: 'upper',
+  identifierExtraChars: '',
+  identifierLeadingUnderscore: true,
   stringQuote: "'",
   extraStringQuotes: [],
   stringEscape: 'standard',
@@ -52,6 +55,7 @@ const ANSI: SqlAuthoringProfile = {
   writingReadPatterns: [],
   implicitCommitKeywords: [],
   keywords: KEYWORDS,
+  reservedKeywords: KEYWORDS,
   literals: {
     booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text',
     timestampLiteral: 'bare', timestamptzLiteral: 'bare', intervalLiteral: 'iso-8601', jsonLiteral: 'text',

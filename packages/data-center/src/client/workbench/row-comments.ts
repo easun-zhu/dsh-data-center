@@ -17,6 +17,8 @@ export interface RowTableRef {
 export interface ParsedSqlTable extends RowTableRef {
   readonly alias?: string
   readonly aliasQuoted?: boolean
+  /** A table-valued function call rather than a table name (`FROM generate_series(…)`). */
+  readonly call?: boolean
 }
 
 export interface ProjectionHint {
@@ -70,7 +72,7 @@ function isAliasStop(token: Token | undefined): boolean {
   return ALIAS_STOP_WORDS.has(token.upper)
 }
 
-function parseTableAt(tokens: readonly Token[], start: number, profile: SqlAuthoringProfile): { readonly ref?: RowTableRef; readonly alias?: NamePart; readonly next: number } {
+function parseTableAt(tokens: readonly Token[], start: number, profile: SqlAuthoringProfile): { readonly ref?: RowTableRef; readonly alias?: NamePart; readonly call?: boolean; readonly next: number } {
   let index = start
   while (tokens[index]?.kind === 'word' && (tokens[index]!.upper === 'ONLY' || tokens[index]!.upper === 'LATERAL')) index += 1
   if (tokens[index]?.kind === 'symbol' && tokens[index]!.text === '(') return { next: index }
@@ -90,6 +92,7 @@ function parseTableAt(tokens: readonly Token[], start: number, profile: SqlAutho
     name: name.value, nameQuoted: name.quoted,
     ...(schema === undefined ? {} : { schema: schema.value, schemaQuoted: schema.quoted }),
   }
+  if (tokens[index]?.kind === 'symbol' && tokens[index]!.text === '(') return { ref, call: true, next: index }
   if (tokens[index]?.kind === 'word' && tokens[index]!.upper === 'AS') index += 1
   const alias = decodeIdentifier(tokens[index], profile)
   if (alias === undefined || isAliasStop(tokens[index])) return { ref, next: index }
@@ -136,6 +139,7 @@ export function parseSqlTables(sql: string, profile: SqlAuthoringProfile): reado
         out.push({
           ...parsed.ref,
           ...(parsed.alias === undefined ? {} : { alias: parsed.alias.value, aliasQuoted: parsed.alias.quoted }),
+          ...(parsed.call === true ? { call: true } : {}),
         })
       }
       index = Math.max(index + 1, parsed.next)
@@ -148,6 +152,7 @@ export function parseSqlTables(sql: string, profile: SqlAuthoringProfile): reado
         out.push({
           ...parsed.ref,
           ...(parsed.alias === undefined ? {} : { alias: parsed.alias.value, aliasQuoted: parsed.alias.quoted }),
+          ...(parsed.call === true ? { call: true } : {}),
         })
       }
       index = Math.max(index + 1, parsed.next)

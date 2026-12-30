@@ -6,7 +6,7 @@
  * cancel, grace and terminal discipline are identical for both.
  */
 import { DRIVER_ERROR_KINDS, type CellValue, type DriverErrorDetails, type DriverErrorKind, type StatementOutcome } from '@dsh-data-center/driver-sdk/wire'
-import type { DialectRuntime, ResultSet } from '@dsh-data-center/driver-sdk/runtime'
+import type { DialectRuntime, ResultSet, SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/runtime'
 import type {
   CancelReason, LeaseDisposition, ObservedDiagnostic, OwnerRef, QueryRunOptions, ResultId, RiskLevel, RunCancelResult, RunEvent,
   RunFailure, RunId, RunSnapshot, RunStart, RunState, RunStatusView, StatementCategory, StatementSummary,
@@ -49,8 +49,8 @@ export interface SupervisorStatement {
  */
 export type RunSink = { readonly kind: 'result-store' } | {
   readonly kind: 'stream'
-  /** Called once the run holds its lease, before the first batch: hands over the session-bound dialect. */
-  bind?(context: { readonly dialect: DialectRuntime }): void
+  /** Called once the run holds its lease, before the first batch: hands over the session-bound SQL facts. */
+  bind?(context: { readonly dialect: DialectRuntime; readonly authoring: SqlAuthoringProfile }): void
   /** Called once the statement's results are known: how many rows result sets it produced (the sink receives only the first). */
   resultSets?(count: number): void
   /** Consume one batch; resolve false to stop fetching (the cursor is then closed by the run). */
@@ -625,7 +625,7 @@ export class ExecutionSupervisor {
   async #stream(run: RunRecord, lease: Lease, first: { readonly rows: readonly (readonly CellValue[])[]; readonly hasMore: boolean; readonly columns: readonly { readonly name: string }[] }, diagnostics: ObservedDiagnostic[] = []): Promise<number> {
     const sink = run.plan.sink
     if (sink?.kind !== 'stream') throw new DomainError('database/internal', 'Streaming run without a sink.')
-    sink.bind?.({ dialect: this.#sessionRuntime.dialectOf(lease) })
+    sink.bind?.({ dialect: this.#sessionRuntime.dialectOf(lease), authoring: this.#sessionRuntime.authoringOf(lease) })
     let total = first.rows.length
     let more = await sink.write(first.rows, first.columns)
     let hasMore = first.hasMore

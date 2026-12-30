@@ -16,6 +16,9 @@
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
 import { clipboardValue, parseJsonCell } from '@dsh-data-center/driver-sdk/cells'
 import type { ExportTaskRequest } from '../../shared/types.ts'
+import {
+  formatKnownIdentifier, formatTypedIdentifier, parseQualifiedIdentifier, type IdentifierStyle,
+} from '../../shared/sql-identifiers.ts'
 import { DomainError } from '../errors.ts'
 
 export type ExportFormat = ExportTaskRequest['format']
@@ -29,6 +32,11 @@ export interface ExportWriterDialect {
   readonly quoteIdentifier: (name: string) => string
   /** `undefined` when the value has no literal form; the INSERT writer then writes NULL and reports the column. */
   readonly literal: (cell: CellValue, column?: ColumnMetadata) => string | undefined
+  /**
+   * Authoring facts for minimal identifier quoting. Test doubles and legacy adapters that omit it
+   * keep the conservative all-quoted rendering.
+   */
+  readonly identifierStyle?: IdentifierStyle
 }
 
 export interface ExportWriterOptions {
@@ -131,13 +139,25 @@ export function createExportWriter(format: ExportFormat, source: ExportWriterDia
     case 'insert': {
       const table = options.table?.trim()
       if (table === undefined || table === '') throw new DomainError('database/bad-request', 'An INSERT export needs the target table name.')
-      const targetParts = table.split('.').map((part) => part.trim())
       const rowsPerStatement = Math.max(1, Math.min(1000, Math.trunc(options.rowsPerInsert ?? DEFAULT_ROWS_PER_INSERT)))
       // The writer is created just before TaskCenter enters its guarded work block. Surface a bad target
       // on first use so it is recorded as a failed task and the task slot is released normally.
       const targetSql = (): string => {
-        if (targetParts.some((part) => part === '')) throw new DomainError('database/bad-request', 'An INSERT export target table must not contain empty identifier parts.')
-        return `INSERT INTO ${targetParts.map((part) => d().quoteIdentifier(part)).join('.')}`
+        const dialect = d()
+        if (dialect.identifierStyle === undefined) {
+          const targetParts = table.split('.').map((part) => part.trim())
+          if (targetParts.some((part) => part === '')) throw new DomainError('database/bad-request', 'An INSERT export target table must not contain empty identifier parts.')
+          return `INSERT INTO ${targetParts.map((part) => dialect.quoteIdentifier(part)).join('.')}`
+        }
+        const parsed = parseQualifiedIdentifier(table, dialect.identifierStyle.identifierQuote)
+        if (!parsed.ok) {
+          throw new DomainError('database/bad-request', parsed.reason === 'empty'
+            ? 'An INSERT export needs the target table name.'
+            : parsed.reason === 'empty-part'
+              ? 'An INSERT export target table must not contain empty identifier parts.'
+              : 'An INSERT export target table must be a valid qualified identifier.')
+        }
+        return `INSERT INTO ${formatTypedIdentifier(parsed.parts, dialect.identifierStyle)}`
       }
       // A value the dialect cannot render (opaque type, truncated LOB, a special float the product has
       // no literal for) is written as NULL and counted per column; the tail lists every affected column.
@@ -150,7 +170,9 @@ export function createExportWriter(format: ExportFormat, source: ExportWriterDia
           const insertTarget = targetSql()
           const dialect = d()
           const inStatement = rowIndex % rowsPerStatement
-          const prefix = inStatement === 0 ? `${insertTarget} (${names(columns).map((name) => dialect.quoteIdentifier(name)).join(', ')}) VALUES\n` : ',\n'
+          const prefix = inStatement === 0
+            ? `${insertTarget} (${names(columns).map((name) => dialect.identifierStyle === undefined ? dialect.quoteIdentifier(name) : formatKnownIdentifier(name, dialect.identifierStyle)).join(', ')}) VALUES\n`
+            : ',\n'
           const values = columns.map((column, index) => {
             const cell = cellAt(row, index)
             if (cell.kind === 'null') return 'NULL'

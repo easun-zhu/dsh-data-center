@@ -3,18 +3,15 @@ import type { Completion, CompletionContext, CompletionResult } from '@codemirro
 import type { SQLDialect, SQLNamespace } from '@codemirror/lang-sql'
 import type { SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
 import { identifierFoldingFor, type IdentifierFolding } from './editor-dialects.ts'
+import { formatKnownIdentifier } from '../../shared/sql-identifiers.ts'
 import { lexTokens, statementAtCaret, statementRanges, type Token } from './sql.ts'
 
-const SIMPLE_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/
 const IDENTIFIER_PREFIX = /^[\w$#]*$/
 
 /** True when inserting this catalog name without quotes would change or invalidate its meaning. */
 export function identifierNeedsQuotes(label: string, profile: SqlAuthoringProfile | undefined, dialect: SQLDialect): boolean {
-  if (!SIMPLE_IDENTIFIER.test(label)) return true
-  const folding = identifierFoldingFor(profile, dialect)
-  if (folding === 'upper') return label !== label.toUpperCase()
-  if (folding === 'lower') return label !== label.toLowerCase()
-  return false
+  const style = profile ?? { identifierQuote: dialect.spec.identifierQuotes?.[0] === '`' ? '`' as const : dialect.spec.identifierQuotes?.[0] === '[' ? '[' as const : '"' as const, keywords: [] }
+  return formatKnownIdentifier(label, style, identifierFoldingFor(profile, dialect)) !== label
 }
 
 /** Quote and escape one identifier with the first identifier quote of the active SQL dialect. */

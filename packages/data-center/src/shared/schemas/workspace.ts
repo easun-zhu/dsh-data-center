@@ -30,7 +30,7 @@ const resultsPreferencesObjectSchema = z.object({
   return {
     fetchSize: value.fetchSize, maxRows: value.maxRows, maxMb: value.maxMb,
     gridStyle: legacyStriped ? 'clean' as const : value.gridStyle ?? 'grid' as const,
-    zebraStripes: value.zebraStripes ?? legacyStriped,
+    zebraStripes: value.zebraStripes ?? true,
     fieldAlignment: value.fieldAlignment ?? 'center' as const,
   }
 })

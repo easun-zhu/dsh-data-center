@@ -2,12 +2,14 @@
 import type { CellValue, ColumnMetadata, SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
 import { clipboardValue, parseJsonCell } from '@dsh-data-center/driver-sdk/cells'
 import type { CopyFormat } from './context-menu.ts'
+import { formatIdentifierInput, formatKnownIdentifier, type IdentifierStyle } from '../../shared/sql-identifiers.ts'
 
 type NamedColumn = Pick<ColumnMetadata, 'name'>
-export type CopyDialect = Pick<SqlAuthoringProfile, 'identifierQuote' | 'stringEscape' | 'literals'>
+export type CopyDialect = Pick<SqlAuthoringProfile, 'identifierQuote' | 'stringEscape' | 'literals'> & Partial<Pick<SqlAuthoringProfile,
+  'identifierFolding' | 'identifierExtraChars' | 'identifierLeadingUnderscore' | 'keywords' | 'reservedKeywords'>>
 /** Standard SQL when no connection is bound: the product-neutral baseline every manifest specialises. */
 export const STANDARD_SQL_DIALECT: CopyDialect = {
-  identifierQuote: '"', stringEscape: 'standard',
+  identifierQuote: '"', identifierFolding: 'upper', identifierExtraChars: '', identifierLeadingUnderscore: true, keywords: [], stringEscape: 'standard',
   literals: {
     booleanLiteral: 'keywords', bytesLiteral: { kind: 'hex-string' }, arrayLiteral: 'json-text',
     timestampLiteral: 'bare', timestamptzLiteral: 'bare', intervalLiteral: 'unit-text', jsonLiteral: 'text',
@@ -83,10 +85,6 @@ export function toMarkdown(columns: readonly NamedColumn[], rows: readonly (read
   return `${lines.join('\n')}\n`
 }
 
-function quoteIdentifier(identifier: string, dialect: CopyDialect): string {
-  const quote = dialect.identifierQuote
-  return identifier.split('.').map((part) => `${quote}${part.replaceAll(quote, quote + quote)}${quote}`).join('.')
-}
 function quoteString(value: string, dialect: CopyDialect): string {
   const escaped = dialect.stringEscape === 'backslash' ? value.replaceAll('\\', '\\\\').replaceAll("'", "''") : value.replaceAll("'", "''")
   return `'${escaped}'`
@@ -132,7 +130,10 @@ export function sqlLiteralOf(cell: CellValue, dialect: CopyDialect = STANDARD_SQ
 
 /** One row as a multi-column INSERT; identifiers follow the connection manifest's authoring facts. */
 export function toInsert(columns: readonly NamedColumn[], row: readonly CellValue[], table: string, dialect: CopyDialect = STANDARD_SQL_DIALECT): string {
-  const target = `INSERT INTO ${quoteIdentifier(table.trim(), dialect)} (${columns.map((column) => quoteIdentifier(column.name, dialect)).join(', ')})`
+  const style: IdentifierStyle = dialect
+  const renderedTarget = formatIdentifierInput(table.trim(), style)
+  if (renderedTarget === undefined) throw new Error('Invalid INSERT target table name.')
+  const target = `INSERT INTO ${renderedTarget} (${columns.map((column) => formatKnownIdentifier(column.name, style)).join(', ')})`
   return `${target} VALUES\n  (${columns.map((_column, index) => sqlLiteralOf(row[index] ?? { kind: 'null' }, dialect)).join(', ')});\n`
 }
 

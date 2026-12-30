@@ -72,7 +72,7 @@ function normalizeWorkspacePreferences(preferences: WorkspacePreferences): Works
   const gridStyle = legacyStriped
     ? 'clean'
     : RESULT_GRID_STYLES.has(stored.gridStyle) ? stored.gridStyle as WorkspacePreferences['results']['gridStyle'] : defaultWorkspacePreferences.results.gridStyle
-  const zebraStripes = typeof stored.zebraStripes === 'boolean' ? stored.zebraStripes : legacyStriped
+  const zebraStripes = typeof stored.zebraStripes === 'boolean' ? stored.zebraStripes : true
   const fieldAlignment = RESULT_FIELD_ALIGNMENTS.has(stored.fieldAlignment)
     ? stored.fieldAlignment as WorkspacePreferences['results']['fieldAlignment']
     : defaultWorkspacePreferences.results.fieldAlignment

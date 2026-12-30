@@ -84,7 +84,7 @@ export const defaultWorkspaceDocument: WorkspaceDocument = Object.freeze({
 export const defaultWorkspacePreferences: WorkspacePreferences = Object.freeze({
   schemaVersion: 1,
   format: Object.freeze({ keywordCase: 'upper', indent: 2 }),
-  results: Object.freeze({ fetchSize: 200, maxRows: 100_000, maxMb: 64, gridStyle: 'grid', zebraStripes: false, fieldAlignment: 'center' }),
+  results: Object.freeze({ fetchSize: 200, maxRows: 100_000, maxMb: 64, gridStyle: 'grid', zebraStripes: true, fieldAlignment: 'center' }),
   historyEnabled: true,
   language: 'zh',
   layout: Object.freeze({}),

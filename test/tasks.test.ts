@@ -78,12 +78,12 @@ test('export formats: json array, grouped INSERT statements through the dialect 
     const insert = await env.kernel.tasks.startExport({ target, sql: 'SELECT MANY', format: 'insert', table: 'nums', rowsPerInsert: 3 })
     assert.equal((await waitTask(env, insert.id)).state, 'succeeded')
     const sql = await downloadText(env, env.kernel.tasks.artifacts(insert.id)[0]!)
-    assert.equal(sql, '-- 3 row(s) per statement\nINSERT INTO "nums" ("n") VALUES\n(0),\n(1),\n(2);\nINSERT INTO "nums" ("n") VALUES\n(3),\n(4);\n')
+    assert.equal(sql, '-- 3 row(s) per statement\nINSERT INTO nums ("n") VALUES\n(0),\n(1),\n(2);\nINSERT INTO nums ("n") VALUES\n(3),\n(4);\n')
 
     const qualified = await env.kernel.tasks.startExport({ target, sql: 'SELECT ONE', format: 'insert', table: 'shop.app.items' })
     assert.equal((await waitTask(env, qualified.id)).state, 'succeeded')
     const qualifiedSql = await downloadText(env, env.kernel.tasks.artifacts(qualified.id)[0]!)
-    assert.equal(qualifiedSql, '-- 100 row(s) per statement\nINSERT INTO "shop"."app"."items" ("n") VALUES\n(0);\n')
+    assert.equal(qualifiedSql, '-- 100 row(s) per statement\nINSERT INTO shop.app.items ("n") VALUES\n(0);\n')
   } finally { await env.close() }
 })
 
@@ -96,6 +96,36 @@ test('INSERT export rejects empty table identifier parts before writing rows', (
       table,
     )
   }
+})
+
+test('INSERT export uses the session authoring facts for minimal, dialect-correct identifier quotes', () => {
+  const writerFor = (identifierStyle: { readonly identifierQuote: '"' | '`'; readonly identifierFolding: 'upper' | 'lower' | 'case-insensitive'; readonly keywords: readonly string[] }, table: string, names: readonly string[]) => {
+    const writer = createExportWriter('insert', {
+      quoteIdentifier: (name) => identifierStyle.identifierQuote === '`' ? `\`${name}\`` : `"${name}"`,
+      literal: () => '0',
+      identifierStyle,
+    }, { table })
+    const columns = names.map((name, ordinal): ColumnMetadata => ({
+      name, ordinal, nativeType: 'TEXT', logicalType: 'text', nullable: true, editable: false, generated: false, identity: false,
+    }))
+    return writer.head(columns) + writer.row(columns.map(() => ({ kind: 'null' as const })), columns, 0) + writer.tail(1)
+  }
+  assert.equal(
+    writerFor({ identifierQuote: '"', identifierFolding: 'upper', keywords: ['ORDER'] }, 'gaps.t_order', ['ID', 'NAME', 'ORDER']),
+    '-- 100 row(s) per statement\nINSERT INTO gaps.t_order (ID, NAME, "ORDER") VALUES\n(NULL, NULL, NULL);\n',
+  )
+  assert.equal(
+    writerFor({ identifierQuote: '"', identifierFolding: 'upper', keywords: ['ORDER'] }, '"Mixed"."Order.Table"', ['ID']),
+    '-- 100 row(s) per statement\nINSERT INTO "Mixed"."Order.Table" (ID) VALUES\n(NULL);\n',
+  )
+  assert.equal(
+    writerFor({ identifierQuote: '"', identifierFolding: 'lower', keywords: ['ORDER'] }, 'public.users', ['id', 'Mixed']),
+    '-- 100 row(s) per statement\nINSERT INTO public.users (id, "Mixed") VALUES\n(NULL, NULL);\n',
+  )
+  assert.equal(
+    writerFor({ identifierQuote: '`', identifierFolding: 'case-insensitive', keywords: ['ORDER'] }, 'shop.order', ['id', 'ORDER']),
+    '-- 100 row(s) per statement\nINSERT INTO shop.`order` (id, `ORDER`) VALUES\n(NULL, NULL);\n',
+  )
 })
 
 test('export formats: markdown, HTML and XML stream the same rows as text artifacts', async () => {
@@ -335,7 +365,7 @@ test('an INSERT export logs one warning per column written as NULL and counts th
       ['warn', 'column "doc": 2 value(s) had no literal form and were written as NULL'],
     ])
     assert.equal(await downloadText(env, env.kernel.tasks.artifacts(started.id)[0]!),
-      '-- 100 row(s) per statement\nINSERT INTO "docs" ("id", "doc") VALUES\n(1, NULL),\n(2, NULL);\n-- doc: 2 value(s) had no literal form and were written as NULL\n')
+      '-- 100 row(s) per statement\nINSERT INTO docs ("id", "doc") VALUES\n(1, NULL),\n(2, NULL);\n-- doc: 2 value(s) had no literal form and were written as NULL\n')
   } finally { await env.close() }
 })
 
@@ -349,7 +379,7 @@ test('an INSERT export whose dialect renders every value keeps its message and l
     assert.equal(done.message, 'Exported 5 rows')
     const events = env.kernel.tasks.get(started.id as never).events
     assert.equal(events.some((event) => event.type === 'task/log'), false)
-    assert.equal(await downloadText(env, env.kernel.tasks.artifacts(started.id)[0]!), '-- 100 row(s) per statement\nINSERT INTO "nums" ("n") VALUES\n(0),\n(1),\n(2),\n(3),\n(4);\n')
+    assert.equal(await downloadText(env, env.kernel.tasks.artifacts(started.id)[0]!), '-- 100 row(s) per statement\nINSERT INTO nums ("n") VALUES\n(0),\n(1),\n(2),\n(3),\n(4);\n')
   } finally { await env.close() }
 })
 

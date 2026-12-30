@@ -16,10 +16,12 @@ test('restored grid copy keeps typed JSON values and spreadsheet-safe TSV/CSV bl
   assert.deepEqual(JSON.parse(copyTextOf('json', columns, rows)), [{ id: '9007199254740993', name: 'a\tb\n"c"', nil: null }])
 })
 
-test('INSERT copy quotes dotted identifiers and spells literals from the manifest, never from a product name', () => {
-  const integers = { identifierQuote: '`' as const, stringEscape: 'standard' as const, literals: { booleanLiteral: 'integers' as const, bytesLiteral: { kind: 'hex-string' as const }, arrayLiteral: 'json-text' as const, timestampLiteral: 'bare' as const, timestamptzLiteral: 'bare' as const, intervalLiteral: 'unit-text' as const, jsonLiteral: 'text' as const } }
+test('INSERT copy quotes only necessary identifiers and spells literals from the manifest, never from a product name', () => {
+  const integers = { identifierQuote: '`' as const, identifierFolding: 'case-insensitive' as const, identifierExtraChars: '$', identifierLeadingUnderscore: true, keywords: ['ORDER'], stringEscape: 'standard' as const, literals: { booleanLiteral: 'integers' as const, bytesLiteral: { kind: 'hex-string' as const }, arrayLiteral: 'json-text' as const, timestampLiteral: 'bare' as const, timestamptzLiteral: 'bare' as const, intervalLiteral: 'unit-text' as const, jsonLiteral: 'text' as const } }
   assert.equal(toInsert([{ name: 'id' }, { name: 'name' }, { name: 'nil' }], rows[0]!, 'shop.users', integers),
-    "INSERT INTO `shop`.`users` (`id`, `name`, `nil`) VALUES\n  (9007199254740993, 'a\tb\n\"c\"', NULL);\n")
+    "INSERT INTO shop.users (id, name, nil) VALUES\n  (9007199254740993, 'a\tb\n\"c\"', NULL);\n")
+  assert.equal(toInsert([{ name: 'order' }], [{ kind: 'int64', value: '1' }], 'shop.order', integers),
+    "INSERT INTO shop.`order` (`order`) VALUES\n  (1);\n")
   assert.equal(sqlLiteralOf({ kind: 'bool', value: true }, integers), '1')
   const bytea = { identifierQuote: '"' as const, stringEscape: 'standard' as const, literals: { booleanLiteral: 'keywords' as const, bytesLiteral: { kind: 'backslash-hex' as const, cast: 'bytea' }, arrayLiteral: 'brace-list' as const, timestampLiteral: 'bare' as const, timestamptzLiteral: 'bare' as const, intervalLiteral: 'unit-text' as const, jsonLiteral: 'text' as const } }
   assert.equal(sqlLiteralOf({ kind: 'bytes', base64: 'AP8=', length: 2 }, bytea), "'\\x00ff'::bytea")

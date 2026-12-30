@@ -12,7 +12,9 @@ import { useWorkbench } from './bridge.ts'
 import { manifestFor } from './helpers.ts'
 import { computePinLayout, gridViewCache, ROW_NUMBER_WIDTH, type FilterRule, type SortKey } from './grid-views.ts'
 import { bindGridMenu, gridCellTarget, gridColumnTarget, gridRowTarget } from './context-menu.ts'
-import { copyTextOf, toInsert } from './copy-format.ts'
+import { copyTextOf, STANDARD_SQL_DIALECT, toInsert } from './copy-format.ts'
+import { suggestInsertTable } from './insert-target.ts'
+import { formatIdentifierInput } from '../../shared/sql-identifiers.ts'
 import { ValueViewer } from './ValueViewer.tsx'
 import { RowViewer } from './RowViewer.tsx'
 import { cellDisplay, columnTitle, truncatedNotice } from './cell-display.ts'
@@ -110,7 +112,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
   const connections = useStoreSelector(stores.connections.store, (state) => state.connections)
   const drivers = useStoreSelector(stores.connections.store, (state) => state.drivers)
   const gridStyle = useStoreSelector(stores.preferences.store, (state) => state.prefs?.preferences.results.gridStyle ?? 'grid')
-  const zebraStripes = useStoreSelector(stores.preferences.store, (state) => state.prefs?.preferences.results.zebraStripes ?? false)
+  const zebraStripes = useStoreSelector(stores.preferences.store, (state) => state.prefs?.preferences.results.zebraStripes ?? true)
   const fieldAlignment = useStoreSelector(stores.preferences.store, (state) => state.prefs?.preferences.results.fieldAlignment ?? 'center')
   const [sort, setSort] = useState<readonly GridSortKey[]>(() => cached?.sort ?? [])
   const [filters, setFilters] = useState<readonly GridFilterRule[]>(() => (cached?.filters ?? []) as readonly GridFilterRule[])
@@ -204,6 +206,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
   const notices = [...new Set([notice, ...result.truncated.map((reason) => t('结果被截断：{reason}', { reason }))])].filter((value) => value !== '')
   const connection = connections.find((item) => item.id === activeSqlTab?.targetRef?.connectionId)
   const profile = connection === undefined ? undefined : manifestFor(drivers, connection.driverId, connection.productId)?.authoring
+  const suggestedInsertTable = suggestInsertTable(statementSql, profile, result.columns)
 
   const copyBlock = async (text: string): Promise<void> => {
     const ok = await copyText(text)
@@ -270,7 +273,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
     void onFetchAll().finally(() => setFetchingAll(false))
   }
   const confirmInsert = (): void => {
-    if (insertTable.trim() === '') return
+    if (insertTable.trim() === '' || formatIdentifierInput(insertTable.trim(), profile ?? STANDARD_SQL_DIALECT) === undefined) return
     const dialect = profile
     if (insertFor !== undefined) {
       const row = rows[insertFor]
@@ -328,7 +331,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
       await copyBlock(copyTextOf(format, [definition], displayed.map((rowIndex) => [rows[rowIndex]?.[index] ?? { kind: 'null' as const }])))
     },
     copyRow: async (rowIndex, format) => {
-      if (format === 'insert') { setInsertTable(''); setInsertFor(rowIndex); return }
+      if (format === 'insert') { setInsertTable(suggestedInsertTable ?? ''); setInsertFor(rowIndex); return }
       const row = rows[rowIndex]; if (row === undefined) return
       const columns = visibleColumns.map(({ column }) => column)
       const values = visibleColumns.map(({ index }) => row[index] ?? { kind: 'null' as const })
@@ -485,10 +488,11 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
         <Modal title={t('复制为 INSERT 语句')} onClose={() => { setInsertFor(undefined) }} wide>
           <div style={{ lineHeight: 1.6 }}>{t('把这一行的可见列复制为 SQL 字面量。')}{t('请输入目标表名（可包含 schema，如')} <code>main.users</code>{t('）；字符字面量会按当前连接的 SQL 方言转义，不会执行。')}</div>
           <input className="dc-input dc-mono" autoFocus aria-label={t('INSERT 目标表名')} placeholder={t('表名，如 users 或 schema.users')} value={insertTable}
+            title={suggestedInsertTable !== undefined && insertTable === suggestedInsertTable ? t('已从当前单表查询自动识别，可修改') : undefined}
             onChange={(event) => setInsertTable(event.target.value)}
-            onKeyDown={(event) => { if (event.key === 'Enter' && insertTable.trim() !== '') confirmInsert() }} />
+            onKeyDown={(event) => { if (event.key === 'Enter' && formatIdentifierInput(insertTable.trim(), profile ?? STANDARD_SQL_DIALECT) !== undefined) confirmInsert() }} />
           <div style={{ ...ui.row, justifyContent: 'flex-end', gap: 6, marginTop: 8 }}>
-            <button type="button" className="dc-btn dc-btn-primary" disabled={insertTable.trim() === ''} onClick={confirmInsert}>{t('复制 INSERT')}</button>
+            <button type="button" className="dc-btn dc-btn-primary" disabled={insertTable.trim() === '' || formatIdentifierInput(insertTable.trim(), profile ?? STANDARD_SQL_DIALECT) === undefined} onClick={confirmInsert}>{t('复制 INSERT')}</button>
             <button type="button" className="dc-btn" onClick={() => { setInsertFor(undefined) }}>{t('取消')}</button>
           </div>
         </Modal>

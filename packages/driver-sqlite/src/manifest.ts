@@ -80,6 +80,9 @@ export const authoring: SqlAuthoringProfile = Object.freeze({
   version: 2,
   editorLanguageId: 'sqlite',
   identifierQuote: '"',
+  identifierFolding: 'case-insensitive',
+  identifierExtraChars: '$',
+  identifierLeadingUnderscore: true,
   stringQuote: "'",
   // SQLite has no extra string quotes (a double-quoted word is an identifier), no escape-string
   // prefix and no comment whose body the server executes.
