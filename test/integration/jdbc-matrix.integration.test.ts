@@ -199,6 +199,7 @@ async function runMain(target: Target): Promise<void> {
       assert.ok(pages < 10, 'cursor loop guard')
     }
     assert.equal(values.join(','), '1,2,3,4,5')
+    assert.equal(await session.facets.continuation!.next!(sqlSignal()), undefined, `${target.name}: final-page probe closes an exhausted statement cleanly`)
     const early = await session.execute({ sql: target.longRead, maxRows: 2, fetchSize: 2, offset: 0, continuable: true, signal: sqlSignal() })
     assert.equal(early.results[0]?.kind === 'rows' && early.results[0].hasMore, true)
     await session.facets.continuation!.close(sqlSignal())
@@ -274,6 +275,8 @@ async function runMain(target: Target): Promise<void> {
         assert.equal(cellText(call.outParams?.['p2']), '6', 'the OUT parameter arrives on the initial outcome')
         const second = await session.facets.continuation!.next!(sqlSignal())
         assert.deepEqual(second?.kind === 'rows' ? rowsOf(second) : [], [['7']], 'next() advances to the second result set')
+        // Connector/J exposes the CALL's trailing zero update count after the SELECT sets.
+        assert.deepEqual(await session.facets.continuation!.next!(sqlSignal()), { kind: 'status', commandTag: 'NEXT', affectedRows: 0, warnings: [] })
         assert.equal(await session.facets.continuation!.next!(sqlSignal()), undefined, 'next() past the last result is undefined')
       } else if (target.kind === 'postgresql') {
         await exec(session, `CREATE OR REPLACE PROCEDURE ${proc}(IN a integer, INOUT b integer) LANGUAGE plpgsql AS $$ BEGIN b := a + 1; END $$`)

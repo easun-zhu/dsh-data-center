@@ -1,6 +1,6 @@
 {
   "name": "@dsh-data-center/driver-jdbc",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "JDBC DriverPack for dsh-data-center: local driver JARs run in a Java sidecar, one JVM per driver group, with the native packs' product knowledge reused through compatibility modes.",
   "license": "MIT",
   "keywords": ["dsh", "deepseek-harness", "dsh-plugin", "dsh-data-center", "driverpack", "database", "jdbc", "java"],

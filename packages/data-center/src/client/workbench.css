@@ -584,6 +584,7 @@ textarea.dc-input {
 /* ---------- Data grid (results, virtualised): terminal size minus one, row = size + 12 ---------- */
 
 .dc-grid-table {
+  --dc-grid-row-alt-bg: var(--dsw-alias-bg-base, #fff);
   border-collapse: separate;
   border-spacing: 0;
   table-layout: fixed;
@@ -642,13 +643,38 @@ textarea.dc-input {
 }
 
 .dc-grid-table tbody tr[data-dc-row][data-dc-row-alt] {
-  --dc-grid-row-bg: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, var(--dsw-alias-bg-base));
+  --dc-grid-row-bg: var(--dc-grid-row-alt-bg);
 }
 
 .dc-grid-table tbody tr[data-dc-row] > .dc-grid-td,
 .dc-grid-table tbody tr[data-dc-row] > .dc-grid-th {
   background: var(--dc-grid-row-bg);
 }
+
+/* Result-grid display styles (General settings → 结果集样式). Borders and density are independent
+   of the optional zebra bands, so every style can be combined with either row shading. */
+.dc-grid-table[data-dc-grid-zebra] {
+  --dc-grid-row-alt-bg: color-mix(in srgb, var(--dsw-alias-label-primary, #1f2328) 5%, var(--dsw-alias-bg-base, #fff));
+}
+
+.dc-grid-table[data-dc-grid-style='grid'] .dc-grid-th,
+.dc-grid-table[data-dc-grid-style='grid'] .dc-grid-td {
+  border-right: 1px solid var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.35));
+  border-bottom: 1px solid var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.35));
+}
+
+.dc-grid-table[data-dc-grid-style='compact'] .dc-grid-th,
+.dc-grid-table[data-dc-grid-style='compact'] .dc-grid-td {
+  height: calc(var(--dsh-terminal-font-size, 13px) + 8px);
+  padding: 0 6px;
+  border-right: 1px solid var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.35));
+  border-bottom: 1px solid var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.35));
+}
+
+/* Data-cell alignment is a grid-wide display choice; headers, sort indicators and row numbers stay put. */
+.dc-grid-table[data-dc-grid-alignment='left'] .dc-grid-td { text-align: left; }
+.dc-grid-table[data-dc-grid-alignment='center'] .dc-grid-td { text-align: center; }
+.dc-grid-table[data-dc-grid-alignment='right'] .dc-grid-td { text-align: right; }
 
 @media (hover: hover) {
   .dc-grid-table tbody tr[data-dc-row]:hover {

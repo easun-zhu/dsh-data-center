@@ -67,13 +67,13 @@ OceanBase Oracle 不在原生 Oracle 表中占列，只通过 OceanBase JDBC / C
 
 | 产品 | 字段（`·` 分隔，括号为默认） | 秘密槽 | TLS 取值 |
 |---|---|---|---|
-| MySQL | `host` · `port`(3306) · `user` · `database`(可空) · `tls`(默认 `disabled`) | `password`（可选） | `disabled / prefer / require / verify-ca / verify-full` |
+| MySQL | `host` · `port`(3306) · `user` · `database`(可空) · `tls`(默认 `prefer`) | `password`（可选） | `disabled / prefer / require / verify-ca / verify-full` |
 | OceanBase | `host` · `port`(可空：直连 2881 / ODP 2883) · `access` · `user` · `tenant` / `cluster` / `service`（按接入方式显示） · `database`(可空) · `tls`(默认 `disabled`) | `password`（可选） | `disabled / prefer / require / verify-ca / verify-full` |
 | PostgreSQL | `host` · `port`(5432) · `user` · `database`(可空，默认按用户名) · `ssl`(默认 `disabled`) | `password`（可选） | `disabled / prefer / require / verify-full` |
 | SQLite | `path`（`:memory:` 或文件）· `busyTimeoutMs` | 无 | 无 TLS |
 | Oracle | `host` · `port`(1521) · `user` · `service`(必填) · `tls`(默认 `disabled`) | `password`（可选） | `disabled / prefer / require` |
 
-所有支持 TLS/SSL 的内置产品，新建连接默认 `disabled`（不协商 TLS，凭据明文传输）；生产或不可信网络请显式选择 `verify-full` / `require` 等模式。MySQL / OceanBase / PostgreSQL 另有 `sslCa / sslCert / sslKey`（PEM 路径），只在 TLS 未禁用时显示。TLS 语义统一 libpq：`require` 只加密不校验证书，`verify-ca` 校验证书链不校验主机名，`verify-full` 校验证书链与主机名（`sslCa` 留空用系统信任库）。OceanBase 的 `access` 显式选择直连 OBServer、ODP 集群、ODP SERVICE 或完整登录名，不从端口猜测；新建 / 编辑表单只显示当前接入方式需要的 `tenant` / `cluster` / `service` 输入框，见 [原生驱动说明](../../packages/driver-oceanbase/README.md)。目录、SQL 标签与 AI 绑定三处解析到同一个目标。
+MySQL 原生新建连接默认 `prefer`（优先 TLS、不校验证书，握手失败回退明文）；其他支持 TLS/SSL 的内置产品默认 `disabled`。生产或不可信网络请显式选择 `verify-full` / `require` 等模式。MySQL / OceanBase / PostgreSQL 另有 `sslCa / sslCert / sslKey`（PEM 路径），只在 TLS 未禁用时显示。TLS 语义统一 libpq：`require` 只加密不校验证书，`verify-ca` 校验证书链不校验主机名，`verify-full` 校验证书链与主机名（`sslCa` 留空用系统信任库）。OceanBase 的 `access` 显式选择直连 OBServer、ODP 集群、ODP SERVICE 或完整登录名，不从端口猜测；新建 / 编辑表单只显示当前接入方式需要的 `tenant` / `cluster` / `service` 输入框，见 [原生驱动说明](../../packages/driver-oceanbase/README.md)。目录、SQL 标签与 AI 绑定三处解析到同一个目标。
 
 ## 通过 JDBC 接入
 

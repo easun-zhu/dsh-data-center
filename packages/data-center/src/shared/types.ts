@@ -575,7 +575,16 @@ export interface HistoryListRequest { readonly connectionId?: string; readonly b
 export interface HistoryList { readonly items: readonly HistoryRecord[]; readonly nextBefore?: string }
 
 export interface FormatPreferences { readonly keywordCase: 'upper' | 'lower' | 'preserve'; readonly indent: 2 | 4 | 'tab' }
-export interface ResultsPreferences { readonly fetchSize: number; readonly maxRows: number; readonly maxMb: number }
+export type ResultGridStyle = 'grid' | 'clean' | 'compact'
+export type ResultFieldAlignment = 'left' | 'center' | 'right'
+export interface ResultsPreferences {
+  readonly fetchSize: number
+  readonly maxRows: number
+  readonly maxMb: number
+  readonly gridStyle: ResultGridStyle
+  readonly zebraStripes: boolean
+  readonly fieldAlignment: ResultFieldAlignment
+}
 export interface EditorTabRecord {
   readonly id: string
   readonly title: string

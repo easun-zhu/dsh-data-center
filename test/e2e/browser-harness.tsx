@@ -81,7 +81,7 @@ const workspace = { schemaVersion: 1, tabs: [savedTab], activeTabId: savedTab.id
 const preferences = {
   schemaVersion: 1,
   format: { keywordCase: 'upper', indent: 2 },
-  results: { fetchSize: 200, maxRows: 10_000, maxMb: 64 },
+  results: { fetchSize: 200, maxRows: 10_000, maxMb: 64, gridStyle: 'grid', zebraStripes: false, fieldAlignment: 'center' },
   historyEnabled: false,
   language: 'zh',
   layout: {},

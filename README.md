@@ -4,7 +4,7 @@
 
 **多数据库工作台 + 带审批门的 AI DBA 工具，嵌在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) Web UI 里。**
 
-![version](https://img.shields.io/badge/version-0.4.1-4D6BFE)
+![version](https://img.shields.io/badge/version-0.4.2-4D6BFE)
 ![dsh](https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D%200.4.0--rc.1-4D6BFE)
 ![drivers](https://img.shields.io/badge/products-MySQL%20%C2%B7%20OceanBase%20%C2%B7%20PostgreSQL%20%C2%B7%20SQLite%20%C2%B7%20Oracle-8A5BE8)
 ![ai](https://img.shields.io/badge/AI%20tools-4%20%C2%B7%20approval%20gate-green)
@@ -85,7 +85,7 @@ dsh plugin --profile desktop add @dsh-data-center/driver-jdbc   # 需要 JDBC �
 # …其余驱动按需
 ```
 
-刚发布的版本可能被 pnpm 的 `minimumReleaseAge` 冷却期拦住，钉版本安装即可（如 `dsh-data-center-all@0.4.1`）。
+刚发布的版本可能被 pnpm 的 `minimumReleaseAge` 冷却期拦住，钉版本安装即可（如 `dsh-data-center-all@0.4.2`）。
 
 首次从 npm 安装全家桶（或单独装 Oracle 驱动）时，pnpm 会拦下 `oracledb` 的构建脚本并以 `ERR_PNPM_IGNORED_BUILDS` 退出：在 Plugins 页 / Discover 安装时点「允许这些脚本并重试」；用命令行时给该 profile 的 `pnpm-workspace.yaml` 加 `allowBuilds: { oracledb: true }`，再 `dsh plugin … remove` 后重新 `add`（直接重跑 `add` 只会得到 “Already up to date”，bundle 不会被选中）。这个脚本只准备可选的 Thick 模式原生库，工作台用的是 Thin 模式；不装 Oracle 驱动或从源码 / stage 目录安装不会触发它。
 

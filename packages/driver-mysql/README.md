@@ -1,6 +1,6 @@
 # @dsh-data-center/driver-mysql 实现说明
 
-> 原生 MySQL 5.7 / 8.x / Aurora 产品 `mysql`。每个会话是一条独立的 `mysql2`（`^3.27.0`）`createConnection`，没有连接池。驱动 id `mysql2`，apiVersion 3，版本 `2.0.0`（`manifest.ts`）。传输无关的会话、目录、计划、错误和方言在 `database-kit/mysql`；OceanBase 使用同一内核但有自己的驱动包，见 [driver-oceanbase](../driver-oceanbase/README.md)。通用骨架见 [DriverPack 接入指南](../driver-sdk/docs/DRIVER-PACK-GUIDE.md)。
+> 原生 MySQL 5.7 / 8.x / Aurora 产品 `mysql`。每个会话是一条独立的 `mysql2`（`^3.27.0`）`createConnection`，没有连接池。驱动 id `mysql2`，apiVersion 3，版本 `2.0.1`（`manifest.ts`）。传输无关的会话、目录、计划、错误和方言在 `database-kit/mysql`；OceanBase 使用同一内核但有自己的驱动包，见 [driver-oceanbase](../driver-oceanbase/README.md)。通用骨架见 [DriverPack 接入指南](../driver-sdk/docs/DRIVER-PACK-GUIDE.md)。
 
 ## 产品与能力
 
@@ -26,7 +26,7 @@
 | `port` | 否 | `3306` | 1–65535 的整数 |
 | `user` | 是 | | |
 | `database` | 否 | | 可留空；留空时 SQL 标签要先在工具栏选库（`namespaces[0].required: true`，否则服务器报 `ER_NO_DB_ERROR`） |
-| `tls` | 否 | `disabled` | 新建连接默认不协商 TLS，连接与凭据以明文传输；生产或不可信网络建议显式选择 `verify-full`（校验证书链与主机名）；`verify-ca` 校验链但不校验主机名；`require` 只加密，`prefer` 可回退明文 |
+| `tls` | 否 | `prefer` | 新建连接默认优先协商 TLS 且不校验证书，握手失败时回退明文；生产或不可信网络建议显式选择 `verify-full`（校验证书链与主机名）；`verify-ca` 校验链但不校验主机名；`require` 只加密且不回退，`disabled` 始终明文 |
 | `sslCa` / `sslCert` / `sslKey` | 否 | | PEM 文件路径（`kind: path`）。`sslCa` 作 `verify-*` 的信任锚（不填用系统根证书），`sslCert` + `sslKey` 是客户端证书；TLS 未禁用时显示 |
 | `password` | 秘密槽，可选 | | 来自 `secrets.password` |
 

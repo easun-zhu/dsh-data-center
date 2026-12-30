@@ -34,7 +34,7 @@ JDBC 桥需要一个 Java 11+ 运行时，`driver-jdbc` 按这个顺序找：「
 
 ## 从 npm 安装
 
-八个包已发布到 npm：核心 `dsh-data-center@0.4.1`、六个驱动 `@dsh-data-center/driver-{mysql@2.0.0,oceanbase@1.0.1,postgres@1.1.0,sqlite@1.0.0,oracle@2.0.1,jdbc@1.1.1}`、全家桶 `dsh-data-center-all@0.4.1`。两种装法二选一：
+八个包已发布到 npm：核心 `dsh-data-center@0.4.2`、六个驱动 `@dsh-data-center/driver-{mysql@2.0.1,oceanbase@1.0.1,postgres@1.1.0,sqlite@1.0.0,oracle@2.0.1,jdbc@1.1.2}`、全家桶 `dsh-data-center-all@0.4.2`。两种装法二选一：
 
 ```bash
 dsh plugin --profile desktop add dsh-data-center-all          # 一次装齐：核心 + 全部驱动
@@ -44,7 +44,7 @@ dsh plugin --profile desktop add @dsh-data-center/driver-mysql
 ```
 
 - 全家桶的 `dependencies` 精确钉住其余七个包，一条命令装完。
-- 刚发布的版本可能被 pnpm 的 `minimumReleaseAge` 冷却期拦住：钉版本安装（`add dsh-data-center-all@0.4.1`），过一段时间再放开。
+- 刚发布的版本可能被 pnpm 的 `minimumReleaseAge` 冷却期拦住：钉版本安装（`add dsh-data-center-all@0.4.2`），过一段时间再放开。
 - 首次从 npm 装全家桶（或单独装 Oracle 驱动）时，pnpm 会拦下 `oracledb` 的构建脚本（`ERR_PNPM_IGNORED_BUILDS`，退出 1，bundle 还没选中）：在 Plugins 页 / Discover 安装时点「允许这些脚本并重试」；用命令行时给该 profile 的 `pnpm-workspace.yaml` 加 `allowBuilds: { oracledb: true }`，再 `dsh plugin … remove` 后重新 `add`。该脚本只准备可选的 Thick 模式原生库，工作台用 Thin 模式。
 - 在 DSH 里用 Discover 页：Plugins → 实验插件打开 **Custom plugin indexes** → **Discover → Add index source**，填 `https://easun-zhu.github.io/dsh-data-center/market/index.json`，在卡片上点 Install。
 

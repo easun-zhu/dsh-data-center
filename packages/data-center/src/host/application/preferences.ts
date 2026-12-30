@@ -14,7 +14,7 @@ export class PreferencesService {
   }
   async save(patch: PreferencesPatch): Promise<PreferencesView> {
     const state = this.#workspace.state()
-    const current = state.preferences.value
+    const current = this.#workspace.preferences()
     const changesPreferences = patch.format !== undefined || patch.results !== undefined || patch.historyEnabled !== undefined
       || patch.language !== undefined || patch.layout !== undefined || patch.scriptsFolder !== undefined
     await this.#workspace.update({

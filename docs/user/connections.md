@@ -22,7 +22,7 @@
 
 | 产品 | 字段 | 默认值 | 说明 |
 |---|---|---|---|
-| MySQL | `host` · `port` · `user` · `database` · `tls` | `port` 3306，`tls` `disabled` | `database` 可空；`tls` 五档，含 `verify-ca` |
+| MySQL | `host` · `port` · `user` · `database` · `tls` | `port` 3306，`tls` `prefer` | `database` 可空；`tls` 五档，含 `verify-ca` |
 | OceanBase（MySQL 模式，原生） | `host` · `port` · `access` · `user` · `tenant` · `cluster` · `service` · `database` · `tls` | `access=observer`；端口随接入方式：OBServer 2881 / ODP 2883；`tls=disabled` | `access` 选择 `observer / odp-cluster / odp-service / raw-observer / raw-odp`；表单按接入方式只显示需要的路由字段（直连显示租户，ODP 集群显示租户和集群，ODP SERVICE 只显示 SERVICE，完整登录名隐藏三者），规则见下文 |
 | PostgreSQL ≥ 12 | `host` · `port` · `user` · `database` · `ssl` | `port` 5432，`ssl` `disabled` | `database` 可空，留空按用户名；`ssl` 为 `disabled / prefer / require / verify-full` |
 | SQLite | `path` · `busyTimeoutMs` | — | `path` 填 `:memory:` 或文件路径 |
@@ -32,13 +32,13 @@ TLS / SSL 各档语义统一按 libpq：
 
 | 档位 | 含义 |
 |---|---|
-| `disabled` | 明文发送凭据（新建连接默认）；生产或不可信网络请选择其他模式 |
+| `disabled` | 明文发送凭据（需显式选择）；生产或不可信网络请选择其他模式 |
 | `prefer` | 尝试加密，服务器不支持则回退明文，不校验证书 |
 | `require` | 只加密，不校验证书 |
 | `verify-ca` | 校验证书链，不校验主机名 |
 | `verify-full` | 校验证书链与主机名 |
 
-`sslCa` 留空时使用系统信任库。新建连接默认 `disabled`；已有连接保留已保存的 TLS / SSL 值，编辑时可单独调整。
+`sslCa` 留空时使用系统信任库。MySQL 原生新建连接默认 `prefer`；其他支持 TLS/SSL 的内置产品新建连接默认 `disabled`。已有连接保留已保存的 TLS / SSL 值，编辑时可单独调整。
 
 「环境」是一个自由填写的标签（如 `prod` / `uat` / `dev`），填了才显示：它以胶囊或色条出现在连接列表、工具栏与 AI 面板上，也是审批卡的第一行（`prod · [db_execute] …`）。「颜色」给这个标签配色，默认 `neutral` 即不配色。两者只是提示，不改变执行语义。「只读」开关的含义见下文。
 

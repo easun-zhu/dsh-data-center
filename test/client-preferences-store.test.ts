@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createPreferencesStore } from '../packages/data-center/src/client/store/preferencesStore.ts'
+import { createPreferencesStore, type PreferencesStore } from '../packages/data-center/src/client/store/preferencesStore.ts'
 import type { PreferencesView, RuntimeLimitsPatch, RuntimeLimitsView } from '../packages/data-center/src/shared/types.ts'
 
 const RUNTIME: RuntimeLimitsView = {
@@ -74,4 +74,50 @@ test('preferences: RuntimeLimitsPatch keys travel unchanged so the Host can vali
   const { store, calls } = harness()
   await store.saveRuntimeLimits({ 'query.statementTimeoutMs': 900_000, 'query.runTimeoutMs': 1_800_000 })
   assert.deepEqual(Object.keys(calls[0]!).sort(), ['query.runTimeoutMs', 'query.statementTimeoutMs'])
+})
+
+test('preferences: saved result display options reach another mounted preferences store immediately', async () => {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', { value: new EventTarget(), configurable: true })
+  try {
+    const workspace = { schemaVersion: 1 as const, tabs: [] as const, activeTabId: null }
+    const base = {
+      workspace, runtime: RUNTIME,
+      preferences: {
+        schemaVersion: 1, format: { keywordCase: 'upper', indent: 2 },
+        results: { fetchSize: 200, maxRows: 100_000, maxMb: 64, gridStyle: 'grid', zebraStripes: false, fieldAlignment: 'center' },
+        historyEnabled: true, language: 'zh', layout: {},
+      },
+    } as unknown as PreferencesView
+    const savePreferences = async (patch: Parameters<PreferencesStore['savePatch']>[0]): Promise<PreferencesView> => ({
+      ...base,
+      preferences: {
+        ...base.preferences,
+        results: { ...base.preferences.results, ...(patch.results ?? {}) },
+      },
+    })
+    const api = { savePreferences } as unknown as Parameters<typeof createPreferencesStore>[0]['api']
+    const settings = createPreferencesStore({ api, workspace: () => workspace })
+    const workbench = createPreferencesStore({ api, workspace: () => workspace })
+    settings.apply(base, undefined)
+    workbench.apply(base, undefined)
+    try {
+      await settings.savePatch({ results: { gridStyle: 'compact', zebraStripes: true, fieldAlignment: 'right' } })
+      assert.deepEqual(
+        {
+          gridStyle: workbench.store.get().prefs?.preferences.results.gridStyle,
+          zebraStripes: workbench.store.get().prefs?.preferences.results.zebraStripes,
+          fieldAlignment: workbench.store.get().prefs?.preferences.results.fieldAlignment,
+        },
+        { gridStyle: 'compact', zebraStripes: true, fieldAlignment: 'right' },
+        'the open workbench store applies the saved display options without a reload',
+      )
+    } finally {
+      settings.dispose()
+      workbench.dispose()
+    }
+  } finally {
+    if (previousWindow === undefined) Reflect.deleteProperty(globalThis, 'window')
+    else Object.defineProperty(globalThis, 'window', previousWindow)
+  }
 })

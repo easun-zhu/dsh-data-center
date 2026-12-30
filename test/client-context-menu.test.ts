@@ -110,11 +110,12 @@ test('registerDataCenterMenus: one registration per target family, resolved agai
   const sorted: string[] = []
   const pins: string[] = []
   const viewedRows: number[] = []
+  const viewedCells: string[] = []
   let boundary: string | undefined
   const disposeGrid = bindGridMenu('tab-1', {
     sortDirection: () => null, sort: (column, direction) => { sorted.push(`${column}:${direction}`) }, filter: () => undefined, hide: () => undefined,
     showAllColumns: () => undefined, autofit: () => undefined, openColumnList: () => undefined, copyColumn: async () => undefined, copyRow: async () => undefined,
-    viewRow: (rowIndex) => { viewedRows.push(rowIndex) }, viewCell: () => undefined,
+    viewRow: (rowIndex) => { viewedRows.push(rowIndex) }, viewCell: (rowIndex, column) => { viewedCells.push(`${rowIndex}:${column}`) },
     pinBoundary: () => boundary, pinThrough: (column) => { pins.push(column); boundary = column }, unpin: () => { boundary = undefined },
   })
   const column = resolve('dcGridColumn', { tabKey: 'tab-1', column: 'id' })
@@ -133,9 +134,13 @@ test('registerDataCenterMenus: one registration per target family, resolved agai
   assert.equal(row[1]?.separatorBefore, true, 'the row viewer is separated from the copy actions')
   void row[0]!.run!()
   const cell = resolve('dcGridCell', { tabKey: 'tab-1', rowIndex: 3, column: 'id' })
-  assert.deepEqual(cell.map((action) => action.id), ['view-row', 'view'])
-  assert.equal(cell[1]?.separatorBefore, true, 'the cell value viewer stays a separate action')
+  assert.deepEqual(cell.map((action) => action.id), ['view', 'view-row', 'copy-tsv', 'copy-csv', 'copy-json', 'copy-insert', 'copy-markdown'])
+  assert.equal(cell[0]?.label, '查看值…')
+  assert.equal(cell[0]?.separatorBefore, undefined, 'viewing the cell value is always the first item')
+  assert.equal(cell[1]?.separatorBefore, true, 'the complete row menu follows after a separator')
   void cell[0]!.run!()
+  void cell[1]!.run!()
+  assert.deepEqual(viewedCells, ['3:id'])
   assert.deepEqual(viewedRows, [3, 3])
   disposeGrid()
 

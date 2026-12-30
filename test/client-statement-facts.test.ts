@@ -106,6 +106,31 @@ test('result store: a continuation page keeps the messages raised while fetching
   assert.equal(results.resultOf('r1'), undefined)
 })
 
+test('result store: fetch-all stops on the first failed page and a later closed-source retry does not hide that cause', async () => {
+  let calls = 0
+  const api = {
+    resultPage: async () => ({ result: resultInfo, rows: [[{ kind: 'null' }]], offset: 0 }),
+    fetchMore: async () => {
+      calls += 1
+      if (calls === 1) throw Object.assign(new Error('Cannot do an operation on a closed statement'), { code: 'database/driver' })
+      throw Object.assign(new Error('The result source is closed'), { code: 'database/result-source-closed' })
+    },
+    releaseResult: async () => undefined,
+    releaseRunResults: async () => undefined,
+  }
+  const results = createResultStore({ api: api as never, fetchSize: () => undefined })
+  await results.loadRun('run-1', ['r1'])
+  await results.fetchAll('run-1', 'r1')
+  assert.equal(calls, 1, 'one terminal failure ends the batch instead of hammering the closed source')
+  assert.equal(results.resultOf('r1')?.error?.code, 'database/driver')
+  assert.match(results.resultOf('r1')?.error?.message ?? '', /closed statement/)
+
+  await results.fetchMore('run-1', 'r1')
+  assert.equal(calls, 2)
+  assert.equal(results.resultOf('r1')?.error?.code, 'database/driver', 'the first actionable error stays visible')
+  assert.match(results.resultOf('r1')?.error?.message ?? '', /closed statement/)
+})
+
 /* ----------------------------- statement facts ------------------------------ */
 
 const summary = (index: number, extra: Partial<StatementSummary>): StatementSummary => ({ index, sql: `-- ${String(index)}`, category: 'insert', risk: 'write', status: 'completed', ...extra })

@@ -76,6 +76,7 @@ public final class ContractDriver implements Driver {
     int isolation = Connection.TRANSACTION_READ_COMMITTED;
     boolean closed;
     boolean resultServed;
+    int rowIndex;
     String sql = "";
 
     State(boolean readOnly) {
@@ -128,45 +129,79 @@ public final class ContractDriver implements Driver {
 
   private static <T extends Statement> T statement(State state, Class<T> type, String preparedSql) {
     state.sql = preparedSql;
+    boolean[] statementClosed = {false};
     return proxy(type, (proxy, method, args) -> {
+      if (statementClosed[0] && !"close".equals(method.getName()) && !"isClosed".equals(method.getName())) {
+        throw new SQLException("Cannot do an operation on a closed statement");
+      }
       switch (method.getName()) {
         case "execute": {
           String sql = (args == null || args.length == 0 ? state.sql : String.valueOf(args[0])).trim();
           if (sql.equalsIgnoreCase("ABORT")) throw new SQLException("current transaction is aborted", "25P02");
           state.sql = sql;
           state.resultServed = false;
+          state.rowIndex = 0;
           return sql.regionMatches(true, 0, "SELECT", 0, 6);
         }
         case "executeQuery": {
           String sql = (args == null || args.length == 0 ? state.sql : String.valueOf(args[0])).trim();
           state.sql = sql;
           state.resultServed = false;
+          state.rowIndex = 0;
           return resultSet(state, sql);
         }
-        case "getResultSet": return resultSet(state, "SELECT ORACLE_TYPES");
+        case "getResultSet": return resultSet(state, state.sql);
         case "getUpdateCount": return -1;
+        case "getMoreResults": return false;
         case "getWarnings": case "getConnection": return null;
-        case "close": case "cancel": case "setFetchSize": case "setQueryTimeout": case "setObject": return null;
+        case "isClosed": return statementClosed[0];
+        case "close": statementClosed[0] = true; return null;
+        case "cancel": case "setFetchSize": case "setQueryTimeout": case "setObject": return null;
         default: return defaultValue(method.getReturnType());
       }
     });
   }
 
   private static ResultSet resultSet(State state, String sql) {
+    boolean paged = "SELECT STRICT_PAGED".equalsIgnoreCase(sql.trim());
     return proxy(ResultSet.class, (proxy, method, args) -> {
       switch (method.getName()) {
         case "next":
+          if (paged) {
+            if (state.rowIndex >= 604) return false;
+            state.rowIndex += 1;
+            return true;
+          }
           if (state.resultServed) return false;
           state.resultServed = true;
           return true;
-        case "getMetaData": return resultMetaData();
+        case "getMetaData": return paged ? pagedMetaData() : resultMetaData();
         case "wasNull": return false;
         case "close": return null;
         case "getString": return string((Integer) args[0]);
         case "getFloat": return (Integer) args[0] == 6 ? Float.NaN : 1.25f;
         case "getDouble": return (Integer) args[0] == 7 ? Double.POSITIVE_INFINITY : -2.5d;
-        case "getLong": return 7L;
-        case "getObject": return "ORACLE_TYPES".equals(sql) ? "typed" : 7L;
+        case "getLong": return paged ? (long) state.rowIndex : 7L;
+        case "getObject": return paged ? (long) state.rowIndex : "ORACLE_TYPES".equals(sql) ? "typed" : 7L;
+        default: return defaultValue(method.getReturnType());
+      }
+    });
+  }
+
+  private static ResultSetMetaData pagedMetaData() {
+    return proxy(ResultSetMetaData.class, (proxy, method, args) -> {
+      switch (method.getName()) {
+        case "getColumnCount": return 1;
+        case "getColumnName": case "getColumnLabel": return "N";
+        case "getColumnType": return java.sql.Types.BIGINT;
+        case "getColumnTypeName": return "BIGINT";
+        case "getPrecision": return 19;
+        case "getScale": return 0;
+        case "getColumnDisplaySize": return 20;
+        case "isNullable": return ResultSetMetaData.columnNoNulls;
+        case "isAutoIncrement": return false;
+        case "getSchemaName": return "";
+        case "getTableName": return "";
         default: return defaultValue(method.getReturnType());
       }
     });

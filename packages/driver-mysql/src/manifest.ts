@@ -4,7 +4,7 @@ import { mysqlAuthoring, mysqlFeatures } from '@dsh-data-center/database-kit/mys
 import { MYSQL_PROFILES } from './profiles.ts'
 
 export const MYSQL_DRIVER_ID = 'mysql2'
-export const MYSQL_DRIVER_VERSION = '2.0.0'
+export const MYSQL_DRIVER_VERSION = '2.0.1'
 
 export { IMPLICIT_COMMIT_KEYWORDS, mysqlAuthoring, mysqlFeatures as declaredFeatures } from '@dsh-data-center/database-kit/mysql'
 
@@ -15,7 +15,7 @@ function connectionFields(): FieldSpec[] {
     { key: 'user', label: '用户', kind: 'text', role: 'user', required: true },
     { key: 'database', label: '数据库', kind: 'text', role: 'database', required: false, help: '可留空；留空时每个 SQL 标签都要先在工具栏选择数据库才能执行。' },
     {
-      key: 'tls', label: 'TLS', kind: 'enum', default: 'disabled',
+      key: 'tls', label: 'TLS', kind: 'enum', default: 'prefer',
       options: [
         { value: 'disabled', label: '禁用（明文传输密码，不安全）' },
         { value: 'prefer', label: '优先 TLS（不校验证书；握手失败回退明文）' },
@@ -23,7 +23,7 @@ function connectionFields(): FieldSpec[] {
         { value: 'verify-ca', label: '校验证书链（不校验主机名）' },
         { value: 'verify-full', label: '校验证书链与主机名' },
       ],
-      help: '默认 disabled：不协商 TLS，连接与凭据以明文传输。生产或不可信网络建议改选 verify-full（校验证书链与主机名，sslCa 留空时使用系统根证书）；verify-ca 只校验链，require 只加密，prefer 可回退明文。',
+      help: '默认 prefer：优先协商 TLS 且不校验证书，握手失败时回退明文。生产或不可信网络建议改选 verify-full（校验证书链与主机名，sslCa 留空时使用系统根证书）；verify-ca 只校验链，require 只加密且不回退。',
       section: 'TLS',
     },
     { key: 'sslCa', label: 'CA 证书', kind: 'path', role: 'path', placeholder: '/path/to/ca.pem', help: '受信任 CA 的 PEM 文件；verify-ca / verify-full 用它校验服务器证书链。', section: 'TLS', visibleWhen: { field: 'tls', notEquals: 'disabled' } },

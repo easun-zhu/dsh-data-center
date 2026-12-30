@@ -62,6 +62,24 @@ function initialWorkspaceState(): WorkspaceStateRecord {
   }
 }
 
+const RESULT_GRID_STYLES: ReadonlySet<unknown> = new Set(['grid', 'clean', 'compact'])
+const RESULT_FIELD_ALIGNMENTS: ReadonlySet<unknown> = new Set(['left', 'center', 'right'])
+
+/** Reads use the same default as schema migration, even before the next workspace write. */
+function normalizeWorkspacePreferences(preferences: WorkspacePreferences): WorkspacePreferences {
+  const stored = preferences.results as { readonly gridStyle?: unknown; readonly zebraStripes?: unknown; readonly fieldAlignment?: unknown }
+  const legacyStriped = stored.gridStyle === 'striped'
+  const gridStyle = legacyStriped
+    ? 'clean'
+    : RESULT_GRID_STYLES.has(stored.gridStyle) ? stored.gridStyle as WorkspacePreferences['results']['gridStyle'] : defaultWorkspacePreferences.results.gridStyle
+  const zebraStripes = typeof stored.zebraStripes === 'boolean' ? stored.zebraStripes : legacyStriped
+  const fieldAlignment = RESULT_FIELD_ALIGNMENTS.has(stored.fieldAlignment)
+    ? stored.fieldAlignment as WorkspacePreferences['results']['fieldAlignment']
+    : defaultWorkspacePreferences.results.fieldAlignment
+  if (stored.gridStyle === gridStyle && stored.zebraStripes === zebraStripes && stored.fieldAlignment === fieldAlignment) return preferences
+  return { ...preferences, results: { ...preferences.results, gridStyle, zebraStripes, fieldAlignment } }
+}
+
 function appendControlEvents(state: ControlStateRecord, events: readonly ControlOutboxEvent[], at: number): ControlStateRecord {
   if (events.length === 0) return state
   let seq = state.nextOutboxSeq
@@ -315,7 +333,7 @@ export class WorkspaceRepository {
   }
   state(): WorkspaceStateRecord { return this.#uow.read() }
   document(): WorkspaceDocument { return this.state().document.value }
-  preferences(): WorkspacePreferences { return this.state().preferences.value }
+  preferences(): WorkspacePreferences { return normalizeWorkspacePreferences(this.state().preferences.value) }
   async update(input: {
     readonly document?: { readonly expectedRevision: number; readonly value: WorkspaceDocument }
     readonly preferences?: { readonly expectedRevision: number; readonly value: WorkspacePreferences }

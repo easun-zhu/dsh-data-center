@@ -74,6 +74,7 @@ interface GridHarnessState {
   phase: string
   errors: string[]
   checks: Record<string, boolean>
+  style?: { readonly attribute?: string; readonly right: string; readonly bottom: string; readonly rightStyle: string; readonly bottomStyle: string }
   geometry?: { readonly pinned: GridGeometry; readonly lifted: GridGeometry }
 }
 
@@ -360,9 +361,9 @@ test('browser E2E: frozen result-grid columns stay put while the columns right o
     assert.deepEqual(snapshot.errors, [], `page errors: ${snapshot.errors.join(' | ')}`)
     assert.equal(snapshot.phase, 'done')
     assert.ok(requests.includes('/harness.js'))
-    const expected = ['frozenClasses', 'frozenColumnsStay', 'liftedNothingFrozen', 'liftedScrolled', 'restScrolls', 'rowNumberFrozen', 'scrolled']
+    const expected = ['cellBorders', 'fieldAlignmentDefaultCenter', 'fieldAlignmentLiveRight', 'frozenClasses', 'frozenColumnsStay', 'gridStyleApplied', 'liftedNothingFrozen', 'liftedScrolled', 'liveStyleSync', 'restScrolls', 'rowNumberFrozen', 'scrolled', 'zebraCombined']
     assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every geometry check ran')
-    for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify(snapshot.geometry)}`)
+    for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify({ geometry: snapshot.geometry, style: snapshot.style })}`)
   })
 
 test('browser E2E: SQL column completion keeps lower-case prefixes case-insensitive after the first character',
@@ -392,9 +393,9 @@ test('browser E2E: the workbench header opens the five settings dialogs; the lim
     assert.equal(snapshot.phase, 'done')
     assert.ok(requests.includes('/harness.js'))
     const expected = ['advancedOpens', 'aiPolicyGroups', 'aiPolicySaves', 'diagnosticsPolls', 'dialogRetitlesOnSwitch', 'driverRegistryListed', 'driverRegistryLoad', 'driverRegistryUnload',
-      'enCommonHints', 'enGroups', 'enHint', 'enReadable', 'enRowsDescribed', 'entryTogglesClosed', 'escapeCloses', 'headerEntries', 'headerRetitlesOnSwitch', 'javaRuntimeDialog', 'javaRuntimeSaves',
+      'enCommonHints', 'enGroups', 'enHint', 'enReadable', 'enRowsDescribed', 'entryTogglesClosed', 'escapeCloses', 'fieldAlignmentControl', 'fieldAlignmentSaves', 'gridStyleControl', 'gridStyleSaves', 'headerEntries', 'headerRetitlesOnSwitch', 'javaRuntimeDialog', 'javaRuntimeSaves',
       'jdbcAddFlow', 'jdbcCatalogAnnounced', 'jdbcNewCustomFlow', 'jdbcTableListed', 'jdbcUnloadFlow', 'languageSelectZh',
-      'nestedConfirmOnTop', 'noDialogBeforePress', 'pathPickers', 'tableFitsDialog', 'zhCommonHints', 'zhGroups', 'zhReadable', 'zhRowsDescribed']
+      'nestedConfirmOnTop', 'noDialogBeforePress', 'pathPickers', 'tableFitsDialog', 'zebraStripesControl', 'zebraStripesSaves', 'zhCommonHints', 'zhGroups', 'zhReadable', 'zhRowsDescribed']
     assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every settings check ran')
     for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify({ zh: snapshot.zh?.groups, en: snapshot.en?.groups, jdbc: snapshot.jdbcDebug })}`)
     assert.deepEqual(snapshot.driverCalls, ['inspect E:\\packs\\extra', 'load E:\\packs\\extra', 'unload extra'], 'the registry section inspects, then loads with the one-time ticket and unloads through the Host')

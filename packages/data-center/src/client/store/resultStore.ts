@@ -94,30 +94,37 @@ export function createResultStore(deps: ResultStoreDependencies): ResultStore {
     applyPage(runId, resultId, page, append)
   }
 
-  const fetchMore = async (runId: string, resultId: string): Promise<void> => {
-    if (!owns(runId, resultId) || state.get().fetching[resultId] === true) return
+  /** Returns false when the source did not advance, so batched callers stop instead of retrying a terminal failure. */
+  const fetchMoreOnce = async (runId: string, resultId: string): Promise<boolean> => {
+    if (!owns(runId, resultId) || state.get().fetching[resultId] === true) return false
     setFetching(resultId, true)
     try {
       const count = deps.fetchSize()
       const { related, ...page } = await deps.api.fetchMore({ resultId: resultIdOf(resultId), ...(count === undefined ? {} : { count }) })
       applyPage(runId, resultId, page, true)
       for (const sibling of related ?? []) applyPage(runId, sibling.result.resultId, sibling, true, true)
+      return true
     } catch (cause) {
       const error = toUiError(cause)
       state.update((current) => {
         const existing = current.results[resultId]
-        return existing === undefined || !current.byRun[runId]?.includes(resultId) ? current : { ...current, results: { ...current.results, [resultId]: { ...existing, error } } }
+        return existing === undefined || !current.byRun[runId]?.includes(resultId)
+          ? current
+          : { ...current, results: { ...current.results, [resultId]: { ...existing, error: existing.error ?? error } } }
       })
+      return false
     } finally {
       setFetching(resultId, false)
     }
   }
 
+  const fetchMore = async (runId: string, resultId: string): Promise<void> => { await fetchMoreOnce(runId, resultId) }
+
   const fetchAll = async (runId: string, resultId: string): Promise<void> => {
     for (let pageNumber = 0; pageNumber < FETCH_ALL_MAX_PAGES; pageNumber += 1) {
       const info = state.get().results[resultId]?.info
       if (info === undefined || !info.hasMore || info.sourceClosed || !owns(runId, resultId)) return
-      await fetchMore(runId, resultId)
+      if (!(await fetchMoreOnce(runId, resultId))) return
     }
   }
 

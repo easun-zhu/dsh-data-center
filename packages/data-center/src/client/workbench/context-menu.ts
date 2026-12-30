@@ -114,6 +114,18 @@ export function connectionMenuActions(target: ConnectionMenuValue): readonly Men
 const mark = (on: boolean): string => (on ? '✓ ' : '')
 const copyFormatLabel = (format: CopyFormat): string => t('ui.menu.copy', { format: format === 'tsv' ? t('TSV（可粘贴到 Excel）') : format.toUpperCase() })
 
+/** The complete row menu used by the row-number header and appended to every data-cell menu. */
+function rowMenuActions(grid: GridMenuActions, rowIndex: number, separated = false): readonly MenuAction[] {
+  return [
+    { id: 'view-row', label: t('ui.menu.viewRow'), ...(separated ? { separatorBefore: true } : {}), run: () => grid.viewRow(rowIndex) },
+    ...ROW_COPY_FORMATS.map((format, index) => ({
+      id: `copy-${format}`, label: format === 'insert' ? t('ui.menu.copyInsert') : copyFormatLabel(format),
+      separatorBefore: index === 0,
+      run: () => grid.copyRow(rowIndex, format),
+    })),
+  ]
+}
+
 /**
  * Registers every data-center contribution (connection rows; grid column, row and cell) on DSH's
  * shared menus and returns a disposer that withdraws them all. It lives here, in the module that
@@ -158,14 +170,7 @@ export function registerDataCenterMenus(menus: ContextMenusLike): () => void {
     resolve: (target) => {
       const grid = gridMenuActionsFor(target.tabKey)
       if (grid === undefined) return []
-      return [
-        { id: 'view-row', label: t('ui.menu.viewRow'), run: () => grid.viewRow(target.rowIndex) },
-        ...ROW_COPY_FORMATS.map((format, index) => ({
-          id: `copy-${format}`, label: format === 'insert' ? t('ui.menu.copyInsert') : copyFormatLabel(format),
-          separatorBefore: index === 0,
-          run: () => grid.copyRow(target.rowIndex, format),
-        })),
-      ]
+      return rowMenuActions(grid, target.rowIndex)
     },
   })
   add({
@@ -174,8 +179,8 @@ export function registerDataCenterMenus(menus: ContextMenusLike): () => void {
       const grid = gridMenuActionsFor(target.tabKey)
       if (grid === undefined) return []
       return [
-        { id: 'view-row', label: t('ui.menu.viewRow'), run: () => grid.viewRow(target.rowIndex) },
-        { id: 'view', label: t('ui.menu.viewValue'), separatorBefore: true, run: () => grid.viewCell(target.rowIndex, target.column) },
+        { id: 'view', label: t('ui.menu.viewValue'), run: () => grid.viewCell(target.rowIndex, target.column) },
+        ...rowMenuActions(grid, target.rowIndex, true),
       ]
     },
   })

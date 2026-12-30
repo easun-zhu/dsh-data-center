@@ -459,6 +459,38 @@ test('the real bridge exposes OceanBase Oracle types as typed values and resets 
       { autoCommit: true, isolation: 2, readOnly: false, outcome: 'rollback' },
     )
 
+    // A strict driver throws when getMoreResults() is called after Statement.close() (Connector/J,
+    // ojdbc and OceanBase Connector/J all do). Exhausting the final cursor page must leave the
+    // statement alive for the Host's next-result probe, then the probe closes it.
+    const first = ok(await bridge.request({
+      kind: 'execute', sessionId: 'normal', sql: 'SELECT STRICT_PAGED', params: [], maxRows: 200, fetchSize: 200, continuable: true,
+    }))
+    const stmtId = first['stmtId']
+    const cursorId = first['cursorId']
+    assert.equal(typeof stmtId, 'number')
+    assert.equal(typeof cursorId, 'number')
+    const delivered: number[] = []
+    const collect = (rows: readonly unknown[]): void => {
+      for (const row of rows) delivered.push(Number((row as readonly unknown[])[0]))
+    }
+    collect((first['result'] as { readonly rows: readonly unknown[] }).rows)
+    let page = first
+    while (page['hasMore'] === true) {
+      page = ok(await bridge.request({ kind: 'fetch', sessionId: 'normal', cursorId, maxRows: 200, fetchSize: 200 }))
+      collect(page['rows'] as readonly unknown[])
+    }
+    assert.equal(delivered.length, 604)
+    assert.deepEqual([delivered[0], delivered[599], delivered[600], delivered[603]], [1, 600, 601, 604])
+    const exhausted = ok(await bridge.request({ kind: 'next', sessionId: 'normal', stmtId }))
+    assert.equal(exhausted['result'], null, 'the final probe returns no result and closes the statement')
+
+    // A completed first page also keeps the statement until next() confirms that no later set exists.
+    const complete = ok(await bridge.request({
+      kind: 'execute', sessionId: 'normal', sql: 'SELECT ORACLE_TYPES', params: [], maxRows: 10, fetchSize: 10, continuable: false,
+    }))
+    assert.equal(typeof complete['stmtId'], 'number')
+    assert.equal(ok(await bridge.request({ kind: 'next', sessionId: 'normal', stmtId: complete['stmtId'] }))['result'], null)
+
     const readOnlyOpen = ok(await bridge.request({ kind: 'open', sessionId: 'readonly', url: 'jdbc:contract:normal', user: 'app', readOnly: true }))
     assert.equal(readOnlyOpen['readOnly'], true)
     const writable = ok(await bridge.request({ kind: 'transaction', sessionId: 'readonly', action: 'begin', readOnly: false }))

@@ -33,7 +33,7 @@
 
 | 症状 | 原因 | 处理 | 详见 |
 |---|---|---|---|
-| 显式启用 TLS 校验后，「测试连接」报证书链或主机名校验失败 | 新建连接默认 `disabled`（明文）；选择 `verify-full` 后会校验证书链与主机名，自签证书、证书主机名与填写不符或用私网 IP 直连都会被拒 | 在「CA 证书」（`sslCa`）填签发服务器证书的 PEM（留空用系统信任库），证书里的主机名要与填的主机一致；MySQL / OceanBase 可降到 `verify-ca`（只校验链不校验主机名），或 `require`（只加密不校验）；`disabled` 会明文发送凭据，生产或不可信网络不要使用 | [连接管理](connections.md)、[连接字段与 TLS](../drivers/README.md#连接字段与-tls) |
+| 显式启用 TLS 校验后，「测试连接」报证书链或主机名校验失败 | MySQL 原生新建连接默认 `prefer`（不校验证书），其他内置产品默认 `disabled`；选择 `verify-full` 后会校验证书链与主机名，自签证书、证书主机名与填写不符或用私网 IP 直连都会被拒 | 在「CA 证书」（`sslCa`）填签发服务器证书的 PEM（留空用系统信任库），证书里的主机名要与填的主机一致；MySQL / OceanBase 可降到 `verify-ca`（只校验链不校验主机名），或 `require`（只加密不校验）；`disabled` 会明文发送凭据，生产或不可信网络不要使用 | [连接管理](connections.md)、[连接字段与 TLS](../drivers/README.md#连接字段与-tls) |
 | 某个连接行显示「需安装驱动」 | 该连接的产品来自未安装（或已卸载）的驱动包；Host 对这类目标返回 `database/driver-unavailable`，驱动缺失时连接选项与秘密都不能改 | 装回对应驱动包并重启 | [连接管理](connections.md) |
 | MySQL 连接的 `database` 留空，工具栏状态停在「选择库…」，执行 / 计划 / 导出不可用 | MySQL 的 `database` 层级标为 `required`：物理连接以该库打开，没有库就无法确定目标 | 在工具栏的库下拉选一个库；SQL 标签继承这个显式目标 | [SQL 编辑器](sql-editor.md)、[连接管理](connections.md) |
 | 保存或连接时报 `database/secret-missing`（`Secret slot "password" is not configured`） | 密码槽留空且没有显式绑定环境变量；记录绑定不会去猜环境变量名，引用的变量在 Host 进程环境里不存在也算未配置 | 在表单填密码（进 DSH credentials，不落连接记录），或绑定一个 Host 确实能读到的环境变量名 | [连接管理](connections.md)、[安全与信任](../architecture/security-and-trust.md) |

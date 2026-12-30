@@ -11,7 +11,29 @@ export const historyRecordSchema = z.object({
 export const historyListRequestSchema = z.object({ connectionId: z.string().optional(), before: z.string().optional(), limit: z.number().int().positive().max(500).optional() }) as unknown as z.ZodType<T.HistoryListRequest>
 export const historyListSchema = z.object({ items: z.array(historyRecordSchema), nextBefore: z.string().optional() }) as unknown as z.ZodType<T.HistoryList>
 const formatPreferencesObjectSchema = z.object({ keywordCase: z.enum(['upper', 'lower', 'preserve']), indent: z.union([z.literal(2), z.literal(4), z.literal('tab')]) })
-const resultsPreferencesObjectSchema = z.object({ fetchSize: z.number().int().min(50).max(5000), maxRows: z.number().int().min(1000).max(1_000_000), maxMb: z.number().int().min(8).max(4096) })
+const resultGridStyleSchema = z.enum(['grid', 'clean', 'compact'])
+const resultFieldAlignmentSchema = z.enum(['left', 'center', 'right'])
+const resultsPreferencesBaseSchema = z.object({
+  fetchSize: z.number().int().min(50).max(5000), maxRows: z.number().int().min(1000).max(1_000_000),
+  maxMb: z.number().int().min(8).max(4096), gridStyle: resultGridStyleSchema, zebraStripes: z.boolean(),
+  fieldAlignment: resultFieldAlignmentSchema,
+})
+// Older workspace records predate the display options; the old exclusive `striped` choice becomes
+// the clean layout plus the independent zebra-stripe switch.
+const resultsPreferencesObjectSchema = z.object({
+  fetchSize: z.number().int().min(50).max(5000), maxRows: z.number().int().min(1000).max(1_000_000),
+  maxMb: z.number().int().min(8).max(4096),
+  gridStyle: z.enum(['grid', 'striped', 'clean', 'compact']).optional(), zebraStripes: z.boolean().optional(),
+  fieldAlignment: resultFieldAlignmentSchema.optional(),
+}).transform((value) => {
+  const legacyStriped = value.gridStyle === 'striped'
+  return {
+    fetchSize: value.fetchSize, maxRows: value.maxRows, maxMb: value.maxMb,
+    gridStyle: legacyStriped ? 'clean' as const : value.gridStyle ?? 'grid' as const,
+    zebraStripes: value.zebraStripes ?? legacyStriped,
+    fieldAlignment: value.fieldAlignment ?? 'center' as const,
+  }
+})
 export const formatPreferencesSchema = formatPreferencesObjectSchema as unknown as z.ZodType<T.FormatPreferences>
 export const resultsPreferencesSchema = resultsPreferencesObjectSchema as unknown as z.ZodType<T.ResultsPreferences>
 export const editorTabRecordSchema = z.object({
@@ -30,7 +52,7 @@ export const workspacePreferencesSchema = z.object({
 }) as unknown as z.ZodType<T.WorkspacePreferences>
 export const preferencesPatchSchema = z.object({
   workspace: workspaceDocumentSchema.optional(), format: formatPreferencesObjectSchema.partial().optional(),
-  results: resultsPreferencesObjectSchema.partial().optional(), historyEnabled: z.boolean().optional(),
+  results: resultsPreferencesBaseSchema.partial().optional(), historyEnabled: z.boolean().optional(),
   language: z.enum(['zh', 'en']).optional(), layout: z.record(z.string(), z.string()).optional(),
   scriptsFolder: z.string().min(1).nullable().optional(),
 }) as unknown as z.ZodType<T.PreferencesPatch>

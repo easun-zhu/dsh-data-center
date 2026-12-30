@@ -109,6 +109,9 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
   const activeSqlTab = useStoreSelector(stores.editor.store, selectActiveSqlTab)
   const connections = useStoreSelector(stores.connections.store, (state) => state.connections)
   const drivers = useStoreSelector(stores.connections.store, (state) => state.drivers)
+  const gridStyle = useStoreSelector(stores.preferences.store, (state) => state.prefs?.preferences.results.gridStyle ?? 'grid')
+  const zebraStripes = useStoreSelector(stores.preferences.store, (state) => state.prefs?.preferences.results.zebraStripes ?? false)
+  const fieldAlignment = useStoreSelector(stores.preferences.store, (state) => state.prefs?.preferences.results.fieldAlignment ?? 'center')
   const [sort, setSort] = useState<readonly GridSortKey[]>(() => cached?.sort ?? [])
   const [filters, setFilters] = useState<readonly GridFilterRule[]>(() => (cached?.filters ?? []) as readonly GridFilterRule[])
   const [hidden, setHidden] = useState<readonly string[]>(() => cached?.hidden ?? [])
@@ -171,7 +174,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
     const firstRow = element.querySelector<HTMLElement>('tbody tr[data-dc-row]')
     if (firstRow !== null) observer?.observe(firstRow)
     return () => { observer?.disconnect() }
-  }, [hasRows, windowStart])
+  }, [hasRows, windowStart, gridStyle])
   const measuredWidths = useMemo(() => result.columns.map((column) => {
     const index = indexes.get(column.name)!
     const sample = rows.slice(0, 120).reduce((max, row) => Math.max(max, textOf(row[index] ?? { kind: 'null' }).length), 0)
@@ -403,7 +406,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
             if (now - lastAutoFetch.current < 800) return
             lastAutoFetch.current = now; onFetchMore()
           }} style={{ overflow: 'auto', flex: 1, minHeight: 0 }} data-dc-grid-virtual="">
-            <table className="dc-grid-table" role="grid" aria-label={t('查询结果')} aria-rowcount={displayed.length + 1} aria-colcount={gridColumns.length + 1} style={{ width: totalWidth }}>
+            <table className="dc-grid-table" data-dc-grid-style={gridStyle} data-dc-grid-zebra={zebraStripes ? '' : undefined} data-dc-grid-alignment={fieldAlignment} role="grid" aria-label={t('查询结果')} aria-rowcount={displayed.length + 1} aria-colcount={gridColumns.length + 1} style={{ width: totalWidth }}>
               <colgroup><col style={{ width: ROW_NUMBER_WIDTH }} />{gridColumns.map((column) => <col key={column.name} style={{ width: widthOf(column) }} />)}</colgroup>
               <thead><tr role="row" aria-rowindex={1}>
                 <th className={cx('dc-grid-th dc-grid-muted', pin.boundary !== undefined && 'dc-grid-pinned')} role="columnheader" aria-colindex={1} scope="col" style={pin.boundary === undefined ? undefined : { left: 0 }}>#</th>
@@ -443,13 +446,12 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
                           onKeyDown: (event) => cellKeyDown(event, rowIndex, visibleIndex + 1, cell, column),
                         })
                         const frozen = pin.frozen.has(column.name)
-                        const numericAlign = cell.kind === 'number' || cell.kind === 'int64' || cell.kind === 'decimal'
                         const cut = display.truncated ? truncatedNotice(cell) : undefined
                         return <td key={column.index} {...cellTrigger} className={cx('dc-grid-td', frozen && 'dc-grid-pinned', frozen && column.name === pin.boundary && 'dc-grid-pin-edge', cell.kind === 'json' && 'dc-grid-td-json')} role="gridcell" title={display.title} data-dc-null={cell.kind === 'null' ? '' : undefined} data-dc-column={column.name}
                           data-dc-cell-kind={cell.kind} data-dc-truncated={display.truncated ? '' : undefined} data-dc-clipped={display.clipped ? '' : undefined}
                           data-dc-grid-col={visibleIndex + 1} tabIndex={gridFocus.row === rowIndex && gridFocus.col === visibleIndex + 1 ? 0 : -1} onFocus={() => setGridFocus({ row: rowIndex, col: visibleIndex + 1 })}
                           onDoubleClick={() => setViewing({ column, value: cell, row: rowIndex })}
-                          style={{ ...(numericAlign ? { textAlign: 'right' } : {}), ...(frozen ? { left: pin.leftOf.get(column.name) } : {}) }}>{display.text}{cut !== undefined && <span className="dc-warn dc-grid-cut" data-dc-truncation-mark="" title={cut}>✂</span>}</td>
+                          style={frozen ? { left: pin.leftOf.get(column.name) } : undefined}>{display.text}{cut !== undefined && <span className="dc-warn dc-grid-cut" data-dc-truncation-mark="" title={cut}>✂</span>}</td>
                       })}
                     </tr>
                   )

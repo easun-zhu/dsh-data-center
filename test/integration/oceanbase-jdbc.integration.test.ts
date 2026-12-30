@@ -146,6 +146,7 @@ test('real JDBC OceanBase MySQL: connect, cursor, catalog, plan, edit, transacti
     const third = await session.facets.continuation!.fetch({ maxRows: 2, fetchSize: 2, signal: signal() })
     assert.deepEqual(rowsOf(third), [['5', 'five', '5.50']])
     assert.equal(third.hasMore, false)
+    assert.equal(await session.facets.continuation!.next!(signal()), undefined, 'the Host probes and ends the exhausted statement cleanly')
 
     // Closing a cursor early must not pin or corrupt the session.
     const early = await session.execute({
@@ -325,6 +326,7 @@ test('real JDBC OceanBase MySQL through ODP: tenant#cluster routing, browsing an
     assert.deepEqual(rowsOf(first.results[0]?.kind === 'rows' ? first.results[0] : undefined), [['1'], ['2']])
     const next = await session.facets.continuation!.fetch({ maxRows: 2, fetchSize: 2, signal: new AbortController().signal })
     assert.deepEqual(rowsOf(next), [['3']])
+    assert.equal(await session.facets.continuation!.next!(), undefined, 'ending the cursor and probing next() stays valid')
   } finally {
     await session.close()
     await manager.closeAll()
@@ -425,6 +427,22 @@ test('real JDBC OceanBase Oracle: no ALL_MVIEWS dependency, Oracle types, ROWID 
       maxRows: 1, fetchSize: 1, offset: 0, continuable: false, signal: signal(),
     })
     assert.deepEqual(rowsOf(updated.results[0]), [['two']])
+
+    // The Host's final-page path: 604 rows split 200 / 200 / 200 / 4, then the Host probes
+    // next() once. OceanBase Connector/J must still have a valid Statement for that probe.
+    const paged = await session.execute({
+      sql: 'SELECT LEVEL AS N FROM DUAL CONNECT BY LEVEL <= 604', maxRows: 200, fetchSize: 200,
+      offset: 0, continuable: true, signal: signal(),
+    })
+    let pagedTotal = paged.results[0]?.kind === 'rows' ? paged.results[0].rows.length : 0
+    let pagedMore = paged.results[0]?.kind === 'rows' && paged.results[0].hasMore
+    while (pagedMore) {
+      const chunk = await session.facets.continuation!.fetch({ maxRows: 200, fetchSize: 200, signal: signal() })
+      pagedTotal += chunk.rows.length
+      pagedMore = chunk.hasMore
+    }
+    assert.equal(pagedTotal, 604)
+    assert.equal(await session.facets.continuation!.next!(signal()), undefined)
 
     // A read-only serializable transaction must reject writes, then commit/rollback restores the
     // lease default so the next begin() is read-write and read-committed again.

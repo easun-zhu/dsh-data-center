@@ -4,7 +4,7 @@
  * in the workspace); the language switch goes through DSH's locale service, like the shell does.
  */
 import { useState, type ReactNode } from 'react'
-import type { FormatPreferences } from '../../../shared/types.ts'
+import type { FormatPreferences, ResultFieldAlignment, ResultGridStyle } from '../../../shared/types.ts'
 import { currentUiLocale, setUiLocale, t } from '../../i18n.ts'
 import { toUiError, type UiError } from '../../api.ts'
 import { useStoreSelector } from '../../store/react.ts'
@@ -14,6 +14,22 @@ import { ConfirmDialog } from '../ui.tsx'
 import { NumberField, SettingsGroup } from './controls.tsx'
 
 const FETCH_SIZES: readonly number[] = [50, 100, 200, 500, 1000, 2000, 5000]
+const RESULT_GRID_STYLES: readonly ResultGridStyle[] = ['grid', 'clean', 'compact']
+const RESULT_FIELD_ALIGNMENTS: readonly ResultFieldAlignment[] = ['left', 'center', 'right']
+const resultGridStyleLabel = (style: ResultGridStyle): string => {
+  switch (style) {
+    case 'grid': return t('网格边框')
+    case 'clean': return t('简洁横线')
+    case 'compact': return t('紧凑网格')
+  }
+}
+const resultFieldAlignmentLabel = (alignment: ResultFieldAlignment): string => {
+  switch (alignment) {
+    case 'left': return t('居左')
+    case 'center': return t('居中')
+    case 'right': return t('居右')
+  }
+}
 
 export function GeneralSettings({ preferences }: { readonly preferences: PreferencesStore }): ReactNode {
   const prefs = useStoreSelector(preferences.store, (state) => state.prefs)
@@ -51,6 +67,29 @@ export function GeneralSettings({ preferences }: { readonly preferences: Prefere
         </label>
       </SettingsGroup>
       <SettingsGroup title={t('结果集')} note={t('每次取回的行数，以及单个结果最多保留多少行 / 多少 MB（先到为准）；所有结果合计受部署预算限制。「下一页」「查看全部」受此限制，后台导出不受限，大表请缩小查询范围或改用导出。')} testId="results">
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 0' }}>
+          <span className="dc-label" style={{ width: 142 }}>{t('结果集样式')}</span>
+          <select className="dc-input" style={{ width: 'auto' }} value={prefs.preferences.results.gridStyle} data-dc-results-grid-style="" aria-label={t('结果集样式')}
+            onChange={(event) => { void preferences.savePatch({ results: { gridStyle: event.target.value as ResultGridStyle } }) }}>
+            {RESULT_GRID_STYLES.map((style) => <option key={style} value={style}>{resultGridStyleLabel(style)}</option>)}
+          </select>
+        </label>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 0' }}>
+          <span className="dc-label" style={{ width: 142 }}>{t('字段对齐')}</span>
+          <select className="dc-input" style={{ width: 'auto' }} value={prefs.preferences.results.fieldAlignment} data-dc-results-field-alignment="" aria-label={t('字段对齐')}
+            onChange={(event) => { void preferences.savePatch({ results: { fieldAlignment: event.target.value as ResultFieldAlignment } }) }}>
+            {RESULT_FIELD_ALIGNMENTS.map((alignment) => <option key={alignment} value={alignment}>{resultFieldAlignmentLabel(alignment)}</option>)}
+          </select>
+        </label>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 0' }}>
+          <span className="dc-label" style={{ width: 142 }}>{t('行底色')}</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <input type="checkbox" checked={prefs.preferences.results.zebraStripes} data-dc-results-zebra-stripes=""
+              onChange={(event) => { void preferences.savePatch({ results: { zebraStripes: event.target.checked } }) }} />
+            <span>{t('斑马纹（可与任意样式叠加）')}</span>
+          </span>
+        </label>
+        <p className="dc-muted" style={{ margin: 0 }}>{t('控制结果集字段对齐、单元格边框和行高；斑马纹独立生效，可叠加到任意样式。只影响显示，不会重新查询数据库。')}</p>
         <label style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 0' }}>
           <span className="dc-label" style={{ width: 142 }}>{t('每次取回')}</span>
           <select className="dc-input" style={{ width: 'auto' }} value={String(prefs.preferences.results.fetchSize)} data-dc-results-fetch-size=""

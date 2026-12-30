@@ -23,7 +23,7 @@ import { EN_TEXT_B } from '../../packages/data-center/src/client/i18n-text-b.ts'
 import css from '../../packages/data-center/src/client/workbench.css'
 import { subscribeDriverCatalog } from '../../packages/data-center/src/client/driver-catalog-events.ts'
 import { productOptions } from '../../packages/data-center/src/client/workbench/ManifestForm.tsx'
-import type { AiPolicy, PreferencesView, RuntimeLimitsView } from '../../packages/data-center/src/shared/types.ts'
+import type { AiPolicy, PreferencesPatch, PreferencesView, RuntimeLimitsView } from '../../packages/data-center/src/shared/types.ts'
 import type { DriverCatalogView, DriverPackView, JavaRuntimeView, JavaSettings, JdbcDriverInput, JdbcDriverView, JdbcFamilyView, JdbcJarRef, JdbcSettingsView } from '../../packages/data-center/src/shared/types.ts'
 import { JDBC_COMPAT_MODES, JDBC_FAMILIES, JDBC_PRESETS } from '../../packages/driver-jdbc/src/presets.ts'
 import { PRESET_CAPABILITIES_DEFAULTS } from '../../packages/data-center/src/shared/preset-capabilities.ts'
@@ -263,17 +263,32 @@ const updateRuntimeLimits = async (patch: Record<string, number | boolean | stri
   runtime = { limits: { ...limits }, ranges: { ...ranges }, settings: { values: { ...settings }, source: 'config' }, source: 'config' }
   return runtime
 }
+let preferenceView: PreferencesView = {
+  workspace: { schemaVersion: 1, tabs: [], activeTabId: null }, runtime,
+  preferences: {
+    schemaVersion: 1, format: { keywordCase: 'upper', indent: 2 },
+    results: { fetchSize: 200, maxRows: 100_000, maxMb: 64, gridStyle: 'grid', zebraStripes: false, fieldAlignment: 'center' },
+    historyEnabled: true, language: 'zh', layout: {},
+  },
+}
+const savePreferences = async (patch: PreferencesPatch): Promise<PreferencesView> => {
+  preferenceView = {
+    ...preferenceView,
+    preferences: {
+      ...preferenceView.preferences,
+      results: { ...preferenceView.preferences.results, ...(patch.results ?? {}) },
+    },
+  }
+  return preferenceView
+}
 const preferences = createPreferencesStore({
   api: {
-    getPreferences: unexpected('getPreferences'), aiPolicy: unexpected('aiPolicy'), savePreferences: unexpected('savePreferences'),
+    getPreferences: unexpected('getPreferences'), aiPolicy: unexpected('aiPolicy'), savePreferences,
     updateAiPolicy: api.updateAiPolicy, updateRuntimeLimits, clearHistory: unexpected('clearHistory'),
   } as unknown as Parameters<typeof createPreferencesStore>[0]['api'],
   workspace: () => ({ schemaVersion: 1, tabs: [], activeTabId: null }),
 })
-preferences.apply(
-  { workspace: { schemaVersion: 1, tabs: [], activeTabId: null }, runtime, preferences: { schemaVersion: 1, format: { keywordCase: 'upper', indent: 2 }, results: { fetchSize: 200, maxRows: 100_000, maxMb: 64 }, historyEnabled: true, language: 'zh', layout: {} } } as PreferencesView,
-  policy,
-)
+preferences.apply(preferenceView, policy)
 const ui = createUiStore()
 const translator = registerLocale(locale)
 
@@ -418,6 +433,26 @@ async function main(): Promise<void> {
   // 常规: the language switch lives here; the open dialog re-titles on the locale switch.
   await open('general')
   state.titles.general = modal()?.querySelector('.dc-modal-title')?.textContent ?? ''
+  const gridStyle = document.querySelector<HTMLSelectElement>('[data-dc-results-grid-style]')!
+  state.checks.gridStyleControl = gridStyle.value === 'grid'
+    && [...gridStyle.options].map((option) => option.textContent).join('|') === '网格边框|简洁横线|紧凑网格'
+  gridStyle.value = 'compact'
+  gridStyle.dispatchEvent(new Event('change', { bubbles: true }))
+  await waitFor(() => preferences.store.get().prefs?.preferences.results.gridStyle === 'compact', 5_000, 'result grid style saved')
+  state.checks.gridStyleSaves = true
+  const zebraStripes = document.querySelector<HTMLInputElement>('[data-dc-results-zebra-stripes]')!
+  state.checks.zebraStripesControl = !zebraStripes.checked
+  zebraStripes.click()
+  await waitFor(() => preferences.store.get().prefs?.preferences.results.zebraStripes === true, 5_000, 'zebra stripes saved')
+  state.checks.zebraStripesSaves = preferences.store.get().prefs?.preferences.results.gridStyle === 'compact'
+  const fieldAlignment = document.querySelector<HTMLSelectElement>('[data-dc-results-field-alignment]')!
+  state.checks.fieldAlignmentControl = fieldAlignment.value === 'center'
+    && [...fieldAlignment.options].map((option) => option.textContent).join('|') === '居左|居中|居右'
+  fieldAlignment.value = 'right'
+  fieldAlignment.dispatchEvent(new Event('change', { bubbles: true }))
+  await waitFor(() => preferences.store.get().prefs?.preferences.results.fieldAlignment === 'right', 5_000, 'result field alignment saved')
+  state.checks.fieldAlignmentSaves = preferences.store.get().prefs?.preferences.results.gridStyle === 'compact'
+    && preferences.store.get().prefs?.preferences.results.zebraStripes === true
   const select = document.querySelector<HTMLSelectElement>('[data-dc-ui-language]')!
   state.checks.languageSelectZh = select.value === 'zh' && state.titles.general === '常规设置'
   select.value = 'en'

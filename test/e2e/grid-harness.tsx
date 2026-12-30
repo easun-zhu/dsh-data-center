@@ -29,6 +29,7 @@ interface GridHarnessState {
   phase: string
   errors: string[]
   checks: Record<string, boolean>
+  style?: { readonly attribute?: string; readonly right: string; readonly bottom: string; readonly rightStyle: string; readonly bottomStyle: string }
   geometry?: { readonly pinned: Geometry; readonly lifted: Geometry }
 }
 
@@ -44,18 +45,23 @@ document.head.appendChild(style)
 const COLUMNS = 12
 const ROWS = 40
 const columns: ColumnMetadata[] = Array.from({ length: COLUMNS }, (_unused, index) =>
-  ({ name: `c${index}`, ordinal: index, nativeType: 'TEXT', logicalType: 'text', nullable: true, editable: false, generated: false, identity: false }))
-const rows: (readonly CellValue[])[] = Array.from({ length: ROWS }, (_unused, row) => columns.map((_column, column) => ({ kind: 'text', value: `r${row}c${column}` })))
+  ({ name: `c${index}`, ordinal: index, nativeType: index === 0 ? 'INTEGER' : 'TEXT', logicalType: index === 0 ? 'integer' : 'text', nullable: true, editable: false, generated: false, identity: false }))
+const rows: (readonly CellValue[])[] = Array.from({ length: ROWS }, (_unused, row) => columns.map((_column, column) =>
+  column === 0 ? { kind: 'number', value: row + 1 } : { kind: 'text', value: `r${row}c${column}` }))
 const result: ResultSetInfo = {
   resultId: 'r1' as ResultSetInfo['resultId'], runId: 'run-1' as ResultSetInfo['runId'], statementIndex: 0, resultIndex: 0, columns,
   scope: { connectionId: 'c1', connectionRevision: 1, driverId: 'fake', productId: 'fake', driverVersion: '0', namespace: [], access: 'read-write' }, generationId: 'g1',
   rowCount: ROWS, byteCount: 0, hasMore: false, sourceClosed: true, sourceState: 'closed', truncated: [], createdAt: 0, expiresAt: 0, activeFetch: false,
 }
 
+const gridPreferences = createStateStore({
+  prefs: { preferences: { results: { gridStyle: 'grid', zebraStripes: false, fieldAlignment: 'center' } } },
+})
 const context = {
   stores: {
     editor: { store: createStateStore({ tabs: [], activeTabId: null, detailTabs: [], activeDetailId: undefined, detailFocus: undefined, selectedConnectionId: '', hydrated: true }) },
     connections: { store: createStateStore({ connections: [], drivers: { apiVersion: 3, packs: [] } }) },
+    preferences: { store: gridPreferences },
   },
   contextMenu: { getTriggerProps: (_target: unknown, extra?: Record<string, unknown>) => extra ?? {} },
 } as unknown as WorkbenchContextValue
@@ -104,6 +110,17 @@ async function main(): Promise<void> {
   await mount('c2', [])
   const pinned = await measure()
   state.phase = 'pinned'
+  const table = document.querySelector<HTMLElement>('table.dc-grid-table')!
+  const firstCell = document.querySelector<HTMLElement>('[data-dc-row="0"] .dc-grid-td')!
+  const computed = getComputedStyle(firstCell)
+  state.style = { attribute: table.dataset.dcGridStyle, right: computed.borderRightWidth, bottom: computed.borderBottomWidth, rightStyle: computed.borderRightStyle, bottomStyle: computed.borderBottomStyle }
+  state.checks.gridStyleApplied = table.dataset.dcGridStyle === 'grid'
+  state.checks.cellBorders = computed.borderRightWidth !== '0px' && computed.borderBottomWidth !== '0px'
+  const numberCell = document.querySelector<HTMLElement>('[data-dc-row="0"] [data-dc-column="c0"]')!
+  const textCell = document.querySelector<HTMLElement>('[data-dc-row="0"] [data-dc-column="c1"]')!
+  state.checks.fieldAlignmentDefaultCenter = table.dataset.dcGridAlignment === 'center'
+    && getComputedStyle(numberCell).textAlign === 'center'
+    && getComputedStyle(textCell).textAlign === 'center'
   // Expected: the row-number column and c0..c2 keep their places; c3 (first scrolling column) moved left by the scroll.
   const leading = 52
   const frozenExpected = (name: string): number => leading + Array.from({ length: Number(name.slice(1)) }, (_unused, index) => pinned.widthOf[`c${index}`]!).reduce((sum, width) => sum + width, 0)
@@ -120,6 +137,25 @@ async function main(): Promise<void> {
   state.phase = 'lifted'
   state.checks.liftedScrolled = lifted.scrollLeft === 400
   state.checks.liftedNothingFrozen = lifted.leftOf['#'] === -400 && lifted.leftOf['c0'] === 52 - 400
+
+  // The zebra-stripe switch is independent: it applies live on top of a non-bordered layout.
+  gridPreferences.update((current) => ({
+    ...current,
+    prefs: { preferences: { results: { ...current.prefs.preferences.results, gridStyle: 'clean', zebraStripes: true, fieldAlignment: 'right' } } },
+  }))
+  await waitFor(() => {
+    const current = document.querySelector<HTMLElement>('table.dc-grid-table')
+    return current?.dataset.dcGridStyle === 'clean' && current.hasAttribute('data-dc-grid-zebra') && current.dataset.dcGridAlignment === 'right'
+  }, 5_000, 'live clean + zebra style + right alignment')
+  const cleanTable = document.querySelector<HTMLElement>('table.dc-grid-table')!
+  const normalCell = document.querySelector<HTMLElement>('[data-dc-row="0"] .dc-grid-td')!
+  const stripedCell = document.querySelector<HTMLElement>('[data-dc-row="1"] .dc-grid-td')!
+  state.checks.liveStyleSync = cleanTable.dataset.dcGridStyle === 'clean' && cleanTable.hasAttribute('data-dc-grid-zebra')
+  state.checks.fieldAlignmentLiveRight = cleanTable.dataset.dcGridAlignment === 'right'
+    && getComputedStyle(normalCell).textAlign === 'right'
+    && getComputedStyle(document.querySelector<HTMLElement>('[data-dc-row="0"] [data-dc-column="c1"]')!).textAlign === 'right'
+  state.checks.zebraCombined = getComputedStyle(normalCell).backgroundColor !== getComputedStyle(stripedCell).backgroundColor
+    && getComputedStyle(normalCell).borderRightWidth === '0px'
   state.geometry = { pinned, lifted }
   state.phase = 'done'
   state.done = true

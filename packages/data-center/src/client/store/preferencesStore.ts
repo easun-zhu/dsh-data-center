@@ -9,6 +9,7 @@ import type { AiPolicy, AiPolicySettings, PreferencesPatch, PreferencesView, Run
 import { toUiError } from '../api.ts'
 import type { DatabaseApi } from '../generated-api.ts'
 import { t } from '../i18n.ts'
+import { announceResultsPreferences, subscribeResultsPreferences } from '../preference-events.ts'
 import { createStateStore, type StateStore } from './store.ts'
 
 export interface PreferencesState {
@@ -54,6 +55,17 @@ export interface PreferencesStoreDependencies {
 
 export function createPreferencesStore(deps: PreferencesStoreDependencies): PreferencesStore {
   const state = createStateStore<PreferencesState>({ prefs: undefined, policy: undefined, layout: {}, layoutReady: false, configError: undefined, saving: false })
+  const eventSource = {}
+  const unsubscribePreferences = subscribeResultsPreferences((source, results) => {
+    if (source === eventSource) return
+    state.update((current) => current.prefs === undefined ? current : {
+      ...current,
+      prefs: {
+        ...current.prefs,
+        preferences: { ...current.prefs.preferences, results: { ...results } },
+      },
+    })
+  })
   let chain: Promise<unknown> = Promise.resolve()
   let pending = 0
   let workspaceTimer: ReturnType<typeof setTimeout> | undefined
@@ -80,6 +92,7 @@ export function createPreferencesStore(deps: PreferencesStoreDependencies): Pref
     try {
       const next = await deps.api.savePreferences(patch)
       state.update((current) => ({ ...current, prefs: mergePrefs(next), configError: undefined }))
+      announceResultsPreferences(eventSource, next.preferences.results)
       return next
     } catch (cause) {
       fail(label, cause)
@@ -160,6 +173,7 @@ export function createPreferencesStore(deps: PreferencesStoreDependencies): Pref
     dispose: () => {
       if (workspaceTimer !== undefined) clearTimeout(workspaceTimer)
       if (layoutTimer !== undefined) clearTimeout(layoutTimer)
+      unsubscribePreferences()
     },
   }
 }

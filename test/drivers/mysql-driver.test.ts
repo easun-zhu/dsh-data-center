@@ -86,8 +86,8 @@ test('mysql manifest: connection fields, Chinese labels and authoring v2 facts',
     assert.equal(fields.get('user')?.required, true)
     assert.notEqual(fields.get('database')?.required, true)
     assert.equal(fields.get('tls')?.kind, 'enum')
-    assert.equal(fields.get('tls')?.default, 'disabled', 'new connections disable TLS by default')
-    assert.equal(mysql.defaultOptions?.tls, 'disabled', 'the product default and the field default agree')
+    assert.equal(fields.get('tls')?.default, 'prefer', 'new native MySQL connections prefer TLS by default')
+    assert.equal(mysql.defaultOptions?.tls, 'prefer', 'the product default and the field default agree')
     assert.deepEqual(fields.get('tls')?.options?.map((option) => option.value), ['disabled', 'prefer', 'require', 'verify-ca', 'verify-full'])
     assert.match(String(fields.get('tls')?.options?.find((option) => option.value === 'disabled')?.label), /明文|不安全|plaintext|unsafe/)
     const authoring = product.authoring

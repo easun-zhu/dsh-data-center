@@ -8,6 +8,7 @@ import {
 import { openDataCenterDomains } from '../packages/data-center/src/host/storage/spec.ts'
 import { TerminalProcessor, type TerminalHandlers } from '../packages/data-center/src/host/terminal-processor.ts'
 import type { SessionBindingRecord } from '../packages/data-center/src/shared/types.ts'
+import { workspacePreferencesSchema } from '../packages/data-center/src/shared/schemas/workspace.ts'
 import { createTestKernel } from './helpers/kernel.ts'
 import { MemoryStorageDomain } from './helpers/memory-storage.ts'
 
@@ -85,6 +86,39 @@ test('policy and workspace aggregates use CAS and emit one ordered outbox event 
     const kinds = env.kernel.terminalProcessor.status(0).events.map((event) => event.kind)
     assert.equal(kinds.filter((kind) => kind === 'policy').length, 1)
     assert.equal(kinds.filter((kind) => kind === 'workspace').length, 1)
+  } finally { await env.close() }
+})
+
+test('workspace preferences default, migrate and persist result-grid display options', async () => {
+  const migrated = workspacePreferencesSchema.parse({
+    schemaVersion: 1, format: { keywordCase: 'upper', indent: 2 }, results: { fetchSize: 200, maxRows: 100_000, maxMb: 64 },
+    historyEnabled: true, language: 'zh', layout: {},
+  })
+  assert.equal(migrated.results.gridStyle, 'grid', 'pre-records without a grid style migrate to the bordered default')
+  assert.equal(migrated.results.zebraStripes, false)
+  assert.equal(migrated.results.fieldAlignment, 'center', 'pre-records without field alignment migrate to the centered default')
+  const legacyStriped = workspacePreferencesSchema.parse({
+    schemaVersion: 1, format: { keywordCase: 'upper', indent: 2 },
+    results: { fetchSize: 200, maxRows: 100_000, maxMb: 64, gridStyle: 'striped' },
+    historyEnabled: true, language: 'zh', layout: {},
+  })
+  assert.deepEqual(
+    { gridStyle: legacyStriped.results.gridStyle, zebraStripes: legacyStriped.results.zebraStripes },
+    { gridStyle: 'clean', zebraStripes: true },
+    'the former exclusive striped style becomes clean layout plus independent zebra shading',
+  )
+
+  const env = await createTestKernel()
+  try {
+    assert.equal(env.kernel.preferences.get().preferences.results.gridStyle, 'grid')
+    assert.equal(env.kernel.preferences.get().preferences.results.zebraStripes, false)
+    assert.equal(env.kernel.preferences.get().preferences.results.fieldAlignment, 'center')
+    const saved = await env.kernel.preferences.save({ results: { gridStyle: 'compact', zebraStripes: true, fieldAlignment: 'right' } })
+    assert.equal(saved.preferences.results.gridStyle, 'compact')
+    assert.equal(saved.preferences.results.zebraStripes, true)
+    assert.equal(saved.preferences.results.fieldAlignment, 'right')
+    assert.equal(env.kernel.workspaceRepo.preferences().results.gridStyle, 'compact')
+    assert.equal(env.kernel.workspaceRepo.preferences().results.fieldAlignment, 'right')
   } finally { await env.close() }
 })
 

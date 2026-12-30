@@ -1,6 +1,6 @@
 {
   "name": "dsh-data-center",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Database workbench for DeepSeek Harness: manifest-driven drivers, managed sessions and typed results.",
   "license": "MIT",
   "keywords": ["dsh", "deepseek-harness", "dsh-plugin", "dsh-data-center", "database", "sql", "workbench", "dba", "mysql", "oceanbase", "postgresql", "sqlite", "oracle", "jdbc"],
