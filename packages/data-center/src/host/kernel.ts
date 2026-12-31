@@ -201,7 +201,7 @@ export class RuntimeKernel {
     this.executionGuard = new AgentExecutionGuard(this.bindingsRepo, this.policyRepo, this.sessionRuntime)
     this.capabilities = new CapabilityService(this.sessionRuntime, runtimeConfig, this.environment)
     this.resolver = new ConnectionResolver(this.records, credentials, catalog, this.environment)
-    this.connectionSessions = new ConnectionSessions(this.resolver, this.sessionRuntime, runtimeConfig, this.environment)
+    this.connectionSessions = new ConnectionSessions(this.resolver, this.sessionRuntime, this.terminalProcessor, runtimeConfig, this.environment)
     this.connectionService = new ConnectionService(
       this.records, credentials, catalog, this.resolver, this.capabilities, this.terminalProcessor, this.environment, logger,
     )

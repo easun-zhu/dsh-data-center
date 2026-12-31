@@ -86,6 +86,33 @@ test('createContribution builds one product per configuration and load() returns
   assert.deepEqual(provider.jvms(), [])
 })
 
+test('closing every JDBC session leaves the JVM usable for an immediate fresh connection', async () => {
+  const manager = new JvmManager({ detect: async () => ({ source: 'setting', javaHome: 'C:\\jdk-17', version: '17.0.13', vendor: 'Temurin', ok: true }), spawnFor: fakeSpawn() })
+  managers.push(manager)
+  const config = jdbcConfig()
+  const preset = jdbcPreset(config.presetId)
+  const runtime = createJdbcRuntime(config, preset, { manager, context: CONTEXT, manifest: manifestFor(config, preset) })
+  const request = {
+    connectionId: 'c1', revision: 1, driverId: config.id as never, productId: config.familyId as never,
+    options: { host: 'db.example', port: 5433, database: 'app', user: 'alice' },
+    secrets: { password: 'secret' }, namespace: [], access: 'read-write' as const,
+    timeouts: { connectMs: 5_000, statementMs: 0 }, signal: new AbortController().signal,
+  }
+  const first = await runtime.connect(request)
+  const jvm = manager.processes()[0]?.pid
+  assert.ok(jvm !== undefined)
+  await first.close()
+
+  assert.equal(manager.size, 1, 'the live JVM remains during its idle grace period')
+  assert.deepEqual(manager.processes()[0]?.driverIds, [], 'the manager sees zero live JDBC sessions')
+  const second = await runtime.connect(request)
+  const probe = await second.probe(new AbortController().signal)
+  assert.equal(probe.facts.jvm, jvm, 'the next connect reuses the live JVM, not the dead JDBC Connection')
+  const outcome = await second.execute({ sql: 'SELECT 1 AS n', maxRows: 10, fetchSize: 10, offset: 0, continuable: false, signal: new AbortController().signal })
+  assert.equal(outcome.results[0]?.kind, 'rows', 'the first execution on the fresh connection succeeds')
+  await second.close()
+})
+
 test('a JDBC session removes its JVM exit listener exactly once when closed', async () => {
   let listener: ((error: DriverFault) => void) | undefined
   let unsubscribed = 0

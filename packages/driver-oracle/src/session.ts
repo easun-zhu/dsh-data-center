@@ -177,6 +177,9 @@ export class OracleSession implements DriverSession {
 
   get config(): OracleConnectionConfig { return this.#env.config }
 
+  /** SessionRuntime may retire an idle warm lease as soon as Oracle marks the native connection unusable. */
+  get closed(): boolean { return this.#closed || this.#broken !== undefined }
+
   #brokenFault(): ReturnType<typeof fault> {
     return fault('protocol', 'DC-SESSION-BROKEN', `The database session is no longer reusable: ${this.#broken?.message ?? 'unknown state'}`)
   }

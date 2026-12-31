@@ -49,6 +49,11 @@ export interface TerminalBarrier {
   drain(): Promise<void>
 }
 
+/** Live invalidation for the bounded in-memory warm-session list; it is not a durable domain record. */
+export interface ConnectionSessionSink {
+  publishConnectionSessionChanged(connectionId: string): void
+}
+
 export interface TerminalProcessorMetrics {
   readonly pendingControl: number
   readonly pendingWorkspace: number
@@ -83,7 +88,7 @@ interface Lane {
   handle(event: unknown): Promise<ControlInvalidationEvent>
 }
 
-export class TerminalProcessor implements TerminalSink, TerminalBarrier {
+export class TerminalProcessor implements TerminalSink, TerminalBarrier, ConnectionSessionSink {
   readonly #handlers: TerminalHandlers
   readonly #environment: RuntimeEnvironment
   readonly #logger: RuntimeEnvironment['logger']
@@ -165,6 +170,15 @@ export class TerminalProcessor implements TerminalSink, TerminalBarrier {
   async publishCatalogInvalidated(connectionId: string): Promise<void> {
     if (this.#closed || this.#closing) return
     await this.#publishDurable(`catalog.invalidated:${connectionId}`, { type: 'catalog.invalidated', connectionId })
+  }
+
+  /** In-memory signal that a warm connection pin appeared or disappeared; clients refresh their session view. */
+  publishConnectionSessionChanged(connectionId: string): void {
+    if (this.#closed || this.#closing) return
+    this.#journal.append(
+      (seq, at) => ({ seq, at, kind: 'connection' as const, id: connectionId }),
+      this.#journalLimits(),
+    )
   }
 
   publishCredentialChanged(subject: string, reference: boolean): Promise<void> {

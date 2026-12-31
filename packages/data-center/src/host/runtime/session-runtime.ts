@@ -293,14 +293,20 @@ export class SessionRuntime implements SessionRuntimePort {
   /** A session the driver reported gone (disconnect/protocol) is never used again; fenced or drained ones likewise. */
   #assertUsable(state: LeaseState): void {
     if (state.fenced || state.generation.state !== 'active') throw new DomainError('database/cancelled', 'The target generation was invalidated.', { reason: 'target-invalidated' })
-    if (state.broken || state.closed) throw new DomainError('database/driver', 'The session is no longer usable; the driver reported it gone.', { reason: 'session-broken' })
+    if (this.#checkBroken(state) || state.closed) throw new DomainError('database/driver', 'The session is no longer usable; the driver reported it gone.', { reason: 'session-broken' })
   }
 
   isBusy(lease: Lease): boolean { return this.#table.get(lease.id)?.phase === 'busy' }
   /** A lease that disappeared after a failed operation was destroyed (for example after timeout). */
   isBroken(lease: Lease): boolean {
     const state = this.#table.get(lease.id)
-    return state === undefined || state.broken
+    return state === undefined || this.#checkBroken(state)
+  }
+
+  /** Drivers may invalidate a transport/session on their own (for example a JDBC JVM exit) before an operation runs. */
+  #checkBroken(state: LeaseState): boolean {
+    if (!state.broken && state.session?.closed === true) state.broken = true
+    return state.broken
   }
 
   /** Issues the driver's true cancel; idempotent. */

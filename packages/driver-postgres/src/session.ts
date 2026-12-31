@@ -359,6 +359,9 @@ export class PostgresSession implements DriverSession {
     })
   }
 
+  /** SessionRuntime may retire an idle warm lease before its next operation reports the fatal socket error. */
+  get closed(): boolean { return this.#closed || this.#invalidated || this.#fatalError !== undefined }
+
   #assertUsable(): void {
     if (this.#closed) throw makeDriverError('protocol', 'The PostgreSQL session is closed.', { driverCode: 'DC_SESSION_CLOSED', retryable: false })
     if (this.#invalidated) {

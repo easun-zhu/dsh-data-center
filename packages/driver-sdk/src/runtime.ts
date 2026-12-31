@@ -219,6 +219,12 @@ export interface DriverSession {
   setNamespace?(namespace: readonly string[], signal: AbortSignal): Promise<void>
   /** Re-authenticates the live session with fresh secrets (token expiry). */
   reauth?(secrets: Readonly<Record<string, string>>, signal: AbortSignal): Promise<void>
+  /**
+   * True once the session was closed or invalidated by its driver/transport, even before the
+   * next operation reports the failure. Drivers that expose this let Host retire idle warm
+   * sessions proactively instead of keeping a stale "connected" state.
+   */
+  readonly closed?: boolean
 }
 
 export interface AuthenticationResult {

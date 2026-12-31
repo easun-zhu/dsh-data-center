@@ -357,6 +357,9 @@ export class MysqlSession {
   /** What the last `cancel()` did; `already-finished` means the target statement had ended before the kill was issued. */
   get lastCancelOutcome(): CancelOutcome { return this.#lastCancelOutcome }
 
+  /** SessionRuntime may retire an idle warm lease before its next operation reports the broken socket. */
+  get closed(): boolean { return this.#closed || this.#broken }
+
   #assertOpen(): void {
     if (this.#closed) throw new DriverFault('disconnect', 'The MySQL session is closed.', { driverCode: 'DC_SESSION_CLOSED' })
     if (this.#broken) throw new DriverFault('disconnect', 'The MySQL connection is no longer usable.', { driverCode: 'DC_CONNECTION_BROKEN' })

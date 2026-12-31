@@ -35,6 +35,70 @@ test('explicit connect keeps one warm browse lease, metadata reuses it, and idle
   } finally { await env.close() }
 })
 
+test('a driver session invalidated without an operation is retired by the sweeper and announced as disconnected', async () => {
+  const env = await createTestKernel({ config: { ...DEFAULT_RUNTIME_CONFIG, browse: { idleMs: 600_000, maxPinned: 4 } } })
+  try {
+    const saved = await env.kernel.connectionService.save({ name: 'JVM 退出', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    await env.kernel.connectionSessions.connect(saved.id, saved.revision)
+    const pinned = env.driver.runtime.opened.at(-1)!
+    const afterConnect = env.kernel.terminalProcessor.status(0).nextSeq
+
+    // Simulates a JDBC JVM exit: the driver session knows it is gone before any statement runs.
+    pinned.closed = true
+    await env.kernel.sweep()
+
+    assert.equal(env.kernel.connectionSessions.list().length, 0, 'the stale warm pin is no longer reported as connected')
+    assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0, 'the invalidated lease is destroyed')
+    const invalidations = env.kernel.terminalProcessor.status(afterConnect - 1).events
+      .filter((event) => event.kind === 'connection' && event.id === saved.id)
+    assert.equal(invalidations.length, 1, 'clients are told to refresh the connection session list')
+
+    // Once retired, reconnecting opens a fresh driver session instead of reusing the dead pin.
+    const beforeReconnect = env.driver.runtime.opened.length
+    const reconnected = await env.kernel.connectionSessions.connect(saved.id, saved.revision)
+    assert.equal(reconnected.state, 'connected')
+    assert.equal(env.driver.runtime.opened.length, beforeReconnect + 1)
+    assert.equal(env.driver.runtime.opened.at(-1)?.closed, false)
+  } finally { await env.close() }
+})
+
+test('connect replaces a dead warm session in the same gesture and SQL runs without a throwaway first failure', async () => {
+  const env = await createTestKernel()
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '瞬时恢复', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    await env.kernel.connectionSessions.connect(saved.id, saved.revision)
+    const dead = env.driver.runtime.opened.at(-1)!
+    dead.closed = true
+
+    // No sweeper tick: the connect gesture itself notices the dead physical session and dials anew.
+    const beforeConnect = env.driver.runtime.opened.length
+    const connected = await env.kernel.connectionSessions.connect(saved.id, saved.revision)
+    assert.equal(connected.state, 'connected')
+    assert.equal(env.driver.runtime.opened.length, beforeConnect + 1)
+    assert.notEqual(env.driver.runtime.opened.at(-1), dead)
+
+    const run = await env.kernel.query.startRun({
+      target: { connectionId: saved.id, expectedRevision: saved.revision }, sql: 'SELECT ONE',
+    }, { kind: 'user', id: 'u' })
+    const terminal = await env.kernel.supervisor.waitForTerminal(run.runId)
+    assert.equal(terminal.state, 'completed', 'the first SQL execution succeeds against a fresh JDBC session')
+  } finally { await env.close() }
+})
+
+test('metadata browse transparently replaces a warm session that died without a sweeper tick', async () => {
+  const env = await createTestKernel()
+  try {
+    const saved = await env.kernel.connectionService.save({ name: '元数据瞬时恢复', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
+    const target = { connectionId: saved.id, expectedRevision: saved.revision }
+    await env.kernel.connectionSessions.connect(saved.id, saved.revision)
+    env.driver.runtime.opened.at(-1)!.closed = true
+
+    const namespaces = await env.kernel.catalogService.listNamespaces({ target })
+    assert.deepEqual(namespaces.items, ['main'], 'the first metadata request does not fail on the stale warm session')
+    assert.equal(env.kernel.connectionSessions.list().length, 0, 'the dead pin was removed and the read used a fresh lease')
+  } finally { await env.close() }
+})
+
 test('explicit disconnect settles the warm lease and active transactions, then allows a fresh connect', async () => {
   const env = await createTestKernel()
   try {
