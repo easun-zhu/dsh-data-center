@@ -11,7 +11,7 @@
 | 当前契约 | 本页、`user/`、`drivers/`、`architecture/`、`development/`、`verification/release-verification.md` | 必须描述已发布的代码；页面不写日期 | 由 `npm run check:docs` 守护：缺页、过期说法、断链都会让检查失败 |
 | 历史记录 | `design/`、`verification/records/` | 冻结的设计 / 方案 / 验证记录，带日期横幅 | 不再更新，只作为来龙去脉的参考 |
 
-语言策略：简体中文是这套文档的权威语言；`packages/data-center/docs/DETAIL.md` 随包发布、为英文，供 DSH 插件详情页展示，两者描述同一份代码。
+语言策略：`docs/` 下的深入文档以简体中文为权威；仓库默认首页 [README.md](../README.md) 为英文，[README.zh.md](../README.zh.md) 是中文镜像；`packages/data-center/docs/DETAIL.md` 随包发布、为英文，供 DSH 插件详情页展示。
 
 ## 按需索引
 
