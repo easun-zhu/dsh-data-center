@@ -1,5 +1,6 @@
 /** The old result grid: local view sort/filter/hide, measured/resizable columns, multi-format copy, next-page fetch and value viewer. */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
 import { clipboardValue, compareCells, displayValue } from '@dsh-data-center/driver-sdk/cells'
 import type { ResultEditBinding, ResultSetInfo, TransactionView } from '../../shared/types.ts'
@@ -12,7 +13,7 @@ import { useStoreSelector } from '../store/react.ts'
 import { copyText, cx, Modal, ui } from './ui.tsx'
 import { useWorkbench } from './bridge.ts'
 import { manifestFor } from './helpers.ts'
-import { computePinLayout, gridViewCache, ROW_NUMBER_WIDTH, type FilterRule, type SortKey } from './grid-views.ts'
+import { computePinLayout, gridViewCache, moveColumnOrder, moveIndexOrder, normalizeColumnOrder, normalizeIndexOrder, ROW_NUMBER_WIDTH, type FilterRule, type SortKey } from './grid-views.ts'
 import { bindGridMenu, gridCellTarget, gridColumnTarget, gridRowTarget } from './context-menu.ts'
 import { copyTextOf, STANDARD_SQL_DIALECT, toInsert } from './copy-format.ts'
 import { suggestInsertTable } from './insert-target.ts'
@@ -28,6 +29,27 @@ import type { ResultRowEditorRequest } from './ResultEditor.tsx'
 type FilterOperator = 'contains' | 'notContains' | 'equals' | 'notEquals' | 'startsWith' | 'endsWith' | 'isEmpty' | 'notEmpty' | 'eq' | 'ne' | 'lt' | 'le' | 'gt' | 'ge'
 type GridSortKey = SortKey
 type GridFilterRule = FilterRule & { readonly op: FilterOperator }
+type GridDragGhost =
+  | {
+    readonly kind: 'column'
+    readonly x: number
+    readonly y: number
+    readonly width: number
+    readonly height: number
+    readonly headerHeight: number
+    readonly rowHeight: number
+    readonly name: string
+    readonly nativeType: string
+    readonly rows: readonly { readonly rowIndex: number; readonly text: string }[]
+  }
+  | {
+    readonly kind: 'row'
+    readonly x: number
+    readonly y: number
+    readonly width: number
+    readonly height: number
+    readonly cells: readonly { readonly text: string; readonly left: number; readonly width: number; readonly number?: boolean }[]
+  }
 
 const TEXT_OPS: readonly FilterOperator[] = ['contains', 'notContains', 'equals', 'notEquals', 'startsWith', 'endsWith', 'isEmpty', 'notEmpty']
 const NO_TRANSACTIONS_STATE: { readonly transactions: readonly TransactionView[] } = { transactions: [] }
@@ -128,6 +150,8 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
   const fieldAlignment = useStoreSelector(stores.preferences.store, (state) => state.prefs?.preferences.results.fieldAlignment ?? 'center')
   const [sort, setSort] = useState<readonly GridSortKey[]>(() => cached?.sort ?? [])
   const [filters, setFilters] = useState<readonly GridFilterRule[]>(() => (cached?.filters ?? []) as readonly GridFilterRule[])
+  const [columnOrder, setColumnOrder] = useState<readonly number[]>(() => normalizeColumnOrder(cached?.columnOrder, result.columns.length))
+  const [rowOrder, setRowOrder] = useState<readonly number[]>(() => normalizeIndexOrder(cached?.rowOrder, rows.length))
   const [hidden, setHidden] = useState<readonly string[]>(() => cached?.hidden ?? [])
   const [manualWidths, setManualWidths] = useState<Readonly<Record<string, number>>>(() => cached?.widths ?? {})
   const [pinnedThrough, setPinnedThrough] = useState<string | undefined>(() => cached?.pinnedThrough)
@@ -140,7 +164,15 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
   const [notice, setNotice] = useState('')
   const [fetchingAll, setFetchingAll] = useState(false)
   const [gridFocus, setGridFocus] = useState<GridFocus>({ row: -1, col: 0 })
+  const [columnDrag, setColumnDrag] = useState<{ readonly source: number; readonly target: number; readonly after: boolean }>()
+  const [rowDrag, setRowDrag] = useState<{ readonly source: number; readonly target: number; readonly after: boolean }>()
+  const [dragGhost, setDragGhost] = useState<GridDragGhost>()
   const gridScroll = useRef<HTMLDivElement>(null)
+  const columnDragCleanup = useRef<(() => void) | undefined>(undefined)
+  const rowDragCleanup = useRef<(() => void) | undefined>(undefined)
+  const dragGhostRef = useRef<HTMLDivElement>(null)
+  const dragGhostFrame = useRef<number | undefined>(undefined)
+  const dragGhostPoint = useRef<{ readonly x: number; readonly y: number } | undefined>(undefined)
   const lastAutoFetch = useRef(0)
   const pendingGridFocus = useRef<{ readonly row: number; readonly col: number } | undefined>(undefined)
   const [scrollTop, setScrollTop] = useState(0)
@@ -157,8 +189,14 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
 
   useEffect(() => {
     // Bounded LRU keyed by Host result id; the result store evicts on release/clear/close.
-    gridViewCache.set(result.resultId, { sort, filters, hidden, widths: manualWidths, pinnedThrough })
-  }, [result.resultId, sort, filters, hidden, manualWidths, pinnedThrough])
+    gridViewCache.set(result.resultId, { sort, filters, columnOrder, rowOrder, hidden, widths: manualWidths, pinnedThrough })
+  }, [result.resultId, sort, filters, columnOrder, rowOrder, hidden, manualWidths, pinnedThrough])
+
+  useEffect(() => () => {
+    columnDragCleanup.current?.()
+    rowDragCleanup.current?.()
+    if (dragGhostFrame.current !== undefined) cancelAnimationFrame(dragGhostFrame.current)
+  }, [])
 
   useEffect(() => {
     setRowEditor(undefined); setConfirmedKey(undefined); setDeletingRow(undefined)
@@ -185,13 +223,18 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
   }, [result.resultId, statementSql, stores.commands])
 
   const indexes = useMemo(() => new Map(result.columns.map((column, index) => [column.name, index] as const)), [result.columns])
-  const visibleColumns = useMemo(() => result.columns.map((column, index) => ({ column, index })).filter(({ column }) => !hidden.includes(column.name)), [result.columns, hidden])
+  const orderedColumns = useMemo(() => normalizeColumnOrder(columnOrder, result.columns.length)
+    .map((index) => ({ column: result.columns[index]!, index })), [columnOrder, result.columns])
+  const visibleColumns = useMemo(() => orderedColumns.filter(({ column }) => !hidden.includes(column.name)), [orderedColumns, hidden])
+  const orderedRowIndexes = useMemo(() => normalizeIndexOrder(rowOrder, rows.length), [rowOrder, rows.length])
   const displayed = useMemo(() => {
-    const kept: number[] = []
-    rows.forEach((row, index) => { if (filters.every((rule) => matches(row[indexes.get(rule.column) ?? -1] ?? { kind: 'null' }, rule, result.columns[indexes.get(rule.column) ?? -1]))) kept.push(index) })
+    const kept = orderedRowIndexes.filter((index) => {
+      const row = rows[index]!
+      return filters.every((rule) => matches(row[indexes.get(rule.column) ?? -1] ?? { kind: 'null' }, rule, result.columns[indexes.get(rule.column) ?? -1]))
+    })
     if (sort.length > 0) kept.sort((a, b) => compareRows(rows[a]!, rows[b]!, indexes, sort) || a - b)
     return kept
-  }, [rows, filters, sort, indexes, result.columns])
+  }, [orderedRowIndexes, rows, filters, sort, indexes, result.columns])
   useEffect(() => {
     if (displayed.length === 0) return
     const row = displayed.includes(gridFocus.row) ? gridFocus.row : displayed[0]!
@@ -230,6 +273,8 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
   const pin = computePinLayout(visibleColumns.map(({ column }) => column), (name) => widthOf(result.columns[indexes.get(name)!]!), pinnedThrough)
   const totalWidth = ROW_NUMBER_WIDTH + visibleColumns.reduce((sum, { column }) => sum + widthOf(column), 0)
   const customized = sort.length > 0 || filters.length > 0 || hidden.length > 0 || pinnedThrough !== undefined
+    || columnOrder.some((index, position) => index !== position)
+    || orderedRowIndexes.some((index, position) => index !== position)
   useEffect(() => {
     const pending = pendingGridFocus.current
     if (pending === undefined) return
@@ -335,6 +380,207 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
     }
     window.addEventListener('mousemove', move); window.addEventListener('mouseup', up)
   }
+  const moveDragGhost = (x: number, y: number): void => {
+    dragGhostPoint.current = { x, y }
+    if (dragGhostFrame.current !== undefined) return
+    const paint = (): void => {
+      if (dragGhostRef.current === null) {
+        dragGhostFrame.current = requestAnimationFrame(paint)
+        return
+      }
+      dragGhostFrame.current = undefined
+      const point = dragGhostPoint.current
+      if (point !== undefined) dragGhostRef.current.style.transform = `translate3d(${point.x}px, ${point.y}px, 0)`
+    }
+    dragGhostFrame.current = requestAnimationFrame(paint)
+  }
+  const clearDragGhost = (): void => {
+    if (dragGhostFrame.current !== undefined) {
+      cancelAnimationFrame(dragGhostFrame.current)
+      dragGhostFrame.current = undefined
+    }
+    dragGhostPoint.current = undefined
+    setDragGhost(undefined)
+  }
+  const startColumnDrag = (event: React.MouseEvent<HTMLElement>, source: number): void => {
+    if (event.button !== 0 || (event.target as HTMLElement | null)?.closest('[data-dc-resizer]') !== null) return
+    clearDragGhost()
+    columnDragCleanup.current?.()
+    const row = event.currentTarget.parentElement
+    if (row === null) return
+    const headers = [...row.querySelectorAll<HTMLElement>('th[data-dc-column-index]')].map((element) => ({
+      index: Number(element.dataset.dcColumnIndex),
+      rect: element.getBoundingClientRect(),
+    })).filter((item) => Number.isInteger(item.index))
+    if (headers.length === 0) return
+    const column = result.columns[source]
+    if (column === undefined) return
+    const scroll = gridScroll.current
+    const sourceRect = event.currentTarget.getBoundingClientRect()
+    const viewport = scroll?.getBoundingClientRect()
+    const ghostRows = scroll === null || viewport === undefined ? [] : [...scroll.querySelectorAll<HTMLElement>('tbody tr[data-dc-row]')]
+      .map((element) => ({ rowIndex: Number(element.dataset.dcRow), rect: element.getBoundingClientRect() }))
+      .filter((item) => Number.isInteger(item.rowIndex) && item.rect.bottom > viewport.top + sourceRect.height && item.rect.top < viewport.bottom)
+      .sort((left, right) => left.rect.top - right.rect.top)
+      .map(({ rowIndex }) => ({ rowIndex, text: textOf(rows[rowIndex]?.[source] ?? { kind: 'null' }) }))
+    const columnGhost: Extract<GridDragGhost, { readonly kind: 'column' }> = {
+      kind: 'column', x: sourceRect.left, y: sourceRect.top,
+      width: Math.max(60, sourceRect.width),
+      height: Math.min(sourceRect.height + ghostRows.length * rowHeight, viewport === undefined ? Number.POSITIVE_INFINITY : viewport.bottom - sourceRect.top),
+      headerHeight: sourceRect.height, rowHeight,
+      name: column.name, nativeType: column.nativeType, rows: ghostRows,
+    }
+    const startX = event.clientX
+    const previousCursor = document.body.style.cursor
+    const previousUserSelect = document.body.style.userSelect
+    let moved = false
+    let ghostShown = false
+    let latest: { readonly target: number; readonly after: boolean } | undefined
+    const cleanup = (): void => {
+      window.removeEventListener('mousemove', move)
+      window.removeEventListener('mouseup', up)
+      document.body.style.cursor = previousCursor
+      document.body.style.userSelect = previousUserSelect
+      if (columnDragCleanup.current === cleanup) columnDragCleanup.current = undefined
+    }
+    const move = (next: MouseEvent): void => {
+      if (!moved && Math.abs(next.clientX - startX) < 4) return
+      if (!moved) {
+        moved = true
+        document.body.style.cursor = 'grabbing'
+        document.body.style.userSelect = 'none'
+        next.preventDefault()
+      }
+      const ghostX = columnGhost.x + next.clientX - startX
+      if (!ghostShown) {
+        ghostShown = true
+        setDragGhost({ ...columnGhost, x: ghostX })
+      }
+      moveDragGhost(ghostX, columnGhost.y)
+      const inside = headers.find(({ rect }) => next.clientX >= rect.left && next.clientX <= rect.right)
+      const first = headers[0]!
+      const last = headers[headers.length - 1]!
+      const hit = inside !== undefined
+        ? { target: inside.index, after: next.clientX >= inside.rect.left + inside.rect.width / 2 }
+        : next.clientX < first.rect.left
+          ? { target: first.index, after: false }
+          : { target: last.index, after: true }
+      latest = hit
+      setColumnDrag({ source, target: hit.target, after: hit.after })
+    }
+    const up = (): void => {
+      cleanup()
+      clearDragGhost()
+      setColumnDrag(undefined)
+      if (!moved) return
+      swallowedClick.current = true
+      window.setTimeout(() => { swallowedClick.current = false }, 0)
+      if (latest === undefined || latest.target === source) return
+      const hiddenIndexes = new Set(result.columns.flatMap((column, index) => hidden.includes(column.name) ? [index] : []))
+      const target = latest
+      setColumnOrder((current) => moveColumnOrder(current, source, target.target, target.after, hiddenIndexes))
+    }
+    window.addEventListener('mousemove', move)
+    window.addEventListener('mouseup', up)
+    columnDragCleanup.current = cleanup
+  }
+  const startRowDrag = (event: React.MouseEvent<HTMLElement>, source: number): void => {
+    if (event.button !== 0) return
+    clearDragGhost()
+    rowDragCleanup.current?.()
+    const scroll = gridScroll.current
+    if (scroll === null) return
+    const rowElement = event.currentTarget.closest('tr')
+    if (rowElement === null) return
+    const startY = event.clientY
+    const rowRect = rowElement.getBoundingClientRect()
+    const scrollRect = scroll.getBoundingClientRect()
+    const scrollLeft = scroll.scrollLeft
+    const cells: { readonly text: string; readonly left: number; readonly width: number; readonly number?: boolean }[] = []
+    const numberSticky = pin.boundary !== undefined
+    cells.push({ text: String(source + 1), left: numberSticky ? 0 : -scrollLeft, width: ROW_NUMBER_WIDTH, number: true })
+    let offset = ROW_NUMBER_WIDTH
+    for (const { column, index } of visibleColumns) {
+      const width = widthOf(column)
+      const frozen = pin.frozen.has(column.name)
+      cells.push({
+        text: textOf(rows[source]?.[index] ?? { kind: 'null' }),
+        left: frozen ? (pin.leftOf.get(column.name) ?? offset) : offset - scrollLeft,
+        width,
+      })
+      offset += width
+    }
+    const rowGhost: Extract<GridDragGhost, { readonly kind: 'row' }> = {
+      kind: 'row', x: scrollRect.left, y: rowRect.top, width: scrollRect.width, height: rowRect.height, cells,
+    }
+    const grabOffsetY = startY - rowRect.top
+    const previousCursor = document.body.style.cursor
+    const previousUserSelect = document.body.style.userSelect
+    let moved = false
+    let ghostShown = false
+    let latest: { readonly target: number; readonly after: boolean } | undefined
+    const cleanup = (): void => {
+      window.removeEventListener('mousemove', move)
+      window.removeEventListener('mouseup', up)
+      document.body.style.cursor = previousCursor
+      document.body.style.userSelect = previousUserSelect
+      if (rowDragCleanup.current === cleanup) rowDragCleanup.current = undefined
+    }
+    const move = (next: MouseEvent): void => {
+      if (!moved && Math.abs(next.clientY - startY) < 4) return
+      if (!moved) {
+        moved = true
+        document.body.style.cursor = 'grabbing'
+        document.body.style.userSelect = 'none'
+        next.preventDefault()
+      }
+      const ghostY = next.clientY - grabOffsetY
+      if (!ghostShown) {
+        ghostShown = true
+        setDragGhost({ ...rowGhost, y: ghostY })
+      }
+      moveDragGhost(rowGhost.x, ghostY)
+      const viewport = scroll.getBoundingClientRect()
+      const edge = Math.max(24, rowHeight * 1.5)
+      if (next.clientY < viewport.top + edge) scroll.scrollTop -= rowHeight * 2
+      else if (next.clientY > viewport.bottom - edge) scroll.scrollTop += rowHeight * 2
+      const visible = [...scroll.querySelectorAll<HTMLElement>('tbody tr[data-dc-row]')].map((element) => ({
+        index: Number(element.dataset.dcRow),
+        rect: element.getBoundingClientRect(),
+      })).filter((item) => Number.isInteger(item.index) && item.rect.height > 0)
+      if (visible.length === 0) return
+      const inside = visible.find(({ rect }) => next.clientY >= rect.top && next.clientY <= rect.bottom)
+      const first = visible[0]!
+      const last = visible[visible.length - 1]!
+      const hit = inside !== undefined
+        ? { target: inside.index, after: next.clientY >= inside.rect.top + inside.rect.height / 2 }
+        : next.clientY < first.rect.top
+          ? { target: first.index, after: false }
+          : { target: last.index, after: true }
+      latest = hit
+      setRowDrag({ source, target: hit.target, after: hit.after })
+    }
+    const up = (): void => {
+      cleanup()
+      clearDragGhost()
+      setRowDrag(undefined)
+      if (!moved || latest === undefined || latest.target === source) return
+      const target = latest
+      const visibleRows = new Set(displayed)
+      const hiddenRows = new Set<number>()
+      for (let index = 0; index < rows.length; index += 1) if (!visibleRows.has(index)) hiddenRows.add(index)
+      let base = [...orderedRowIndexes]
+      if (sort.length > 0) {
+        base = Array.from({ length: rows.length }, (_unused, index) => index)
+        base.sort((left, right) => compareRows(rows[left]!, rows[right]!, indexes, sort) || left - right)
+      }
+      setRowOrder(moveIndexOrder(base, source, target.target, target.after, hiddenRows))
+      if (sort.length > 0) setSort([])
+    }
+    window.addEventListener('mousemove', move)
+    window.addEventListener('mouseup', up)
+    rowDragCleanup.current = cleanup
+  }
   const runFetchAll = (): void => {
     setFetchingAll(true)
     void onFetchAll().finally(() => setFetchingAll(false))
@@ -432,7 +678,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
       <div className="dc-grid-toolbar" data-dc-grid-toolbar="">
         <button type="button" className="dc-btn dc-btn-ghost" onClick={() => filterColumn(visibleColumns[0]?.column.name ?? result.columns[0]?.name ?? '')} title={t('按列筛选已取回的行（不重新查询数据库）；列头右键有完整菜单')} data-dc-grid-filter-open="" aria-expanded={editing !== undefined}>{t('筛选')}</button>
         <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { setShowColumns((value) => !value); setEditing(undefined) }} title={t('显示或隐藏列；列头右键可 resize / autofit / 复制列')} data-dc-grid-columns-open="" aria-expanded={showColumns}>{hidden.length > 0 ? t('列（已隐藏 {count}）', { count: hidden.length }) : t('列')}</button>
-        {customized && <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { setSort([]); setFilters([]); setHidden([]); setPinnedThrough(undefined); setNotice(t('已重置本地视图（不重新查询）')) }} data-dc-grid-reset="">{t('重置')}</button>}
+        {customized && <button type="button" className="dc-btn dc-btn-ghost" onClick={() => { setSort([]); setFilters([]); setColumnOrder(result.columns.map((_column, index) => index)); setRowOrder(rows.map((_row, index) => index)); setHidden([]); setPinnedThrough(undefined); setNotice(t('已重置本地视图（不重新查询）')) }} data-dc-grid-reset="">{t('重置')}</button>}
         <span className="dc-muted" style={{ marginLeft: 6 }}>{metaLine}</span>
         <span style={{ flex: 1 }} />
         {notices.map((text) => <span key={text} className="dc-warn" role="status" data-dc-grid-notice="">{text}</span>)}
@@ -452,7 +698,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
       )}
       {showColumns && (
         <div className="dc-grid-panel" data-dc-grid-column-list="">
-          {result.columns.map((column) => {
+          {orderedColumns.map(({ column }) => {
             const isHidden = hidden.includes(column.name)
             const width = widthOf(column)
             return (
@@ -495,9 +741,15 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
                   const columnTrigger = contextMenu.getTriggerProps(gridColumnTarget(tabKey, column.name))
                   const frozen = pin.frozen.has(column.name)
                   return (
-                    <th key={`${column.name}-${column.index}`} {...columnTrigger} className={cx('dc-grid-th', frozen && 'dc-grid-pinned', frozen && column.name === pin.boundary && 'dc-grid-pin-edge')} role="columnheader" aria-colindex={visibleIndex + 2} scope="col" data-dc-column={column.name} aria-sort={direction === 'asc' ? 'ascending' : direction === 'desc' ? 'descending' : 'none'} data-dc-sort={direction}
+                    <th key={`${column.name}-${column.index}`} {...columnTrigger}
+                      className={cx('dc-grid-th', frozen && 'dc-grid-pinned', frozen && column.name === pin.boundary && 'dc-grid-pin-edge',
+                        columnDrag?.source === column.index && 'dc-grid-th-dragging',
+                        columnDrag?.target === column.index && columnDrag.source !== column.index && (columnDrag.after ? 'dc-grid-th-drop-after' : 'dc-grid-th-drop-before'))}
+                      role="columnheader" aria-colindex={visibleIndex + 2} scope="col" data-dc-column={column.name} data-dc-column-index={column.index}
+                      aria-sort={direction === 'asc' ? 'ascending' : direction === 'desc' ? 'descending' : 'none'} data-dc-sort={direction}
                       style={frozen ? { left: pin.leftOf.get(column.name) } : undefined}
                       title={columnTitle(column, `${column.nullable ? ` · ${t('可空')}` : ''}${column.editable ? ` · ${t('可编辑')}` : ''}${column.generated ? ` · ${t('生成列')}` : ''}${column.identity ? ` · ${t('标识列')}` : ''}`, t('点击排序；Shift+点击追加排序；右键打开列菜单；拖动右边缘调列宽，双击自适应')) + (frozen ? `\n${t('已固定：横向滚动时不动；列头右键可取消')}` : '')}
+                      onMouseDown={(event) => startColumnDrag(event, column.index)}
                       onClick={(event) => { if (swallowedClick.current) { swallowedClick.current = false; return } toggleSort(column.name, event.shiftKey) }}>
                       <span className="dc-grid-sort" aria-hidden="true">{direction === 'asc' ? '▲' : direction === 'desc' ? '▼' : ''}{position >= 1 ? position + 1 : ''}</span>{column.name}<span className="dc-grid-muted" style={{ marginLeft: 6 }}>{column.nativeType}</span>
                       <span className="dc-grid-resizer" title={t('拖动调整列宽；双击自适应')} aria-hidden="true" data-dc-resizer={column.name}
@@ -517,8 +769,9 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
                     onKeyDown: (event) => cellKeyDown(event, rowIndex, 0, undefined, undefined),
                   })
                   return (
-                    <tr key={rowIndex} onContextMenu={rowTrigger.onContextMenu} role="row" aria-rowindex={viewPosition + 2} data-dc-row={rowIndex} data-dc-row-alt={viewPosition % 2 === 1 ? '' : undefined}>
+                    <tr key={rowIndex} onContextMenu={rowTrigger.onContextMenu} className={cx(rowDrag?.source === rowIndex && 'dc-grid-row-dragging', rowDrag?.target === rowIndex && rowDrag.source !== rowIndex && (rowDrag.after ? 'dc-grid-row-drop-after' : 'dc-grid-row-drop-before'))} role="row" aria-rowindex={viewPosition + 2} data-dc-row={rowIndex} data-dc-row-alt={viewPosition % 2 === 1 ? '' : undefined}>
                       <th onKeyDown={rowTrigger.onKeyDown} className={cx('dc-grid-th dc-grid-muted', pin.boundary !== undefined && 'dc-grid-pinned')} role="rowheader" scope="row" data-dc-grid-col={0}
+                        data-dc-row-number="" data-dc-row-drag-handle={rowIndex} onMouseDown={(event) => startRowDrag(event, rowIndex)}
                         tabIndex={gridFocus.row === rowIndex && gridFocus.col === 0 ? 0 : -1} onFocus={() => setGridFocus({ row: rowIndex, col: 0 })}
                         style={pin.boundary === undefined ? { position: 'static' } : { left: 0 }}>{rowIndex + 1}</th>
                       {gridColumns.map((column, visibleIndex) => { const cell = row[column.index] ?? { kind: 'null' as const }; const display = cellDisplay(cell)
@@ -528,7 +781,9 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
                         })
                         const frozen = pin.frozen.has(column.name)
                         const cut = display.truncated ? truncatedNotice(cell) : undefined
-                        return <td key={column.index} {...cellTrigger} className={cx('dc-grid-td', frozen && 'dc-grid-pinned', frozen && column.name === pin.boundary && 'dc-grid-pin-edge', cell.kind === 'json' && 'dc-grid-td-json')} role="gridcell" title={display.title} data-dc-null={cell.kind === 'null' ? '' : undefined} data-dc-column={column.name}
+                        return <td key={column.index} {...cellTrigger} className={cx('dc-grid-td', frozen && 'dc-grid-pinned', frozen && column.name === pin.boundary && 'dc-grid-pin-edge', cell.kind === 'json' && 'dc-grid-td-json',
+                          columnDrag?.source === column.index && 'dc-grid-cell-dragging',
+                          columnDrag?.target === column.index && columnDrag.source !== column.index && (columnDrag.after ? 'dc-grid-cell-drop-after' : 'dc-grid-cell-drop-before'))} role="gridcell" title={display.title} data-dc-null={cell.kind === 'null' ? '' : undefined} data-dc-column={column.name}
                           data-dc-cell-kind={cell.kind} data-dc-truncated={display.truncated ? '' : undefined} data-dc-clipped={display.clipped ? '' : undefined}
                           data-dc-grid-col={visibleIndex + 1} tabIndex={gridFocus.row === rowIndex && gridFocus.col === visibleIndex + 1 ? 0 : -1} onFocus={() => setGridFocus({ row: rowIndex, col: visibleIndex + 1 })}
                           onDoubleClick={() => setViewing({ column, value: cell, row: rowIndex })}
@@ -557,7 +812,7 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
         )}
         {fetchingAll && <span className="dc-muted" role="status">{t('正在查看全部已取回 {rows} 行…', { rows: rows.length })}</span>}
         {result.sourceState === 'expired' && <span className="dc-error">{t('结果已过期')}</span>}
-        <span className="dc-muted" style={{ marginLeft: 'auto' }}>{t('双击单元格查看值；右键打开菜单；拖动列头右边缘调宽')}</span>
+        <span className="dc-muted" style={{ marginLeft: 'auto' }}>{t('拖序号调行序；拖列头调列序；双击看值；右键菜单')}</span>
       </div>
       {viewing !== undefined && (
         <ValueViewer key={`${viewing.row}:${viewing.column.name}`} column={viewing.column} value={viewing.value} rowIndex={viewing.row} onClose={() => setViewing(undefined)} />
@@ -614,6 +869,23 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
             {resultEditChunk.error === undefined ? <div className="dc-muted" role="status">{t('正在加载结果编辑器…')}</div>
               : <div className="dc-error" role="alert">{t('结果编辑器加载失败：{message}', { message: resultEditChunk.error })}</div>}
           </Modal>
+      )}
+      {dragGhost !== undefined && createPortal(
+        <div ref={dragGhostRef} className="dc-grid-drag-ghost" data-dc-drag-ghost={dragGhost.kind} aria-hidden="true"
+          style={{ width: dragGhost.width, height: dragGhost.height, transform: `translate3d(${dragGhost.x}px, ${dragGhost.y}px, 0)` }}>
+          <div className="dc-grid-drag-ghost-surface">
+            {dragGhost.kind === 'column'
+              ? <>
+                <div className="dc-grid-drag-ghost-head" style={{ height: dragGhost.headerHeight }}>
+                  <span>{dragGhost.name}</span><span className="dc-grid-drag-ghost-type">{dragGhost.nativeType}</span>
+                </div>
+                {dragGhost.rows.map((row) => <div key={row.rowIndex} className="dc-grid-drag-ghost-cell" style={{ height: dragGhost.rowHeight }}>{row.text}</div>)}
+              </>
+              : dragGhost.cells.map((cell, index) => <div key={index} className={cx('dc-grid-drag-ghost-rowcell', cell.number === true && 'dc-grid-drag-ghost-number')}
+                style={{ left: cell.left, width: cell.width }}>{cell.text}</div>)}
+          </div>
+        </div>,
+        document.body,
       )}
     </div>
   )

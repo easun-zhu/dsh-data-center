@@ -115,8 +115,9 @@ const budgets = [
   // The settings dialogs moved out of the shell into the `settings` chunk (2026-12-26), so the shell
   // is the ModuleLoader shell, the slot entries and the tool/fence cards only.
   ['packages/data-center/lib/client.js', kib(136), kib(124)],
-  // v3 result area / transaction bar grew the lazy chunks; the caps leave room for the Client steps.
-  ['packages/data-center/lib/client.workbench.js', kib(384), kib(360)],
+  // The workbench is lazy-loaded only when the database view opens. Its ~384 KiB current size leaves
+  // 16 KiB of feature headroom before the 400 KiB warning and 32 KiB before the 416 KiB hard cap.
+  ['packages/data-center/lib/client.workbench.js', kib(416), kib(400)],
   // Settings dialogs (AI policy, limits table, driver registry, diagnostics): compact tables, no grids.
   // First build after the move: 62,994 bytes. The 驱动 dialog then took the JDBC preview page
   // (2026-12-27: Java runtime dialog, JDBC table, add / edit / new-custom forms and their English
@@ -124,7 +125,8 @@ const budgets = [
   ['packages/data-center/lib/client.settings.js', kib(112), kib(100)],
   ['packages/data-center/lib/client.editor.js', kib(512), kib(480)],
   ['packages/data-center/lib/client.result-edit.js', kib(64), kib(48)],
-  ['packages/data-center/lib/client.i18n-en.js', kib(128), kib(120)],
+  // English copy is its own lazy chunk and is fetched only for an English locale.
+  ['packages/data-center/lib/client.i18n-en.js', kib(136), kib(128)],
   ['packages/data-center/lib/index.js', kib(3_200), kib(3_000)],
   ['packages/data-center/lib/tools.js', kib(160), kib(128)],
 ]

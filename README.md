@@ -404,7 +404,7 @@ npm run verify:release # 要求 MySQL/PG14/PG17/Oracle URL；全套验证 + 浏�
 npm run test:e2e:browser   # 真实无头 Chromium/Edge E2E（不计入默认 npm test）
 ```
 
-Client 按入口拆包并各有硬预算：`lib/client.js`（ModuleLoader 外壳 + 槽位入口，136 KiB）、`client.workbench.js`（384 KiB）、`client.settings.js`（五个设置弹框 + 驱动弹框里的 Java 运行时 / JDBC 配置，按需加载，112 KiB）、`client.editor.js`（CodeMirror，512 KiB）、`client.i18n-en.js`（128 KiB）；可选块走 dsh 原生包内 chunk 协议按需加载。
+Client 按入口拆包并各有硬预算：`lib/client.js`（ModuleLoader 外壳 + 槽位入口，136 KiB）、`client.workbench.js`（416 KiB）、`client.settings.js`（五个设置弹框 + 驱动弹框里的 Java 运行时 / JDBC 配置，按需加载，112 KiB）、`client.editor.js`（CodeMirror，512 KiB）、`client.result-edit.js`（结果集单行编辑，64 KiB）、`client.i18n-en.js`（136 KiB）；可选块走 dsh 原生包内 chunk 协议按需加载。
 
 ### 包边界（检查器强制）
 

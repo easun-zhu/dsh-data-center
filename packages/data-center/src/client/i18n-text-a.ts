@@ -272,7 +272,7 @@ export const EN_TEXT_A: Record<string, string> = {
   "刷新连接状态与对象目录": "Refresh connection state and object catalog",
   "刷新数据": "Refresh data",
   "刷新中…": "Refreshing…",
-  "双击单元格查看值；右键打开菜单；拖动列头右边缘调宽": "Double-click a cell to view its value; right-click for the menu; drag the right edge of a column header to resize",
+  "拖序号调行序；拖列头调列序；双击看值；右键菜单": "Drag row numbers to reorder rows; drag column headers to reorder columns; double-click to view a value; right-click for the menu",
   "双击或 Enter 编辑，Delete 清空": "Double-click or press Enter to edit, Delete to clear",
   "缩进": "Indent",
   "索引": "Indexes",

@@ -1,5 +1,5 @@
 /**
- * Local grid views (sort / filters / hidden columns / manual widths / frozen columns) keyed by Host result id.
+ * Local grid views (sort / filters / column and row order / hidden columns / manual widths / frozen columns) keyed by Host result id.
  * Bounded LRU: switching between many results never grows without limit, and results that were
  * released, cleared or whose tab closed are evicted explicitly by the result store's retention hook.
  */
@@ -8,6 +8,10 @@ export interface FilterRule { readonly column: string; readonly op: string; read
 export interface GridViewState {
   readonly sort: readonly SortKey[]
   readonly filters: readonly FilterRule[]
+  /** Original result-column indexes in display order; absent means the server order. */
+  readonly columnOrder?: readonly number[]
+  /** Original result-row indexes in display order; absent means the server order. */
+  readonly rowOrder?: readonly number[]
   readonly hidden: readonly string[]
   readonly widths: Readonly<Record<string, number>>
   /** Freeze boundary: this column and every visible column left of it stay put while the rest scrolls. */
@@ -31,6 +35,47 @@ export interface PinLayout {
 
 const NO_FROZEN: ReadonlySet<string> = new Set()
 const NO_OFFSETS: ReadonlyMap<string, number> = new Map()
+const NO_HIDDEN_INDEXES: ReadonlySet<number> = new Set()
+
+/** Drops stale / duplicate indexes from a cached order and appends entries added since the cache entry. */
+export function normalizeIndexOrder(saved: readonly number[] | undefined, itemCount: number): number[] {
+  const count = Math.max(0, Math.trunc(itemCount))
+  const order: number[] = []
+  const seen = new Set<number>()
+  for (const value of saved ?? []) {
+    if (!Number.isInteger(value) || value < 0 || value >= count || seen.has(value)) continue
+    seen.add(value)
+    order.push(value)
+  }
+  for (let index = 0; index < count; index += 1) if (!seen.has(index)) order.push(index)
+  return order
+}
+
+/** Column-specific alias kept for callers that make the axis explicit. */
+export const normalizeColumnOrder = normalizeIndexOrder
+
+/**
+ * Moves one visible entry before or after another while keeping hidden/filtered entries in their
+ * existing slots. `order` holds original indexes, so duplicate display names never collide.
+ */
+export function moveIndexOrder(
+  order: readonly number[],
+  source: number,
+  target: number,
+  after: boolean,
+  hidden: ReadonlySet<number> = NO_HIDDEN_INDEXES,
+): number[] {
+  if (source === target) return [...order]
+  const visible = order.filter((index) => !hidden.has(index))
+  if (!visible.includes(source) || !visible.includes(target)) return [...order]
+  const moved = visible.filter((index) => index !== source)
+  const targetIndex = moved.indexOf(target)
+  moved.splice(targetIndex + (after ? 1 : 0), 0, source)
+  let visibleIndex = 0
+  return order.map((index) => hidden.has(index) ? index : moved[visibleIndex++]!)
+}
+
+export const moveColumnOrder = moveIndexOrder
 
 /**
  * Sticky offsets for a frozen region. `columns` are the visible columns in display order; hiding a

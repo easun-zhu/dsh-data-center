@@ -4,7 +4,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { computePinLayout, GridViewCache, ROW_NUMBER_WIDTH } from '../packages/data-center/src/client/workbench/grid-views.ts'
+import { computePinLayout, GridViewCache, moveColumnOrder, moveIndexOrder, normalizeColumnOrder, normalizeIndexOrder, ROW_NUMBER_WIDTH } from '../packages/data-center/src/client/workbench/grid-views.ts'
 
 const view = (pinnedThrough?: string) => ({ sort: [], filters: [], hidden: [], widths: {}, ...(pinnedThrough === undefined ? {} : { pinnedThrough }) })
 
@@ -36,4 +36,20 @@ test('grid view cache keeps the freeze boundary with the rest of the view and ev
   assert.equal(cache.get('a')?.pinnedThrough, 'amount')
   assert.equal(cache.retainOnly(['c']), 1)
   assert.equal(cache.get('a'), undefined)
+})
+
+test('column order normalizes cached indexes and moves a header before or after its drop target', () => {
+  assert.deepEqual(normalizeColumnOrder([2, 0, 2, 99, -1], 4), [2, 0, 1, 3])
+  assert.deepEqual(normalizeColumnOrder(undefined, 3), [0, 1, 2])
+  assert.deepEqual(moveColumnOrder([0, 1, 2, 3], 1, 3, false), [0, 2, 1, 3], 'drop before target')
+  assert.deepEqual(moveColumnOrder([0, 1, 2, 3], 1, 3, true), [0, 2, 3, 1], 'drop after target')
+  assert.deepEqual(moveColumnOrder([0, 1, 2, 3], 3, 1, false), [0, 3, 1, 2], 'drag right to left')
+  assert.deepEqual(moveColumnOrder([0, 1, 2, 3], 0, 3, true, new Set([1])), [2, 1, 3, 0], 'hidden columns keep their slots')
+  assert.deepEqual(moveColumnOrder([0, 1, 2], 0, 0, false), [0, 1, 2], 'self drop is a no-op')
+})
+
+test('row order moves visible rows while filtered-out rows keep their slots and new pages append', () => {
+  assert.deepEqual(normalizeIndexOrder([3, 1], 5), [3, 1, 0, 2, 4], 'newly loaded rows append to a retained order')
+  assert.deepEqual(moveIndexOrder([0, 1, 2, 3, 4], 0, 4, true, new Set([1, 3])), [2, 1, 4, 3, 0], 'only visible rows reorder')
+  assert.deepEqual(moveIndexOrder([0, 1, 2, 3], 2, 1, false), [0, 2, 1, 3], 'drag up inserts before the target')
 })

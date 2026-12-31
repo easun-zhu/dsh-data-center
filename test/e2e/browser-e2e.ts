@@ -391,7 +391,7 @@ test('browser E2E: frozen result-grid columns stay put while the columns right o
     assert.deepEqual(snapshot.errors, [], `page errors: ${snapshot.errors.join(' | ')}`)
     assert.equal(snapshot.phase, 'done')
     assert.ok(requests.includes('/harness.js'))
-    const expected = ['cellBorders', 'fieldAlignmentDefaultCenter', 'fieldAlignmentLiveRight', 'frozenClasses', 'frozenColumnsStay', 'gridStyleApplied', 'liftedNothingFrozen', 'liftedScrolled', 'liveStyleSync', 'restScrolls', 'rowNumberFrozen', 'scrolled', 'zebraCombined']
+    const expected = ['cellBorders', 'columnDragCached', 'columnDragDoesNotSort', 'columnDragReorders', 'columnDragResets', 'columnDropIndicator', 'columnGhostGuides', 'columnGhostRemoved', 'columnGhostVisible', 'fieldAlignmentDefaultCenter', 'fieldAlignmentLiveRight', 'frozenClasses', 'frozenColumnsStay', 'gridStyleApplied', 'liftedNothingFrozen', 'liftedScrolled', 'liveStyleSync', 'restScrolls', 'rowDragCached', 'rowDragDoesNotSort', 'rowDragReorders', 'rowDragResets', 'rowDropIndicator', 'rowGhostGuides', 'rowGhostRemoved', 'rowGhostVisible', 'rowNumberFrozen', 'scrolled', 'zebraCombined']
     assert.deepEqual(Object.keys(snapshot.checks).sort(), expected, 'every geometry check ran')
     for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify({ geometry: snapshot.geometry, style: snapshot.style })}`)
   })

@@ -156,6 +156,78 @@ async function main(): Promise<void> {
     && getComputedStyle(document.querySelector<HTMLElement>('[data-dc-row="0"] [data-dc-column="c1"]')!).textAlign === 'right'
   state.checks.zebraCombined = getComputedStyle(normalCell).backgroundColor !== getComputedStyle(stripedCell).backgroundColor
     && getComputedStyle(normalCell).borderRightWidth === '0px'
+
+  // Column ordering: press c1's header and drag it past c3's midpoint. The DOM headers, body cells
+  // and the per-result view cache all move together, without turning the drag into a sort click.
+  await mount(undefined, [])
+  state.phase = 'column-drag'
+  const sourceHeader = document.querySelector<HTMLElement>('thead th[data-dc-column="c1"]')!
+  const targetHeader = document.querySelector<HTMLElement>('thead th[data-dc-column="c3"]')!
+  const sourceRect = sourceHeader.getBoundingClientRect()
+  const targetRect = targetHeader.getBoundingClientRect()
+  const startX = sourceRect.left + sourceRect.width / 2
+  const endX = targetRect.left + targetRect.width * 0.8
+  const headerY = sourceRect.top + sourceRect.height / 2
+  sourceHeader.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, clientX: startX, clientY: headerY }))
+  window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, clientX: endX, clientY: headerY }))
+  await waitFor(() => document.querySelector<HTMLElement>('thead th[data-dc-column-index="3"]')?.classList.contains('dc-grid-th-drop-after') === true, 5_000, 'column drop marker')
+  state.checks.columnDropIndicator = document.querySelector<HTMLElement>('thead th.dc-grid-th-dragging')?.dataset.dcColumn === 'c1'
+    && document.querySelector<HTMLElement>('thead th[data-dc-column-index="3"]')?.classList.contains('dc-grid-th-drop-after') === true
+  const columnGhost = document.querySelector<HTMLElement>('[data-dc-drag-ghost="column"]')
+  state.checks.columnGhostVisible = columnGhost !== null
+    && columnGhost.querySelectorAll('.dc-grid-drag-ghost-cell').length >= 5
+    && columnGhost.style.transform.startsWith('translate3d(')
+    && getComputedStyle(columnGhost).pointerEvents === 'none'
+  state.checks.columnGhostGuides = document.querySelectorAll('tbody .dc-grid-cell-dragging').length > 0
+    && document.querySelectorAll('tbody .dc-grid-cell-drop-after').length > 0
+  window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0, clientX: endX, clientY: headerY }))
+  await waitFor(() => [...document.querySelectorAll<HTMLElement>('thead th[data-dc-column]')].map((header) => header.dataset.dcColumn).join(',') === 'c0,c2,c3,c1,c4,c5,c6,c7,c8,c9,c10,c11', 5_000, 'column reorder')
+  const reorderedHeaders = [...document.querySelectorAll<HTMLElement>('thead th[data-dc-column]')].map((header) => header.dataset.dcColumn)
+  const reorderedCells = [...document.querySelectorAll<HTMLElement>('[data-dc-row="0"] .dc-grid-td')].map((cell) => cell.dataset.dcColumn)
+  state.checks.columnDragReorders = reorderedHeaders.join(',') === 'c0,c2,c3,c1,c4,c5,c6,c7,c8,c9,c10,c11'
+    && reorderedCells.join(',') === reorderedHeaders.join(',')
+  state.checks.columnDragCached = JSON.stringify(gridViewCache.get('r1')?.columnOrder?.slice(0, 5)) === JSON.stringify([0, 2, 3, 1, 4])
+  state.checks.columnDragDoesNotSort = document.querySelector<HTMLElement>('table.dc-grid-table')?.hasAttribute('data-dc-grid-sorted') === false
+  await waitFor(() => document.querySelector('[data-dc-drag-ghost]') === null, 5_000, 'column ghost cleanup')
+  state.checks.columnGhostRemoved = document.querySelector('[data-dc-drag-ghost]') === null
+  document.querySelector<HTMLButtonElement>('[data-dc-grid-reset]')?.click()
+  await waitFor(() => [...document.querySelectorAll<HTMLElement>('thead th[data-dc-column]')].map((header) => header.dataset.dcColumn).join(',') === 'c0,c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11', 5_000, 'column reset')
+  state.checks.columnDragResets = true
+
+  // Row ordering: drag row 0 by its row-number cell past row 3. Only the local display order
+  // changes; body cells travel with the row and the cached row order remembers the move.
+  state.phase = 'row-drag'
+  const sourceRowHandle = document.querySelector<HTMLElement>('[data-dc-row="0"] [data-dc-row-number]')!
+  const targetRow = document.querySelector<HTMLElement>('tbody tr[data-dc-row="3"]')!
+  const sourceRowRect = sourceRowHandle.getBoundingClientRect()
+  const targetRowRect = targetRow.getBoundingClientRect()
+  const rowStartY = sourceRowRect.top + sourceRowRect.height / 2
+  const rowEndY = targetRowRect.top + targetRowRect.height * 0.8
+  const rowX = sourceRowRect.left + sourceRowRect.width / 2
+  sourceRowHandle.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, clientX: rowX, clientY: rowStartY }))
+  window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, clientX: rowX, clientY: rowEndY }))
+  await waitFor(() => document.querySelector<HTMLElement>('tbody tr[data-dc-row="3"]')?.classList.contains('dc-grid-row-drop-after') === true, 5_000, 'row drop marker')
+  state.checks.rowDropIndicator = document.querySelector<HTMLElement>('tbody tr.dc-grid-row-dragging')?.dataset.dcRow === '0'
+    && document.querySelector<HTMLElement>('tbody tr[data-dc-row="3"]')?.classList.contains('dc-grid-row-drop-after') === true
+  const rowGhost = document.querySelector<HTMLElement>('[data-dc-drag-ghost="row"]')
+  state.checks.rowGhostVisible = rowGhost !== null
+    && rowGhost.querySelectorAll('.dc-grid-drag-ghost-rowcell').length >= 6
+    && rowGhost.style.transform.startsWith('translate3d(')
+    && getComputedStyle(rowGhost).pointerEvents === 'none'
+  state.checks.rowGhostGuides = document.querySelectorAll('tbody tr.dc-grid-row-dragging > *').length > 0
+    && document.querySelectorAll('tbody tr.dc-grid-row-drop-after > *').length > 0
+  window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0, clientX: rowX, clientY: rowEndY }))
+  await waitFor(() => [...document.querySelectorAll<HTMLElement>('tbody tr[data-dc-row]')].slice(0, 5).map((row) => row.dataset.dcRow).join(',') === '1,2,3,0,4', 5_000, 'row reorder')
+  const reorderedRows = [...document.querySelectorAll<HTMLElement>('tbody tr[data-dc-row]')].slice(0, 5).map((row) => row.dataset.dcRow)
+  const movedFirstColumn = [...document.querySelectorAll<HTMLElement>('tbody tr[data-dc-row] [data-dc-column="c0"]')].slice(0, 5).map((cell) => cell.textContent)
+  state.checks.rowDragReorders = reorderedRows.join(',') === '1,2,3,0,4' && movedFirstColumn.join(',') === '2,3,4,1,5'
+  state.checks.rowDragCached = JSON.stringify(gridViewCache.get('r1')?.rowOrder?.slice(0, 5)) === JSON.stringify([1, 2, 3, 0, 4])
+  state.checks.rowDragDoesNotSort = document.querySelector<HTMLElement>('table.dc-grid-table')?.hasAttribute('data-dc-grid-sorted') === false
+  await waitFor(() => document.querySelector('[data-dc-drag-ghost]') === null, 5_000, 'row ghost cleanup')
+  state.checks.rowGhostRemoved = document.querySelector('[data-dc-drag-ghost]') === null
+  document.querySelector<HTMLButtonElement>('[data-dc-grid-reset]')?.click()
+  await waitFor(() => [...document.querySelectorAll<HTMLElement>('tbody tr[data-dc-row]')].slice(0, 5).map((row) => row.dataset.dcRow).join(',') === '0,1,2,3,4', 5_000, 'row reset')
+  state.checks.rowDragResets = true
   state.geometry = { pinned, lifted }
   state.phase = 'done'
   state.done = true

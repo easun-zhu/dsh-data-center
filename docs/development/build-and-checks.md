@@ -10,7 +10,7 @@
 |---|---|---|---|---|
 | [build-sdk.mjs](../../scripts/build-sdk.mjs) | `node scripts/build-sdk.mjs`（`npm run generate` 的第一步，也被 `build.mjs` 首先调用） | esbuild 以 `platform: neutral` 打包五个入口 `wire`、`cells`、`runtime`、`contract`、`sql-boundaries`，`zod` 与 `node:*` 外置；再用 `tsc --emitDeclarationOnly` 生成 `.d.ts`，并把相对 `.ts` 引用改写成 `.js` | `packages/driver-sdk/lib/*.js` + `.d.ts` + sourcemap | esbuild 或 `tsc` 非零退出 |
 | [build-driver.mjs](../../scripts/build-driver.mjs) | `node scripts/build-driver.mjs <name>` | 打包一个 `packages/driver-<name>`：`src/index.ts` → `lib/driver.js`，再加 `package.json#dshDataCenter.entries` 声明的额外入口（如 SQLite 的 `sqlite-runner`、三个原生包的 `knowledge`）；`zod` 外置；每个产物过 `node --check` | `packages/driver-<name>/lib/*.js` | 未给名字（usage，退出 2）；`package.json#name` 不是 `@dsh-data-center/driver-<name>`；esbuild 失败；产物语法检查失败 |
-| [build.mjs](../../scripts/build.mjs) | `npm run build` | 顺序：`build-sdk` → `generate-api --check` → 每个 DriverPack → 核心 Host（`index`、`tools`）→ Client shell → 四个懒加载 chunk → 写 `build-report.json`；Client 产物校验 banner / footer 契约 | `packages/data-center/lib/{index,tools,client,client.workbench,client.settings,client.editor,client.i18n-en}.js`、`build-report.json` | 生成的 RPC 绑定过期；任一驱动失败；Client banner / footer 不匹配 |
+| [build.mjs](../../scripts/build.mjs) | `npm run build` | 顺序：`build-sdk` → `generate-api --check` → 每个 DriverPack → 核心 Host（`index`、`tools`）→ Client shell → 五个按需 chunk → 写 `build-report.json`；Client 产物校验 banner / footer 契约 | `packages/data-center/lib/{index,tools,client,client.workbench,client.settings,client.editor,client.result-edit,client.i18n-en}.js`、`build-report.json` | 生成的 RPC 绑定过期；任一驱动失败；Client banner / footer 不匹配 |
 | [generate-api.mjs](../../scripts/generate-api.mjs) | `node --no-warnings scripts/generate-api.mjs [--check]` | 从 `packages/data-center/src/shared/api.ts` 的 `ROUTES` 生成 Host 侧 `host/remote/generated-controller.ts`（`DatabaseController`，每个路由一个方法，流式路由加 `signal: AbortSignal`）与 Client 侧 `client/generated-api.ts`（descriptor、`DatabaseApi` 类型、`createDatabaseApi` 代理）；`--check` 只比对不写 | 两个生成文件，已提交进仓库 | `--check`：`generated source is stale: <path> (run npm run generate)` |
 | [build-bridge.mjs](../../scripts/build-bridge.mjs) | `npm run build:bridge` / `npm run check:bridge`（`npm run check` 的最后一步） | 无参数：用 JDK（`JAVA_HOME`，否则 `PATH` 上的 `javac`）以 `--release 11` 编译桥源码，脚本自己写 zip（stored 条目 + CRC-32），manifest 带 `Main-Class`、`Jdbc-Bridge-Version: 2` 与源码 / 类文件 SHA-256，并写 `SOURCES.sha256`；`--check` 不需要 JDK：校验 `SOURCES.sha256` 与当前源码哈希一致、jar 可读、manifest 字段、类列表（含 `Bridge.class` 与 `Json.class`）与类字节 | `packages/driver-jdbc/bridge/dc-jdbc-bridge.jar` + `SOURCES.sha256` | build：找不到 JDK（`set JAVA_HOME or put javac on PATH`）或 `javac` 失败；check：源码哈希变了（`run npm run build:bridge and commit the jar`）、jar 缺失 / 损坏、manifest 或类字节与记录不符 |
 | [gen-standard-preset.mjs](../../scripts/gen-standard-preset.mjs) | `node scripts/gen-standard-preset.mjs [--check]` | 从安装目录的 `dsh-web-app/presets/standard.patch.yml` 生成 `host/preset/standard-template.ts`（去掉 `persona` 行，其余逐字保留，`!!js` 标量保留 Loader 形式 `{ __jsExpr }`）；`--check` 在内存里重新生成并逐字节比对；找不到安装时打印 skip 并退出 0 | `packages/data-center/src/host/preset/standard-template.ts` | `--check`：模板过期；Standard 预设布局不是 `preset-standard` / `standard` / `plugins[]` 或没有恰好一行 `persona` 时抛错 |
@@ -40,25 +40,26 @@
 
 | 产物 | 硬预算 | 警告线 | 当前字节 |
 |---|---:|---:|---:|
-| `lib/client.js`（ModuleLoader 外壳 + 槽位入口） | 136 KiB | 124 KiB | 74,407 |
-| `lib/client.workbench.js` | 384 KiB | 360 KiB | 354,338 |
-| `lib/client.settings.js`（五个设置弹框 + JDBC 配置） | 112 KiB | 100 KiB | 93,710 |
-| `lib/client.editor.js`（CodeMirror） | 512 KiB | 480 KiB | 473,299 |
-| `lib/client.i18n-en.js` | 128 KiB | 120 KiB | 114,231 |
-| `lib/index.js`（核心 Host） | 3,200 KiB | 3,000 KiB | 675,771 |
-| `lib/tools.js`（`db_*` 工具入口） | 160 KiB | 128 KiB | 92,638 |
+| `lib/client.js`（ModuleLoader 外壳 + 槽位入口） | 136 KiB | 124 KiB | 84,943 |
+| `lib/client.workbench.js` | 416 KiB | 400 KiB | 395,997 |
+| `lib/client.settings.js`（五个设置弹框 + JDBC 配置） | 112 KiB | 100 KiB | 96,426 |
+| `lib/client.editor.js`（CodeMirror） | 512 KiB | 480 KiB | 482,734 |
+| `lib/client.result-edit.js`（结果集单行编辑） | 64 KiB | 48 KiB | 35,275 |
+| `lib/client.i18n-en.js` | 136 KiB | 128 KiB | 126,098 |
+| `lib/index.js`（核心 Host） | 3,200 KiB | 3,000 KiB | 702,700 |
+| `lib/tools.js`（`db_*` 工具入口） | 160 KiB | 128 KiB | 92,955 |
 
 每个 DriverPack 在自己的 `package.json#dshDataCenter.budgetBytes` 声明预算（字节，`warn ≤ hard` 的整数），`check-manifest.mjs` 汇总后一并检查：
 
 | DriverPack 产物 | 硬预算 | 警告线 | 当前字节 |
 |---|---:|---:|---:|
-| `driver-mysql/lib/driver.js` | 4,194,304 | 3,584,000 | 1,749,346 |
-| `driver-oceanbase/lib/driver.js` | 4,194,304 | 3,584,000 | 1,758,735 |
-| `driver-postgres/lib/driver.js` | 2,097,152 | 1,638,400 | 428,207 |
-| `driver-sqlite/lib/driver.js` | 524,288 | 393,216 | 180,047 |
-| `driver-sqlite/lib/sqlite-runner.js` | 131,072 | 98,304 | 88,115 |
-| `driver-oracle/lib/driver.js` | 8,388,608 | 7,340,032 | 1,305,051 |
-| `driver-jdbc/lib/driver.js` | 2,097,152 | 1,572,864 | 461,377 |
+| `driver-mysql/lib/driver.js` | 4,194,304 | 3,584,000 | 1,754,747 |
+| `driver-oceanbase/lib/driver.js` | 4,194,304 | 3,584,000 | 1,764,389 |
+| `driver-postgres/lib/driver.js` | 2,097,152 | 1,638,400 | 430,684 |
+| `driver-sqlite/lib/driver.js` | 524,288 | 393,216 | 180,849 |
+| `driver-sqlite/lib/sqlite-runner.js` | 131,072 | 98,304 | 88,917 |
+| `driver-oracle/lib/driver.js` | 8,388,608 | 7,340,032 | 1,317,222 |
+| `driver-jdbc/lib/driver.js` | 2,097,152 | 1,572,864 | 488,279 |
 
 三个原生包的 `knowledge.js` 入口没有单独预算，只出现在 `build-report.json` 里。「当前字节」是写本页时 `build-report.json` 的值，下次构建会变。
 
