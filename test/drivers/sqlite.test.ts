@@ -78,7 +78,7 @@ test('manifest, contribution, plugin registration and connection validation', as
   assert.deepEqual(validateManifest(manifest, new Set(Object.keys(featureDeclarations))), [])
   assert.equal(manifest.apiVersion, 3)
   assert.equal(manifest.id, 'sqlite')
-  assert.equal(manifest.version, '1.0.0')
+  assert.equal(manifest.version, '1.0.1')
   assert.ok(manifest.label && typeof manifest.label === 'object' && manifest.label.zh.length > 0)
   assert.equal(productManifest.id, 'sqlite')
   assert.equal(productManifest.label && typeof productManifest.label === 'object' && productManifest.label.zh, 'SQLite 数据库')

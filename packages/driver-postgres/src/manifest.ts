@@ -6,7 +6,7 @@ import { driverId, productBadgeIcon, productId } from '@dsh-data-center/driver-s
 
 export const DRIVER_ID = 'postgres'
 export const PRODUCT_ID = 'postgres'
-export const DRIVER_VERSION = '1.1.0'
+export const DRIVER_VERSION = '1.1.1'
 export const MIN_SERVER_VERSION = '12'
 /** The TLS modes the `ssl` field offers, in libpq's meaning (see `runtime.ts` `SslMode`). */
 export const SSL_MODES: readonly SslModeId[] = ['disabled', 'prefer', 'require', 'verify-full']

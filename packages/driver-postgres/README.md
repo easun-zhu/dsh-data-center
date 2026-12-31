@@ -6,7 +6,7 @@
 
 | 项 | 值 |
 |---|---|
-| 驱动 / 产品 | id `postgres`，版本 `1.1.0`；label `{ zh: 'PostgreSQL', en: 'PostgreSQL' }`，`icon: productBadgeIcon('PG', '#336791')`；命名空间一层 `schema` |
+| 驱动 / 产品 | id `postgres`，版本 `1.1.1`；label `{ zh: 'PostgreSQL', en: 'PostgreSQL' }`，`icon: productBadgeIcon('PG', '#336791')`；命名空间一层 `schema` |
 | 连接字段 | `host` · `port` · `user` · `database` · `schema`（默认命名空间，`role: 'database'`，默认 `public`）· `ssl`（`disabled` / `prefer` / `require` / `verify-full`，默认 `disabled`）· `sslCa` / `sslCert` / `sslKey`（`kind: 'path'`，非敏感，仅 TLS 未禁用时显示）；秘密槽 `password`（可选） |
 
 | 能力 | limits | 实现方式 |

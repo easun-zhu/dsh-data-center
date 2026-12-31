@@ -1,6 +1,6 @@
 # @dsh-data-center/driver-oceanbase 实现说明
 
-> 独立的内嵌 OceanBase DriverPack。驱动 id `oceanbase`，版本 `1.0.1`，当前原生产品 `oceanbase-mysql`，经 `mysql2` 直接连接 OBServer 或 ODP / OBProxy。OceanBase Oracle 租户不伪装成 Oracle Thin：它由 `driver-jdbc` 的 `oceanbase-oracle` 预设通过 OceanBase Connector/J 连接，二者共用同一套连接路由知识。接口见 [DriverPack 接入指南](../driver-sdk/docs/DRIVER-PACK-GUIDE.md)。
+> 独立的内嵌 OceanBase DriverPack。驱动 id `oceanbase`，版本 `1.0.2`，当前原生产品 `oceanbase-mysql`，经 `mysql2` 直接连接 OBServer 或 ODP / OBProxy。OceanBase Oracle 租户不伪装成 Oracle Thin：它由 `driver-jdbc` 的 `oceanbase-oracle` 预设通过 OceanBase Connector/J 连接，二者共用同一套连接路由知识。接口见 [DriverPack 接入指南](../driver-sdk/docs/DRIVER-PACK-GUIDE.md)。
 
 ## 边界
 

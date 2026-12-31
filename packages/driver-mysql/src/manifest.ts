@@ -4,7 +4,7 @@ import { mysqlAuthoring, mysqlFeatures } from '@dsh-data-center/database-kit/mys
 import { MYSQL_PROFILES } from './profiles.ts'
 
 export const MYSQL_DRIVER_ID = 'mysql2'
-export const MYSQL_DRIVER_VERSION = '2.0.1'
+export const MYSQL_DRIVER_VERSION = '2.0.2'
 
 export { IMPLICIT_COMMIT_KEYWORDS, mysqlAuthoring, mysqlFeatures as declaredFeatures } from '@dsh-data-center/database-kit/mysql'
 

@@ -6,7 +6,7 @@ import { mysqlAuthoring, mysqlFeatures } from '@dsh-data-center/database-kit/mys
 import { oceanBaseCredentialFields } from '@dsh-data-center/database-kit/oceanbase'
 
 export const OCEANBASE_DRIVER_ID = 'oceanbase'
-export const OCEANBASE_DRIVER_VERSION = '1.0.1'
+export const OCEANBASE_DRIVER_VERSION = '1.0.2'
 
 function connectionFields(): FieldSpec[] {
   return [

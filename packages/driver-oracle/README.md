@@ -2,7 +2,7 @@
 
 > 原生 Oracle 产品 `oracle`，node-oracledb 6.10 Thin 模式（`lib` 已构建，不改 SDK），Easy Connect `host:port/service`，Oracle 最低 12c。已在 **Oracle 23ai Free（23.26.3.0.0，`gvenzl/oracle-free:23-slim`）** 真库验证。OceanBase Oracle 不再注册为 Oracle Thin 产品：它使用 OceanBase 自己的协议和驱动，归属 `driver-jdbc` 的 `oceanbase-oracle` 预设。SQL 目录、计划、类型、错误和方言内核已经迁到 `database-kit/oracle`，仍由 JDBC 复用。接口概念见 [DriverPack 接入指南](../driver-sdk/docs/DRIVER-PACK-GUIDE.md)。
 
-驱动 id `oracledb`、版本 `2.0.1`、Cordis 插件名 `dc-driver-oracle`；`oracledb` 打进 bundle，预算 hard 8 MiB / warn 7 MiB。`catalog.ts` 等旧路径在本包内只保留指向共享内核的薄重导出，实际实现和测试见 [database-kit/oracle](../database-kit/src/oracle)。
+驱动 id `oracledb`、版本 `2.0.2`、Cordis 插件名 `dc-driver-oracle`；`oracledb` 打进 bundle，预算 hard 8 MiB / warn 7 MiB。`catalog.ts` 等旧路径在本包内只保留指向共享内核的薄重导出，实际实现和测试见 [database-kit/oracle](../database-kit/src/oracle)。
 
 ## 文件
 

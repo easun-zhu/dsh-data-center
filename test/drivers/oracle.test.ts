@@ -33,7 +33,7 @@ const dec = (value: string): CellValue => ({ kind: 'decimal', value })
 test('manifest: first-party Oracle DriverPack owns only the native Oracle product', () => {
   assert.equal(oracleManifest.apiVersion, 3)
   assert.equal(oracleManifest.id, 'oracledb')
-  assert.equal(oracleManifest.version, '2.0.1')
+  assert.equal(oracleManifest.version, '2.0.2')
   assert.deepEqual(oracleManifest.products.map((product) => product.id), ['oracle'])
   const known = new Set(oracleManifest.products.flatMap((product) => Object.keys(product.features)))
   assert.deepEqual(validateManifest(oracleManifest, known), [])

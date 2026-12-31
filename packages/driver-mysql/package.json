@@ -1,6 +1,6 @@
 {
   "name": "@dsh-data-center/driver-mysql",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Native MySQL DriverPack for dsh-data-center.",
   "license": "MIT",
   "keywords": ["dsh", "deepseek-harness", "dsh-plugin", "dsh-data-center", "driverpack", "database", "mysql"],

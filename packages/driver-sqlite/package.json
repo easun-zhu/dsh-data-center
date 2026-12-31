@@ -1,6 +1,6 @@
 {
   "name": "@dsh-data-center/driver-sqlite",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "SQLite DriverPack for dsh-data-center, including its cancellable runner process.",
   "license": "MIT",
   "keywords": ["dsh", "deepseek-harness", "dsh-plugin", "dsh-data-center", "driverpack", "database", "sqlite"],

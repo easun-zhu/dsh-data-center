@@ -10,7 +10,7 @@ import type {
 import { productBadgeIcon } from '@dsh-data-center/driver-sdk/wire'
 
 export const DRIVER_ID = 'sqlite'
-export const DRIVER_VERSION = '1.0.0'
+export const DRIVER_VERSION = '1.0.1'
 export const PRODUCT_ID = 'sqlite'
 
 const driverLabel = { zh: 'SQLite 驱动', en: 'SQLite driver' }

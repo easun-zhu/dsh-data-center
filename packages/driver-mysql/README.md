@@ -1,6 +1,6 @@
 # @dsh-data-center/driver-mysql 实现说明
 
-> 原生 MySQL 5.7 / 8.x / Aurora 产品 `mysql`。每个会话是一条独立的 `mysql2`（`^3.27.0`）`createConnection`，没有连接池。驱动 id `mysql2`，apiVersion 3，版本 `2.0.1`（`manifest.ts`）。传输无关的会话、目录、计划、错误和方言在 `database-kit/mysql`；OceanBase 使用同一内核但有自己的驱动包，见 [driver-oceanbase](../driver-oceanbase/README.md)。通用骨架见 [DriverPack 接入指南](../driver-sdk/docs/DRIVER-PACK-GUIDE.md)。
+> 原生 MySQL 5.7 / 8.x / Aurora 产品 `mysql`。每个会话是一条独立的 `mysql2`（`^3.27.0`）`createConnection`，没有连接池。驱动 id `mysql2`，apiVersion 3，版本 `2.0.2`（`manifest.ts`）。传输无关的会话、目录、计划、错误和方言在 `database-kit/mysql`；OceanBase 使用同一内核但有自己的驱动包，见 [driver-oceanbase](../driver-oceanbase/README.md)。通用骨架见 [DriverPack 接入指南](../driver-sdk/docs/DRIVER-PACK-GUIDE.md)。
 
 ## 产品与能力
 
