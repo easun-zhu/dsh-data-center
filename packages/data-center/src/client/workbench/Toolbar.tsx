@@ -166,9 +166,11 @@ export function Toolbar(): ReactNode {
           {namespaceOptions.map((name) => <option key={name} value={name}>{name}{name === defaultNamespace ? t('（连接默认）') : ''}</option>)}
         </select>
         <span className="dc-divider" aria-hidden="true" />
-        <button type="button" className="dc-btn dc-btn-primary" style={button} onClick={() => { if (tabId !== undefined) void runs.execute(tabId, 'current') }} disabled={executeReason !== undefined} title={executeReason ?? t('执行选中的 SQL；没有选中时执行光标所在的那条语句（Ctrl+Enter）')} data-dc-run="">▶ {t('执行当前')}</button>
-        <button type="button" className="dc-btn" style={button} onClick={() => { if (tabId !== undefined) void runs.execute(tabId, 'all') }} disabled={executeReason !== undefined} title={executeReason ?? t('执行编辑区里的全部语句，按分号逐条执行')} data-dc-run-all="">▶ {t('执行全部')}</button>
-        <button type="button" className="dc-btn" style={button} onClick={() => { if (tabId !== undefined) void runs.cancel(tabId) }} disabled={!live} data-dc-stop="">■ {t('停止')}</button>
+        <div className="dc-segment" role="group">
+          <button type="button" className="dc-btn dc-btn-primary" style={button} onClick={() => { if (tabId !== undefined) void runs.execute(tabId, 'current') }} disabled={executeReason !== undefined} title={executeReason ?? t('执行选中的 SQL；没有选中时执行光标所在的那条语句（Ctrl+Enter）')} data-dc-run="">▶ {t('执行当前')}</button>
+          <button type="button" className="dc-btn" style={button} onClick={() => { if (tabId !== undefined) void runs.execute(tabId, 'all') }} disabled={executeReason !== undefined} title={executeReason ?? t('执行编辑区里的全部语句，按分号逐条执行')} data-dc-run-all="">▶ {t('执行全部')}</button>
+          <button type="button" className="dc-btn" style={button} onClick={() => { if (tabId !== undefined) void runs.cancel(tabId) }} disabled={!live} data-dc-stop="">■ {t('停止')}</button>
+        </div>
         <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer', fontSize: 'inherit', fontWeight: 'inherit', color: 'inherit', whiteSpace: 'nowrap', flex: 'none' }}
           title={t('默认遇到第一条失败语句即停止；勾选后记录失败并继续执行剩余语句（stopOnError=false）。')} data-dc-continue-on-error="">
           <input type="checkbox" checked={!stopOnError} onChange={(event) => runs.setStopOnError(!event.target.checked)} aria-label={t('遇错继续')}
@@ -184,10 +186,12 @@ export function Toolbar(): ReactNode {
         {sqlTab !== undefined && (
           <>
             <span className="dc-divider" aria-hidden="true" />
-            <button type="button" className="dc-btn" style={button} onClick={() => transactions.toggleManual(tabId!)} disabled={txBusy || txUnsupported !== undefined} title={txUnsupported ?? t('切换这个 SQL 标签的提交模式。自动提交：每次运行结束即释放。手动：下一次运行开启事务，提交 / 回滚结束。')} aria-pressed={manual} data-dc-auto-commit={manual ? 'manual' : 'auto'}>{manual ? t('手动提交') : t('自动提交')}</button>
-            <button type="button" className="dc-btn" style={button} onClick={() => { void commitOrConfirm() }} disabled={transaction === undefined || txBusy}
-              title={transaction?.aborted === true ? t('本事务有语句失败：提交实际会回滚（会先确认）') : t('提交这个标签的事务并释放连接')} data-dc-tx-commit="">{t('提交')}</button>
-            <button type="button" className="dc-btn" style={button} onClick={() => { void transactions.rollback(tabId!) }} disabled={transaction === undefined || txBusy} title={t('回滚这个标签的事务')} data-dc-tx-rollback="">{t('回滚')}</button>
+            <div className="dc-segment" role="group">
+              <button type="button" className="dc-btn" style={button} onClick={() => transactions.toggleManual(tabId!)} disabled={txBusy || txUnsupported !== undefined} title={txUnsupported ?? t('切换这个 SQL 标签的提交模式。自动提交：每次运行结束即释放。手动：下一次运行开启事务，提交 / 回滚结束。')} aria-pressed={manual} data-dc-auto-commit={manual ? 'manual' : 'auto'}>{manual ? t('手动提交') : t('自动提交')}</button>
+              <button type="button" className="dc-btn" style={button} onClick={() => { void commitOrConfirm() }} disabled={transaction === undefined || txBusy}
+                title={transaction?.aborted === true ? t('本事务有语句失败：提交实际会回滚（会先确认）') : t('提交这个标签的事务并释放连接')} data-dc-tx-commit="">{t('提交')}</button>
+              <button type="button" className="dc-btn" style={button} onClick={() => { void transactions.rollback(tabId!) }} disabled={transaction === undefined || txBusy} title={t('回滚这个标签的事务')} data-dc-tx-rollback="">{t('回滚')}</button>
+            </div>
           </>
         )}
         {txSegment !== null && <span className={cx(transaction === undefined && 'dc-muted', transaction?.aborted === true && 'dc-error')} style={{ marginLeft: 'auto', ...(transaction !== undefined && transaction.aborted !== true ? { color: 'var(--dsw-alias-label-primary)', fontWeight: 500 } : {}) }} data-dc-tx-state={transaction === undefined ? 'none' : 'active'} data-dc-tx-statements={transaction?.statementCount ?? 0} data-dc-tx-aborted={transaction?.aborted === true ? '' : undefined}>{txSegment}</span>}

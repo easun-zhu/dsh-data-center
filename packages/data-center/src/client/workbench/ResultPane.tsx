@@ -201,11 +201,11 @@ export function ResultPane(): ReactNode {
         onDragStart={() => { const element = paneRef.current; geometry.current = { pane: element?.getBoundingClientRect().height ?? 0, column: element?.parentElement?.clientHeight ?? 0 } }}
         onDrag={(dy) => { if (geometry.current.column > 0) preferences.setLayoutValue('resultsShare', String(Math.min(0.85, Math.max(0.15, (geometry.current.pane - dy) / geometry.current.column)))) }}
         onStep={(direction) => { const column = paneRef.current?.parentElement?.clientHeight ?? 0; if (column > 0) preferences.setLayoutValue('resultsShare', String(Math.min(0.85, Math.max(0.15, share - (direction * SPLITTER_STEP) / column)))) }} />
-      <div ref={paneRef} className="dc-panel" style={{ flex: `0 0 ${Math.round(share * 1000) / 10}%`, minHeight: 100, borderTop: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' }} data-dc-results="">{children}</div>
+      <div ref={paneRef} className="dc-panel" style={{ flex: `0 0 ${Math.round(share * 1000) / 10}%`, minHeight: 100 }} data-dc-results="">{children}</div>
     </>
   )
   const bar = (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 2, padding: '2px 6px 0', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', flex: 'none' }}>
+    <div className="dc-tab-track" style={{ display: 'flex', alignItems: 'flex-start', gap: 2, padding: '4px 6px 0', flex: 'none' }}>
       {paneTabs.length > 0
         ? <TabList label={t('结果')} activeId={selectedId} onSelect={selectTab} onClose={onCloseTab} style={{ display: 'flex', alignItems: 'center', gap: 2, minWidth: 0 }} tabs={paneTabs} />
         : <span style={{ flex: 1 }} />}

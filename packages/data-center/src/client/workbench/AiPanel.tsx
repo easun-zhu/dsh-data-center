@@ -83,7 +83,7 @@ export function RefAiPanel({ bridge }: { readonly bridge: AiPanelBridge }): Reac
       <Splitter orientation="vertical" label={t('拖动调整 AI 面板宽度')} testId="data-dc-ai-splitter"
         style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: 6, zIndex: 2 }}
         onDragStart={() => { dragStart.current = width }} onDrag={(dx) => setLayoutValue('aiWidth', String(Math.min(AI_WIDTH.max, Math.max(AI_WIDTH.min, dragStart.current - dx))))} onStep={(direction) => setLayoutValue('aiWidth', String(Math.min(AI_WIDTH.max, Math.max(AI_WIDTH.min, width - direction * SPLITTER_STEP))))} />
-      <div className="dc-header" style={{ borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', flex: 'none' }}>
+      <div className="dc-header" style={{ flex: 'none' }}>
         <span className="dc-muted" style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 6 }} data-dc-ai-title="">AI{selectedConnection === undefined ? '' : ` · ${selectedConnection.name}`}{selectedConnection !== undefined && <EnvTag environment={selectedConnection.environment} color={selectedConnection.color} />}</span>
         <button type="button" className="dc-btn dc-btn-ghost" onClick={collapse} title={t('收起 AI 面板')} aria-label={t('收起 AI 面板')} data-dc-ai-collapse="">›</button>
       </div>

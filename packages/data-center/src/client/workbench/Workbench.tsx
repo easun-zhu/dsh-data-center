@@ -120,7 +120,7 @@ export function Workbench(props: WorkbenchProps): ReactNode {
           <div className="dc-panel dc-workarea" data-dc-workarea="" style={{ flex: 1, minWidth: 0 }}>
             <Toolbar />
             {(notice !== '' || noticeError !== undefined) && (
-              <div className="dc-muted" role={noticeError === undefined ? 'status' : 'alert'} style={{ display: 'flex', gap: 6, alignItems: 'center', padding: '3px 10px', flex: 'none', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' }} data-dc-notice="" data-dc-notice-error={noticeError === undefined ? undefined : ''}>
+              <div className="dc-muted" role={noticeError === undefined ? 'status' : 'alert'} style={{ display: 'flex', gap: 6, alignItems: 'center', flex: 'none' }} data-dc-notice="" data-dc-notice-error={noticeError === undefined ? undefined : ''}>
                 {noticeError === undefined
                   ? <span style={{ flex: 1 }}>{notice}</span>
                   : <span style={{ flex: 1, minWidth: 0 }}><ErrorCard error={noticeError} compact /></span>}

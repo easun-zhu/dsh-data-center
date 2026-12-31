@@ -203,7 +203,7 @@ export function EditorArea(): ReactNode {
   }, [hiddenTabs.length])
   return (
     <div className="dc-panel" style={{ flex: 1, minHeight: 120 }} data-dc-editor="">
-      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 2, padding: '2px 6px 0', borderBottom: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)', flex: 'none' }} data-dc-editor-tabs-row="">
+      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 2, flex: 'none' }} data-dc-editor-tabs-row="">
         <button type="button" className="dc-btn dc-btn-ghost" style={{ flex: 'none' }} onClick={() => { editor.createTab(connections.connectionOf(editor.store.get().selectedConnectionId)) }} title={t('新建 SQL 标签')} aria-label={t('新建 SQL 标签')} data-dc-editor-add="">+</button>
         <TabList label={t('编辑器标签')} activeId={activeId} onSelect={onSelect} onClose={onClose}
           className="dc-editor-tabs" style={{ display: 'flex', alignItems: 'center', alignContent: 'flex-start', gap: 2, rowGap: 2, flex: '1 1 160px', minWidth: 0, flexWrap: 'wrap', overflow: 'visible' }} tabs={tabItems} />

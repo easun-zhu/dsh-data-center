@@ -1,5 +1,5 @@
 /*
- * dsh-data-center workbench stylesheet (M4 round 1, D24).
+ * dsh-data-center workbench stylesheet (M4 round 1, D24; card layer 2026-12-31).
  *
  * Colours, font sizes, radii, hairlines and elevations come from the DSH theme tokens only, so the workbench
  * follows the user's theme (light / dark), the three DSH font-size settings (Desktop `Ctrl + / −`) and the code
@@ -8,10 +8,18 @@
  * font-size roles on `body`, so every rule writes the `var()` itself instead of deriving `--dc-*` variables at
  * `:root` (a `:root` custom property would freeze the fallback).
  *
- * Hover styles sit under `@media (hover: hover)`; nothing transitions, so `prefers-reduced-motion` needs no
- * branch (docs/web-styling.md). Buttons follow ui-primitives Button (inset hairline stroke, `border: 0`),
- * inputs follow Input (hairline border, brand on focus), the modal follows Modal (`border: 0` + prominent
- * elevation on the secondary layer, mask colour `--dsw-alias-bg-mask-1`).
+ * Spatial model: a canvas with three region cards — connection pane · work area · AI pane — each drawn the
+ * way a DSH settings card is (`--dsw-alias-settings-card-fill`, the l4 stroke, `--dsw-radius-lg`), with an
+ * 8 px gutter between them. Inside the work card, the editor and the result area are cards of their own
+ * (`.dc-editor-card` / `[data-dc-results]`): a `--dsw-alias-bg-module-platform` track carries the tabs and
+ * tools, the content sits under it on the base surface. Tool groups that belong together (run, transaction)
+ * are `.dc-segment` wells; a pressed segment takes the hover tint. Nothing else is boxed, so the three
+ * levels read canvas → card → well without a border on every row.
+ *
+ * Hover styles sit under `@media (hover: hover)`. Colour transitions on controls run only under
+ * `@media (prefers-reduced-motion: no-preference)` (the motion block at the end). Buttons follow ui-primitives
+ * Button (inset hairline stroke, `border: 0`), inputs follow Input (hairline border, brand on focus), the modal
+ * follows Modal (`border: 0` + prominent elevation on the secondary layer, mask colour `--dsw-alias-bg-mask-1`).
  *
  * client/index.ts injects this once as `<style data-dc-styles>`; classes are `dc-` prefixed, layout-only
  * properties stay inline in the components. scripts/check-manifest.mjs lint this file too.
@@ -29,26 +37,40 @@
   font-size: var(--dsh-content-font-size-secondary, 13px);
 }
 
+/* A section title owns its card: primary text, 600, the card's own gutter (12 px) on both sides. */
 .dc-header {
   display: flex;
   align-items: center;
   gap: 8px;
   flex: none;
-  padding: 8px 10px;
+  padding: 10px 12px 6px;
   font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
   font-weight: 600;
-  color: var(--dsw-alias-label-secondary);
+  color: var(--dsw-alias-label-primary);
 }
 
 /*
- * The page's column row — connection list · work area · AI pane — opens with one hairline under the
- * window caption that runs across all three columns; the work area (toolbar · editor · results · status
- * bar) closes its box on the other three sides, so its left and right lines are also the dividers to the
- * side panels, which draw no border of their own on that edge (two adjacent hairlines would read as one
- * thick line).
+ * The page's column row — connection list · work area · AI pane — is a canvas with an 8 px gutter around
+ * and between its three region cards. Each column draws itself as a DSH settings card (stroke, radius-lg,
+ * the settings-card fill), so the panels need no divider hairlines of their own; the splitters sit in the
+ * gutters. The collapsed rails (36 px) take the smaller radius so they read as a slim card, not a pill.
  */
 .dc-page-row {
-  border-top: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+  gap: 8px;
+  padding: 0 8px 8px;
+}
+
+.dc-page-row > [data-dc-connections],
+.dc-page-row > [data-dc-workarea],
+.dc-page-row > [data-dc-ai-panel] {
+  border: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-settings-card-stroke, var(--dsw-alias-border-l4));
+  border-radius: var(--dsw-radius-lg, var(--dsw-radius-md));
+  background: var(--dsw-alias-settings-card-fill, var(--dsw-alias-bg-layer-2));
+}
+
+.dc-page-row > [data-dc-connections-collapsed],
+.dc-page-row > [data-dc-ai-rail] {
+  border-radius: var(--dsw-radius-md, var(--dsw-radius-sm));
 }
 
 /*
@@ -67,7 +89,7 @@
   justify-content: flex-end;
   gap: 2px;
   height: 36px;
-  padding: 0 10px 0 calc(10px + var(--dsh-frame-leading-clearance, 0px));
+  padding: 0 8px 0 calc(8px + var(--dsh-frame-leading-clearance, 0px));
 }
 
 [data-platform='darwin'] .dc-wb-head {
@@ -84,24 +106,31 @@
   color: var(--dsw-alias-label-primary);
 }
 
-/* Settings dialog groups (the `settings` chunk): titled blocks separated by a hairline. */
+/*
+ * Settings dialog groups (the `settings` chunk): each titled block is a well on the dialog card — the
+ * `--dsw-alias-bg-module-platform` track with the md radius and the card gutter — separated by the body's
+ * 8 px gap instead of a hairline, the way DSH's own settings sections sit on their page.
+ */
 .dc-settings-body {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
-.dc-settings-group + .dc-settings-group {
-  margin-top: 4px;
-  padding-top: 2px;
-  border-top: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+.dc-settings-group {
+  min-width: 0;
+  padding: 10px 12px 12px;
+  border-radius: var(--dsw-radius-md, var(--dsw-radius-sm));
+  background: var(--dsw-alias-bg-module-platform, transparent);
 }
 
-.dc-workarea {
-  border-right: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
-  border-bottom: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
-  border-left: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+/* The group heading keeps its inline left / top; the well supplies the side gutter. */
+.dc-settings-group > .dc-header {
+  padding-right: 0;
+  padding-bottom: 6px;
 }
+
+/* The work area card's edge is the region rule above; it draws no box of its own. */
 
 /*
  * A drag splitter (page/Splitter.tsx, M4 round 13): invisible over the hairline it follows; the pointer, a
@@ -123,14 +152,14 @@
   }
 }
 
-/* Workspace toolbar: two fixed rows — the target and the run controls, then the tools and the transaction. */
+/* Workspace toolbar: two rows on the work card — the target and the run controls, then the tools and the
+ * transaction. Its side padding is the editor card's gutter, so the first select and the card edge align. */
 .dc-toolbar {
   display: flex;
   flex-direction: column;
   flex: none;
-  gap: 4px;
-  padding: 8px 10px;
-  border-bottom: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+  gap: 6px;
+  padding: 10px 8px 4px;
   font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
   font-weight: 600;
   color: var(--dsw-alias-label-secondary);
@@ -153,15 +182,116 @@
   background: var(--dsw-alias-border-l3);
 }
 
+/*
+ * A segment group: buttons that belong together (run · run all · stop, or the commit mode · commit ·
+ * rollback) sit in one well — the hover tint as the track, the sm radius — and each button drops its
+ * own stroke so the group, not the button, is the outline. A pressed or disabled member keeps its place;
+ * the primary action inside a group keeps its brand fill.
+ */
+.dc-segment {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.dc-segment > .dc-btn {
+  padding: 0 9px;
+  background: transparent;
+  box-shadow: none;
+}
+
+.dc-segment > .dc-btn-primary {
+  background: var(--dsw-alias-button-primary-fill);
+  color: var(--dsw-alias-label-primary-foreground);
+}
+
+@media (hover: hover) {
+  .dc-segment > .dc-btn:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-active);
+    box-shadow: none;
+  }
+
+  .dc-segment > .dc-btn-primary:hover:not(:disabled) {
+    background: var(--dsw-alias-button-primary-hover);
+  }
+}
+
+.dc-segment > .dc-btn:active:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover-accent);
+  box-shadow: none;
+}
+
+.dc-segment > .dc-btn-primary:active:not(:disabled) {
+  background: var(--dsw-alias-button-primary-hover);
+}
+
+.dc-segment > .dc-btn[aria-pressed='true'] {
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l4);
+  color: var(--dsw-alias-label-primary);
+}
+
+/*
+ * The link / run state at the end of the target row: a dot in the state colour before the word, read from
+ * the `data-dc-link-state` the toolbar already publishes. The dot is inline so the span keeps its inline
+ * ellipsis. Connecting pulses (a status, not decoration); reduced motion keeps it steady.
+ */
+[data-dc-run-state] {
+  font-weight: 500;
+}
+
+[data-dc-run-state]::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 50%;
+  vertical-align: 1px;
+  background: var(--dsw-alias-state-idle-primary);
+}
+
+[data-dc-run-state][data-dc-link-state='connected']::before { background: var(--dsw-alias-state-success-primary); }
+[data-dc-run-state][data-dc-link-state='error']::before { background: var(--dsw-alias-state-error-primary); }
+[data-dc-run-state][data-dc-link-state='connecting']::before { background: var(--dsw-alias-state-warn-primary); }
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-dc-run-state][data-dc-link-state='connecting']::before {
+    animation: dc-pulse 1.2s var(--ds-ease-in-out, ease-in-out) infinite;
+  }
+}
+
+@keyframes dc-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+/* The status footer closes the work card: the track tint under a hairline, clipped by the card's radius. */
 .dc-statusbar {
   display: flex;
   align-items: center;
   gap: 14px;
   flex: none;
-  padding: 3px 10px;
+  margin-top: 4px;
+  padding: 5px 12px;
   border-top: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+  background: var(--dsw-alias-bg-module-platform, transparent);
   font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
   color: var(--dsw-alias-label-secondary);
+}
+
+.dc-statusbar > [data-dc-status-connection] {
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+}
+
+.dc-statusbar .dc-muted,
+.dc-statusbar .dc-warn {
+  font-size: inherit;
 }
 
 /* ---------- Text ---------- */
@@ -213,6 +343,11 @@
 
 /* ---------- Buttons (ui-primitives Button, size sm) ---------- */
 
+/*
+ * On the card the default button is an outline: the inset stroke over the card's own fill (transparent, so
+ * light and dark both read as "outlined on the surface"). Primary keeps the brand fill; ghost and danger
+ * drop the stroke. Inside a `.dc-segment` the group supplies the fill (see the toolbar section).
+ */
 .dc-btn {
   box-sizing: border-box;
   display: inline-flex;
@@ -225,7 +360,7 @@
   border-radius: var(--dsw-radius-sm);
   /* The transparent border preserves layout; the inset stroke stays complete at fractional widths. */
   box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l3);
-  background: var(--dsw-alias-bg-base);
+  background: transparent;
   color: inherit;
   font: inherit;
   font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
@@ -261,8 +396,10 @@
 }
 
 @media (hover: hover) {
+  /* Hover: the hover tint under a stroke one step firmer, so the outline answers the pointer too. */
   .dc-btn:hover:not(:disabled) {
     background: var(--dsw-alias-interactive-bg-hover);
+    box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l4);
   }
 
   .dc-btn-primary:hover:not(:disabled) {
@@ -271,11 +408,13 @@
 
   .dc-btn-ghost:hover:not(:disabled) {
     background: var(--dsw-alias-interactive-bg-hover);
+    box-shadow: none;
     color: var(--dsw-alias-label-primary);
   }
 
   .dc-btn-danger:hover:not(:disabled) {
     background: var(--dsw-alias-interactive-bg-hover-danger);
+    box-shadow: none;
   }
 
   .dc-btn-danger-solid:hover:not(:disabled) {
@@ -285,14 +424,17 @@
 
 .dc-btn:active:not(:disabled) {
   background: var(--dsw-alias-interactive-bg-active);
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l4);
 }
 
 .dc-btn-primary:active:not(:disabled) {
   background: var(--dsw-alias-button-primary-hover);
 }
 
-.dc-btn-ghost:active:not(:disabled) {
+.dc-btn-ghost:active:not(:disabled),
+.dc-btn-danger:active:not(:disabled) {
   background: var(--dsw-alias-interactive-bg-active);
+  box-shadow: none;
 }
 
 .dc-btn:disabled,
@@ -301,8 +443,9 @@
   opacity: 0.4;
 }
 
-/* A toggle that is on (the toolbar's manual-commit switch): pressed fill plus the brand stroke. */
-.dc-btn[aria-pressed='true'] {
+/* A toggle that is on (the toolbar's manual-commit switch): pressed fill plus the brand stroke.
+ * The 历史 / 任务 toggles carry `dc-tab-active` as well and take the raised pill instead. */
+.dc-btn[aria-pressed='true']:not(.dc-tab-active) {
   background: var(--dsw-alias-interactive-bg-active);
   box-shadow: inset 0 0 0 1px var(--dsw-alias-state-business-primary);
   font-weight: 600;
@@ -342,24 +485,77 @@ textarea.dc-input {
   padding: 4px 8px;
 }
 
+/*
+ * Selects: the UA arrow goes (appearance: none) and a 12 px chevron takes its place on the right, drawn
+ * as artwork in a mid grey that reads on both surfaces; the field's own background stays. The arrow
+ * padding leaves room so a long option never runs under it.
+ */
+select.dc-input {
+  appearance: none;
+  padding-right: 26px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.75 6 7.75l3-3' fill='none' stroke='%23888e98' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+
+select.dc-input:disabled {
+  cursor: not-allowed;
+}
+
 /* ---------- Tabs (editor tabs, result tabs, detail sections) ---------- */
+
+/*
+ * Tabs follow the IDE convention (IntelliJ-style). The strip — the editor card's header row and the result
+ * card's bar, both `.dc-tab-track` / `[data-dc-editor-tabs-row]` — is a track one step darker than the
+ * content, closed by a hairline. Tabs lie flat on it: no stroke, no fill, rounded on top only. The open
+ * tab is the content surface itself: it takes the base fill and runs one pixel over the hairline, so it
+ * joins the editor / result body below and the eye reads "this pane is open" from the shape rather than
+ * from a colour the light theme can barely show. An inactive tab's hover wash stops short of the hairline
+ * so it never looks joined. The close glyph shows on the active tab and under the pointer or focus only
+ * (its width stays, so a tab does not shift when it appears).
+ */
+.dc-tab-track,
+[data-dc-editor-tabs-row] {
+  background: var(--dsw-alias-bg-module-platform, transparent);
+  border-bottom: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+  /* No bottom padding: a tab's own padding reaches the hairline, so the open tab can cross it with no
+   * grey gap in between. */
+  padding-bottom: 0;
+}
 
 .dc-tab {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 8px;
+  padding: 5px 12px;
   border-radius: var(--dsw-radius-sm) var(--dsw-radius-sm) 0 0;
   color: var(--dsw-alias-label-secondary);
   font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
+  font-weight: 500;
+  line-height: 18px;
   white-space: nowrap;
   cursor: pointer;
   user-select: none;
 }
 
+/* Breathing room between tabs beyond the strip's own 2 px gap. */
+.dc-tab + .dc-tab {
+  margin-left: 2px;
+}
+
 @media (hover: hover) {
   .dc-tab:hover:not(.dc-tab-active) {
-    background: var(--dsw-alias-interactive-bg-hover);
+    background-image: linear-gradient(var(--dsw-alias-interactive-bg-hover), var(--dsw-alias-interactive-bg-hover));
+    background-size: 100% calc(100% - 1px);
+    background-position: top;
+    background-repeat: no-repeat;
+    color: var(--dsw-alias-label-primary);
+  }
+
+  .dc-tab:hover .dc-tab-close {
+    opacity: 0.6;
   }
 
   .dc-tab-close:hover {
@@ -367,9 +563,23 @@ textarea.dc-input {
   }
 }
 
-.dc-tab-active {
+/* The open pane: base fill, one pixel over the strip's hairline, primary text at 600. The strip has no
+ * bottom padding, so the tab's 5 px reaches the hairline and the sixth pixel covers it. */
+.dc-tab.dc-tab-active,
+.dc-tab.dc-tab-active:hover {
+  margin-bottom: -1px;
+  padding-bottom: 6px;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font-weight: 600;
+}
+
+/* Other users of the selected mark (the 历史 / 任务 toggles): the pressed fill on the track. */
+.dc-tab-active:not(.dc-tab),
+.dc-tab-active:not(.dc-tab):hover {
   background: var(--dsw-alias-interactive-bg-active);
   color: var(--dsw-alias-label-primary);
+  font-weight: 600;
 }
 
 /* SQL editor strip: bounded captions, up to eight visible tabs and wrapping without horizontal scroll. */
@@ -499,7 +709,8 @@ textarea.dc-input {
 }
 
 .dc-tab-close {
-  /* A real button (M4 round 9) outside the Tab order; reset so it reads as the "×" glyph it was. */
+  /* A real button (M4 round 9) outside the Tab order; reset so it reads as the "×" glyph it was.
+   * Kept in the layout but hidden until the tab is active, hovered or focused within. */
   border: 0;
   padding: 0 2px;
   background: transparent;
@@ -507,6 +718,11 @@ textarea.dc-input {
   font: inherit;
   line-height: 1;
   cursor: pointer;
+  opacity: 0;
+}
+
+.dc-tab-active .dc-tab-close,
+.dc-tab:focus-within .dc-tab-close {
   opacity: 0.6;
 }
 
@@ -823,27 +1039,33 @@ textarea.dc-input {
 
 /* ---------- Pills, cards, dots ---------- */
 
+/* A pill is a tinted chip (the module-platform track colour, no stroke): a label that sits on a surface. */
 .dc-pill {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 0 6px;
-  border: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+  padding: 1px 7px;
+  border: 0;
   border-radius: 999px;
   corner-shape: round;
   color: var(--dsw-alias-label-secondary);
+  background: var(--dsw-alias-bg-module-platform, var(--dsw-alias-interactive-bg-hover));
   font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 2px);
+  font-weight: 500;
+  line-height: 16px;
   white-space: nowrap;
 }
 
 /*
- * Object type filter chip: the pill as a button. The UA button face is reset (the pill keeps its
- * own border, radius and font-size); the selected chip reads like the active tab.
+ * Object type filter chip: the pill as a button. The UA button face is reset; an unselected chip draws
+ * its own hairline so it still reads as a chip (the pill's tint alone would vanish under the reset);
+ * the selected chip reads like the active tab.
  */
 .dc-pill-button {
   cursor: pointer;
   appearance: none;
   background: transparent;
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l3);
   font-family: inherit;
 }
 
@@ -940,16 +1162,22 @@ textarea.dc-input {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 6px 8px 8px;
+  padding: 6px 10px 10px;
 }
 
+/*
+ * A connection is an outlined card on the sidebar card: the l3 stroke over the layer-2 fill (the sidebar
+ * card's own surface, so light reads as white-on-white with an edge and dark as the card surface with an
+ * edge). Hover firms the stroke and adds the hover tint; the selected connection takes the business tint and
+ * its hairline instead of a heavy frame, with the environment bar still owning the left edge.
+ */
 .dc-connection-card {
   position: relative;
   display: flex;
   align-items: stretch;
   gap: 8px;
   min-width: 0;
-  padding: 9px 7px 9px 12px;
+  padding: 10px 8px 10px 13px;
   overflow: hidden;
   border: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
   border-radius: var(--dsw-radius-md);
@@ -968,7 +1196,7 @@ textarea.dc-input {
 .dc-connection-card-selected,
 .dc-connection-card-selected:hover {
   border-color: var(--dsw-alias-state-business-primary);
-  background: var(--dsw-alias-interactive-bg-active);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 7%, transparent);
 }
 
 .dc-connection-card:focus-visible {
@@ -987,6 +1215,7 @@ textarea.dc-input {
   opacity: 0.55;
 }
 
+/* The name is the card's headline; the address under it is the caption. */
 .dc-connection-card .dc-dot {
   align-self: center;
   margin-top: 0;
@@ -1030,12 +1259,14 @@ textarea.dc-input {
   overflow: hidden;
   border: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
   border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
   font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
 }
 
+/* A nested table / code surface inside a card or dialog: the sm radius and the l3 stroke. */
 .dc-box {
-  border: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1);
-  border-radius: var(--dsw-radius-xs);
+  border: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-sm);
   overflow: hidden;
 }
 
@@ -1342,4 +1573,124 @@ select.dc-input:focus-visible,
 .dc-grid-cut {
   margin-left: 4px;
   cursor: help;
+}
+
+/* ---------- Card layer: the work card's inner cards, tracks and wells ---------- */
+
+/*
+ * The editor is a card inside the work card: the gutter on both sides and above, the md radius, a real
+ * 1 px l4 border (the inset hairline read too faint against the card); its header strip (the tab track)
+ * and the tab panel sit inside, so the tab panel's own focus ring and the SQL editor's fit the card's
+ * edge. The card stretches with the editor area (`flex: 1`).
+ */
+[data-dc-editor] {
+  box-sizing: border-box;
+  margin: 4px 8px 8px;
+  border: 1px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-md, var(--dsw-radius-sm));
+  background: var(--dsw-alias-bg-base);
+}
+
+/* The editor card's tab strip: the track (colour and hairline from the tabs section) with room for the
+ * 28 px tools that share the row; its top corners are clipped by the card's radius. */
+[data-dc-editor-tabs-row] {
+  padding: 4px 6px 0;
+}
+
+/* The result area: the same bordered card under the editor, with its bar as the track. Hidden on a fresh tab. */
+[data-dc-results] {
+  box-sizing: border-box;
+  margin: 0 8px 8px;
+  border: 1px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-md, var(--dsw-radius-sm));
+  background: var(--dsw-alias-bg-base);
+}
+
+/* A fresh tab's empty state: a dashed well in the middle of the editor card, the new-tab action inside. */
+[data-dc-editor-empty] {
+  margin: 16px;
+  border: var(--dsh-hairline-width, 0.5px) dashed var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-md, var(--dsw-radius-sm));
+  color: var(--dsw-alias-label-tertiary);
+}
+
+/* The transaction bar (a third toolbar row while a tab has a transaction): a well under the two rows. */
+[data-dc-tx-bar] {
+  margin-top: 2px;
+  padding: 3px 8px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-module-platform, transparent);
+}
+
+/* The sidebar's collapse footer: the track tint under the script tree, clipped by the card's radius. */
+[data-dc-connections-footer] {
+  padding: 4px 8px;
+  border-top: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+  background: var(--dsw-alias-bg-module-platform, transparent);
+}
+
+/* The sidebar's search field sits in the card gutter; the list below it starts on the same line. */
+[data-dc-connection-search] {
+  background: var(--dsw-alias-bg-base);
+}
+
+/* A notice under the toolbar: a tinted well with its dismiss button, not a hairline strip. */
+[data-dc-notice] {
+  margin: 6px 10px 0;
+  padding: 5px 6px 5px 10px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-module-platform, transparent);
+}
+
+[data-dc-notice][data-dc-notice-error] {
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, transparent);
+}
+
+/* The AI pane's title row closes with a hairline like the editor track (the inline border is gone). */
+[data-dc-ai-panel] > .dc-header {
+  border-bottom: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3);
+  background: var(--dsw-alias-bg-module-platform, transparent);
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+/*
+ * Motion: controls answer the pointer with a 100 ms colour change (DSH's fast duration and easing). Only
+ * under `prefers-reduced-motion: no-preference`; nothing on the page animates on its own except the
+ * connecting dot above.
+ */
+@media (prefers-reduced-motion: no-preference) {
+  .dc-btn,
+  .dc-tab,
+  .dc-pill-button,
+  .dc-connection-card,
+  .dc-env-dot,
+  .dc-input,
+  .dc-grid-resizer,
+  .dc-splitter {
+    transition:
+      background-color var(--ds-transition-duration-fast, 0.1s) var(--ds-ease-in-out, ease),
+      border-color var(--ds-transition-duration-fast, 0.1s) var(--ds-ease-in-out, ease),
+      box-shadow var(--ds-transition-duration-fast, 0.1s) var(--ds-ease-in-out, ease),
+      color var(--ds-transition-duration-fast, 0.1s) var(--ds-ease-in-out, ease);
+  }
+}
+
+/* Small screens: the gutter and the card margins give back four pixels each side. */
+@media (max-width: 720px) {
+  .dc-page-row {
+    gap: 4px;
+    padding: 0 4px 4px;
+  }
+
+  [data-dc-editor],
+  [data-dc-results] {
+    margin-left: 4px;
+    margin-right: 4px;
+  }
+
+  .dc-toolbar {
+    padding-left: 6px;
+    padding-right: 6px;
+  }
 }

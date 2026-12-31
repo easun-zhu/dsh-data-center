@@ -152,7 +152,7 @@ export function ConnectionSidebar(): ReactNode {
               onStep={(direction) => resizeScripts(scriptsRatioAfterStep(scriptsRatio, direction))} />
             <ScriptTree style={{ flex: `${scriptsRatio} 1 0px`, minHeight: 72 }} />
           </div>
-          <div style={{ flex: 'none', display: 'flex', justifyContent: 'flex-end', padding: '2px 6px', borderTop: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' }} data-dc-connections-footer="">
+          <div style={{ flex: 'none', display: 'flex', justifyContent: 'flex-end' }} data-dc-connections-footer="">
             <button type="button" className="dc-btn dc-btn-ghost" style={{ padding: '0 6px' }} onClick={collapse} title={t('收起连接列表')} aria-label={t('收起连接列表')} data-dc-connections-toggle="">‹</button>
           </div>
           <Splitter orientation="vertical" label={t('拖动调整连接列表宽度')} testId="data-dc-connections-splitter"
