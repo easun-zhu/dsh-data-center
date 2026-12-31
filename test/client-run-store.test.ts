@@ -64,26 +64,129 @@ function harness(options: { snapshot?: TargetSnapshot } = {}) {
   return { runs, results, api, signals, pageGate, started, notices }
 }
 
-test("an older stream's finally does not delete the newer run's controller: closing the tab still aborts the live stream", async () => {
+test('a completed run stays locked while its first result pages load, and closing during that wait cannot clear a newer controller', async () => {
   const { runs, signals, pageGate, started } = harness()
   await runs.execute(tab.id, 'all')
   await settle()
   assert.deepEqual(started, ['run-1'])
   // Run 1 reached its terminal event but is still loading its result page (the gate is closed).
   assert.equal(runs.runOf(tab.id)?.state, 'completed')
+  assert.equal(runs.isBusy(tab.id), true)
   assert.equal(signals.get('run-1')?.aborted, false)
-  // The tab is no longer live, so a second run may start while the first stream is still finishing.
+  // A completed terminal is not enough: the control stays locked until those first pages arrive.
+  await runs.execute(tab.id, 'all')
+  await settle()
+  assert.deepEqual(started, ['run-1'], 'a second click is ignored while result pages are still loading')
+  // Closing the tab aborts the still-loading run and releases its lock so the same tab can start
+  // fresh. The older stream's finally must not delete the newer run's controller or its lock.
+  runs.dropTab(tab.id)
+  assert.equal(runs.isBusy(tab.id), false)
+  assert.equal(signals.get('run-1')?.aborted, true)
   await runs.execute(tab.id, 'all')
   await settle()
   assert.deepEqual(started, ['run-1', 'run-2'])
   assert.equal(runs.runOf(tab.id)?.runId, 'run-2')
-  // Now the first stream's page arrives and its finally runs; it must leave run 2's controller alone.
+  assert.equal(runs.isBusy(tab.id), true)
+  // Now the first stream's page arrives and its finally runs; it must leave run 2 alone.
   pageGate.resolve()
   await settle()
   assert.equal(signals.get('run-2')?.aborted, false)
+  assert.equal(runs.isBusy(tab.id), true)
   runs.dropTab(tab.id)
   assert.equal(signals.get('run-2')?.aborted, true)
+  assert.equal(runs.isBusy(tab.id), false)
   assert.equal(runs.runOf(tab.id), undefined)
+})
+
+test('execute current and execute all share a synchronous lock from the first click through result loading', async () => {
+  const { runs, api, pageGate } = harness()
+  const startGate = deferred<void>()
+  let starts = 0
+  const control = api as unknown as {
+    startRun: () => Promise<{ runId: string; state: 'running' }>
+  }
+  control.startRun = async () => {
+    starts += 1
+    await startGate.promise
+    return { runId: `run-${String(starts)}` as never, state: 'running' }
+  }
+
+  const first = runs.execute(tab.id, 'current')
+  // Even before startRun resolves, the second scope is refused: one tab can never start two runs.
+  const second = runs.execute(tab.id, 'all')
+  assert.equal(runs.isBusy(tab.id), true)
+  await settle()
+  assert.equal(starts, 1)
+  await second
+  startGate.resolve()
+  await first
+  await settle()
+  assert.equal(starts, 1)
+  assert.equal(runs.runOf(tab.id)?.state, 'completed')
+  assert.equal(runs.isBusy(tab.id), true, 'the terminal event alone does not release the button')
+
+  await runs.execute(tab.id, 'current')
+  assert.equal(starts, 1, 'repeat clicks during first-page loading are ignored')
+  pageGate.resolve()
+  await waitFor(() => !runs.isBusy(tab.id), 'the execute lock to release after result loading')
+  assert.equal(runs.runOf(tab.id)?.state, 'completed')
+})
+
+test('a rejected start releases the execute lock so the next click can retry', async () => {
+  const { runs, api, pageGate } = harness()
+  let starts = 0
+  const control = api as unknown as {
+    startRun: () => Promise<{ runId: string; state: 'running' }>
+  }
+  control.startRun = async () => {
+    starts += 1
+    if (starts === 1) throw new Error('start rejected')
+    return { runId: 'run-1' as never, state: 'running' }
+  }
+  await runs.execute(tab.id, 'current')
+  assert.equal(starts, 1)
+  assert.equal(runs.isBusy(tab.id), false)
+  assert.match(runs.store.get().errors[tab.id]?.message ?? '', /start rejected/)
+
+  pageGate.resolve()
+  await runs.execute(tab.id, 'all')
+  await settle()
+  assert.equal(starts, 2)
+  await waitFor(() => !runs.isBusy(tab.id), 'the retry to finish')
+  assert.equal(runs.runOf(tab.id)?.state, 'completed')
+})
+
+test('closing a tab while startRun is in flight cancels the orphan and does not publish a stale run', async () => {
+  const { runs, api } = harness()
+  const startGate = deferred<void>()
+  const cancelled: string[] = []
+  let startCalls = 0
+  const control = api as unknown as {
+    startRun: () => Promise<{ runId: string; state: 'running' }>
+    cancelRun: (runId: string) => Promise<{ accepted: boolean; state: 'cancelled' }>
+  }
+  control.startRun = async () => {
+    startCalls += 1
+    await startGate.promise
+    return { runId: 'run-orphan' as never, state: 'running' }
+  }
+  control.cancelRun = async (runId) => {
+    cancelled.push(runId)
+    return { accepted: true, state: 'cancelled' }
+  }
+
+  const pending = runs.execute(tab.id, 'all')
+  assert.equal(runs.isBusy(tab.id), true)
+  await settle()
+  assert.equal(startCalls, 1, 'startRun is now in flight')
+  runs.dropTab(tab.id)
+  assert.equal(runs.isBusy(tab.id), false)
+  startGate.resolve()
+  await pending
+  await settle()
+  assert.deepEqual(cancelled, ['run-orphan'])
+  assert.equal(runs.runOf(tab.id), undefined)
+  assert.equal(runs.isBusy(tab.id), false)
 })
 
 test('a page for a previous run is dropped: fetchMore carries the run token and releaseRun evicts the result', async () => {
@@ -275,7 +378,7 @@ test('explain defaults to the estimated plan, supports an explicit actual plan, 
     generationId: 'g1', connectionName: 'a', catalogEpoch: 1,
     capabilities: { driverId: 'drv', productId: 'prod', driverVersion: '1', serverVersion: '1', features: { 'query.execute': { state: 'supported' }, 'planner.estimated': { state: 'supported' }, 'planner.analyze': { state: 'supported' } } },
   } as unknown as TargetSnapshot
-  const { runs, api, notices } = harness({ snapshot })
+  const { runs, api, notices, pageGate } = harness({ snapshot })
   const explained: boolean[] = []
   const explainOf = api as { explain: (request: { analyze: boolean }) => Promise<never> }
   explainOf.explain = async (request) => {
@@ -284,6 +387,8 @@ test('explain defaults to the estimated plan, supports an explicit actual plan, 
   }
   await runs.execute(tab.id, 'all')
   await settle()
+  pageGate.resolve()
+  await waitFor(() => !runs.isBusy(tab.id), 'the run to finish loading its results')
   assert.ok(runs.runOf(tab.id) !== undefined, 'a finished run stays on the tab')
 
   await runs.explain(tab.id)

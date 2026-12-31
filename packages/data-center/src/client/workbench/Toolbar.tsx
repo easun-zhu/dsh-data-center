@@ -38,6 +38,7 @@ export function Toolbar(): ReactNode {
   const sqlTab = useStoreSelector(editor.store, (state) => (selectActiveDetail(state) === undefined ? selectActiveSqlTab(state) : undefined))
   const tabId = sqlTab?.id
   const run = useStoreSelector(runs.store, (state) => (tabId === undefined ? undefined : state.runs[tabId]))
+  const busy = useStoreSelector(runs.store, (state) => tabId !== undefined && state.busy[tabId] === true)
   const stopOnError = useStoreSelector(runs.store, (state) => state.stopOnError)
   const transaction = useStoreSelector(transactions.store, (state) => selectActiveForTab(state.transactions, tabId))
   const manual = useStoreSelector(transactions.store, (state) => tabId !== undefined && state.manualTabs[tabId] === true)
@@ -56,7 +57,8 @@ export function Toolbar(): ReactNode {
   const session = activeConnection === undefined ? undefined : sessions[activeConnection.id]
   const connectingNow = activeConnection !== undefined && session === undefined && connecting[activeConnection.id] === true
   const sessionError = activeConnection === undefined ? undefined : connectionErrors[activeConnection.id]
-  const running = isRunLive(run)
+  const live = isRunLive(run)
+  const running = live || busy
   const txBusy = transaction?.busy === true
 
   const targetManifest = targetConnection === undefined ? undefined : manifestFor(drivers, targetConnection.driverId, targetConnection.productId)
@@ -154,7 +156,7 @@ export function Toolbar(): ReactNode {
         <span className="dc-divider" aria-hidden="true" />
         <button type="button" className="dc-btn dc-btn-primary" style={button} onClick={() => { if (tabId !== undefined) void runs.execute(tabId, 'current') }} disabled={executeReason !== undefined} title={executeReason ?? t('执行选中的 SQL；没有选中时执行光标所在的那条语句（Ctrl+Enter）')} data-dc-run="">▶ {t('执行当前')}</button>
         <button type="button" className="dc-btn" style={button} onClick={() => { if (tabId !== undefined) void runs.execute(tabId, 'all') }} disabled={executeReason !== undefined} title={executeReason ?? t('执行编辑区里的全部语句，按分号逐条执行')} data-dc-run-all="">▶ {t('执行全部')}</button>
-        <button type="button" className="dc-btn" style={button} onClick={() => { if (tabId !== undefined) void runs.cancel(tabId) }} disabled={!running} data-dc-stop="">■ {t('停止')}</button>
+        <button type="button" className="dc-btn" style={button} onClick={() => { if (tabId !== undefined) void runs.cancel(tabId) }} disabled={!live} data-dc-stop="">■ {t('停止')}</button>
         <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer', fontSize: 'inherit', fontWeight: 'inherit', color: 'inherit', whiteSpace: 'nowrap', flex: 'none' }}
           title={t('默认遇到第一条失败语句即停止；勾选后记录失败并继续执行剩余语句（stopOnError=false）。')} data-dc-continue-on-error="">
           <input type="checkbox" checked={!stopOnError} onChange={(event) => runs.setStopOnError(!event.target.checked)} aria-label={t('遇错继续')}

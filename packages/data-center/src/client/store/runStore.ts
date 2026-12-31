@@ -44,6 +44,8 @@ export function writeStopOnErrorPreference(stopOnError: boolean, storage: StopOn
 
 export interface RunStoreState {
   readonly runs: Readonly<Record<string, RunView>>
+  /** Accepted execute requests from the click until their terminal result pages are loaded. */
+  readonly busy: Readonly<Record<string, true>>
   /** Per-tab errors: gate refusals, connection failures, stream failures. */
   readonly errors: Readonly<Record<string, UiError>>
   readonly plans: Readonly<Record<string, PlanView>>
@@ -94,6 +96,8 @@ export interface RunStore {
   rerun(connectionId: string, sql: string): void
   runOf(tabId: string): RunView | undefined
   hasLiveRun(tabId: string): boolean
+  /** True from an accepted execute click until the terminal result pages finish loading. */
+  isBusy(tabId: string): boolean
 }
 
 export const NO_TARGET: UiError = { code: 'client/no-target', message: '请先给这个 SQL 标签绑定连接目标。' }
@@ -175,8 +179,24 @@ export function statementsOf(run: RunView | undefined): readonly StatementSummar
 }
 
 export function createRunStore(deps: RunStoreDependencies): RunStore {
-  const state = createStateStore<RunStoreState>({ runs: {}, errors: {}, plans: {}, historyTick: 0, stopOnError: readStopOnErrorPreference(deps.stopOnErrorStorage) })
+  const state = createStateStore<RunStoreState>({ runs: {}, busy: {}, errors: {}, plans: {}, historyTick: 0, stopOnError: readStopOnErrorPreference(deps.stopOnErrorStorage) })
   const controllers = new Map<string, AbortController>()
+  // A tab can be dropped while startRun is in flight. The token keeps that stale attempt from
+  // publishing a run or clearing the lock of anything that starts afterwards.
+  const executionTokens = new Map<string, symbol>()
+
+  const beginBusy = (tabId: string): symbol => {
+    const token = Symbol(tabId)
+    executionTokens.set(tabId, token)
+    state.update((current) => current.busy[tabId] === true ? current : { ...current, busy: { ...current.busy, [tabId]: true } })
+    return token
+  }
+  const ownsExecution = (tabId: string, token: symbol): boolean => executionTokens.get(tabId) === token
+  const releaseBusy = (tabId: string, token: symbol): void => {
+    if (!ownsExecution(tabId, token)) return
+    executionTokens.delete(tabId)
+    state.update((current) => current.busy[tabId] === true ? { ...current, busy: withoutKey(current.busy, tabId) } : current)
+  }
 
   const setTabError = (tabId: string, error: UiError | undefined): void => {
     state.update((current) => {
@@ -206,7 +226,7 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
       ? (options.requireSnapshot ? { supported: false, reason: t('等待能力探测…') } : { supported: true })
       : { supported: isSupported(snapshot.capabilities, feature), reason: featureReason(snapshot.capabilities.features[feature]) }
     return executeDisabledReason(tab, targetBinding(tab.targetRef, deps.connections()), {
-      running: isRunLive(state.get().runs[tab.id]),
+      running: state.get().busy[tab.id] === true || isRunLive(state.get().runs[tab.id]),
       queryBlocked: snapshot !== undefined && !isSupported(snapshot.capabilities, FEATURE_SLICES.query.execute),
       queryReason: featureReason(snapshot?.capabilities.features[FEATURE_SLICES.query.execute]),
       namespaceMissing: missingRequiredNamespace(tab.targetRef, connection, manifest),
@@ -214,7 +234,7 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
   }
   const refuse = (tabId: string, reason: string): void => { setTabError(tabId, { code: 'client/gated', message: reason }) }
 
-  const consumeRun = async (tabId: string, runId: RunView['runId'], controller: AbortController): Promise<void> => {
+  const consumeRun = async (tabId: string, runId: RunView['runId'], controller: AbortController, executionToken: symbol): Promise<void> => {
     let cursor = 0
     let terminal: RunTerminalEvent | undefined
     let recoveries = 0
@@ -277,18 +297,22 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
     } finally {
       // Same-tab re-run guard: a newer run registered its own controller; only the owner clears the slot.
       if (controllers.get(tabId) === controller) controllers.delete(tabId)
+      releaseBusy(tabId, executionToken)
       state.update((current) => ({ ...current, historyTick: current.historyTick + 1 }))
       deps.onSettled?.(tabId)
     }
   }
 
-  const connectTarget = async (tabId: string, target: TargetRequest): Promise<boolean> => {
+  const connectTarget = async (tabId: string, target: TargetRequest, stillCurrent: () => boolean = () => true): Promise<boolean> => {
     if (await deps.connect(target.connectionId, target.expectedRevision)) return true
-    setTabError(tabId, connectionFailedError())
+    if (stillCurrent()) setTabError(tabId, connectionFailedError())
     return false
   }
 
   const execute = async (tabId: string, scope: RunScopeMode = 'current', sqlOverride?: string): Promise<void> => {
+      // Double-click and keyboard-repeat guard. The busy flag is written before the first await, so
+      // two calls from the same click burst cannot both reach connect/startRun.
+      if (state.get().busy[tabId] === true) return
       const tab = deps.editor.tabOf(tabId)
       if (tab === undefined || tab.targetRef === undefined) { if (tab !== undefined) setTabError(tabId, noTargetError()); return }
       // Like the old toolbar: a run is blocked only once the snapshot says the target cannot execute.
@@ -296,19 +320,22 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
       if (reason !== undefined) { refuse(tabId, reason); return }
       const sql = sqlOverride ?? sqlToRun(tab.text, deps.editor.selectionOf(tabId), profileOf(tab), scope)
       if (sql.trim() === '') return
-      setTabError(tabId, undefined)
-      deps.ui.dismissNotice()
-      deps.ui.setOverlay(undefined)
-      const target = tab.targetRef
-      if (!(await connectTarget(tabId, target))) return
-      if (deps.editor.tabOf(tabId)?.targetRef !== target) return
-      const previous = state.get().runs[tabId]
-      if (previous !== undefined) deps.results.releaseRun(previous.runId)
+      const executionToken = beginBusy(tabId)
+      let streamOwnsLock = false
       try {
+        setTabError(tabId, undefined)
+        deps.ui.dismissNotice()
+        deps.ui.setOverlay(undefined)
+        const target = tab.targetRef
+        if (!(await connectTarget(tabId, target, () => ownsExecution(tabId, executionToken)))) return
+        if (!ownsExecution(tabId, executionToken) || deps.editor.tabOf(tabId)?.targetRef !== target) return
+        const previous = state.get().runs[tabId]
+        if (previous !== undefined) deps.results.releaseRun(previous.runId)
         const requestedBeginOptions = deps.transactions.beginOptionsFor(tabId)
         const targetSnapshot = deps.snapshotOf(target)
         const transaction = await deps.transactions.ensureManualTransaction(tabId, target, tab.title,
           targetSnapshot === undefined ? requestedBeginOptions : filterBeginOptions(requestedBeginOptions, transactionLimitsOf(targetSnapshot.capabilities.features[FEATURE_SLICES.transaction.managed])))
+        if (!ownsExecution(tabId, executionToken) || deps.editor.tabOf(tabId)?.targetRef !== target) return
         const options = deps.runOptions()
         const stopOnError = options.stopOnError ?? state.get().stopOnError
         const started = await deps.api.startRun({
@@ -318,12 +345,20 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
           ...(options.maxMb === undefined ? {} : { maxMb: options.maxMb }),
           ...(stopOnError === false ? { stopOnError: false } : {}),
         })
+        if (!ownsExecution(tabId, executionToken)) {
+          // The tab was closed while startRun was in flight: stop the orphan and release any result it made.
+          void deps.api.cancelRun(started.runId).catch(() => undefined)
+          deps.results.releaseRun(started.runId)
+          return
+        }
         const controller = new AbortController()
         controllers.get(tabId)?.abort()
         controllers.set(tabId, controller)
         state.update((current) => ({ ...current, plans: withoutKey(current.plans, tabId), runs: { ...current.runs, [tabId]: { runId: started.runId, state: started.state, log: emptyLog<RunEvent>(), terminal: undefined } } }))
-        void consumeRun(tabId, started.runId, controller)
-      } catch (cause) { setTabError(tabId, toUiError(cause)) }
+        streamOwnsLock = true
+        void consumeRun(tabId, started.runId, controller, executionToken)
+      } catch (cause) { if (ownsExecution(tabId, executionToken)) setTabError(tabId, toUiError(cause)) }
+      finally { if (!streamOwnsLock) releaseBusy(tabId, executionToken) }
   }
 
   const cancel = async (tabId: string): Promise<void> => {
@@ -371,9 +406,10 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
   const dropTab = (tabId: string): void => {
       controllers.get(tabId)?.abort()
       controllers.delete(tabId)
+      executionTokens.delete(tabId)
       const run = state.get().runs[tabId]
       if (run !== undefined) deps.results.releaseRun(run.runId)
-      state.update((current) => ({ ...current, runs: withoutKey(current.runs, tabId), plans: withoutKey(current.plans, tabId), errors: withoutKey(current.errors, tabId) }))
+      state.update((current) => ({ ...current, runs: withoutKey(current.runs, tabId), busy: withoutKey(current.busy, tabId), plans: withoutKey(current.plans, tabId), errors: withoutKey(current.errors, tabId) }))
   }
 
   const rerun = (connectionId: string, sql: string): void => {
@@ -391,6 +427,7 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
     setTabError,
     runOf: (tabId) => state.get().runs[tabId],
     hasLiveRun: (tabId) => isRunLive(state.get().runs[tabId]),
+    isBusy: (tabId) => state.get().busy[tabId] === true,
     execute,
     cancel,
     explain,

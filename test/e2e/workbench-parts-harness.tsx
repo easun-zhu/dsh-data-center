@@ -115,7 +115,7 @@ const statements: readonly StatementSummary[] = [
   { index: 2, sql: 'SELECT 1 AS n', category: 'read', risk: 'read', status: 'completed', resultId: 'r3' as never, resultIds: ['r3'] as never, commandTag: 'SELECT 1', rowCount: 1, durationMs: 1 },
 ]
 const terminal: RunEvent = { type: 'run/terminal', seq: 10, runId: RUN as never, at: 0, traceId: 'tr_test_trace_0001', state: 'completed', leaseDisposition: 'released', resultIds: ['r1', 'r2', 'r3'] as never, statements }
-runs.store.set({ runs: { [TAB]: { runId: RUN as never, state: 'completed', log: appendLog(emptyLog<RunEvent>(), terminal), terminal: terminal as Extract<RunEvent, { type: 'run/terminal' }>, error: undefined } }, errors: {}, plans: {}, historyTick: 0, stopOnError: true })
+runs.store.set({ runs: { [TAB]: { runId: RUN as never, state: 'completed', log: appendLog(emptyLog<RunEvent>(), terminal), terminal: terminal as Extract<RunEvent, { type: 'run/terminal' }>, error: undefined } }, busy: {}, errors: {}, plans: {}, historyTick: 0, stopOnError: true })
 
 const capabilities = {
   driverId: 'fake', productId: 'fake', productLabel: { zh: 'Fake' }, driverVersion: '0', serverVersion: '1', versionSupported: true,
