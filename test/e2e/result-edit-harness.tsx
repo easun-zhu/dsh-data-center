@@ -4,8 +4,10 @@ import { createRoot } from 'react-dom/client'
 import { WorkbenchContext, type WorkbenchContextValue } from '../../packages/data-center/src/client/workbench/bridge.ts'
 import { ResultGrid } from '../../packages/data-center/src/client/workbench/ResultGrid.tsx'
 import * as resultEditModule from '../../packages/data-center/src/client/workbench/ResultEditor.tsx'
+import { OperationProgressLine } from '../../packages/data-center/src/client/workbench/operation-progress.tsx'
 import { gridMenuActionsFor } from '../../packages/data-center/src/client/workbench/context-menu.ts'
 import { createStateStore } from '../../packages/data-center/src/client/store/store.ts'
+import { createUiStore } from '../../packages/data-center/src/client/store/uiStore.ts'
 import css from '../../packages/data-center/src/client/workbench.css'
 import type { CellValue, ColumnMetadata, ObjectDescription, ResultEditBinding, ResultSetInfo, TableEditBatchRequest } from '../../packages/data-center/src/shared/types.ts'
 
@@ -22,8 +24,9 @@ interface State {
   previews: number
   refreshes: number
   notices: string[]
+  operationChecks: Record<string, boolean>
 }
-const state: State = { done: false, phase: 'boot', errors: [], checks: {}, previews: 0, refreshes: 0, notices: [] }
+const state: State = { done: false, phase: 'boot', errors: [], checks: {}, previews: 0, refreshes: 0, notices: [], operationChecks: {} }
 ;(window as unknown as { __dcResultEditE2e: State }).__dcResultEditE2e = state
 window.addEventListener('error', (event) => { state.errors.push(`error: ${event.message}`) })
 window.addEventListener('unhandledrejection', (event) => { state.errors.push(`unhandledrejection: ${String((event as PromiseRejectionEvent).reason)}`) })
@@ -70,24 +73,42 @@ const editor = { store: createStateStore({ tabs: [], activeTabId: null, detailTa
 const connections = { store: createStateStore({ connections: [], drivers: { apiVersion: 3, packs: [] } }) }
 const preferences = { store: createStateStore({ prefs: { preferences: { results: { gridStyle: 'grid', zebraStripes: false, fieldAlignment: 'center' } } } }) }
 const previewRequests: TableEditBatchRequest[] = []
+let releaseRefresh: (() => void) | undefined
 const tableEdit = {
   resolveResult: async () => binding,
   previewBatch: async (request: TableEditBatchRequest) => {
     previewRequests.push(request)
     state.previews = previewRequests.length
+    await wait(40)
     return {
       previewId: `pv-${previewRequests.length}`, digest: `digest-${previewRequests.length}`, expiresAt: 9,
       scope: result.scope, generationId: 'g1',
       statements: request.operations.map((operation) => ({ sql: `-- ${operation.kind}`, preview: `-- ${operation.kind}`, summary: operation.kind })),
     }
   },
-  apply: async () => ({ applied: true, affectedRows: 1, replayed: false }),
+  apply: async () => { await wait(40); return { applied: true, affectedRows: 1, replayed: false } },
 }
 const commands = { tableEdit }
+const ui = createUiStore()
+const notify = ui.notify.bind(ui)
+ui.notify = (message, options) => { state.notices.push(message); notify(message, options) }
+const runStore = createStateStore({
+  runs: {}, busy: {}, busySince: {}, errors: {}, plans: {}, historyTick: 0, stopOnError: true,
+})
 const stores = {
   editor, connections, preferences, commands,
-  ui: { confirm: async () => true, notify: (message: string) => { state.notices.push(message) } },
-  runs: { execute: async () => { state.refreshes += 1 } },
+  ui,
+  runs: {
+    store: runStore,
+    executeAndWait: async (tabId: string) => {
+      state.refreshes += 1
+      await new Promise<void>((resolve) => { releaseRefresh = resolve })
+      const run = { runId: `refresh-${state.refreshes}`, state: 'completed' as const, startedAt: Date.now(), log: { chunks: [], length: 0 }, terminal: undefined }
+      runStore.update((current) => ({ ...current, runs: { ...current.runs, [tabId]: run } }))
+      return run
+    },
+    cancel: async () => ({ accepted: true, state: 'cancelled' }),
+  },
 }
 const context = {
   stores,
@@ -115,11 +136,44 @@ const typeAndEnter = (selector: string, value: string): void => {
   input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
 }
 
+async function finishObservedEdit(name: string): Promise<void> {
+  await waitFor(() => document.querySelector('[data-dc-operation-step="query"][data-dc-operation-status="running"]') !== null && releaseRefresh !== undefined, `${name} refresh query running`)
+  state.operationChecks[`${name}QueryRunning`] = document.querySelector('[data-dc-operation-step="query"] [data-dc-operation-text]')?.textContent === '查询语句执行中（用于刷新结果）…'
+    && document.querySelector('[data-dc-operation-cancel]')?.textContent === '取消查询'
+  const panel = document.querySelector('[data-dc-operation-progress]')
+  const tabs = document.querySelector('[data-dc-test-result-tabs]')
+  state.operationChecks[`${name}Inline`] = panel !== null && tabs !== null
+    && panel.closest('[data-dc-results]') !== null
+    && panel.closest('[data-dc-modal]') === null
+    && document.querySelector('[data-dc-modal="operation-progress"]') === null
+    && (tabs.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+  await waitFor(() => {
+    const text = document.querySelector('[data-dc-operation-step="query"] [data-dc-live-duration]')?.textContent ?? ''
+    return text !== '' && text !== '0 ms'
+  }, `${name} live query elapsed`)
+  state.operationChecks[`${name}ElapsedTicks`] = true
+  const release = releaseRefresh
+  releaseRefresh = undefined
+  release?.()
+  await waitFor(() => document.querySelector('[data-dc-operation-progress="completed"]') !== null && document.querySelector('[data-dc-row-editor]') === null, `${name} operation completed`)
+  const textOf = (key: string): string => document.querySelector(`[data-dc-operation-step="${key}"] [data-dc-operation-text]`)?.textContent ?? ''
+  const detailOf = (key: string): string => document.querySelector(`[data-dc-operation-step="${key}"] [data-dc-operation-detail]`)?.textContent ?? ''
+  state.operationChecks[`${name}CompleteLog`] = textOf('preview') === '数据修改语句已生成并校验' && detailOf('preview').includes('1 条语句')
+    && textOf('modify') === '数据修改语句执行完成' && detailOf('modify').includes('影响 1 行')
+    && textOf('query') === '查询语句执行完成，结果已刷新'
+    && document.querySelectorAll('[data-dc-operation-step][data-dc-operation-status="completed"]').length === 3
+    && (document.querySelector('[data-dc-operation-total]')?.textContent ?? '').includes('本次操作共耗时 ')
+  click('[data-dc-operation-close]')
+  await waitFor(() => document.querySelector('[data-dc-operation-progress]') === null, `${name} operation closed`)
+}
+
 async function main(): Promise<void> {
   document.body.style.margin = '0'
   createRoot(document.getElementById('root')!).render(
     React.createElement(WorkbenchContext.Provider, { value: context },
-      React.createElement('div', { style: { width: 900, height: 520, display: 'flex', flexDirection: 'column' } },
+      React.createElement('div', { 'data-dc-results': '', style: { width: 900, height: 520, display: 'flex', flexDirection: 'column' } },
+        React.createElement('div', { 'data-dc-test-result-tabs': '' }, '结果 1 / 历史 / 任务'),
+        React.createElement(OperationProgressLine),
         React.createElement(ResultGrid, { result, rows, busy: false, fetching: false, tabKey: 'tab-1', statementSql: 'SELECT id, name FROM items ORDER BY id', onFetchMore: () => undefined, onFetchAll: async () => undefined }))),
   )
   await waitFor(() => document.querySelector<HTMLButtonElement>('[data-dc-result-add-row]')?.disabled === false, 'add-row eligibility')
@@ -138,7 +192,7 @@ async function main(): Promise<void> {
   await waitFor(() => document.querySelector('[data-dc-row-editor-field="name"] [data-dc-row-editor-changed]') !== null, 'insert value')
   await waitFor(() => document.querySelector<HTMLButtonElement>('[data-dc-result-row-save]')?.disabled === false, 'insert save enabled')
   click('[data-dc-result-row-save]')
-  await waitFor(() => state.previews === 1 && document.querySelector('[data-dc-row-editor]') === null, 'insert saved')
+  await finishObservedEdit('insert')
 
   // Edit-row opens from the row/cell context-menu controller and saves only the changed field.
   const editMenu = gridMenuActionsFor('tab-1')
@@ -155,7 +209,7 @@ async function main(): Promise<void> {
   state.checks.editChanged = true
   await waitFor(() => document.querySelector<HTMLButtonElement>('[data-dc-result-row-save]')?.disabled === false, 'edit save enabled')
   click('[data-dc-result-row-save]')
-  await waitFor(() => state.previews === 2 && document.querySelector('[data-dc-row-editor]') === null, 'edit saved')
+  await finishObservedEdit('edit')
 
   // Delete asks for confirmation before previewing or applying anything.
   const deleteMenu = gridMenuActionsFor('tab-1')
@@ -165,7 +219,7 @@ async function main(): Promise<void> {
   await waitFor(() => document.querySelector('[data-dc-row-delete-confirm]') !== null, 'delete confirm')
   state.checks.deleteConfirmationOpened = state.previews === 2
   click('[data-dc-confirm-ok]')
-  await waitFor(() => state.previews === 3 && document.querySelector('[data-dc-row-delete-confirm]') === null, 'delete saved')
+  await finishObservedEdit('delete')
   state.checks.deleteConfirmed = true
 
   state.operations = {
@@ -174,7 +228,13 @@ async function main(): Promise<void> {
     delete: previewRequests[2]?.operations,
   }
   state.checks.refreshedEachTime = state.refreshes === 3
-  state.checks.noticesExact = state.notices.length === 3
+  const noticePatterns = [
+    /^已新增一行，影响 1 行；修改语句耗时 .+，查询耗时 .+，总耗时 .+，结果已刷新。$/,
+    /^已保存当前行修改，影响 1 行；修改语句耗时 .+，查询耗时 .+，总耗时 .+，结果已刷新。$/,
+    /^已删除当前行，影响 1 行；修改语句耗时 .+，查询耗时 .+，总耗时 .+，结果已刷新。$/,
+  ]
+  state.checks.noticesExact = state.notices.length === 3 && noticePatterns.every((pattern, index) => pattern.test(state.notices[index] ?? ''))
+  state.checks.operationLogs = Object.keys(state.operationChecks).length === 12 && Object.values(state.operationChecks).every(Boolean)
   state.phase = 'done'
   state.done = true
 }

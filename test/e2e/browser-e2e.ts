@@ -142,6 +142,7 @@ interface ResultEditHarnessState {
   readonly operations?: unknown
   readonly refreshed?: { readonly tabId: string; readonly scope: string; readonly sql: string | undefined }
   readonly notices: string[]
+  readonly operationChecks: Record<string, boolean>
 }
 
 interface PageState {
@@ -491,7 +492,7 @@ test('browser E2E: result-set row actions add, edit and confirm-delete one row a
     for (const name of [
       'addButtonEnabled', 'oldEditorButtonRemoved', 'insertModalOpened', 'editRowEnabled', 'editModalOpened',
       'editDescriptionLoaded', 'editChanged', 'deleteRowEnabled', 'deleteConfirmationOpened', 'deleteConfirmed',
-      'refreshedEachTime', 'noticesExact',
+      'refreshedEachTime', 'noticesExact', 'operationLogs',
     ]) {
       assert.equal(snapshot.checks[name], true, name)
     }
@@ -506,11 +507,16 @@ test('browser E2E: result-set row actions add, edit and confirm-delete one row a
         expected: { id: { kind: 'int64', value: '2' }, name: { kind: 'text', value: 'old-b' } },
       }],
     })
-    assert.deepEqual(snapshot.notices, [
-      '已新增一行，影响 1 行，正在刷新结果。',
-      '已保存当前行修改，影响 1 行，正在刷新结果。',
-      '已删除当前行，影响 1 行，正在刷新结果。',
+    assert.deepEqual(Object.keys(snapshot.operationChecks).sort(), [
+      'deleteCompleteLog', 'deleteElapsedTicks', 'deleteInline', 'deleteQueryRunning',
+      'editCompleteLog', 'editElapsedTicks', 'editInline', 'editQueryRunning',
+      'insertCompleteLog', 'insertElapsedTicks', 'insertInline', 'insertQueryRunning',
     ])
+    assert.ok(Object.values(snapshot.operationChecks).every(Boolean), JSON.stringify(snapshot.operationChecks))
+    assert.equal(snapshot.notices.length, 3)
+    assert.match(snapshot.notices[0] ?? '', /^已新增一行，影响 1 行；修改语句耗时 .+，查询耗时 .+，总耗时 .+，结果已刷新。$/)
+    assert.match(snapshot.notices[1] ?? '', /^已保存当前行修改，影响 1 行；修改语句耗时 .+，查询耗时 .+，总耗时 .+，结果已刷新。$/)
+    assert.match(snapshot.notices[2] ?? '', /^已删除当前行，影响 1 行；修改语句耗时 .+，查询耗时 .+，总耗时 .+，结果已刷新。$/)
   })
 
 test('browser E2E: the real result store adopts a dynamic next() sibling, pages both sets and keeps a shared Host message once per result view',

@@ -83,3 +83,31 @@ test('ui settings: one dialog section at a time; the header entry of the open di
   ui.closeSettings()
   assert.equal(ui.store.get().settings, undefined, 'closing twice is harmless')
 })
+
+test('ui operation log records ordered stages and cannot be dismissed while still running', () => {
+  const ui = createUiStore()
+  const id = ui.beginOperation('编辑当前行 · 执行日志', 'tab-1')
+  assert.equal(ui.store.get().operation?.status, 'running')
+  ui.addOperationStep(id, {
+    key: 'preview', startedAt: 100, runningText: '正在生成修改预览…', completedText: '修改预览已生成',
+    failedText: '修改预览失败', cancelledText: '修改预览已取消',
+  })
+  ui.addOperationStep(id, {
+    key: 'modify', startedAt: 110, runningText: '修改语句执行中…', completedText: '修改语句执行完成',
+    failedText: '修改语句执行失败', cancelledText: '修改语句已取消',
+  })
+  ui.dismissOperation(id)
+  assert.equal(ui.store.get().operation?.id, id, 'a running operation stays visible')
+  ui.finishOperationStep(id, 'preview', { status: 'completed', durationMs: 10, detail: '1 条语句' })
+  ui.finishOperationStep(id, 'modify', { status: 'completed', durationMs: 25, detail: '影响 1 行' })
+  assert.deepEqual(ui.store.get().operation?.steps.map((step) => [step.key, step.status, step.durationMs, step.detail]), [
+    ['preview', 'completed', 10, '1 条语句'], ['modify', 'completed', 25, '影响 1 行'],
+  ])
+  ui.finishOperation(id, 'completed')
+  assert.equal(ui.store.get().operation?.status, 'completed')
+  assert.ok((ui.store.get().operation?.finishedAt ?? 0) >= (ui.store.get().operation?.startedAt ?? 0))
+  ui.dismissOperation(id + 1)
+  assert.equal(ui.store.get().operation?.id, id, 'a stale dismiss cannot remove another operation')
+  ui.dismissOperation(id)
+  assert.equal(ui.store.get().operation, undefined)
+})

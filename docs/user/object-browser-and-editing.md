@@ -62,7 +62,7 @@
 
 「数据」分区载入前 200 行（受工作区的 `results.maxMb` 预算），工具条有「刷新数据」「新增行」「放弃更改」「生成预览（不执行）」、统计（已载入行 · 修改单元格 · 删除 · 新增）与「快速筛选已载入行」。双击单元格或按 Enter / F2 编辑，Delete / Backspace 清空，方向键在可编辑单元格间移动，Tab 离开网格；单元格旁的「…」打开长值编辑器（多行文本 / 完整 JSON）。行首按钮「删除」标记删除（再点「撤销」），「新增行」追加待插入行（「移除」可去掉）。生成列、标识列、行身份列与 `unknown` 逻辑类型的列不可编辑，列头 🔒 说明原因。
 
-所有修改合并为一次 `previewEditBatch`（最多 1,000 个操作）：Host 用驱动的 `edit.build` 生成 DML（同列集合的连续 INSERT 经 `buildBatch` 合并成多行 INSERT，按 30,000 个占位符预算切分），返回 `previewId`、`digest`、过期时间与每条语句的摘要和预览文本。预览面板列出这些 DML 后点「确认应用（一次提交）」，再过一次「应用数据修改」确认，Host 的 `applyEdit` 才执行：重新 describe 表核验行身份、在同一个 Host 事务里跑全部语句、任一 UPDATE / DELETE 影响行数为 0 即 `database/edit-conflict` 并整体回滚，服务器若把 COMMIT 变成 ROLLBACK 也按冲突处理；成功后通知「已应用，影响 N 行」。预览只能消费一次，digest 或 generation 不匹配报 `database/approval-stale`，需要重新预览。冲突时当前修改保留在网格里，可「刷新数据」对比后重新预览或放弃。
+所有修改合并为一次 `previewEditBatch`（最多 1,000 个操作）：Host 用驱动的 `edit.build` 生成 DML（同列集合的连续 INSERT 经 `buildBatch` 合并成多行 INSERT，按 30,000 个占位符预算切分），返回 `previewId`、`digest`、过期时间与每条语句的摘要和预览文本。预览面板列出这些 DML 后点「确认应用（一次提交）」，再过一次「应用数据修改」确认，Host 的 `applyEdit` 才执行：重新 describe 表核验行身份、在同一个 Host 事务里跑全部语句、任一 UPDATE / DELETE 影响行数为 0 即 `database/edit-conflict` 并整体回滚，服务器若把 COMMIT 变成 ROLLBACK 也按冲突处理。应用期间复用对象数据编辑区原有的单行状态，不弹框、不另加卡片：已完成的修改/查询阶段留在同一行，当前阶段的「数据修改语句执行中…」或「查询语句执行中…」在末尾实时计时；成功后通知修改耗时、查询耗时、总耗时与影响行数。预览只能消费一次，digest 或 generation 不匹配报 `database/approval-stale`，需要重新预览。冲突时当前修改保留在网格里，可「刷新数据」对比后重新预览或放弃。
 
 只读连接（`access` 为 `read-only`）不提供数据编辑；驱动未声明 `data.edit` 时分区提示「数据编辑不可用」。
 

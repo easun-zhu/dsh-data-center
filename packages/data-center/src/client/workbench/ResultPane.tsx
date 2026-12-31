@@ -25,6 +25,8 @@ import { useTargetSnapshot } from './catalog-hooks.ts'
 import { featureReason, isSupported, manifestFor, missingRequiredNamespace } from './helpers.ts'
 import { HistoryPanel } from './HistoryPanel.tsx'
 import { ErrorCard } from './ErrorCard.tsx'
+import { LiveDuration } from './live-duration.tsx'
+import { OperationProgressLine } from './operation-progress.tsx'
 import { suggestInsertTable } from './insert-target.ts'
 import { collectResultItems, parseResultViewId, resultViewId, type ResultViewActions, type ResultViewContext } from './resultViewRegistry.ts'
 import { executeDisabledReason, planGate, targetBinding } from './target-binding.ts'
@@ -58,6 +60,7 @@ export function ResultPane(): ReactNode {
   const tabError = useStoreSelector(runs.store, (state) => (tabId === '' ? undefined : state.errors[tabId]))
   const runView = useStoreSelector(runs.store, (state) => (tabId === '' ? undefined : state.runs[tabId]))
   const overlay = useStoreSelector(ui.store, (state) => state.overlay)
+  const resultOperation = useStoreSelector(ui.store, (state) => (state.operation === undefined || state.operation.tabId === '' ? undefined : state.operation.status))
   const closedViews = useStoreSelector(ui.store, (state) => state.closedViews)
   const resultsShare = useStoreSelector(preferences.store, (state) => state.layout.resultsShare)
   const prefs = useStoreSelector(preferences.store, (state) => state.prefs)
@@ -251,7 +254,11 @@ export function ResultPane(): ReactNode {
         </div>
         : <>
           <ErrorCard error={error} testId="data-dc-run-error" />
-          {running && runResults.length === 0 && <div className="dc-muted" style={{ padding: '6px 10px', flex: 'none' }} role="status" data-dc-run-pending="">{runState === 'stopping' ? t('正在停止…') : t('执行中…')}</div>}
+          {resultOperation !== undefined && (resultOperation === 'running' || !running)
+            ? <OperationProgressLine scope="result" />
+            : running && <div className="dc-muted" style={{ padding: '6px 10px', flex: 'none' }} role="status" data-dc-run-pending="">{runState === 'stopping'
+              ? t('正在停止…')
+              : runView?.startedAt === undefined ? t('执行中…') : <>{t('执行中…')} · {t('耗时')} <LiveDuration startedAt={runView.startedAt} /></>}</div>}
           {noResultView && !running && runResults.length === 0 && plan === undefined && error === undefined && <div className="dc-muted" style={{ padding: '6px 10px', flex: 'none' }}>{t('没有可显示的结果。')}</div>}
           {!noResultView && (
             <div {...panelProps(visibleKey)} style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }} data-dc-result-panel={visibleKey}>

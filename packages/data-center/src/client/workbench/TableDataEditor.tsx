@@ -10,8 +10,10 @@ import { useStoreSelector } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { ErrorCard } from './ErrorCard.tsx'
 import { columnFactLines } from './cell-display.ts'
-import { clearedCell, columnLockReason, editErrorText, featureReason, isSupported, moveCell, rowMatchesFilter, targetKey, type GridKey } from './helpers.ts'
+import { clearedCell, columnLockReason, editErrorText, featureReason, formatDuration, isSupported, moveCell, rowMatchesFilter, targetKey, type GridKey } from './helpers.ts'
 import { errorText, Modal, ui } from './ui.tsx'
+import { LiveDuration } from './live-duration.tsx'
+import { OperationProgressLine } from './operation-progress.tsx'
 
 const EDIT_ROWS = 200
 
@@ -61,6 +63,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
   const prefs = useStoreSelector(stores.preferences.store, (state) => state.prefs)
   const [rows, setRows] = useState<readonly WorkRow[]>([])
   const [loading, setLoading] = useState(false)
+  const [loadingStartedAt, setLoadingStartedAt] = useState<number>()
   const [reload, setReload] = useState(0)
   const [editor, setEditor] = useState<CellEditor>()
   const [longEditor, setLongEditor] = useState<CellEditor>()
@@ -116,19 +119,21 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
     setConfirmedKey(undefined); setPreview(undefined); setEditor(undefined); setError(undefined); setNotice(''); setActiveCellKey(undefined)
   }, [refKey, candidateSignature])
 
+  const loadTableRows = (signal: AbortSignal): Promise<readonly WorkRow[]> => commands.tableEdit.loadRows({
+    target, object: description.ref, authoring: authoring!, maxRows: EDIT_ROWS, maxMb: prefs?.preferences.results.maxMb ?? 16,
+    columns: description.columns.map((column) => column.name),
+  }, signal).then((loaded) => loaded.map((row, index): WorkRow => ({ key: `r${index}`, original: [...row], values: [...row], deleted: false })))
+
   useEffect(() => {
     if (!supported || !hasAnyIdentity || authoring === undefined) return
     let cancelled = false
     const controller = new AbortController()
-    setLoading(true); setError(undefined); setPreview(undefined); setEditor(undefined)
-    void commands.tableEdit.loadRows({
-      target, object: description.ref, authoring, maxRows: EDIT_ROWS, maxMb: prefs?.preferences.results.maxMb ?? 16,
-      columns: description.columns.map((column) => column.name),
-    }, controller.signal).then((loaded) => {
+    setLoading(true); setLoadingStartedAt(Date.now()); setError(undefined); setPreview(undefined); setEditor(undefined)
+    void loadTableRows(controller.signal).then((loaded) => {
         if (cancelled) return
-        setRows(loaded.map((row, index): WorkRow => ({ key: `r${index}`, original: [...row], values: [...row], deleted: false })))
+        setRows(loaded)
       }).catch((cause) => { if (!cancelled) setError(toUiError(cause)) })
-      .finally(() => { if (!cancelled) setLoading(false) })
+      .finally(() => { if (!cancelled) { setLoading(false); setLoadingStartedAt(undefined) } })
     return () => { cancelled = true; controller.abort() }
   }, [commands, targetId, refKey, reload, supported, hasAnyIdentity, authoring])
 
@@ -201,17 +206,61 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
     const accepted = await stores.ui.confirm({ title: t('应用数据修改'), confirmLabel: t('应用修改'), cancelLabel: t('取消'), danger: true, lines: [t('这会实际修改数据库。'), t('应用仅在预览摘要匹配且同一 generation 时执行一次，是否继续？')] })
     if (!accepted) return
     setBusy(true); setError(undefined)
+    const operationStartedAt = Date.now()
+    const operationId = stores.ui.beginOperation(t('应用数据修改 · 执行日志'), '')
+    const finishStep = (key: string, startedAt: number, status: 'completed' | 'failed' | 'cancelled', detail?: string): void => {
+      stores.ui.finishOperationStep(operationId, key, { status, durationMs: Math.max(0, Date.now() - startedAt), ...(detail === undefined ? {} : { detail }) })
+    }
+    const modifyStartedAt = Date.now()
+    stores.ui.addOperationStep(operationId, {
+      key: 'modify', startedAt: modifyStartedAt,
+      runningText: t('数据修改语句执行中…'), completedText: t('数据修改语句执行完成'),
+      failedText: t('数据修改语句执行失败'), cancelledText: t('数据修改语句已取消'),
+    })
+    let result
     try {
-      const result = await commands.tableEdit.apply({ previewId: preview.previewId, digest: preview.digest })
-      setNotice(t('已应用，影响 {rows} 行（replayed={replayed}）。', { rows: result.affectedRows, replayed: String(result.replayed) })); setPreview(undefined); setEditor(undefined)
-      setReload((value) => value + 1)
+      result = await commands.tableEdit.apply({ previewId: preview.previewId, digest: preview.digest })
     } catch (cause) {
-      const uiError = toUiError(cause); setError(uiError)
+      const uiError = toUiError(cause)
+      finishStep('modify', modifyStartedAt, 'failed', uiError.message)
+      stores.ui.finishOperation(operationId, 'failed')
+      setError(uiError)
       if (uiError.code.endsWith('approval-stale') || uiError.code.endsWith('approval-required')) setPreview(undefined)
       // A conflict leaves the edits in place: the user compares with the fresh row and re-applies or discards.
       if (uiError.code.endsWith('edit-conflict')) { setPreview(undefined); setError({ ...uiError, message: t('{message} 点「刷新数据」查看最新行；当前修改仍保留，可重新预览或放弃。', { message: uiError.message }) }) }
       if (uiError.code.endsWith('row-key-required') || uiError.code.endsWith('row-key-invalid')) { setConfirmedKey(undefined); setPreview(undefined) }
-    } finally { setBusy(false) }
+      setBusy(false)
+      return
+    }
+    const modifyDuration = Math.max(0, Date.now() - modifyStartedAt)
+    const replayed = String(result.replayed)
+    finishStep('modify', modifyStartedAt, 'completed', t('影响 {rows} 行（replayed={replayed}）', { rows: result.affectedRows, replayed }))
+    setPreview(undefined); setEditor(undefined)
+    const queryStartedAt = Date.now()
+    stores.ui.addOperationStep(operationId, {
+      key: 'query', startedAt: queryStartedAt,
+      runningText: t('查询语句执行中（用于刷新表数据）…'), completedText: t('查询语句执行完成，表数据已刷新'),
+      failedText: t('查询语句执行失败，表数据未刷新'), cancelledText: t('查询语句已取消，表数据未刷新'),
+    })
+    setLoading(true); setLoadingStartedAt(queryStartedAt)
+    try {
+      const loaded = await loadTableRows(new AbortController().signal)
+      setRows(loaded)
+      const queryDuration = Math.max(0, Date.now() - queryStartedAt)
+      finishStep('query', queryStartedAt, 'completed')
+      stores.ui.finishOperation(operationId, 'completed')
+      const totalDuration = Math.max(0, Date.now() - operationStartedAt)
+      stores.ui.notify(t('已应用数据修改，影响 {rows} 行（replayed={replayed}）；修改语句耗时 {modify}，查询耗时 {query}，总耗时 {total}，表数据已刷新。', {
+        rows: result.affectedRows, replayed, modify: formatDuration(modifyDuration), query: formatDuration(queryDuration), total: formatDuration(totalDuration),
+      }))
+    } catch (cause) {
+      const uiError = toUiError(cause)
+      finishStep('query', queryStartedAt, 'failed', uiError.message)
+      stores.ui.finishOperation(operationId, 'failed')
+      setError(uiError)
+    } finally {
+      setBusy(false); setLoading(false); setLoadingStartedAt(undefined)
+    }
   }
   const discard = (): void => {
     setRows((current) => current.filter((row) => row.original !== undefined).map((row) => ({ ...row, values: [...row.original!], deleted: false })))
@@ -256,6 +305,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
 
   return (
     <div style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 6 }} data-dc-object-edit="">
+      <OperationProgressLine scope="object" />
       <div className="dc-muted">{t('每页最多载入 {rows} 行。双击可编辑单元格，修改 / 新增 / 删除会合并为一次预览，并在同一个 Host 事务中原子应用；无稳定行身份的列与生成列不会被当作可更新值。', { rows: EDIT_ROWS })}</div>
       {!implicitIdentity && confirmedCandidate === undefined && (
         <div data-dc-edit-key-required="" role="region" aria-label={t('确认行定位唯一键')} style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', padding: '6px 8px', border: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-state-warn-primary, var(--dsw-alias-border-l3))', borderRadius: 6 }}>
@@ -278,7 +328,9 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
         <button type="button" className="dc-btn" disabled={busy || loading || !hasIdentity} onClick={addRow} data-dc-edit-insert="">{t('新增行')}</button>
         <button type="button" className="dc-btn" disabled={busy || loading || !hasIdentity || !modified} onClick={discard} data-dc-edit-discard="">{t('放弃更改')}</button>
         <button type="button" className="dc-btn" disabled={busy || loading || !hasIdentity || !modified || editor !== undefined} onClick={() => void previewChanges()} data-dc-edit-preview="">{t('生成预览（不执行）')}</button>
-        <span className="dc-muted" data-dc-edit-summary="">{loading ? t('正在读取前 {rows} 行…', { rows: EDIT_ROWS }) : t('已载入 {rows} 行 · 修改单元格 {changed} · 删除 {deleted} · 新增 {inserted}', { rows: rows.length, changed: changedCells, deleted: deletedCount, inserted: insertedCount })}</span>
+        <span className="dc-muted" data-dc-edit-summary="">{loading
+          ? <>{t('正在读取前 {rows} 行…', { rows: EDIT_ROWS })}{loadingStartedAt !== undefined && <> · {t('耗时')} <LiveDuration startedAt={loadingStartedAt} /></>}</>
+          : t('已载入 {rows} 行 · 修改单元格 {changed} · 删除 {deleted} · 新增 {inserted}', { rows: rows.length, changed: changedCells, deleted: deletedCount, inserted: insertedCount })}</span>
         <input className="dc-input" style={{ width: 180, padding: '0 6px' }} placeholder={t('快速筛选已载入行…')} aria-label={t('快速筛选已载入行')} value={filter}
           onChange={(event) => setFilter(event.target.value)} data-dc-edit-filter="" />
         {filter !== '' && <span className="dc-muted" data-dc-edit-filter-count="">{t('匹配 {matched} / {total} 行', { matched: visibleRowIndexes.length, total: rows.length })}</span>}
@@ -287,7 +339,7 @@ export function TableDataEditor({ target, snapshot, description, authoring }: {
         ? <div className="dc-error" role="alert" data-dc-edit-error="">{editErrorText(error)}</div>
         : <ErrorCard error={error} testId="data-dc-edit-error" />}
       {notice !== '' && <div className="dc-ok" role="status" data-dc-edit-notice="">{notice}</div>}
-      {loading && rows.length === 0 ? <div className="dc-muted" style={{ padding: 10 }}>{t('正在读取表数据…')}</div> : (
+      {loading && rows.length === 0 ? <div className="dc-muted" style={{ padding: 10 }} data-dc-edit-loading="">{t('正在读取表数据…')}{loadingStartedAt !== undefined && <> · {t('耗时')} <LiveDuration startedAt={loadingStartedAt} /></>}</div> : (
         <div style={{ overflow: 'auto', border: 'var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l3)' }} data-dc-edit-grid="">
           <table className="dc-table dc-mono" style={{ width: 'max-content', minWidth: '100%' }}>
             <thead><tr><th className="dc-th">#</th>{description.columns.map((column) => {

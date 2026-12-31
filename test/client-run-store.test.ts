@@ -98,6 +98,22 @@ test('a completed run stays locked while its first result pages load, and closin
   assert.equal(runs.runOf(tab.id), undefined)
 })
 
+test('executeAndWait resolves with the settled run only after its first result pages finish loading', async () => {
+  const { runs, pageGate } = harness()
+  let settled = false
+  const pending = runs.executeAndWait(tab.id, 'all').then((run) => { settled = true; return run })
+  await settle()
+  assert.equal(settled, false, 'the terminal event alone is not completion of the edit refresh')
+  assert.equal(runs.runOf(tab.id)?.state, 'completed')
+  assert.equal(runs.isBusy(tab.id), true)
+  assert.equal(runs.runOf(tab.id)?.startedAt !== undefined, true, 'the live timer has a client wall-clock start')
+  pageGate.resolve()
+  const run = await pending
+  assert.equal(settled, true)
+  assert.equal(run?.state, 'completed')
+  assert.equal(runs.isBusy(tab.id), false)
+})
+
 test('execute current and execute all share a synchronous lock from the first click through result loading', async () => {
   const { runs, api, pageGate } = harness()
   const startGate = deferred<void>()

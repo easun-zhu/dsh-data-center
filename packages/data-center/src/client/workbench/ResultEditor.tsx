@@ -6,9 +6,8 @@
 import { useMemo, useState, type ReactNode } from 'react'
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
 import { displayValue, isTruncatedCell, parseEditText } from '@dsh-data-center/driver-sdk/cells'
-import type { ResultSetInfo, TargetRequest } from '../../shared/types.ts'
-import { toUiError, type UiError } from '../api.ts'
-import type { TableEditCommands } from '../commands/table-edit.ts'
+import type { EditOperation, ResultSetInfo } from '../../shared/types.ts'
+import type { UiError } from '../api.ts'
 import type { UiStore } from '../store/uiStore.ts'
 import { clipText, columnDescription, truncatedNotice } from './cell-display.ts'
 import { ConfirmDialog, cx, Modal } from './ui.tsx'
@@ -58,7 +57,7 @@ function parsedFieldValue(field: RowField, text: string, mode: ResultRowEditorRe
 }
 
 export function ResultRowEditor({
-  result, rows, binding, request, confirmedKey, onConfirmKey, tableEdit, ui, translate: t, onClose, onSaved,
+  result, rows, binding, request, confirmedKey, onConfirmKey, ui, translate: t, onClose, onSubmit,
 }: {
   readonly result: ResultSetInfo
   readonly rows: readonly (readonly CellValue[])[]
@@ -66,15 +65,13 @@ export function ResultRowEditor({
   readonly request: ResultRowEditorRequest
   readonly confirmedKey?: readonly string[]
   onConfirmKey(columns: readonly string[]): void
-  readonly tableEdit: TableEditCommands
   readonly ui: Pick<UiStore, 'confirm'>
   readonly translate: (key: string, params?: Readonly<Record<string, unknown>>) => string
   onClose(): void
-  onSaved(affectedRows: number): void
+  onSubmit(operations: readonly EditOperation[], identityColumns?: readonly string[]): void
 }): ReactNode {
   const [working, setWorking] = useState<WorkingValues>({})
   const [editor, setEditor] = useState<ActiveEditor>()
-  const [busy, setBusy] = useState(false)
   const [error, setError] = useState<UiError>()
 
   const descriptionColumns = useMemo(() => resultEditColumns(binding), [binding])
@@ -173,7 +170,7 @@ export function ResultRowEditor({
   }
 
   const startEdit = (field: RowField): void => {
-    if (!field.editable || busy) return
+    if (!field.editable) return
     if (editor?.fieldId === field.id) return
     let base = working
     if (editor !== undefined) {
@@ -191,7 +188,6 @@ export function ResultRowEditor({
   }
 
   const chooseIdentity = (columns: readonly string[]): void => {
-    if (busy) return
     onConfirmKey(columns)
     setWorking({})
     setEditor(undefined)
@@ -199,7 +195,6 @@ export function ResultRowEditor({
   }
 
   const requestClose = async (): Promise<void> => {
-    if (busy) return
     if (Object.keys(working).length > 0 || editor !== undefined) {
       const accepted = await ui.confirm({
         title: t('放弃结果集修改'),
@@ -232,8 +227,8 @@ export function ResultRowEditor({
     return buildResultEditOperations(binding, draft, identityColumns)
   }
 
-  const save = async (): Promise<void> => {
-    if (busy || !canOperate) return
+  const save = (): void => {
+    if (!canOperate) return
     const resolved = resolveEditor(working)
     if (!resolved.ok) return
     setEditor(undefined)
@@ -251,33 +246,15 @@ export function ResultRowEditor({
       })
       return
     }
-    const target: TargetRequest = {
-      connectionId: result.scope.connectionId, expectedRevision: result.scope.connectionRevision, namespace: result.scope.namespace,
-    }
-    setBusy(true)
     setError(undefined)
-    try {
-      const preview = await tableEdit.previewBatch({
-        target,
-        object: binding.object,
-        operations: [...built.operations],
-        ...(request.mode === 'edit' && binding.requiresIdentityConfirmation && identityColumns !== undefined
-          ? { confirmedKey: [...identityColumns] } : {}),
-      })
-      const applied = await tableEdit.apply({ previewId: preview.previewId, digest: preview.digest })
-      onSaved(applied.affectedRows)
-    } catch (cause) {
-      setError(toUiError(cause))
-    } finally {
-      setBusy(false)
-    }
+    onSubmit([...built.operations], request.mode === 'edit' && binding.requiresIdentityConfirmation && identityColumns !== undefined ? [...identityColumns] : undefined)
   }
 
   const title = request.mode === 'edit'
     ? t('编辑当前行：第 {row} 行', { row: request.rowIndex + 1 })
     : t('新增一行 · {table}', { table: binding.object.name })
   const modified = Object.keys(working).length > 0
-  const saveDisabled = busy || !canOperate || (!modified && editor === undefined)
+  const saveDisabled = !canOperate || (!modified && editor === undefined)
 
   return (
     <Modal title={title} width={1080} onClose={() => { void requestClose() }} testId="row-editor">
@@ -298,7 +275,7 @@ export function ResultRowEditor({
           >
             <span>{t('该表没有主键或可信 rowid，请选择用于定位行的一组非空唯一键：')}</span>
             {choices.map((candidate) => (
-              <button key={candidate.index} type="button" className="dc-btn" disabled={busy} onClick={() => chooseIdentity(candidate.columns)} data-dc-result-edit-key={candidate.columns.join(',')}>
+              <button key={candidate.index} type="button" className="dc-btn" onClick={() => chooseIdentity(candidate.columns)} data-dc-result-edit-key={candidate.columns.join(',')}>
                 {t('使用唯一键 {columns}', { columns: candidate.columns.join(', ') })}
               </button>
             ))}
@@ -375,7 +352,6 @@ export function ResultRowEditor({
                           className="dc-input dc-mono"
                           autoFocus
                           value={editor.text}
-                          disabled={busy}
                           aria-invalid={editor.invalid === true || undefined}
                           aria-label={t('编辑 {column}', { column: field.column.name })}
                           data-dc-row-editor-input=""
@@ -412,9 +388,9 @@ export function ResultRowEditor({
           </table>
         </div>
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
-          <button type="button" className="dc-btn" disabled={busy} onClick={() => { void requestClose() }} data-dc-result-row-close="">{t('关闭')}</button>
-          <button type="button" className="dc-btn dc-btn-primary" disabled={saveDisabled} onClick={() => { void save() }} data-dc-result-row-save="">
-            {busy ? t('保存中…') : t('保存')}
+          <button type="button" className="dc-btn" onClick={() => { void requestClose() }} data-dc-result-row-close="">{t('关闭')}</button>
+          <button type="button" className="dc-btn dc-btn-primary" disabled={saveDisabled} onClick={save} data-dc-result-row-save="">
+            {t('保存')}
           </button>
         </div>
       </div>
@@ -424,29 +400,26 @@ export function ResultRowEditor({
 
 /** Secondary confirmation for deleting one currently fetched row; the chunk owns the edit rules. */
 export function ResultRowDeleteDialog({
-  result, rows, rowIndex, binding, confirmedKey, onConfirmKey, tableEdit, translate: t, onClose, onSaved,
+  rows, rowIndex, binding, confirmedKey, onConfirmKey, translate: t, onClose, onDelete,
 }: {
-  readonly result: ResultSetInfo
   readonly rows: readonly (readonly CellValue[])[]
   readonly rowIndex: number
   readonly binding: SupportedResultEditBinding
   readonly confirmedKey?: readonly string[]
   onConfirmKey(columns: readonly string[]): void
-  readonly tableEdit: TableEditCommands
   readonly translate: (key: string, params?: Readonly<Record<string, unknown>>) => string
   onClose(): void
-  onSaved(affectedRows: number): void
+  onDelete(operations: readonly EditOperation[], identityColumns: readonly string[]): void
 }): ReactNode {
-  const [busy, setBusy] = useState(false)
   const [error, setError] = useState<UiError>()
   const choices = useMemo(() => identityCandidates(binding), [binding])
   const identityColumns = useMemo(() => identityColumnsOf(binding, confirmedKey), [binding, confirmedKey])
   const originalRow = rows[rowIndex]
   const original = originalRow === undefined ? undefined : originalValuesOf(binding, originalRow)
   const rowKey = original === undefined || identityColumns === undefined ? undefined : resultRowKey(original, identityColumns)
-  const canConfirm = original !== undefined && identityColumns !== undefined && rowKey !== undefined && !busy
+  const canConfirm = original !== undefined && identityColumns !== undefined && rowKey !== undefined
 
-  const confirmDelete = async (): Promise<void> => {
+  const confirmDelete = (): void => {
     if (!canConfirm || original === undefined || identityColumns === undefined || rowKey === undefined) return
     const identitySet = new Set(identityColumns)
     const writable = new Set(binding.description.columns
@@ -458,25 +431,8 @@ export function ResultRowDeleteDialog({
       setError({ code: 'client/validation', message: t('行的定位键为空、已截断或不可比较，无法安全保存。') })
       return
     }
-    setBusy(true)
     setError(undefined)
-    try {
-      const target: TargetRequest = {
-        connectionId: result.scope.connectionId, expectedRevision: result.scope.connectionRevision, namespace: result.scope.namespace,
-      }
-      const preview = await tableEdit.previewBatch({
-        target,
-        object: binding.object,
-        operations: [...built.operations],
-        ...(binding.requiresIdentityConfirmation ? { confirmedKey: [...identityColumns] } : {}),
-      })
-      const applied = await tableEdit.apply({ previewId: preview.previewId, digest: preview.digest })
-      onSaved(applied.affectedRows)
-    } catch (cause) {
-      setError(toUiError(cause))
-    } finally {
-      setBusy(false)
-    }
+    onDelete([...built.operations], [...identityColumns])
   }
 
   return (
@@ -485,10 +441,9 @@ export function ResultRowDeleteDialog({
       confirmLabel={t('删除')}
       cancelLabel={t('取消')}
       danger
-      busy={busy}
       confirmDisabled={identityColumns === undefined || rowKey === undefined}
-      onConfirm={() => { void confirmDelete() }}
-      onCancel={() => { if (!busy) onClose() }}
+      onConfirm={confirmDelete}
+      onCancel={onClose}
     >
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }} data-dc-row-delete-confirm="">
         <div>{t('确认删除表 {table} 的第 {row} 行？', { table: binding.object.name, row: rowIndex + 1 })}</div>
@@ -497,7 +452,7 @@ export function ResultRowDeleteDialog({
           <div data-dc-result-edit-key-required="" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             <span>{t('该表没有主键或可信 rowid，请先选择用于定位行的唯一键：')}</span>
             {choices.map((candidate) => (
-              <button key={candidate.index} type="button" className="dc-btn" disabled={busy} onClick={() => onConfirmKey([...candidate.columns])} data-dc-result-edit-key={candidate.columns.join(',')}>
+              <button key={candidate.index} type="button" className="dc-btn" onClick={() => onConfirmKey([...candidate.columns])} data-dc-result-edit-key={candidate.columns.join(',')}>
                 {t('使用唯一键 {columns}', { columns: candidate.columns.join(', ') })}
               </button>
             ))}

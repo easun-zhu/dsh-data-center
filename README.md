@@ -196,10 +196,15 @@ Restart DSH, then open **Database** in the left sidebar.
 3. **Run and inspect.** Press `Ctrl/Cmd+Enter` or `Alt+Enter` to run the selection or current
    statement. **Run all** executes statements in order. Results start with a bounded page and
    expose **Next page** / **View all**. Execution buttons disable while the current tab has a run
-   in flight; other tabs and connections can still run concurrently within configured quotas.
+   in flight; the toolbar, pending-result area, and status bar show live elapsed time, while other
+   tabs and connections can still run concurrently within configured quotas.
 4. **Explore or edit.** Drag a column header to reorder columns or a row-number handle to reorder
    rows locally. Right-click a cell for **View value…**, then the row actions: **View current
    row…**, **Edit current row…**, and **Delete current row…**. **Add row** sits below the grid.
+   Result-set adds, edits, and deletes reuse the existing single `Running… · elapsed` line directly
+   below the result tab strip, with no separate title, background or card: completed modification
+   and query stages stay on that line while the current stage ticks live, and the line survives the
+   old grid being replaced by refreshed results.
 5. **Ask the AI DBA.** The right-hand pane creates a `database-dba` conversation bound to the
    current connection. Ask it to inspect a slow table; it can read metadata and estimated plans
    directly, while data-changing SQL requires your approval.

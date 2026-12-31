@@ -8,7 +8,9 @@ import { sameArray } from '../store/react.ts'
 import { useWorkbench } from './bridge.ts'
 import { connectionAddress, formatDuration, transactionErrorForTab } from './helpers.ts'
 import { statementsOf, terminalOf } from '../store/runStore.ts'
+import { isRunLive } from './view-model.ts'
 import { ErrorCard } from './ErrorCard.tsx'
+import { LiveDuration } from './live-duration.tsx'
 
 function stateLabelOf(state: string): string {
   switch (state) {
@@ -35,6 +37,8 @@ export function StatusBar(): ReactNode {
   const sqlTab = activeDetail === undefined ? activeSqlTab : undefined
   const runId = useStoreSelector(runs.store, (state) => (sqlTab === undefined ? undefined : state.runs[sqlTab.id]?.runId))
   const run = useStoreSelector(runs.store, (state) => (sqlTab === undefined ? undefined : state.runs[sqlTab.id]))
+  const busy = useStoreSelector(runs.store, (state) => (sqlTab === undefined ? false : state.busy[sqlTab.id] === true))
+  const busyStartedAt = useStoreSelector(runs.store, (state) => (sqlTab === undefined ? undefined : state.busySince[sqlTab.id]))
   const runResults = useStoreSelector(results.store, (state) => results.resultsOfRun(runId), sameArray)
   // The status bar names the tab's target connection, else the working connection; never a guessed first entry.
   const connection = connectionList.find((candidate) => candidate.id === (sqlTab?.targetRef?.connectionId ?? selectedConnectionId))
@@ -46,7 +50,8 @@ export function StatusBar(): ReactNode {
   const duration = terminal !== undefined ? statements.reduce((sum, statement) => sum + (statement.durationMs ?? 0), 0) : undefined
   const rows = runResults.reduce((sum, result) => sum + result.rows.length, 0)
   const expected = runResults.reduce((sum, result) => sum + result.info.rowCount, 0)
-  const stateLabel = run === undefined ? undefined : stateLabelOf(run.state)
+  const stateLabel = run === undefined ? (busy ? t('执行中') : undefined) : stateLabelOf(run.state)
+  const liveStartedAt = run === undefined ? (busy ? busyStartedAt : undefined) : isRunLive(run) ? run.startedAt ?? busyStartedAt : undefined
   const lease = terminal?.leaseDisposition
   return (
     <div className="dc-statusbar" role="status" aria-live="polite" data-dc-statusbar="">
@@ -60,6 +65,7 @@ export function StatusBar(): ReactNode {
         </span>
       )}
       {stateLabel !== undefined && <span data-dc-run-state={run?.state}>{stateLabel}</span>}
+      {liveStartedAt !== undefined && <span className="dc-muted" data-dc-run-elapsed="">{t('耗时')} <LiveDuration startedAt={liveStartedAt} /></span>}
       {duration !== undefined && duration > 0 && <span className="dc-muted" data-dc-status-duration="">{t('耗时 {duration}', { duration: formatDuration(duration) })}</span>}
       {run !== undefined && <span className="dc-muted" data-dc-status-rows="">{expected > rows ? t('已取回 {rows} 行 / 首轮 {expected} 行', { rows, expected }) : t('已取回 {rows} 行', { rows })}</span>}
       {runResults.some((result) => result.info.truncated.length > 0) && <span className="dc-warn">{t('结果已截断')}</span>}

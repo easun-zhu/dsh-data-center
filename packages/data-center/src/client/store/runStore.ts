@@ -46,6 +46,8 @@ export interface RunStoreState {
   readonly runs: Readonly<Record<string, RunView>>
   /** Accepted execute requests from the click until their terminal result pages are loaded. */
   readonly busy: Readonly<Record<string, true>>
+  /** Click time of each busy tab, used for the live elapsed label before a RunView exists. */
+  readonly busySince: Readonly<Record<string, number>>
   /** Per-tab errors: gate refusals, connection failures, stream failures. */
   readonly errors: Readonly<Record<string, UiError>>
   readonly plans: Readonly<Record<string, PlanView>>
@@ -69,7 +71,7 @@ export interface RunStoreDependencies {
   readonly runOptions: () => RunOptions
   /** Override the local-storage backed run-option store (tests / hosts without DOM storage). */
   readonly stopOnErrorStorage?: StopOnErrorStorage
-  readonly ui: Pick<UiStore, 'notify' | 'dismissNotice' | 'setOverlay'>
+  readonly ui: Pick<UiStore, 'notify' | 'dismissNotice' | 'setOverlay'> & { readonly dismissOperation?: UiStore['dismissOperation'] }
   /** After every settled stream (finished, failed or aborted), with the tab it ran for: the composer reloads transactions and re-reads the target snapshot (a DDL run may have bumped the catalog epoch). */
   readonly onSettled?: (tabId: string) => void
 }
@@ -77,6 +79,8 @@ export interface RunStoreDependencies {
 export interface RunStore {
   readonly store: StateStore<RunStoreState>
   execute(tabId: string, scope?: RunScopeMode, sqlOverride?: string): Promise<void>
+  /** Same as execute, but resolves with the settled run after its terminal result pages load (or are released). */
+  executeAndWait(tabId: string, scope?: RunScopeMode, sqlOverride?: string): Promise<RunView | undefined>
   cancel(tabId: string): Promise<void>
   /**
    * Estimated plan by default (`analyze = false`, nothing executes). `analyze = true` runs a read
@@ -179,7 +183,7 @@ export function statementsOf(run: RunView | undefined): readonly StatementSummar
 }
 
 export function createRunStore(deps: RunStoreDependencies): RunStore {
-  const state = createStateStore<RunStoreState>({ runs: {}, busy: {}, errors: {}, plans: {}, historyTick: 0, stopOnError: readStopOnErrorPreference(deps.stopOnErrorStorage) })
+  const state = createStateStore<RunStoreState>({ runs: {}, busy: {}, busySince: {}, errors: {}, plans: {}, historyTick: 0, stopOnError: readStopOnErrorPreference(deps.stopOnErrorStorage) })
   const controllers = new Map<string, AbortController>()
   // A tab can be dropped while startRun is in flight. The token keeps that stale attempt from
   // publishing a run or clearing the lock of anything that starts afterwards.
@@ -188,14 +192,14 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
   const beginBusy = (tabId: string): symbol => {
     const token = Symbol(tabId)
     executionTokens.set(tabId, token)
-    state.update((current) => current.busy[tabId] === true ? current : { ...current, busy: { ...current.busy, [tabId]: true } })
+    state.update((current) => current.busy[tabId] === true ? current : { ...current, busy: { ...current.busy, [tabId]: true }, busySince: { ...current.busySince, [tabId]: Date.now() } })
     return token
   }
   const ownsExecution = (tabId: string, token: symbol): boolean => executionTokens.get(tabId) === token
   const releaseBusy = (tabId: string, token: symbol): void => {
     if (!ownsExecution(tabId, token)) return
     executionTokens.delete(tabId)
-    state.update((current) => current.busy[tabId] === true ? { ...current, busy: withoutKey(current.busy, tabId) } : current)
+    state.update((current) => current.busy[tabId] === true ? { ...current, busy: withoutKey(current.busy, tabId), busySince: withoutKey(current.busySince, tabId) } : current)
   }
 
   const setTabError = (tabId: string, error: UiError | undefined): void => {
@@ -309,7 +313,7 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
     return false
   }
 
-  const execute = async (tabId: string, scope: RunScopeMode = 'current', sqlOverride?: string): Promise<void> => {
+  const launch = async (tabId: string, scope: RunScopeMode, sqlOverride: string | undefined, waitForSettlement: boolean): Promise<void> => {
       // Double-click and keyboard-repeat guard. The busy flag is written before the first await, so
       // two calls from the same click burst cannot both reach connect/startRun.
       if (state.get().busy[tabId] === true) return
@@ -325,6 +329,7 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
       try {
         setTabError(tabId, undefined)
         deps.ui.dismissNotice()
+        deps.ui.dismissOperation?.()
         deps.ui.setOverlay(undefined)
         const target = tab.targetRef
         if (!(await connectTarget(tabId, target, () => ownsExecution(tabId, executionToken)))) return
@@ -354,9 +359,13 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
         const controller = new AbortController()
         controllers.get(tabId)?.abort()
         controllers.set(tabId, controller)
-        state.update((current) => ({ ...current, plans: withoutKey(current.plans, tabId), runs: { ...current.runs, [tabId]: { runId: started.runId, state: started.state, log: emptyLog<RunEvent>(), terminal: undefined } } }))
+        state.update((current) => ({
+          ...current, plans: withoutKey(current.plans, tabId),
+          runs: { ...current.runs, [tabId]: { runId: started.runId, state: started.state, startedAt: current.busySince[tabId] ?? Date.now(), log: emptyLog<RunEvent>(), terminal: undefined } },
+        }))
         streamOwnsLock = true
-        void consumeRun(tabId, started.runId, controller, executionToken)
+        const consumption = consumeRun(tabId, started.runId, controller, executionToken)
+        if (waitForSettlement) await consumption
       } catch (cause) { if (ownsExecution(tabId, executionToken)) setTabError(tabId, toUiError(cause)) }
       finally { if (!streamOwnsLock) releaseBusy(tabId, executionToken) }
   }
@@ -409,12 +418,12 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
       executionTokens.delete(tabId)
       const run = state.get().runs[tabId]
       if (run !== undefined) deps.results.releaseRun(run.runId)
-      state.update((current) => ({ ...current, runs: withoutKey(current.runs, tabId), busy: withoutKey(current.busy, tabId), plans: withoutKey(current.plans, tabId), errors: withoutKey(current.errors, tabId) }))
+      state.update((current) => ({ ...current, runs: withoutKey(current.runs, tabId), busy: withoutKey(current.busy, tabId), busySince: withoutKey(current.busySince, tabId), plans: withoutKey(current.plans, tabId), errors: withoutKey(current.errors, tabId) }))
   }
 
   const rerun = (connectionId: string, sql: string): void => {
       if (!deps.connections().some((connection) => connection.id === connectionId)) { deps.ui.notify(t('这条历史所属的连接已经不存在。'), { sticky: true }); return }
-    void execute(deps.editor.openSqlInTab(sql, undefined, connectionId), 'all')
+    void launch(deps.editor.openSqlInTab(sql, undefined, connectionId), 'all', undefined, false)
   }
 
   const setStopOnError = (stopOnError: boolean): void => {
@@ -428,7 +437,11 @@ export function createRunStore(deps: RunStoreDependencies): RunStore {
     runOf: (tabId) => state.get().runs[tabId],
     hasLiveRun: (tabId) => isRunLive(state.get().runs[tabId]),
     isBusy: (tabId) => state.get().busy[tabId] === true,
-    execute,
+    execute: (tabId, scope = 'current', sqlOverride) => launch(tabId, scope, sqlOverride, false),
+    executeAndWait: async (tabId, scope = 'current', sqlOverride) => {
+      await launch(tabId, scope, sqlOverride, true)
+      return state.get().runs[tabId]
+    },
     cancel,
     explain,
     clear, clearPlan,

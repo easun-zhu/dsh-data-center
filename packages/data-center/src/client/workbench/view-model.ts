@@ -25,6 +25,8 @@ export interface ResultView {
 export interface RunView {
   readonly runId: RunId
   state: RunState
+  /** Client wall-clock start, including connection/setup before the Host emits `run/started`. */
+  readonly startedAt?: number
   readonly log: EventLog<RunEvent>
   readonly terminal: RunTerminalEvent | undefined
   error?: UiError

@@ -77,7 +77,7 @@ const connectionStore = createStateStore({
 const catalogStore = createStateStore({ snapshots, snapshotErrors: {}, snapshotLoading: {}, entries: {} })
 const preferencesStore = createStateStore({ layout: {}, layoutReady: true, prefs: undefined })
 const transactionsStore = createStateStore({ transactions: [], manualTabs: {}, beginOptions: {} })
-const runsStore = createStateStore({ runs: {}, busy: {}, errors: {}, plans: {}, historyTick: 0, stopOnError: true })
+const runsStore = createStateStore({ runs: {}, busy: {}, busySince: {}, errors: {}, plans: {}, historyTick: 0, stopOnError: true })
 const editor = createEditorStore({
   drivers: () => drivers, connections: () => live,
   connect: (id, revision) => { state.connected.push({ id, ...(revision === undefined ? {} : { revision }) }); return Promise.resolve(true) },

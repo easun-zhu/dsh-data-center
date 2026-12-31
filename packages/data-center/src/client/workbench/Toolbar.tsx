@@ -23,6 +23,7 @@ import { formatSqlText } from './sql.ts'
 import { isRunLive } from './view-model.ts'
 import { EnvTag, cx, errorText } from './ui.tsx'
 import { TransactionBar } from './TransactionBar.tsx'
+import { LiveDuration } from './live-duration.tsx'
 
 const button = { flex: 'none', whiteSpace: 'nowrap' } as const
 const picker = { flex: 'none' } as const
@@ -40,6 +41,7 @@ export function Toolbar(): ReactNode {
   const tabId = sqlTab?.id
   const run = useStoreSelector(runs.store, (state) => (tabId === undefined ? undefined : state.runs[tabId]))
   const busy = useStoreSelector(runs.store, (state) => tabId !== undefined && state.busy[tabId] === true)
+  const busyStartedAt = useStoreSelector(runs.store, (state) => (tabId === undefined ? undefined : state.busySince[tabId]))
   const stopOnError = useStoreSelector(runs.store, (state) => state.stopOnError)
   const transaction = useStoreSelector(transactions.store, (state) => selectActiveForTab(state.transactions, tabId))
   const manual = useStoreSelector(transactions.store, (state) => tabId !== undefined && state.manualTabs[tabId] === true)
@@ -85,7 +87,10 @@ export function Toolbar(): ReactNode {
   const estimatedPlan = planGate(snapshot, sqlTab, binding, gate, false)
   // Transaction tools wait for the probe only when it already answered "unsupported"; an unprobed target stays usable.
   const txUnsupported = snapshot === undefined ? undefined : featureReason(snapshot.capabilities.features[FEATURE_SLICES.transaction.managed])
-  const status = running ? t('执行中') : activeConnection === undefined ? t('未选择连接') : connectingNow ? t('正在连接…') : linkError !== null ? linkError : targetProblem ? t('目标已失效') : session === undefined ? t('未连接') : loading || snapshot === undefined ? t('正在读取能力…') : namespaceMissing ? t('选择库…') : t('就绪')
+  const elapsedStartedAt = running ? run?.startedAt ?? busyStartedAt : undefined
+  const status = running
+    ? elapsedStartedAt === undefined ? t('执行中') : <span data-dc-run-elapsed="">{t('执行中')} · {t('耗时')} <LiveDuration startedAt={elapsedStartedAt} /></span>
+    : activeConnection === undefined ? t('未选择连接') : connectingNow ? t('正在连接…') : linkError !== null ? linkError : targetProblem ? t('目标已失效') : session === undefined ? t('未连接') : loading || snapshot === undefined ? t('正在读取能力…') : namespaceMissing ? t('选择库…') : t('就绪')
   const linkState = sessionError !== undefined ? 'error' : connectingNow ? 'connecting' : session !== undefined && snapshotError !== undefined ? 'error' : session !== undefined ? 'connected' : 'disconnected'
   const aiBound = aiSession !== undefined && aiSession !== ''
   const txSegment = transaction !== undefined

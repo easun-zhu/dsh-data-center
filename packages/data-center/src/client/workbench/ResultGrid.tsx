@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
 import { clipboardValue, compareCells, displayValue } from '@dsh-data-center/driver-sdk/cells'
-import type { ResultEditBinding, ResultSetInfo, TransactionView } from '../../shared/types.ts'
+import type { EditOperation, ResultEditBinding, ResultSetInfo, TransactionView } from '../../shared/types.ts'
 import { toUiError, type UiError } from '../api.ts'
 import { t } from '../i18n.ts'
 import { selectActiveSqlTab } from '../store/editorStore.ts'
@@ -12,7 +12,7 @@ import type { Store } from '../store/store.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { copyText, cx, Modal, ui } from './ui.tsx'
 import { useWorkbench } from './bridge.ts'
-import { manifestFor } from './helpers.ts'
+import { formatDuration, manifestFor } from './helpers.ts'
 import { computePinLayout, gridViewCache, moveColumnOrder, moveIndexOrder, normalizeColumnOrder, normalizeIndexOrder, ROW_NUMBER_WIDTH, type FilterRule, type SortKey } from './grid-views.ts'
 import { bindGridMenu, gridCellTarget, gridColumnTarget, gridRowTarget } from './context-menu.ts'
 import { copyTextOf, STANDARD_SQL_DIALECT, toInsert } from './copy-format.ts'
@@ -306,6 +306,105 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
             : editBinding === undefined ? t('当前结果集不可编辑。')
               : editBinding.supported ? undefined : resultEditUnavailableText(editBinding.reason)
   const canModifyResult = supportedEditBinding !== undefined && editDisabledReason === undefined
+
+  /**
+   * One result-set mutation is a three-step operation. Its progress lives in the workbench-level UI
+   * store because starting the refresh run replaces this grid (and unmounts every component here).
+   */
+  const runEditOperation = async (action: 'insert' | 'edit' | 'delete', operations: readonly EditOperation[], identityColumns?: readonly string[]): Promise<void> => {
+    const binding = supportedEditBinding
+    if (binding === undefined) return
+    const title = action === 'insert' ? t('新增一行 · 执行日志') : action === 'edit' ? t('编辑当前行 · 执行日志') : t('删除当前行 · 执行日志')
+    const operationStartedAt = Date.now()
+    const operationId = stores.ui.beginOperation(title, tabKey)
+    const finishStep = (key: string, startedAt: number, status: 'completed' | 'failed' | 'cancelled', detail?: string): void => {
+      stores.ui.finishOperationStep(operationId, key, {
+        status, durationMs: Math.max(0, Date.now() - startedAt), ...(detail === undefined ? {} : { detail }),
+      })
+    }
+    const target = {
+      connectionId: result.scope.connectionId, expectedRevision: result.scope.connectionRevision, namespace: result.scope.namespace,
+    }
+    const previewStartedAt = Date.now()
+    stores.ui.addOperationStep(operationId, {
+      key: 'preview', startedAt: previewStartedAt,
+      runningText: t('正在生成数据修改预览并校验语句…'),
+      completedText: t('数据修改语句已生成并校验'),
+      failedText: t('数据修改预览失败'),
+      cancelledText: t('数据修改预览已取消'),
+    })
+    let preview
+    try {
+      preview = await stores.commands.tableEdit.previewBatch({
+        target, object: binding.object, operations: [...operations],
+        ...(action !== 'insert' && binding.requiresIdentityConfirmation && identityColumns !== undefined ? { confirmedKey: [...identityColumns] } : {}),
+      })
+    } catch (cause) {
+      finishStep('preview', previewStartedAt, 'failed', toUiError(cause).message)
+      stores.ui.finishOperation(operationId, 'failed')
+      return
+    }
+    finishStep('preview', previewStartedAt, 'completed', t('{count} 条语句', { count: preview.statements.length }))
+
+    const modifyStartedAt = Date.now()
+    stores.ui.addOperationStep(operationId, {
+      key: 'modify', startedAt: modifyStartedAt,
+      runningText: t('数据修改语句执行中…'),
+      completedText: t('数据修改语句执行完成'),
+      failedText: t('数据修改语句执行失败'),
+      cancelledText: t('数据修改语句已取消'),
+    })
+    let applied
+    try {
+      applied = await stores.commands.tableEdit.apply({ previewId: preview.previewId, digest: preview.digest })
+    } catch (cause) {
+      finishStep('modify', modifyStartedAt, 'failed', toUiError(cause).message)
+      stores.ui.finishOperation(operationId, 'failed')
+      return
+    }
+    const modifyDuration = Math.max(0, Date.now() - modifyStartedAt)
+    finishStep('modify', modifyStartedAt, 'completed', t('影响 {rows} 行', { rows: applied.affectedRows }))
+
+    const queryStartedAt = Date.now()
+    stores.ui.addOperationStep(operationId, {
+      key: 'query', startedAt: queryStartedAt,
+      runningText: t('查询语句执行中（用于刷新结果）…'),
+      completedText: t('查询语句执行完成，结果已刷新'),
+      failedText: t('查询语句执行失败，结果未刷新'),
+      cancelledText: t('查询语句已取消，结果未刷新'),
+    })
+    if (statementSql === undefined || statementSql.trim() === '') {
+      finishStep('query', queryStartedAt, 'failed', t('缺少用于刷新结果的 SQL 语句。'))
+      stores.ui.finishOperation(operationId, 'failed')
+      return
+    }
+    let settled
+    try {
+      settled = await stores.runs.executeAndWait(tabKey, 'current', statementSql)
+    } catch (cause) {
+      finishStep('query', queryStartedAt, 'failed', toUiError(cause).message)
+      stores.ui.finishOperation(operationId, 'failed')
+      return
+    }
+    const queryDuration = Math.max(0, Date.now() - queryStartedAt)
+    const refreshError = settled?.error ?? stores.runs.store.get().errors[tabKey]
+    if (settled?.state !== 'completed' || refreshError !== undefined) {
+      const cancelled = settled?.state === 'cancelled'
+      finishStep('query', queryStartedAt, cancelled ? 'cancelled' : 'failed', refreshError?.message ?? t('查询未完成，结果没有刷新。'))
+      stores.ui.finishOperation(operationId, cancelled ? 'cancelled' : 'failed')
+      return
+    }
+    const totalDuration = Math.max(0, Date.now() - operationStartedAt)
+    finishStep('query', queryStartedAt, 'completed')
+    stores.ui.finishOperation(operationId, 'completed')
+    const durations = { modify: formatDuration(modifyDuration), query: formatDuration(queryDuration), total: formatDuration(totalDuration) }
+    const summary = action === 'insert'
+      ? t('已新增一行，影响 {rows} 行；修改语句耗时 {modify}，查询耗时 {query}，总耗时 {total}，结果已刷新。', { rows: applied.affectedRows, ...durations })
+      : action === 'edit'
+        ? t('已保存当前行修改，影响 {rows} 行；修改语句耗时 {modify}，查询耗时 {query}，总耗时 {total}，结果已刷新。', { rows: applied.affectedRows, ...durations })
+        : t('已删除当前行，影响 {rows} 行；修改语句耗时 {modify}，查询耗时 {query}，总耗时 {total}，结果已刷新。', { rows: applied.affectedRows, ...durations })
+    stores.ui.notify(summary)
+  }
 
   const openEditRow = (rowIndex: number): void => {
     if (!canModifyResult || rows[rowIndex] === undefined) return
@@ -838,15 +937,12 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
           key={`${result.resultId}:${rowEditor.mode}:${rowEditor.mode === 'edit' ? rowEditor.rowIndex : 'new'}`}
           result={result} rows={rows} binding={supportedEditBinding} request={rowEditor}
           confirmedKey={confirmedKey} onConfirmKey={(columns) => setConfirmedKey([...columns])}
-          ui={stores.ui} tableEdit={stores.commands.tableEdit} translate={t}
+          ui={stores.ui} translate={t}
           onClose={() => setRowEditor(undefined)}
-          onSaved={(affectedRows) => {
-            const inserted = rowEditor.mode === 'insert'
+          onSubmit={(operations, identityColumns) => {
+            const action = rowEditor.mode === 'insert' ? 'insert' : 'edit'
             setRowEditor(undefined)
-            stores.ui.notify(inserted
-              ? t('已新增一行，影响 {rows} 行，正在刷新结果。', { rows: affectedRows })
-              : t('已保存当前行修改，影响 {rows} 行，正在刷新结果。', { rows: affectedRows }))
-            if (statementSql !== undefined) void stores.runs.execute(tabKey, 'current', statementSql)
+            void runEditOperation(action, operations, identityColumns)
           }} />
           : <Modal title={t('正在加载结果编辑器…')} onClose={() => setRowEditor(undefined)}>
             {resultEditChunk.error === undefined ? <div className="dc-muted" role="status">{t('正在加载结果编辑器…')}</div>
@@ -856,14 +952,13 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
       {deletingRow !== undefined && supportedEditBinding !== undefined && canModifyResult && (
         LoadedRowDeleteDialog !== undefined ? <LoadedRowDeleteDialog
           key={`${result.resultId}:delete:${deletingRow}`}
-          result={result} rows={rows} rowIndex={deletingRow} binding={supportedEditBinding}
+          rows={rows} rowIndex={deletingRow} binding={supportedEditBinding}
           confirmedKey={confirmedKey} onConfirmKey={(columns) => setConfirmedKey([...columns])}
-          tableEdit={stores.commands.tableEdit} translate={t}
+          translate={t}
           onClose={() => setDeletingRow(undefined)}
-          onSaved={(affectedRows) => {
+          onDelete={(operations, identityColumns) => {
             setDeletingRow(undefined)
-            stores.ui.notify(t('已删除当前行，影响 {rows} 行，正在刷新结果。', { rows: affectedRows }))
-            if (statementSql !== undefined) void stores.runs.execute(tabKey, 'current', statementSql)
+            void runEditOperation('delete', operations, identityColumns)
           }} />
           : <Modal title={t('正在加载结果编辑器…')} onClose={() => setDeletingRow(undefined)}>
             {resultEditChunk.error === undefined ? <div className="dc-muted" role="status">{t('正在加载结果编辑器…')}</div>
