@@ -168,7 +168,7 @@ test('inserts that run together with the same columns become one multi-row state
     assert.equal(preview.statements[1]!.summary, 'INSERT INTO "main"."items" (3 rows, 1 column)')
     assert.match(preview.statements[2]!.sql, /^DELETE /)
     const applied = await env.kernel.edit.apply({ previewId: preview.previewId, digest: preview.digest })
-    assert.deepEqual(applied, { applied: true, affectedRows: 3, replayed: false })
+    assert.deepEqual(applied, { applied: true, affectedRows: 5, replayed: false })
     const session = env.driver.runtime.opened.find((candidate) => candidate.executed.some((request) => request.sql.startsWith('INSERT')))!
     assert.deepEqual(session.executed.map((request) => request.sql.split(' ')[0]), ['UPDATE', 'INSERT', 'DELETE'])
     assert.deepEqual(session.executed[1]!.params?.map((cell) => (cell.kind === 'text' ? cell.value : cell.kind)), ['a', 'b', 'c'], 'every row binds in table-column order')
@@ -349,13 +349,18 @@ test('a non-primary unique key needs explicit owner confirmation and is revalida
   } finally { await env.close() }
 })
 
-test('tables without a primary key, rowid or eligible unique key stay read-only and need no confirmation', async () => {
+test('tables without a primary key, rowid or eligible unique key still allow INSERT but reject UPDATE/DELETE', async () => {
   const env = await createTestKernel({ behavior: { describe: { rowIdentity: { kind: 'none', columns: [] }, rowIdentityCandidates: [] } } })
   try {
     const saved = await env.kernel.connectionService.save({ name: '无键只读', driverId: 'fake', productId: 'fake', options: {}, readOnly: false })
-    await assert.rejects(() => env.kernel.edit.preview({
+    const insert = await env.kernel.edit.preview({
       target: { connectionId: saved.id }, object: { namespace: ['main'], name: 'items' },
       operation: { kind: 'insert', values: { name: { kind: 'text', value: 'x' } } },
+    })
+    assert.equal(insert.statements.length, 1)
+    await assert.rejects(() => env.kernel.edit.preview({
+      target: { connectionId: saved.id }, object: { namespace: ['main'], name: 'items' },
+      operation: { kind: 'update', key: { id: { kind: 'int64', value: '1' } }, values: { name: { kind: 'text', value: 'x' } } },
     }), (error: { code?: string }) => error.code === 'database/row-key-invalid')
     assert.equal(env.kernel.sessionRuntime.metrics().openSessions, 0)
   } finally { await env.close() }

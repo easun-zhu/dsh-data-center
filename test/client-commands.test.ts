@@ -68,6 +68,7 @@ test('table-edit commands own the bounded row-load run and release its result', 
       releaseRunResults: async (runId: string) => { calls.push(`release:${runId}`) },
       previewEditBatch: async (_batch: unknown) => { calls.push('preview'); return { previewId: 'pv-1', digest: 'd', statements: [] } as never },
       applyEdit: async (request: { previewId: string }) => { calls.push(`apply:${request.previewId}`); return { applied: true, affectedRows: 1, replayed: false } },
+      resolveResultEdit: async () => { calls.push('resolve-result'); return { supported: false, reason: 'not-simple-select' } as const },
     } as never,
   })
   const authoring = { identifierQuote: '"' } as SqlAuthoringProfile
@@ -76,9 +77,10 @@ test('table-edit commands own the bounded row-load run and release its result', 
   assert.deepEqual(calls, ['start:SELECT * FROM "main"."items";', 'watch', 'page:res-1:200', 'release:run-1'])
 
   calls.length = 0
+  assert.deepEqual(await commands.resolveResult({ target: { connectionId: 'c-1' }, sql: 'SELECT 1', columns: ['1'] }), { supported: false, reason: 'not-simple-select' })
   await commands.previewBatch({ target: { connectionId: 'c-1' }, object: { namespace: [], name: 'items' }, operations: [] } as never)
   await commands.apply({ previewId: 'pv-1', digest: 'd' })
-  assert.deepEqual(calls, ['preview', 'apply:pv-1'])
+  assert.deepEqual(calls, ['resolve-result', 'preview', 'apply:pv-1'])
 })
 
 test('table-edit commands cancel a load run when the view aborts', async () => {

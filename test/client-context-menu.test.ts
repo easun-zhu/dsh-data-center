@@ -111,11 +111,19 @@ test('registerDataCenterMenus: one registration per target family, resolved agai
   const pins: string[] = []
   const viewedRows: number[] = []
   const viewedCells: string[] = []
+  const editedRows: number[] = []
+  const deletedRows: number[] = []
+  let rowEditDisabled = false
   let boundary: string | undefined
   const disposeGrid = bindGridMenu('tab-1', {
     sortDirection: () => null, sort: (column, direction) => { sorted.push(`${column}:${direction}`) }, filter: () => undefined, hide: () => undefined,
     showAllColumns: () => undefined, autofit: () => undefined, openColumnList: () => undefined, copyColumn: async () => undefined, copyRow: async () => undefined,
     viewRow: (rowIndex) => { viewedRows.push(rowIndex) }, viewCell: (rowIndex, column) => { viewedCells.push(`${rowIndex}:${column}`) },
+    rowEditState: () => rowEditDisabled
+      ? { canEdit: false, canDelete: false, disabledReason: '当前结果集不可编辑。' }
+      : { canEdit: true, canDelete: true },
+    editRow: (rowIndex) => { editedRows.push(rowIndex) },
+    deleteRow: (rowIndex) => { deletedRows.push(rowIndex) },
     pinBoundary: () => boundary, pinThrough: (column) => { pins.push(column); boundary = column }, unpin: () => { boundary = undefined },
   })
   const column = resolve('dcGridColumn', { tabKey: 'tab-1', column: 'id' })
@@ -129,19 +137,34 @@ test('registerDataCenterMenus: one registration per target family, resolved agai
   assert.deepEqual(pinned.map((action) => action.id), ['sort-asc', 'sort-desc', 'pin', 'unpin', 'filter', 'autofit', 'hide', 'columns', 'copy-tsv', 'copy-csv', 'copy-json'])
   assert.ok(pinned.find((action) => action.id === 'pin')!.label.startsWith('✓ '), 'the boundary column is marked')
   const row = resolve('dcGridRow', { tabKey: 'tab-1', rowIndex: 3 })
-  assert.deepEqual(row.map((action) => action.id), ['view-row', 'copy-tsv', 'copy-csv', 'copy-json', 'copy-insert', 'copy-markdown'])
+  assert.deepEqual(row.map((action) => action.id), ['view-row', 'edit-row', 'delete-row', 'copy-tsv', 'copy-csv', 'copy-json', 'copy-insert', 'copy-markdown'])
   assert.equal(row[0]?.label, '查看当前行…')
-  assert.equal(row[1]?.separatorBefore, true, 'the row viewer is separated from the copy actions')
+  assert.equal(row[1]?.label, '编辑当前行…')
+  assert.equal(row[2]?.label, '删除当前行…')
+  assert.equal(row[2]?.danger, true)
+  assert.equal(row[3]?.separatorBefore, true, 'row actions are separated from the copy actions')
   void row[0]!.run!()
+  void row[1]!.run!()
+  void row[2]!.run!()
   const cell = resolve('dcGridCell', { tabKey: 'tab-1', rowIndex: 3, column: 'id' })
-  assert.deepEqual(cell.map((action) => action.id), ['view', 'view-row', 'copy-tsv', 'copy-csv', 'copy-json', 'copy-insert', 'copy-markdown'])
+  assert.deepEqual(cell.map((action) => action.id), ['view', 'view-row', 'edit-row', 'delete-row', 'copy-tsv', 'copy-csv', 'copy-json', 'copy-insert', 'copy-markdown'])
   assert.equal(cell[0]?.label, '查看值…')
   assert.equal(cell[0]?.separatorBefore, undefined, 'viewing the cell value is always the first item')
   assert.equal(cell[1]?.separatorBefore, true, 'the complete row menu follows after a separator')
+  assert.equal(cell[4]?.separatorBefore, true, 'copy actions follow the edit/delete actions after a separator')
   void cell[0]!.run!()
   void cell[1]!.run!()
+  void cell[2]!.run!()
+  void cell[3]!.run!()
   assert.deepEqual(viewedCells, ['3:id'])
   assert.deepEqual(viewedRows, [3, 3])
+  assert.deepEqual(editedRows, [3, 3])
+  assert.deepEqual(deletedRows, [3, 3])
+  rowEditDisabled = true
+  const readOnly = resolve('dcGridRow', { tabKey: 'tab-1', rowIndex: 3 })
+  assert.equal(readOnly[1]?.disabled, true)
+  assert.equal(readOnly[1]?.title, '当前结果集不可编辑。')
+  assert.equal(readOnly[2]?.disabled, true)
   disposeGrid()
 
   // The disposer withdraws every family at once (workbench unmount).

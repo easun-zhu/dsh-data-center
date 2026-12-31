@@ -61,7 +61,7 @@ test('every feature-sliced RPC route is owned by exactly one Host slice', () => 
     'listNamespaces', 'listObjects', 'describeObject', 'getDdl', 'listRoutines', 'getRoutineSource', 'searchObjects',
     'explain',
     'listServerSessions', 'killServerSession',
-    'previewEdit', 'previewEditBatch', 'applyEdit',
+    'previewEdit', 'previewEditBatch', 'applyEdit', 'resolveResultEdit',
   ]
   assert.deepEqual([...owner.keys()].sort(), expected.sort(), 'the feature-sliced RPC surface is exactly these routes')
 })

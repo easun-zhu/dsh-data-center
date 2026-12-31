@@ -2,10 +2,12 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { CellValue, ColumnMetadata } from '@dsh-data-center/driver-sdk/wire'
 import { clipboardValue, compareCells, displayValue } from '@dsh-data-center/driver-sdk/cells'
-import type { ResultSetInfo } from '../../shared/types.ts'
-import type { UiError } from '../api.ts'
+import type { ResultEditBinding, ResultSetInfo, TransactionView } from '../../shared/types.ts'
+import { toUiError, type UiError } from '../api.ts'
 import { t } from '../i18n.ts'
 import { selectActiveSqlTab } from '../store/editorStore.ts'
+import { selectActiveForTab } from '../store/transactionStore.ts'
+import type { Store } from '../store/store.ts'
 import { useStoreSelector } from '../store/react.ts'
 import { copyText, cx, Modal, ui } from './ui.tsx'
 import { useWorkbench } from './bridge.ts'
@@ -19,12 +21,20 @@ import { ValueViewer } from './ValueViewer.tsx'
 import { RowViewer } from './RowViewer.tsx'
 import { cellDisplay, columnTitle, truncatedNotice } from './cell-display.ts'
 import { ErrorCard } from './ErrorCard.tsx'
+import { resultEditUnavailableText } from './result-edit-reason.ts'
+import { useChunk } from '../use-chunk.ts'
+import type { ResultRowEditorRequest } from './ResultEditor.tsx'
 
 type FilterOperator = 'contains' | 'notContains' | 'equals' | 'notEquals' | 'startsWith' | 'endsWith' | 'isEmpty' | 'notEmpty' | 'eq' | 'ne' | 'lt' | 'le' | 'gt' | 'ge'
 type GridSortKey = SortKey
 type GridFilterRule = FilterRule & { readonly op: FilterOperator }
 
 const TEXT_OPS: readonly FilterOperator[] = ['contains', 'notContains', 'equals', 'notEquals', 'startsWith', 'endsWith', 'isEmpty', 'notEmpty']
+const NO_TRANSACTIONS_STATE: { readonly transactions: readonly TransactionView[] } = { transactions: [] }
+const NO_TRANSACTION_STORE: Store<{ readonly transactions: readonly TransactionView[] }> = {
+  getSnapshot: () => NO_TRANSACTIONS_STATE,
+  subscribe: () => () => undefined,
+}
 const NUMBER_OPS: readonly FilterOperator[] = ['eq', 'ne', 'lt', 'le', 'gt', 'ge', 'isEmpty', 'notEmpty']
 const VALUELESS: readonly FilterOperator[] = ['isEmpty', 'notEmpty']
 function opLabel(op: FilterOperator): string {
@@ -109,6 +119,8 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
   const cached = gridViewCache.get(result.resultId)
   const { stores, contextMenu } = useWorkbench()
   const activeSqlTab = useStoreSelector(stores.editor.store, selectActiveSqlTab)
+  const transactionStore = (stores.transactions as unknown as { readonly store?: Store<{ readonly transactions: readonly TransactionView[] }> } | undefined)?.store ?? NO_TRANSACTION_STORE
+  const activeTransaction = useStoreSelector(transactionStore, (state) => selectActiveForTab(state.transactions, tabKey))
   const connections = useStoreSelector(stores.connections.store, (state) => state.connections)
   const drivers = useStoreSelector(stores.connections.store, (state) => state.drivers)
   const gridStyle = useStoreSelector(stores.preferences.store, (state) => state.prefs?.preferences.results.gridStyle ?? 'grid')
@@ -135,11 +147,42 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
   const [viewportHeight, setViewportHeight] = useState(0)
   const [rowHeight, setRowHeight] = useState(25)
   const swallowedClick = useRef(false)
+  const [editBinding, setEditBinding] = useState<ResultEditBinding>()
+  const [editResolveError, setEditResolveError] = useState<UiError>()
+  const [editResolving, setEditResolving] = useState(false)
+  const [rowEditor, setRowEditor] = useState<ResultRowEditorRequest>()
+  const [confirmedKey, setConfirmedKey] = useState<readonly string[]>()
+  const [deletingRow, setDeletingRow] = useState<number>()
+  const resultEditChunk = useChunk('result-edit', rowEditor !== undefined || deletingRow !== undefined)
 
   useEffect(() => {
     // Bounded LRU keyed by Host result id; the result store evicts on release/clear/close.
     gridViewCache.set(result.resultId, { sort, filters, hidden, widths: manualWidths, pinnedThrough })
   }, [result.resultId, sort, filters, hidden, manualWidths, pinnedThrough])
+
+  useEffect(() => {
+    setRowEditor(undefined); setConfirmedKey(undefined); setDeletingRow(undefined)
+    setEditBinding(undefined); setEditResolveError(undefined)
+    const resolver = (stores.commands as typeof stores.commands | undefined)?.tableEdit?.resolveResult
+    if (resolver === undefined || statementSql === undefined || statementSql.trim() === '' || result.columns.length === 0) {
+      setEditResolving(false)
+      return
+    }
+    let cancelled = false
+    setEditResolving(true)
+    void resolver({
+      target: { connectionId: result.scope.connectionId, expectedRevision: result.scope.connectionRevision, namespace: result.scope.namespace },
+      sql: statementSql,
+      columns: result.columns.map((column) => column.name),
+    }).then((binding) => {
+      if (!cancelled) setEditBinding(binding)
+    }).catch((cause: unknown) => {
+      if (!cancelled) setEditResolveError(toUiError(cause))
+    }).finally(() => {
+      if (!cancelled) setEditResolving(false)
+    })
+    return () => { cancelled = true }
+  }, [result.resultId, statementSql, stores.commands])
 
   const indexes = useMemo(() => new Map(result.columns.map((column, index) => [column.name, index] as const)), [result.columns])
   const visibleColumns = useMemo(() => result.columns.map((column, index) => ({ column, index })).filter(({ column }) => !hidden.includes(column.name)), [result.columns, hidden])
@@ -207,6 +250,30 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
   const connection = connections.find((item) => item.id === activeSqlTab?.targetRef?.connectionId)
   const profile = connection === undefined ? undefined : manifestFor(drivers, connection.driverId, connection.productId)?.authoring
   const suggestedInsertTable = suggestInsertTable(statementSql, profile, result.columns)
+  const supportedEditBinding = editBinding?.supported === true ? editBinding : undefined
+  const LoadedRowEditor = resultEditChunk.module?.ResultRowEditor
+  const LoadedRowDeleteDialog = resultEditChunk.module?.ResultRowDeleteDialog
+  const editDisabledReason = editResolving ? t('正在判断当前结果集是否可编辑…')
+    : editResolveError !== undefined ? editResolveError.message
+      : activeTransaction !== undefined ? t('当前 SQL 标签还有未提交的手动事务，请先提交或回滚后再编辑结果集。')
+        : busy ? t('当前标签正在执行，结果返回后才能编辑。')
+          : statementSql === undefined || statementSql.trim() === '' ? t('缺少当前结果对应的 SQL 语句。')
+            : editBinding === undefined ? t('当前结果集不可编辑。')
+              : editBinding.supported ? undefined : resultEditUnavailableText(editBinding.reason)
+  const canModifyResult = supportedEditBinding !== undefined && editDisabledReason === undefined
+
+  const openEditRow = (rowIndex: number): void => {
+    if (!canModifyResult || rows[rowIndex] === undefined) return
+    setRowEditor({ mode: 'edit', rowIndex })
+  }
+  const openDeleteRow = (rowIndex: number): void => {
+    if (!canModifyResult || rows[rowIndex] === undefined) return
+    setDeletingRow(rowIndex)
+  }
+  const openInsertRow = (): void => {
+    if (!canModifyResult) return
+    setRowEditor({ mode: 'insert' })
+  }
 
   const copyBlock = async (text: string): Promise<void> => {
     const ok = await copyText(text)
@@ -343,6 +410,17 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
       if (index === undefined || definition === undefined || row === undefined) return
       setViewing({ column: definition, value: row[index] ?? { kind: 'null' }, row: rowIndex })
     },
+    rowEditState: (rowIndex) => {
+      const available = canModifyResult && rows[rowIndex] !== undefined
+      const disabledReason = available ? undefined : editDisabledReason
+      return {
+        canEdit: available,
+        canDelete: available,
+        ...(disabledReason === undefined ? {} : { disabledReason }),
+      }
+    },
+    editRow: openEditRow,
+    deleteRow: openDeleteRow,
   }))
 
   const gridColumns = visibleColumns.map(({ column, index }) => ({ ...column, index }))
@@ -466,6 +544,9 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
         </>
       )}
       <div style={{ padding: '6px 10px', display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', flex: 'none' }} data-dc-grid-status="">
+        <button type="button" className="dc-btn dc-btn-ghost" disabled={!canModifyResult}
+          title={editDisabledReason ?? t('在弹框中填写字段并新增一行，保存后立即写入数据库')}
+          onClick={openInsertRow} data-dc-result-add-row="">{t('新增一行')}</button>
         <span className="dc-muted">{t('已取回 {rows} 行', { rows: rows.length })}{result.rowCount > rows.length ? t('（首轮报告 {rows} 行）', { rows: result.rowCount }) : ''}</span>
         {result.truncated.length > 0 && <span className="dc-warn">{t('已到预算上限：{reasons}', { reasons: result.truncated.join(' / ') })}</span>}
         {result.hasMore && !result.sourceClosed && (
@@ -496,6 +577,43 @@ export function ResultGrid({ result, rows, error, busy, fetching, tabKey, statem
             <button type="button" className="dc-btn" onClick={() => { setInsertFor(undefined) }}>{t('取消')}</button>
           </div>
         </Modal>
+      )}
+      {rowEditor !== undefined && supportedEditBinding !== undefined && canModifyResult && (
+        LoadedRowEditor !== undefined ? <LoadedRowEditor
+          key={`${result.resultId}:${rowEditor.mode}:${rowEditor.mode === 'edit' ? rowEditor.rowIndex : 'new'}`}
+          result={result} rows={rows} binding={supportedEditBinding} request={rowEditor}
+          confirmedKey={confirmedKey} onConfirmKey={(columns) => setConfirmedKey([...columns])}
+          ui={stores.ui} tableEdit={stores.commands.tableEdit} translate={t}
+          onClose={() => setRowEditor(undefined)}
+          onSaved={(affectedRows) => {
+            const inserted = rowEditor.mode === 'insert'
+            setRowEditor(undefined)
+            stores.ui.notify(inserted
+              ? t('已新增一行，影响 {rows} 行，正在刷新结果。', { rows: affectedRows })
+              : t('已保存当前行修改，影响 {rows} 行，正在刷新结果。', { rows: affectedRows }))
+            if (statementSql !== undefined) void stores.runs.execute(tabKey, 'current', statementSql)
+          }} />
+          : <Modal title={t('正在加载结果编辑器…')} onClose={() => setRowEditor(undefined)}>
+            {resultEditChunk.error === undefined ? <div className="dc-muted" role="status">{t('正在加载结果编辑器…')}</div>
+              : <div className="dc-error" role="alert">{t('结果编辑器加载失败：{message}', { message: resultEditChunk.error })}</div>}
+          </Modal>
+      )}
+      {deletingRow !== undefined && supportedEditBinding !== undefined && canModifyResult && (
+        LoadedRowDeleteDialog !== undefined ? <LoadedRowDeleteDialog
+          key={`${result.resultId}:delete:${deletingRow}`}
+          result={result} rows={rows} rowIndex={deletingRow} binding={supportedEditBinding}
+          confirmedKey={confirmedKey} onConfirmKey={(columns) => setConfirmedKey([...columns])}
+          tableEdit={stores.commands.tableEdit} translate={t}
+          onClose={() => setDeletingRow(undefined)}
+          onSaved={(affectedRows) => {
+            setDeletingRow(undefined)
+            stores.ui.notify(t('已删除当前行，影响 {rows} 行，正在刷新结果。', { rows: affectedRows }))
+            if (statementSql !== undefined) void stores.runs.execute(tabKey, 'current', statementSql)
+          }} />
+          : <Modal title={t('正在加载结果编辑器…')} onClose={() => setDeletingRow(undefined)}>
+            {resultEditChunk.error === undefined ? <div className="dc-muted" role="status">{t('正在加载结果编辑器…')}</div>
+              : <div className="dc-error" role="alert">{t('结果编辑器加载失败：{message}', { message: resultEditChunk.error })}</div>}
+          </Modal>
       )}
     </div>
   )

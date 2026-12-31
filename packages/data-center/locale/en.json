@@ -19,6 +19,8 @@
     "menu.pinThrough": "Freeze through this column (with the columns on its left)",
     "menu.unpinColumns": "Unfreeze columns",
     "menu.viewRow": "View current row…",
+    "menu.editRow": "Edit current row…",
+    "menu.deleteRow": "Delete current row…",
     "menu.viewValue": "View value…",
     "menu.copy": "Copy as {format}",
     "menu.copyInsert": "Copy as INSERT statement…"

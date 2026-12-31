@@ -77,18 +77,19 @@ export function ConfirmDialog(props: {
   readonly cancelLabel: string
   readonly danger?: boolean
   readonly busy?: boolean
+  readonly confirmDisabled?: boolean
   readonly onConfirm: () => void
   readonly onCancel: () => void
   readonly children?: ReactNode
 }): ReactNode {
-  const { title, confirmLabel, cancelLabel, danger, busy, onConfirm, onCancel, children } = props
+  const { title, confirmLabel, cancelLabel, danger, busy, confirmDisabled, onConfirm, onCancel, children } = props
   const autofocus = danger === true ? 'cancel' : 'confirm'
   return (
     <Modal title={title} onClose={() => { if (busy !== true) onCancel() }}>
       <div style={{ lineHeight: 1.6 }} data-dc-confirm-body="">{children}</div>
       <div style={{ ...ui.row, justifyContent: 'flex-end', gap: 6, marginTop: 8 }}>
         <button type="button" className="dc-btn" onClick={onCancel} disabled={busy === true} data-dc-confirm-cancel="" data-dc-modal-autofocus={autofocus === 'cancel' ? '' : undefined}>{cancelLabel}</button>
-        <button type="button" className={cx('dc-btn', danger === true ? 'dc-btn-danger-solid' : 'dc-btn-primary')} onClick={onConfirm} disabled={busy === true}
+        <button type="button" className={cx('dc-btn', danger === true ? 'dc-btn-danger-solid' : 'dc-btn-primary')} onClick={onConfirm} disabled={busy === true || confirmDisabled === true}
           data-dc-confirm-ok="" data-dc-modal-autofocus={autofocus === 'confirm' ? '' : undefined}>{confirmLabel}</button>
       </div>
     </Modal>

@@ -38,6 +38,7 @@ const CLIENT_CHUNKS = {
   workbench: `${CORE}/src/client/workbench/Workbench.tsx`,
   settings: `${CORE}/src/client/workbench/settings/SettingsDialogs.tsx`,
   editor: `${CORE}/src/client/workbench/SqlEditor.tsx`,
+  'result-edit': `${CORE}/src/client/workbench/ResultEditor.tsx`,
   'i18n-en': `${CORE}/src/client/chunks/i18n-en.ts`,
 }
 const CLIENT_LOADER_BANNER = 'window.__ModuleLoader__.load({ id: "dsh-data-center", factory: (require) => {'

@@ -125,6 +125,24 @@ interface ConnectionListHarnessState {
   readonly finalOrder: string[]
   readonly layout: string | undefined
 }
+interface ConnectionRebindHarnessState {
+  readonly done: boolean
+  readonly phase: string
+  readonly errors: string[]
+  readonly checks: Record<string, boolean>
+  readonly connected: readonly { readonly id: string; readonly revision?: number }[]
+  readonly notices: readonly string[]
+  readonly targets: readonly string[]
+}
+interface ResultEditHarnessState {
+  readonly done: boolean
+  readonly phase: string
+  readonly errors: string[]
+  readonly checks: Record<string, boolean>
+  readonly operations?: unknown
+  readonly refreshed?: { readonly tabId: string; readonly scope: string; readonly sql: string | undefined }
+  readonly notices: string[]
+}
 
 interface PageState {
   readonly done: boolean
@@ -146,6 +164,8 @@ const RESULT_PANE_HARNESS = fileURLToPath(new URL('./result-pane-harness.tsx', i
 const PARTS_HARNESS = fileURLToPath(new URL('./workbench-parts-harness.tsx', import.meta.url))
 const RESULT_SOURCE_HARNESS = fileURLToPath(new URL('./result-source-harness.ts', import.meta.url))
 const CONNECTION_LIST_HARNESS = fileURLToPath(new URL('./connection-list-harness.tsx', import.meta.url))
+const CONNECTION_REBIND_HARNESS = fileURLToPath(new URL('./connection-rebind-harness.tsx', import.meta.url))
+const RESULT_EDIT_HARNESS = fileURLToPath(new URL('./result-edit-harness.tsx', import.meta.url))
 const SHELL_URL = '/plugins/??dsh-data-center/client.js&rev=e2e-combo'
 
 function findBrowser(): string | undefined {
@@ -447,6 +467,50 @@ test('browser E2E: connection cards render as cards, drag sorting persists and A
     for (const name of expected) assert.equal(snapshot.checks[name], true, name)
     assert.deepEqual(snapshot.finalOrder, ['alpha', 'gamma', 'beta'])
     assert.equal(snapshot.layout, JSON.stringify(snapshot.finalOrder))
+  })
+
+test('browser E2E: the SQL editor connection dropdown automatically rebinds the active tab and keeps sidebar selection non-destructive',
+  { skip: SKIP },
+  async () => {
+    const { snapshot } = await runInBrowser<ConnectionRebindHarnessState>(CONNECTION_REBIND_HARNESS, '__dcConnectionRebindE2e', () => undefined)
+    assert.deepEqual(snapshot.errors, [], `page errors: ${snapshot.errors.join(' | ')}`)
+    assert.equal(snapshot.phase, 'done')
+    const expected = ['autoRebind', 'connectedRevision', 'dropdownResolvesPrompt', 'noStalePrompt', 'notice', 'pickerSynced', 'sidebarLeavesTabBound', 'sidebarShowsPrompt']
+    assert.deepEqual(Object.keys(snapshot.checks).sort(), expected)
+    for (const name of expected) assert.equal(snapshot.checks[name], true, `${name}: ${JSON.stringify(snapshot)}`)
+    assert.equal(snapshot.targets.length, 3)
+    assert.ok(snapshot.targets.every((target) => target.endsWith(':beta@3')), JSON.stringify(snapshot.targets))
+  })
+
+test('browser E2E: result-set row actions add, edit and confirm-delete one row at a time and refresh the query',
+  { skip: SKIP },
+  async () => {
+    const { snapshot } = await runInBrowser<ResultEditHarnessState>(RESULT_EDIT_HARNESS, '__dcResultEditE2e', () => undefined)
+    assert.deepEqual(snapshot.errors, [], `page errors: ${snapshot.errors.join(' | ')}`)
+    assert.equal(snapshot.phase, 'done')
+    for (const name of [
+      'addButtonEnabled', 'oldEditorButtonRemoved', 'insertModalOpened', 'editRowEnabled', 'editModalOpened',
+      'editDescriptionLoaded', 'editChanged', 'deleteRowEnabled', 'deleteConfirmationOpened', 'deleteConfirmed',
+      'refreshedEachTime', 'noticesExact',
+    ]) {
+      assert.equal(snapshot.checks[name], true, name)
+    }
+    assert.deepEqual(snapshot.operations, {
+      insert: [{ kind: 'insert', values: { name: { kind: 'text', value: 'new-row' } } }],
+      update: [{
+        kind: 'update', key: { id: { kind: 'int64', value: '1' } }, values: { name: { kind: 'text', value: 'new-a' } },
+        expected: { id: { kind: 'int64', value: '1' }, name: { kind: 'text', value: 'old-a' } },
+      }],
+      delete: [{
+        kind: 'delete', key: { id: { kind: 'int64', value: '2' } },
+        expected: { id: { kind: 'int64', value: '2' }, name: { kind: 'text', value: 'old-b' } },
+      }],
+    })
+    assert.deepEqual(snapshot.notices, [
+      '已新增一行，影响 1 行，正在刷新结果。',
+      '已保存当前行修改，影响 1 行，正在刷新结果。',
+      '已删除当前行，影响 1 行，正在刷新结果。',
+    ])
   })
 
 test('browser E2E: the real result store adopts a dynamic next() sibling, pages both sets and keeps a shared Host message once per result view',

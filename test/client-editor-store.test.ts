@@ -12,13 +12,15 @@ const EMPTY_DRIVERS = { apiVersion: 3 as const, packs: [] }
 
 function harness(connections: readonly ConnectionView[]) {
   const connected: string[] = []
+  const connectCalls: { readonly id: string; readonly revision?: number }[] = []
+  const notices: string[] = []
   const store = createEditorStore({
     drivers: () => EMPTY_DRIVERS, connections: () => connections,
-    connect: (id) => { connected.push(id); return Promise.resolve(true) },
-    ui: { notify: () => undefined, dismissNotice: () => undefined, setOverlay: () => undefined },
+    connect: (id, revision) => { connected.push(id); connectCalls.push({ id, ...(revision === undefined ? {} : { revision }) }); return Promise.resolve(true) },
+    ui: { notify: (message) => { notices.push(message) }, dismissNotice: () => undefined, setOverlay: () => undefined },
     persist: () => undefined,
   })
-  return { store, connected }
+  return { store, connected, connectCalls, notices }
 }
 
 test('restore: the toolbar picker shows the connection of the active editor instead of staying empty', () => {
@@ -118,6 +120,24 @@ test('pickConnection: a connection without a SQL tab changes only the working co
   assert.equal(state.tabs.length, 1, 'switching does not create a tab')
   assert.equal(store.tabOf(tabA)?.targetRef?.connectionId, 'a', 'the active tab keeps its explicit target')
   assert.deepEqual(connected, [])
+})
+
+test('bindTarget: the SQL toolbar rebind updates the active tab, working connection, AI selection and dial target together', () => {
+  const a = connection('a')
+  const b = { ...connection('b'), revision: 2 }
+  const live = [a, b]
+  const { store, connected, connectCalls, notices } = harness(live)
+  const tab = store.createTab(a)
+  connected.length = 0
+  connectCalls.length = 0
+  store.bindTarget(tab, b)
+  assert.equal(store.tabOf(tab)?.targetRef?.connectionId, 'b')
+  assert.equal(store.tabOf(tab)?.targetRef?.expectedRevision, 2)
+  assert.equal(store.store.get().selectedConnectionId, 'b', 'the toolbar picker and right-hand AI panel follow the rebind')
+  assert.equal(store.bindingOf(tab).kind, 'bound')
+  assert.deepEqual(connectCalls, [{ id: 'b', revision: 2 }], 'the selected connection revision is dialed once')
+  assert.deepEqual(connected, ['b'])
+  assert.deepEqual(notices, ['标签已重绑到「连接 b」rev 2。'])
 })
 
 test('switching connections resumes the last active SQL tab per connection and falls back after it closes', () => {

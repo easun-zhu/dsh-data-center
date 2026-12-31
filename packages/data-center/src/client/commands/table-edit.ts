@@ -4,7 +4,7 @@
  */
 import type { CellValue, ObjectRef, SqlAuthoringProfile } from '@dsh-data-center/driver-sdk/wire'
 import type {
-  RunEvent, TableEditApplyResult, TableEditBatchRequest, TableEditPreview, TargetRequest,
+  ResultEditBinding, ResultEditResolveRequest, RunEvent, TableEditApplyResult, TableEditBatchRequest, TableEditPreview, TargetRequest,
 } from '../../shared/types.ts'
 import type { DatabaseApi } from '../generated-api.ts'
 import { t } from '../i18n.ts'
@@ -21,6 +21,8 @@ export interface TableRowsRequest {
 }
 
 export interface TableEditCommands {
+  /** Resolves a result set to one editable table, or returns the Host's read-only reason. */
+  resolveResult(request: ResultEditResolveRequest): Promise<ResultEditBinding>
   /** Starts the bounded read run, follows it to a terminal state, fetches the page and releases the result. */
   loadRows(request: TableRowsRequest, signal: AbortSignal): Promise<readonly (readonly CellValue[])[]>
   previewBatch(batch: TableEditBatchRequest): Promise<TableEditPreview>
@@ -34,9 +36,10 @@ function abortError(): Error {
 }
 
 export function createTableEditCommands(deps: {
-  readonly api: Pick<DatabaseApi, 'startRun' | 'cancelRun' | 'watchRun' | 'runStatus' | 'resultPage' | 'releaseRunResults' | 'previewEditBatch' | 'applyEdit'>
+  readonly api: Pick<DatabaseApi, 'startRun' | 'cancelRun' | 'watchRun' | 'runStatus' | 'resultPage' | 'releaseRunResults' | 'previewEditBatch' | 'applyEdit' | 'resolveResultEdit'>
 }): TableEditCommands {
   return {
+    resolveResult: (request) => deps.api.resolveResultEdit(request),
     async loadRows(request, signal) {
       if (signal.aborted) throw abortError()
       const started = await deps.api.startRun({

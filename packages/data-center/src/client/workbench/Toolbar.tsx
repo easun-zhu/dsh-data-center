@@ -1,9 +1,10 @@
 /**
  * The old two-row toolbar: target/run/link on row one; statement tools and the tab transaction on
  * row two. Execute / explain are gated by `executeDisabledReason` (dead target, running tab, missing
- * capability) and transaction buttons by `transaction.managed`; the connection picker makes a
- * connection current for new tabs and activates that connection's last-used SQL tab when one is
- * open. Existing tabs keep their explicit target until the user rebinds them.
+ * capability) and transaction buttons by `transaction.managed`. With an active SQL tab the
+ * connection picker is an explicit rebind control: choosing another connection rewrites that
+ * tab's target and keeps the toolbar/AI selection in step. Without one it falls back to the
+ * sidebar behaviour (activate that connection's SQL tab, or only make it current for new tabs).
  */
 import { useMemo, type ReactNode } from 'react'
 import { toUiError } from '../api.ts'
@@ -104,9 +105,15 @@ export function Toolbar(): ReactNode {
   }
 
   const pickConnection = (id: string): void => {
-    // The picker changes the working connection and resumes an existing SQL tab for it, if any.
-    // Without one the active editor stays put; an existing tab's explicit targetRef is never rewritten.
-    if (connectionList.some((item) => item.id === id)) editor.selectConnection(id)
+    const connection = connectionList.find((item) => item.id === id)
+    if (connection === undefined) return
+    // The SQL toolbar picker belongs to the active editor: choosing a connection there is the
+    // user's explicit rebind action, so it updates this tab instead of jumping to another tab.
+    if (sqlTab !== undefined) {
+      editor.bindTarget(sqlTab.id, connection)
+      return
+    }
+    editor.selectConnection(id)
   }
   const pickNamespace = (value: string): void => {
     if (sqlTab === undefined || target === undefined) return
@@ -133,7 +140,7 @@ export function Toolbar(): ReactNode {
           <span className="dc-warn" title={t('内存数据库：会话关闭、连接断开或插件卸载后数据会丢失')} data-dc-memory-hint="">{t('内存库：断开后数据丢失')}</span>
         )}
         {capsule !== undefined && target !== undefined && (
-          <span className="dc-pill" data-dc-tab-target="" data-dc-tab-target-problem={binding.kind} title={t('这个 SQL 标签的目标已失效或已变更；连接选择器不会悄悄改写它，请按提示重绑。')} style={{ color: 'var(--dsw-alias-state-warn-primary)' }}>{capsule} · {targetConnection?.name ?? target.connectionId} · rev {target.expectedRevision ?? '?'}</span>
+          <span className="dc-pill" data-dc-tab-target="" data-dc-tab-target-problem={binding.kind} title={t('这个 SQL 标签的目标已失效或已变更；请从连接下拉选择新连接，或按提示重绑。')} style={{ color: 'var(--dsw-alias-state-warn-primary)' }}>{capsule} · {targetConnection?.name ?? target.connectionId} · rev {target.expectedRevision ?? '?'}</span>
         )}
         {canBindUntargeted && workingConnection !== undefined && (
           <button type="button" className="dc-btn dc-btn-primary" style={button} onClick={rebind} title={t('这个标签还没有目标。把它绑定到当前连接选择器里的连接版本。')} data-dc-bind="">{t('绑定到当前连接')}</button>
@@ -141,7 +148,7 @@ export function Toolbar(): ReactNode {
         {showRebind && workingConnection !== undefined && (
           <>
             {capsule === undefined && target !== undefined && (
-              <span className="dc-pill" data-dc-tab-target="" title={t('连接选择器不会悄悄改写这个 SQL 标签的目标；它的运行目标由显式 targetRef 固定。')} style={{ color: 'var(--dsw-alias-state-warn-primary)' }}>{t('标签仍绑定：{name} · rev {revision}', { name: targetConnection?.name ?? target.connectionId, revision: target.expectedRevision ?? '?' })}</span>
+              <span className="dc-pill" data-dc-tab-target="" title={t('从左侧切换连接不会改写当前 SQL 标签；在 SQL 编辑区的连接下拉里选择连接会自动重绑。')} style={{ color: 'var(--dsw-alias-state-warn-primary)' }}>{t('标签仍绑定：{name} · rev {revision}', { name: targetConnection?.name ?? target.connectionId, revision: target.expectedRevision ?? '?' })}</span>
             )}
             <button type="button" className="dc-btn" style={button} onClick={rebind} title={t('把这个 SQL 标签的 targetRef 改为当前连接选择器中的连接版本')} data-dc-rebind="">{t('重绑到当前连接')}</button>
           </>

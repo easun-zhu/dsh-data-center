@@ -1,11 +1,11 @@
 /**
  * SQL tabs, connection-detail tabs and the working connection selection. A tab executes against
  * exactly its own `targetRef`; nothing here guesses a replacement connection: restored tabs keep
- * their saved target and `bindingOf` reports `missing` / `changed` so the toolbar can ask for an
- * explicit rebind. Switching the working connection activates that connection's last-used SQL tab
- * when one is already open; otherwise the active editor is left untouched. Workspace persistence is
- * delegated to the debounced writer installed by the composer (`persist()`), which reads
- * `document()` at flush time.
+ * their saved target and `bindingOf` reports `missing` / `changed` so the toolbar can ask for a
+ * rebind. Switching the working connection from the sidebar activates that connection's last-used
+ * SQL tab when one is already open; the SQL toolbar dropdown instead calls `bindTarget` for the
+ * active tab. Workspace persistence is delegated to the debounced writer installed by the composer
+ * (`persist()`), which reads `document()` at flush time.
  */
 import type { ObjectInfo } from '@dsh-data-center/driver-sdk/wire'
 import type { ConnectionView, DriverCatalogView, EditorTabRecord, TargetRequest, WorkspaceDocument } from '../../shared/types.ts'
@@ -52,7 +52,7 @@ export interface EditorStore {
    * rewrites a tab's targetRef.
    */
   pickConnection(id: string): void
-  /** `pickConnection` plus an on-demand dial (toolbar picker, menu "连接", explicit actions). */
+  /** `pickConnection` plus an on-demand dial (sidebar, menu "连接", explicit actions). */
   selectConnection(id: string): void
   activateTab(id: string): void
   activateDetail(id: string | undefined): void
@@ -259,9 +259,13 @@ export function createEditorStore(deps: EditorStoreDependencies): EditorStore {
         return
       }
       forgetTab(tabId)
-      state.update((current) => ({ ...current, tabs: current.tabs.map((tab) => tab.id === tabId ? { ...tab, targetRef: targetFromConnection(connection, deps.drivers()) } : tab) }))
+      state.update((current) => ({
+        ...current,
+        selectedConnectionId: connection.id,
+        tabs: current.tabs.map((tab) => tab.id === tabId ? { ...tab, targetRef: targetFromConnection(connection, deps.drivers()) } : tab),
+      }))
       rememberIfActive(tabId)
-      deps.ui.notify(t('标签已显式重绑到「{name}」rev {revision}。', { name: connection.name, revision: connection.revision }))
+      deps.ui.notify(t('标签已重绑到「{name}」rev {revision}。', { name: connection.name, revision: connection.revision }))
       void deps.connect(connection.id, connection.revision)
       deps.persist()
     },

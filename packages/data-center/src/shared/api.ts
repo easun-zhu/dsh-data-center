@@ -100,6 +100,8 @@ export interface ApiFunctions {
   previewEdit(req: T.TableEditRequest): Promise<T.TableEditPreview>
   previewEditBatch(req: T.TableEditBatchRequest): Promise<T.TableEditPreview>
   applyEdit(req: T.TableEditApplyRequest): Promise<T.TableEditApplyResult>
+  /** Resolves a single-table SELECT result to an editable base table, or explains why it stays read-only. */
+  resolveResultEdit(req: T.ResultEditResolveRequest): Promise<T.ResultEditBinding>
 
   getPreferences(): Promise<T.PreferencesView>
   savePreferences(patch: T.PreferencesPatch): Promise<T.PreferencesView>
@@ -221,6 +223,7 @@ export const ROUTES = [
   { key: 'previewEdit', method: 'previewEdit', params: [{ name: 'req', schema: s.tableEditRequestSchema }], result: s.tableEditPreviewSchema },
   { key: 'previewEditBatch', method: 'previewEditBatch', params: [{ name: 'req', schema: s.tableEditBatchRequestSchema }], result: s.tableEditPreviewSchema },
   { key: 'applyEdit', method: 'applyEdit', audit: 'edit.apply', params: [{ name: 'req', schema: s.tableEditApplyRequestSchema }], result: s.tableEditApplyResultSchema },
+  { key: 'resolveResultEdit', method: 'resolveResultEdit', params: [{ name: 'req', schema: s.resultEditResolveRequestSchema }], result: s.resultEditBindingSchema },
 
   { key: 'getPreferences', method: 'getPreferences', params: [], result: s.preferencesViewSchema },
   { key: 'savePreferences', method: 'savePreferences', params: [{ name: 'patch', schema: s.preferencesPatchSchema }], result: s.preferencesViewSchema },

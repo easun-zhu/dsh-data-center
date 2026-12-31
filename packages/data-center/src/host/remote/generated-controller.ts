@@ -283,6 +283,11 @@ export class DatabaseController extends DatabaseRemoteBase {
   }
 
   @Remote
+  resolveResultEdit(req: Parameters<ApiFunctions['resolveResultEdit']>[0]): ReturnType<ApiFunctions['resolveResultEdit']> {
+    return this.unaryRoute('resolveResultEdit', [req]) as ReturnType<ApiFunctions['resolveResultEdit']>
+  }
+
+  @Remote
   getPreferences(): ReturnType<ApiFunctions['getPreferences']> {
     return this.unaryRoute('getPreferences', []) as ReturnType<ApiFunctions['getPreferences']>
   }

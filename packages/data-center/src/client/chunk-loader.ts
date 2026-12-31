@@ -11,6 +11,7 @@ export interface ClientChunks {
   readonly workbench: typeof import('./workbench/Workbench.tsx')
   readonly settings: typeof import('./workbench/settings/SettingsDialogs.tsx')
   readonly editor: typeof import('./workbench/SqlEditor.tsx')
+  readonly 'result-edit': typeof import('./workbench/ResultEditor.tsx')
   readonly 'i18n-en': typeof import('./chunks/i18n-en.ts')
 }
 export type ChunkName = keyof ClientChunks

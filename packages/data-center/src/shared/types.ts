@@ -552,6 +552,36 @@ export interface TableEditPreview {
 }
 export interface TableEditApplyRequest { readonly previewId: string; readonly digest: string }
 export interface TableEditApplyResult { readonly applied: boolean; readonly affectedRows: number; readonly replayed: boolean }
+export type ResultEditUnavailableReason =
+  | 'not-simple-select'
+  | 'not-base-table'
+  | 'columns-not-mappable'
+  | 'no-row-identity'
+  | 'identity-not-projected'
+  | 'read-only'
+  | 'driver-unsupported'
+  | 'metadata-unavailable'
+/** One result-set column proven to be a direct projection of a real table column. */
+export interface ResultEditColumnBinding { readonly resultIndex: number; readonly resultName: string; readonly columnName: string }
+/** Asked by the Client after a SELECT result arrives; the Host parses the SQL and re-describes the table. */
+export interface ResultEditResolveRequest {
+  readonly target: TargetRequest
+  readonly sql: string
+  readonly columns: readonly string[]
+}
+/**
+ * The result is editable only when one base table, direct columns and a row identity could all be
+ * proven. A unique-key table still needs the owner's explicit key choice before preview/apply.
+ */
+export type ResultEditBinding =
+  | { readonly supported: false; readonly reason: ResultEditUnavailableReason }
+  | {
+      readonly supported: true
+      readonly object: ObjectRef
+      readonly description: ObjectDescription
+      readonly columns: readonly ResultEditColumnBinding[]
+      readonly requiresIdentityConfirmation: boolean
+    }
 
 /* ---------------------------- history/preferences ------------------------ */
 

@@ -6,6 +6,6 @@ import * as schema from '../../shared/schemas/edit.ts'
 export const editModule: FeatureModule = {
   slice: 'edit',
   features: [{ id: FEATURE_SLICES.edit.run, description: 'Parameterised insert/update/delete built by the driver.', facet: 'edit' }],
-  routes: ['previewEdit', 'previewEditBatch', 'applyEdit'],
+  routes: ['previewEdit', 'previewEditBatch', 'applyEdit', 'resolveResultEdit'],
   schema,
 }

@@ -44,6 +44,8 @@ export interface FakeBehavior {
   readonly plan?: PlanOutcome
   /** UPDATE/DELETE report zero affected rows: the located row no longer matches (optimistic conflict). */
   readonly editAffectsZero?: boolean
+  /** Override the fake DML affected-row count to exercise "not exactly one row" rollback paths. */
+  readonly editAffectedRows?: number
   /** `CALL MULTI` yields two rows results (the second continuable through `next()`) plus OUT parameters and a notice. */
   readonly multiResult?: boolean
   /** Every chunk the continuation returns carries a warning. */
@@ -397,7 +399,8 @@ export class FakeSession implements DriverSession {
       return { results: [{ kind: 'rows', columns, rows, hasMore, commandTag: `SELECT ${String(rows.length)}`, warnings: [] }] }
     }
     if (upper.startsWith('INSERT') || upper.startsWith('UPDATE') || upper.startsWith('DELETE')) {
-      const affectedRows = this.behavior.editAffectsZero === true && !upper.startsWith('INSERT') ? 0 : 1
+      const insertRows = upper.startsWith('INSERT') ? 1 + (sql.match(/\),\s*\(/g)?.length ?? 0) : 1
+      const affectedRows = this.behavior.editAffectedRows ?? (this.behavior.editAffectsZero === true && !upper.startsWith('INSERT') ? 0 : insertRows)
       const kind = upper.startsWith('INSERT') ? 'INSERT' : upper.startsWith('UPDATE') ? 'UPDATE' : 'DELETE'
       return { results: [{ kind: 'status', commandTag: `${kind} 0 ${String(affectedRows)}`, affectedRows, warnings: [] }] }
     }

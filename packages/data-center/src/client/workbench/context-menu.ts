@@ -41,6 +41,7 @@ export interface MenuAction {
   readonly label: string
   readonly danger?: boolean
   readonly disabled?: boolean
+  readonly title?: string
   readonly separatorBefore?: boolean
   readonly run?: () => void | Promise<void>
 }
@@ -116,8 +117,19 @@ const copyFormatLabel = (format: CopyFormat): string => t('ui.menu.copy', { form
 
 /** The complete row menu used by the row-number header and appended to every data-cell menu. */
 function rowMenuActions(grid: GridMenuActions, rowIndex: number, separated = false): readonly MenuAction[] {
+  const editable = grid.rowEditState(rowIndex)
   return [
     { id: 'view-row', label: t('ui.menu.viewRow'), ...(separated ? { separatorBefore: true } : {}), run: () => grid.viewRow(rowIndex) },
+    {
+      id: 'edit-row', label: t('ui.menu.editRow'), disabled: !editable.canEdit,
+      ...(editable.disabledReason === undefined ? {} : { title: editable.disabledReason }),
+      run: () => grid.editRow(rowIndex),
+    },
+    {
+      id: 'delete-row', label: t('ui.menu.deleteRow'), danger: true, disabled: !editable.canDelete,
+      ...(editable.disabledReason === undefined ? {} : { title: editable.disabledReason }),
+      run: () => grid.deleteRow(rowIndex),
+    },
     ...ROW_COPY_FORMATS.map((format, index) => ({
       id: `copy-${format}`, label: format === 'insert' ? t('ui.menu.copyInsert') : copyFormatLabel(format),
       separatorBefore: index === 0,
@@ -219,6 +231,9 @@ export interface GridMenuActions {
   copyRow(rowIndex: number, format: CopyFormat): Promise<void>
   viewRow(rowIndex: number): void
   viewCell(rowIndex: number, column: string): void
+  rowEditState(rowIndex: number): { readonly canEdit: boolean; readonly canDelete: boolean; readonly disabledReason?: string }
+  editRow(rowIndex: number): void
+  deleteRow(rowIndex: number): void
 }
 const gridMenuHandlers = new Map<string, GridMenuActions>()
 export function bindGridMenu(tabKey: string, actions: GridMenuActions): () => void {

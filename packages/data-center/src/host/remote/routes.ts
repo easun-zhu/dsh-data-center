@@ -158,6 +158,7 @@ export async function openRemoteRoutes(ctx: Context, config: Config): Promise<Re
     previewEdit(caller, request) { return edit.preview(request, actor(caller)) },
     previewEditBatch(caller, request) { return edit.previewBatch(request, actor(caller)) },
     applyEdit(caller, request) { return edit.apply(request, actor(caller)) },
+    resolveResultEdit(_caller, request) { return edit.resolveResult(request) },
 
     async getPreferences() { return preferences.get() },
     savePreferences(_caller, patch) { return preferences.save(patch) },

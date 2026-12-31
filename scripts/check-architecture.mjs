@@ -239,7 +239,7 @@ for (const file of files(`${core}/host`)) {
 // with separate state. A module with top-level mutable state must therefore belong to exactly one
 // bundle; the shell reaches the chunk's copy through client/shell-bindings.ts, never by importing it.
 const SHELL_ENTRY = `${core}/client/index.tsx`
-const CHUNK_ENTRIES = [`${core}/client/workbench/Workbench.tsx`, `${core}/client/workbench/settings/SettingsDialogs.tsx`, `${core}/client/workbench/SqlEditor.tsx`, `${core}/client/chunks/i18n-en.ts`]
+const CHUNK_ENTRIES = [`${core}/client/workbench/Workbench.tsx`, `${core}/client/workbench/settings/SettingsDialogs.tsx`, `${core}/client/workbench/SqlEditor.tsx`, `${core}/client/workbench/ResultEditor.tsx`, `${core}/client/chunks/i18n-en.ts`]
 const BRIDGED_STATE_MODULES = new Map([[`${core}/client/i18n.ts`, 'the shell hands its bound translator to chunks through installLocale()']])
 function resolveImport(fromFile, spec) {
   if (!spec.startsWith('.')) return undefined

@@ -89,7 +89,7 @@ for (const locale of ['zh', 'en']) {
 if (!existsSync('packages/data-center/docs/DETAIL.md')) problems.push('missing packages/data-center/docs/DETAIL.md')
 
 const clientFile = 'packages/data-center/lib/client.js'
-const CHUNK_NAMES = ['workbench', 'settings', 'editor', 'i18n-en']
+const CHUNK_NAMES = ['workbench', 'settings', 'editor', 'result-edit', 'i18n-en']
 if (!existsSync(clientFile)) problems.push('missing core Client bundle (packages/data-center/lib/client.js)')
 else {
   const text = readFileSync(clientFile, 'utf8')
@@ -123,6 +123,7 @@ const budgets = [
   // texts): 96,538 bytes, so the cap moved with it.
   ['packages/data-center/lib/client.settings.js', kib(112), kib(100)],
   ['packages/data-center/lib/client.editor.js', kib(512), kib(480)],
+  ['packages/data-center/lib/client.result-edit.js', kib(64), kib(48)],
   ['packages/data-center/lib/client.i18n-en.js', kib(128), kib(120)],
   ['packages/data-center/lib/index.js', kib(3_200), kib(3_000)],
   ['packages/data-center/lib/tools.js', kib(160), kib(128)],

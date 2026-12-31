@@ -1,8 +1,9 @@
 /**
  * Target binding rules for SQL tabs (design §8.2). A tab executes against exactly its own
- * `targetRef`; the toolbar selector only decides what NEW tabs inherit. These pure helpers decide,
- * from the current connection list, whether a tab's target is still usable and what the UI should
- * say when it is not. Nothing here guesses a replacement connection.
+ * `targetRef`; the toolbar dropdown explicitly rewrites it when the user chooses a connection, while
+ * sidebar selection only decides what new tabs inherit. These pure helpers decide, from the current
+ * connection list, whether a tab's target is still usable and what the UI should say when it is not.
+ * Nothing here guesses a replacement connection.
  */
 import type { ConnectionView, EditorTabRecord, TargetRequest } from '../../shared/types.ts'
 import type { TargetSnapshot } from '../../shared/types.ts'

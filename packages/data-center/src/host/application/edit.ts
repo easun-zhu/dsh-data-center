@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { BuiltStatement, CellValue, ColumnMetadata, EditOperation, EditPlan, ObjectDescription, ObjectRef, RowIdentity, UniqueKeyCandidate } from '@dsh-data-center/driver-sdk/wire'
 import type {
-  OwnerRef, TableEditApplyRequest, TableEditApplyResult, TableEditBatchRequest, TableEditPreview, TableEditRequest,
+  OwnerRef, ResultEditBinding, ResultEditResolveRequest, TableEditApplyRequest, TableEditApplyResult, TableEditBatchRequest, TableEditPreview, TableEditRequest,
 } from '../../shared/types.ts'
 import { DomainError, errorMessage, failureError } from '../errors.ts'
 import { assertOwner, LOCAL_ACTOR } from '../ownership.ts'
@@ -15,6 +15,8 @@ import type { CapabilityService } from './capabilities.ts'
 import { FEATURE_SLICES } from '../../shared/features.ts'
 import type { RuntimeEnvironment } from '../runtime/environment.ts'
 import { withRuntimeDeadline } from './runtime-time.ts'
+import { sqlAuthoringForCapabilities } from './query-rules.ts'
+import { mapResultProjection, parseResultEditSelect, resultEditRef } from './result-edit-parser.ts'
 
 const MAX_PREVIEWS = 1_000
 /**
@@ -39,6 +41,8 @@ interface StoredPreview {
   readonly rowIdentity: RowIdentity
   readonly built: EditPlan
   readonly statementKinds: readonly EditOperation['kind'][]
+  /** Exact affected-row count each statement must report before the transaction may commit. */
+  readonly expectedRows: readonly number[]
   state: 'prepared' | 'claimed'
 }
 
@@ -69,6 +73,61 @@ export class EditService {
     return this.#preview(request.target, request.object, [request.operation], request.confirmedKey, requester)
   }
 
+  /**
+   * Resolves a SELECT result to one writable base table. The decision is deliberately made here,
+   * where the live capabilities, SQL profile and catalog are available, instead of trusting result
+   * column hints or a client-side product guess.
+   */
+  async resolveResult(request: ResultEditResolveRequest): Promise<ResultEditBinding> {
+    const definition = await this.#resolver.resolve(request.target)
+    if (definition.scope.access !== 'read-write') return { supported: false, reason: 'read-only' }
+    const capabilities = await this.#capabilities.get(definition)
+    const profile = sqlAuthoringForCapabilities(definition.manifest.authoring, capabilities.facts)
+    const parsed = parseResultEditSelect(request.sql, profile)
+    if (parsed === undefined) return { supported: false, reason: 'not-simple-select' }
+    if (capabilities.features[FEATURE_SLICES.edit.run]?.state !== 'supported') return { supported: false, reason: 'driver-unsupported' }
+    if (capabilities.features[FEATURE_SLICES.catalog.browse]?.state !== 'supported') return { supported: false, reason: 'metadata-unavailable' }
+
+    const ref = resultEditRef(parsed, definition.scope.namespace)
+    let described: ObjectDescription | undefined
+    try {
+      described = await this.#connections.withSession(
+        definition, 'browse', { kind: 'user', id: 'result-edit-resolve' },
+        async (session) => {
+          const catalog = session.catalog
+          if (catalog === undefined) return undefined
+          return withRuntimeDeadline(this.#environment, this.#config().query.statementTimeoutMs, (signal) => catalog.describe(ref, signal))
+        },
+      )
+    } catch (error) {
+      if (error instanceof DomainError && (error.code === 'database/not-found' || error.code === 'database/permission-denied')) {
+        return { supported: false, reason: error.code === 'database/permission-denied' ? 'read-only' : 'not-base-table' }
+      }
+      throw error
+    }
+    if (described === undefined) return { supported: false, reason: 'metadata-unavailable' }
+    if (described.kind !== 'table' || (described.ref.kind !== undefined && described.ref.kind !== 'table')) {
+      return { supported: false, reason: 'not-base-table' }
+    }
+    const columns = mapResultProjection(parsed, described.columns, request.columns)
+    if (columns === undefined) return { supported: false, reason: 'columns-not-mappable' }
+
+    const mapped = new Set(columns.map((entry) => entry.columnName.toLowerCase()))
+    const identity = described.rowIdentity
+    if (identity.kind === 'none' || identity.columns.length === 0) return { supported: false, reason: 'no-row-identity' }
+    if (identity.kind === 'unique-key') {
+      const candidates = described.rowIdentityCandidates ?? [{ index: 'unique-key', columns: identity.columns }]
+      if (!candidates.some((candidate) => candidate.columns.length > 0 && candidate.columns.every((name) => mapped.has(name.toLowerCase())))) {
+        return { supported: false, reason: 'identity-not-projected' }
+      }
+      return { supported: true, object: described.ref, description: described, columns, requiresIdentityConfirmation: true }
+    }
+    if (!identity.columns.every((name) => mapped.has(name.toLowerCase()))) {
+      return { supported: false, reason: 'identity-not-projected' }
+    }
+    return { supported: true, object: described.ref, description: described, columns, requiresIdentityConfirmation: false }
+  }
+
   async previewBatch(request: TableEditBatchRequest, requester: OwnerRef = LOCAL_ACTOR): Promise<TableEditPreview> {
     if (request.operations.length === 0) throw new DomainError('database/bad-request', 'A batch edit needs at least one operation.')
     if (request.operations.length > 1_000) throw new DomainError('database/bad-request', 'A batch edit is limited to 1000 operations; split the change into smaller previews.')
@@ -84,6 +143,7 @@ export class EditService {
     if (definition.scope.access !== 'read-write') throw new DomainError('database/permission-denied', 'This connection is read-only; data editing is unavailable.')
     const statements: BuiltStatement[] = []
     const statementKinds: EditOperation['kind'][] = []
+    const expectedRows: number[] = []
     const rowIdentity = (await this.#connections.withSession(
       definition, 'browse', { kind: 'user', id: 'data-edit' },
       async (session) => {
@@ -93,12 +153,20 @@ export class EditService {
         if (edit === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide data editing.', { featureId: FEATURE_SLICES.edit.run, reason: 'unsupported' })
         const described = await withRuntimeDeadline(this.#environment, this.#config().query.statementTimeoutMs, (signal) => catalog.describe(object, signal))
         const columns = described.columns
-        const rowIdentity = confirmedRowIdentity(described, confirmedKey)
+        // INSERT does not locate an existing row, so it must work even when a table's
+        // non-primary unique key still needs the owner's confirmation for UPDATE/DELETE.
+        const needsRowIdentity = operations.some((operation) => operation.kind !== 'insert')
+        const rowIdentity = needsRowIdentity
+          ? confirmedRowIdentity(described, confirmedKey)
+          : { kind: 'none' as const, columns: [] as string[] }
         for (const operation of operations) validateOperation(operation, columns, rowIdentity)
-        const appendPlan = (built: EditPlan, kind: EditOperation['kind']): void => {
+        const appendPlan = (built: EditPlan, kind: EditOperation['kind'], expected = 1): void => {
           if (!Array.isArray(built.statements) || built.statements.length === 0) throw new DomainError('database/driver', 'The driver returned an empty edit plan.')
           statements.push(...built.statements)
-          for (let index = 0; index < built.statements.length; index += 1) statementKinds.push(kind)
+          for (let index = 0; index < built.statements.length; index += 1) {
+            statementKinds.push(kind)
+            expectedRows.push(built.statements.length === 1 ? expected : 1)
+          }
         }
         // Inserts that run together and write the same columns become multi-row statements through
         // the driver's `buildBatch` (paste / import), split to stay inside the conservative placeholder
@@ -125,7 +193,7 @@ export class EditService {
             for (let start = 0; start < run.length; start += batchSize) {
               const chunk = run.slice(start, start + batchSize)
               if (chunk.length > 1) {
-                appendPlan(await edit.buildBatch(chunk.map((insert) => ({ table: object, operation: insert, columns, rowIdentity }))), 'insert')
+                appendPlan(await edit.buildBatch(chunk.map((insert) => ({ table: object, operation: insert, columns, rowIdentity }))), 'insert', chunk.length)
               } else {
                 appendPlan(await edit.build({ table: object, operation: chunk[0]!, columns, rowIdentity }), 'insert')
               }
@@ -154,7 +222,7 @@ export class EditService {
       previewId, expiresAt, digest, owner: requester, connectionId: scope.connectionId,
       connectionRevision: scope.connectionRevision, namespace: [...scope.namespace],
       generationId, table: object, operations, ...(confirmedKey === undefined ? {} : { confirmedKey: [...confirmedKey] }),
-      rowIdentity, built, statementKinds, state: 'prepared',
+      rowIdentity, built, statementKinds, expectedRows, state: 'prepared',
     })
     return {
       previewId, expiresAt, scope, generationId, digest,
@@ -179,21 +247,23 @@ export class EditService {
     if (this.#connections.generationId(current) !== preview.generationId) throw new DomainError('database/approval-stale', 'The target generation changed; preview the edit again.')
     const capabilities = await this.#capabilities.get(current)
     this.#capabilities.assertSupported(capabilities, FEATURE_SLICES.edit.run)
-    // The key was valid at preview time. Schema changes can invalidate it without touching the
-    // connection record, so re-describe immediately before the transaction and fence the preview if
-    // the owner's chosen identity is no longer eligible.
-    await this.#connections.withSession(
-      current, 'browse', { kind: 'user', id: 'data-edit-verify' },
-      async (session) => {
-        const catalog = session.catalog
-        if (catalog === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide catalog metadata.', { featureId: FEATURE_SLICES.catalog.browse, reason: 'unsupported' })
-        const described = await withRuntimeDeadline(this.#environment, this.#config().query.statementTimeoutMs, (signal) => catalog.describe(preview.table, signal))
-        const fresh = confirmedRowIdentity(described, preview.confirmedKey)
-        if (fresh.kind !== preview.rowIdentity.kind || fresh.columns.length !== preview.rowIdentity.columns.length || !fresh.columns.every((name, index) => name === preview.rowIdentity.columns[index])) {
-          throw new DomainError('database/approval-stale', 'The row identity changed after preview; preview the edit again.')
-        }
-      },
-    )
+    if (preview.operations.some((operation) => operation.kind !== 'insert')) {
+      // The key was valid at preview time. Schema changes can invalidate it without touching the
+      // connection record, so re-describe immediately before the transaction and fence the preview if
+      // the owner's chosen identity is no longer eligible.
+      await this.#connections.withSession(
+        current, 'browse', { kind: 'user', id: 'data-edit-verify' },
+        async (session) => {
+          const catalog = session.catalog
+          if (catalog === undefined) throw new DomainError('database/feature-unavailable', 'The driver does not provide catalog metadata.', { featureId: FEATURE_SLICES.catalog.browse, reason: 'unsupported' })
+          const described = await withRuntimeDeadline(this.#environment, this.#config().query.statementTimeoutMs, (signal) => catalog.describe(preview.table, signal))
+          const fresh = confirmedRowIdentity(described, preview.confirmedKey)
+          if (fresh.kind !== preview.rowIdentity.kind || fresh.columns.length !== preview.rowIdentity.columns.length || !fresh.columns.every((name, index) => name === preview.rowIdentity.columns[index])) {
+            throw new DomainError('database/approval-stale', 'The row identity changed after preview; preview the edit again.')
+          }
+        },
+      )
+    }
     const owner: OwnerRef = { kind: 'tab', id: preview.previewId }
     const tx = await this.#transactions.begin(current, owner)
     let committed = false
@@ -217,12 +287,23 @@ export class EditService {
         // intact so the editor shows the same error card a failed query would.
         throw failure === undefined ? new DomainError('database/tx-lost', 'The edit failed and was rolled back.') : failureError(failure)
       }
-      // A located row that no longer carries its key (or the values the editor saw) matches nothing:
-      // servers report zero affected rows for it. That is a conflict, never a silent no-op.
-      const unmatched = terminal.statements.findIndex((statement, index) =>
-        (preview.statementKinds[index] === 'update' || preview.statementKinds[index] === 'delete') && statement.affectedRows === 0)
-      if (unmatched >= 0) {
-        throw new DomainError('database/edit-conflict', 'The row no longer matches what was previewed: it was changed or deleted in the meantime. Reload the data and apply the change again.', { statement: unmatched })
+      if (terminal.statements.length !== preview.expectedRows.length) {
+        throw new DomainError('database/edit-conflict', 'The database did not report every edit statement; the change was rolled back.', {
+          statements: terminal.statements.length, expected: preview.expectedRows.length,
+        })
+      }
+      // Exact row counts make the write scope verifiable before COMMIT:
+      //   - 0 on UPDATE/DELETE means the optimistic key/expected row vanished or changed;
+      //   - >1 means the chosen identity matched more rows than metadata promised;
+      //   - missing counts cannot prove what changed. Every case rolls back the whole transaction.
+      const mismatched = terminal.statements.findIndex((statement, index) => statement.affectedRows !== preview.expectedRows[index])
+      if (mismatched >= 0) {
+        const actual = terminal.statements[mismatched]!.affectedRows
+        throw new DomainError('database/edit-conflict',
+          actual === 0
+            ? 'The row no longer matches what was previewed: it was changed or deleted in the meantime. Reload the data and apply the change again.'
+            : 'The database reported an affected-row count that does not match the prepared edit. Nothing was committed.',
+          { statement: mismatched, expected: preview.expectedRows[mismatched], actual: actual ?? null })
       }
       const settled = await this.#transactions.commit(tx.id, owner)
       if (settled.state !== 'disposed') throw new DomainError('database/tx-lost', settled.error?.message ?? 'The edit transaction could not be committed.')
